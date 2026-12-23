@@ -220,8 +220,7 @@ impl VectorSearchTableFuncArgs {
                 let mut available: Vec<String> = embedded_columns.keys().cloned().collect();
                 available.sort();
                 let suggestion = closest_column(col, &available)
-                    .map(|s| format!(" Did you mean '{s}'?"))
-                    .unwrap_or_default();
+                    .map_or_default(|s| format!(" Did you mean '{s}'?"));
                 Err(DataFusionError::Plan(format!(
                     "User function 'vector_search' is called on table '{}' that does not have an embedding index on '{col}' column. Indexed column(s): {}.{suggestion}",
                     self.tbl,
@@ -320,6 +319,10 @@ pub fn closest_column(target: &str, candidates: &[String]) -> Option<String> {
 /// Returns an error if `scalar` is not a non-negative integer value (or a
 /// string that parses to one).
 pub fn parse_limit_scalar(scalar: &ScalarValue) -> DataFusionResult<u64> {
+    crate::request::check_sql_search_limit(parse_non_negative_limit(scalar)?)
+}
+
+fn parse_non_negative_limit(scalar: &ScalarValue) -> DataFusionResult<u64> {
     match scalar {
         ScalarValue::Int64(Some(limit)) => u64::try_from(*limit).map_err(|_| {
             DataFusionError::Plan(format!(
@@ -399,8 +402,7 @@ impl TextSearchTableFuncArgs {
                     self.tbl,
                     search_fields.join(", "),
                     closest_column(col, search_fields)
-                        .map(|s| format!(" Did you mean '{s}'?"))
-                        .unwrap_or_default()
+                        .map_or_default(|s| format!(" Did you mean '{s}'?"))
                 )));
             }
             Ok(col.clone())

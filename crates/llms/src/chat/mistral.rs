@@ -15,7 +15,8 @@ limitations under the License.
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::chat::{
-    ContentSupport, LocalModelOptions, PagedAttentionMode, ReasoningDefault, message_to_mistral,
+    ChatTemplates, ContentSupport, EarlierReasoning, LocalModelOptions, PagedAttentionMode,
+    ReasoningDefault, chosen_template, message_to_mistral,
 };
 use crate::streaming_utils::create_stream_response_with_timestamp;
 
@@ -81,6 +82,8 @@ pub struct MistralLlama {
     reasoning_support: ReasoningSupport,
     /// Which shapes of a message's content the chat template reads.
     content_support: ContentSupport,
+    /// The pipeline's chat template, which tells how a request's messages reach it.
+    chat_template: Option<ChatTemplates>,
     /// RAII drop guard that keeps the per-node `RING_CONFIG` temp file alive for
     /// the model's lifetime (its `Drop` deletes the file on model teardown).
     /// `None` for single-node models. Never read directly.
@@ -116,6 +119,8 @@ impl MistralLlama {
             reasoning,
             // mistral.rs reads its ring from `RING_CONFIG`, which the caller wrote.
             distributed: _,
+            // mistral.rs schedules its own requests.
+            concurrent_requests: _,
         } = options;
         for weight in model_weights {
             if !weight.exists() {
@@ -158,8 +163,7 @@ impl MistralLlama {
         );
         let model_id = model_weights
             .first()
-            .map(|w| w.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|w| w.to_string_lossy().to_string());
         let device = Self::get_device();
 
         let extension = model_weights
@@ -230,8 +234,8 @@ impl MistralLlama {
         // chat template embedded in the GGUF metadata. A present `tokenizer_config`
         // (safetensors) is still used as the template source, preserving prior behavior.
         Box::new(LocalModelPaths {
-            tokenizer_filename: tokenizer.map(PathBuf::from).unwrap_or_default(),
-            config_filename: config.map(PathBuf::from).unwrap_or_default(),
+            tokenizer_filename: tokenizer.map_or_default(PathBuf::from),
+            config_filename: config.map_or_default(PathBuf::from),
             template_filename: tokenizer_config.map(PathBuf::from),
             filenames: model_weights.to_vec(),
             adapter_paths: AdapterPaths::None,
@@ -568,6 +572,11 @@ impl MistralLlama {
     ) -> Result<Self> {
         let reasoning_support = Self::reasoning_support(&pipeline).await;
         let content_support = Self::content_support(&pipeline).await;
+        let chat_template = pipeline
+            .lock()
+            .await
+            .get_chat_template()
+            .and_then(|template| template.chat_template.as_ref().map(|value| value.0.clone()));
         if let Some(effort) = reasoning.effort {
             reasoning_controls(Some(effort), &reasoning_support, reasoning.model_name).map_err(
                 |message| ChatError::InvalidParamValueError {
@@ -586,6 +595,7 @@ impl MistralLlama {
             model_name: reasoning.model_name.to_string(),
             reasoning_support,
             content_support,
+            chat_template,
             ring_config,
         })
     }
@@ -677,7 +687,8 @@ impl MistralLlama {
     }
 
     /// `req`'s messages as the chat template reads them: [`message_to_mistral`]'s, fitted to
-    /// the template by [`ContentSupport::rewrite`]. Public for tests.
+    /// the template by [`ContentSupport::rewrite`] and [`EarlierReasoning::fit`]. Public for
+    /// tests.
     #[doc(hidden)]
     pub fn template_messages(
         &self,
@@ -691,6 +702,14 @@ impl MistralLlama {
             .map_err(|part| OpenAIError::InvalidArgument(part.refusal(&self.model_name)))?;
         let with_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
         self.content_support.rewrite(&mut messages, with_tools);
+        // A request with tools that no named template serves fails when mistral.rs renders it.
+        if let Some(template) = self
+            .chat_template
+            .as_ref()
+            .and_then(|template| chosen_template(template, with_tools).ok())
+        {
+            EarlierReasoning::of(template).fit(&mut messages);
+        }
         Ok(messages)
     }
 
@@ -1137,6 +1156,9 @@ fn chunk_choices_to_openai(choice: &ChunkChoice) -> Result<ChatChoiceStream, Ope
         index: *index as u32,
         delta: ChatCompletionStreamResponseDelta {
             content: delta.content.clone(),
+            // A fragment of nothing carries nothing, so a streamed `reasoning_content` is never
+            // empty.
+            reasoning_content: delta.reasoning_content.clone().filter(|r| !r.is_empty()),
             function_call: None,
             tool_calls: delta.tool_calls.as_ref().map(|t| {
                 t.iter()

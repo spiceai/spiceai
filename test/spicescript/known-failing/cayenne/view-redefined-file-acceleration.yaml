@@ -1,0 +1,76 @@
+name: view-redefined-file-acceleration
+duration: 186s
+description: >
+  A file-accelerated view that a spicepod edit redefines answers as its new
+  SQL does over the source, and so does a view that reads it: with a new
+  filter, without waiting for a refresh, and with a new column, also after a
+  restart. Today the runtime logs that it rebuilds the acceleration from the
+  new definition, but the view keeps serving the rows of the old one until a
+  refresh, and Cayenne keeps the schema the acceleration was built with (a
+  view has no `on_schema_change`), so the new column never appears.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: view-redefined-file-acceleration
+  datasets:
+    - { from: 'postgres:public.items', name: items, params: '${sources.src.params}' }
+  views:
+    - name: item_prices
+      sql: SELECT id, name, price FROM items
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - &cheap_items
+      name: cheap_items
+      sql: SELECT * FROM item_prices WHERE price < 30
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id int PRIMARY KEY, name text NOT NULL, price numeric(10, 2) NOT NULL);
+        INSERT INTO items SELECT i, 'item ' || i, i * 3.25 FROM generate_series(1, 30) i;
+  - start: {}
+  - query: SELECT * FROM cheap_items
+    oracle-sql: SELECT id, name, price FROM items WHERE price < 30
+    eventually: 60s
+  # A new filter, same columns.
+  - edit-spicepod:
+      spicepod:
+        views:
+          - name: item_prices
+            sql: SELECT id, name, price FROM items WHERE id <= 5
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+          - *cheap_items
+  - query: SELECT * FROM item_prices
+    oracle-sql: SELECT id, name, price FROM items WHERE id <= 5
+    eventually: 30s
+  - query: SELECT * FROM cheap_items
+    oracle-sql: SELECT id, name, price FROM items WHERE id <= 5 AND price < 30
+    eventually: 30s
+  # A new column.
+  - edit-spicepod:
+      spicepod:
+        views:
+          - name: item_prices
+            sql: SELECT id, name, price, price * 2 AS doubled FROM items
+            acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+          - *cheap_items
+  - query: SELECT * FROM item_prices
+    oracle-sql: SELECT id, name, price, price * 2 FROM items
+    eventually: 30s
+  - query: SELECT * FROM cheap_items
+    oracle-sql: SELECT id, name, price, price * 2 FROM items WHERE price < 30
+    eventually: 30s
+  - restart: {}
+  - query: SELECT * FROM item_prices
+    oracle-sql: SELECT id, name, price, price * 2 FROM items
+    eventually: 30s
+  - query: SELECT * FROM cheap_items
+    oracle-sql: SELECT id, name, price, price * 2 FROM items WHERE price < 30
+    eventually: 30s

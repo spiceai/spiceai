@@ -84,6 +84,7 @@ struct IcebergDdlAccelerationSource {
     name: TableReference,
     acceleration: RuntimeAcceleration,
     time_column: Option<String>,
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
 }
 
 impl IcebergDdlAccelerationSource {
@@ -92,6 +93,7 @@ impl IcebergDdlAccelerationSource {
         name: TableReference,
         mut acceleration: RuntimeAcceleration,
         time_column: Option<String>,
+        state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     ) -> Self {
         let app = App {
             name: app_name,
@@ -106,6 +108,7 @@ impl IcebergDdlAccelerationSource {
             name,
             acceleration,
             time_column,
+            state_location_check,
         }
     }
 }
@@ -117,6 +120,7 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
             name: self.name.clone(),
             acceleration: self.acceleration.clone(),
             time_column: self.time_column.clone(),
+            state_location_check: self.state_location_check.clone(),
         })
     }
 
@@ -126,6 +130,10 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
 
     fn app(&self) -> Arc<App> {
         Arc::clone(&self.app)
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
     }
 
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
@@ -162,6 +170,11 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
         None
     }
 
+    fn definition(&self) -> runtime_acceleration::DefinitionFuture<'_> {
+        // A table created by DDL has no Spicepod definition.
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
     fn allows_write(&self) -> bool {
         // The point of the table is to be written by DML, so a scan of it must always
         // read its own writes.
@@ -170,6 +183,11 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
 
     fn time_column(&self) -> Option<&str> {
         self.time_column.as_deref()
+    }
+
+    fn native_full_text_column(&self) -> Option<&str> {
+        // A table created by DDL declares no full-text search columns.
+        None
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -886,6 +904,7 @@ async fn create_accelerated_iceberg_table(
         dataset_name.clone(),
         runtime_accel.clone(),
         dataset_options.time_column.clone(),
+        df.state_location_check.clone(),
     );
 
     // Create the accelerator engine table (Arrow/DuckDB/SQLite in-memory or file)
@@ -1226,23 +1245,33 @@ fn build_forwarded_create_sql(
         columns_sql.join(", ")
     );
 
+    let option = |key: &str, value: String| {
+        format!(
+            "\"{key}\" = {}",
+            datafusion::sql::sqlparser::ast::Value::SingleQuotedString(value)
+        )
+    };
     let mut options = Vec::new();
-    options.push(format!(
-        "\"acceleration.engine\" = '{}'",
-        acceleration.engine.as_deref().unwrap_or("cayenne")
+    options.push(option(
+        "acceleration.engine",
+        acceleration
+            .engine
+            .as_deref()
+            .unwrap_or("cayenne")
+            .to_string(),
     ));
-    options.push(format!("\"acceleration.mode\" = '{}'", acceleration.mode));
+    options.push(option("acceleration.mode", acceleration.mode.to_string()));
     if let Some(refresh_mode) = &acceleration.refresh_mode {
-        options.push(format!(
-            "\"acceleration.refresh_mode\" = '{}'",
-            render_refresh_mode(refresh_mode)
+        options.push(option(
+            "acceleration.refresh_mode",
+            render_refresh_mode(refresh_mode).to_string(),
         ));
     }
     if let Some(time_column) = &dataset_options.time_column {
-        options.push(format!("\"dataset.time_column\" = '{time_column}'"));
+        options.push(option("dataset.time_column", time_column.clone()));
     }
     if let Some(time_format) = &dataset_options.time_format {
-        options.push(format!("\"dataset.time_format\" = '{time_format}'"));
+        options.push(option("dataset.time_format", time_format.to_string()));
     }
 
     if !options.is_empty() {
@@ -1488,6 +1517,31 @@ mod tests {
     use super::*;
     use crate::component::dataset::acceleration::RefreshMode;
 
+    /// A forwarded `CREATE TABLE` writes each option value as a string literal, so a quote in
+    /// the value reaches the executors doubled.
+    #[test]
+    fn a_forwarded_option_value_keeps_its_quote() {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+        let dataset_options = DatasetOptions {
+            time_column: Some("o'clock".to_string()),
+            time_format: None,
+        };
+        let sql = build_forwarded_create_sql(
+            "spice",
+            "public",
+            "t",
+            &schema,
+            &Acceleration::default(),
+            &dataset_options,
+            None,
+        )
+        .expect("forwarded SQL");
+        assert!(
+            sql.contains(r#""dataset.time_column" = 'o''clock'"#),
+            "{sql}"
+        );
+    }
+
     /// A table `CREATE TABLE` accelerates is never rebuilt for changed settings, though
     /// its acceleration reads as a rebuildable one (`file` mode, `full` refresh,
     /// write-through). Nothing on this path handles a rebuild, so a stored table keeps the
@@ -1507,6 +1561,7 @@ mod tests {
             "app".to_string(),
             TableReference::bare("t"),
             acceleration,
+            None,
             None,
         );
         assert!(

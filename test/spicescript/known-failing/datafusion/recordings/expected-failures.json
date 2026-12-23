@@ -1,4 +1,30 @@
 {
+  "null-safe-correlated-aggregates": [
+    {
+      "run": "null-safe-correlated-aggregates",
+      "who": "cayenne",
+      "key": "query: SELECT o.id,(SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k) AS z FROM t o",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression ScalarSubquery(<subquery>): Unsupported Query. Physical plan does not support logical expression ScalarSubquery(<subquery>)",
+      "group": "datafusion"
+    },
+    {
+      "run": "null-safe-correlated-aggregates",
+      "who": "cayenne",
+      "key": "query: SELECT count(*) AS n FROM t o WHERE EXISTS (SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <subquery>, negated: false }): Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <s",
+      "group": "datafusion"
+    },
+    {
+      "run": "null-safe-correlated-aggregates",
+      "who": "cayenne",
+      "key": "query: SELECT count(*) AS n FROM t o WHERE NOT EXISTS (SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <subquery>, negated: true }): Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <su",
+      "group": "datafusion"
+    }
+  ],
   "flight-prepared-coalesce": [
     {
       "run": "flight-prepared-coalesce",
@@ -15,9 +41,41 @@
       "kind": "error",
       "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Cast error: Cannot cast string 'name 1' to value of UInt64 type\": code: 'Client specified an invalid argument', message: \"Cast error: Cannot cast string 'name 1' to value of UInt64 type\"",
       "group": "datafusion"
+    },
+    {
+      "run": "flight-prepared-coalesce",
+      "who": "cayenne-object-native",
+      "key": "query: SELECT id, COALESCE(name, $1) AS name FROM t WHERE id <= 21",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Cast error: Cannot cast string 'name 1' to value of UInt64 type\": code: 'Client specified an invalid argument', message: \"Cast error: Cannot cast string 'name 1' to value of UInt64 type\"",
+      "group": "datafusion"
+    },
+    {
+      "run": "flight-prepared-coalesce",
+      "who": "cayenne-object-native",
+      "key": "query: SELECT id, COALESCE($1, name) AS name FROM t WHERE id <= 21",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Cast error: Cannot cast string 'name 1' to value of UInt64 type\": code: 'Client specified an invalid argument', message: \"Cast error: Cannot cast string 'name 1' to value of UInt64 type\"",
+      "group": "datafusion"
     }
   ],
   "qualified-outer-reference": [
+    {
+      "run": "qualified-outer-reference",
+      "who": "cayenne",
+      "key": "query: SELECT schema_a.foo.a AS v FROM schema_a.foo WHERE EXISTS (SELECT 1 FROM (SELECT a FROM bar) foo WHERE EXISTS (SELECT 1 WHERE schema_a.foo.a = 1)) ORDER BY v",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "datafusion"
+    },
+    {
+      "run": "qualified-outer-reference",
+      "who": "cayenne-memory",
+      "key": "query: SELECT schema_a.foo.a AS v FROM schema_a.foo WHERE EXISTS (SELECT 1 FROM (SELECT a FROM bar) foo WHERE EXISTS (SELECT 1 WHERE schema_a.foo.a = 1)) ORDER BY v",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "datafusion"
+    },
     {
       "run": "qualified-outer-reference",
       "who": "federated",
@@ -36,18 +94,28 @@
     },
     {
       "run": "qualified-outer-reference",
-      "who": "arrow",
+      "who": "cayenne-object-native",
       "key": "query: SELECT schema_a.foo.a AS v FROM schema_a.foo WHERE EXISTS (SELECT 1 FROM (SELECT a FROM bar) foo WHERE EXISTS (SELECT 1 WHERE schema_a.foo.a = 1)) ORDER BY v",
       "kind": "empty",
       "signature": "Spice returned no rows, expected 1",
       "group": "datafusion"
+    }
+  ],
+  "negative-scale-decimal-filter": [
+    {
+      "run": "negative-scale-decimal-filter",
+      "who": "cayenne",
+      "key": "query: SELECT id FROM n WHERE v >= 0",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Query driver task ended unexpectedly: Query driver task ended unexpectedly",
+      "group": "datafusion"
     },
     {
-      "run": "qualified-outer-reference",
+      "run": "negative-scale-decimal-filter",
       "who": "cayenne",
-      "key": "query: SELECT schema_a.foo.a AS v FROM schema_a.foo WHERE EXISTS (SELECT 1 FROM (SELECT a FROM bar) foo WHERE EXISTS (SELECT 1 WHERE schema_a.foo.a = 1)) ORDER BY v",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 1",
+      "key": "query: SELECT id FROM n WHERE v < 100",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Query driver task ended unexpectedly: Query driver task ended unexpectedly",
       "group": "datafusion"
     }
   ]

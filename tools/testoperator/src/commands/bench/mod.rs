@@ -16,11 +16,16 @@ limitations under the License.
 
 use super::{RowCounts, get_dataset_app_and_start_request, load_app};
 use crate::{
-    args::{DatasetTestArgs, SourceType},
+    args::{DatasetTestArgs, Runs, SourceType},
     health::HealthMonitor,
     spiced_metrics::MetricsScraper,
 };
 use chbench_driver::ChBenchDriver as _;
+use futures::StreamExt as _;
+use runtime_secrets::Secrets;
+use runtime_state_location::{StateFeature, build_unmetered_replica_store};
+use spicepod::component::runtime::{RuntimeState, StateLocation, StateSource};
+use std::sync::Arc;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -35,27 +40,34 @@ use test_framework::{
     opentelemetry_sdk::Resource,
     snapshot::SnapshotMode,
     spiced::SpicedInstance,
-    spicepod::acceleration::Mode,
-    spicetest::{
-        SpiceTest,
-        datasets::{EndCondition, NotStarted},
-    },
+    spicepod::acceleration::{Acceleration, Mode},
+    spicetest::{SpiceTest, datasets::NotStarted},
     tokio_util::sync::CancellationToken,
     utils::{observe_memory, recursively_get_dir_size},
 };
+use tokio::{runtime::Handle, sync::RwLock};
 
 pub(crate) fn emit_acceleration_size_if_applicable(
     app: &App,
     app_path: &Path,
 ) -> anyhow::Result<()> {
-    // determine if any dataset has acceleration enabled with a file mode engine
-    if !app.datasets.iter().any(|ds| {
-        ds.acceleration.as_ref().is_some_and(|accel| {
-            matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-                && accel.enabled
-                && matches!(accel.engine_name(), "sqlite" | "duckdb" | "cayenne")
-        })
-    }) {
+    // Only for a Cayenne file acceleration, on a dataset or a view.
+    let is_cayenne_file = |accel: &Acceleration| {
+        matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
+            && accel.enabled
+            && accel.engine_name() == "cayenne"
+    };
+    let has_cayenne_file = app
+        .datasets
+        .iter()
+        .filter_map(|ds| ds.acceleration.as_ref())
+        .chain(
+            app.views
+                .iter()
+                .filter_map(|view| view.acceleration.as_ref()),
+        )
+        .any(is_cayenne_file);
+    if !has_cayenne_file {
         return Ok(());
     }
 
@@ -70,7 +82,71 @@ pub(crate) fn emit_acceleration_size_if_applicable(
     Ok(())
 }
 
-pub(crate) async fn run(args: &DatasetTestArgs) -> anyhow::Result<RowCounts> {
+/// The objects under a state location.
+struct LocationSize {
+    bytes: u64,
+    objects: u64,
+}
+
+/// Records `state_location_size_bytes`: the total size of the objects under the spicepod's
+/// `runtime.state.location`. It reads the location through the store `spiced` builds for it,
+/// so it works for every scheme `spiced` accepts (`file://`, `s3://`, `abfs://`, `gs://`).
+///
+/// A location that cannot be read is reported and left out: it never fails the benchmark.
+pub(crate) async fn emit_state_location_size_if_applicable(app: &App) {
+    let Some(state) = app.runtime.state.as_ref() else {
+        return;
+    };
+    match state_location_size(app, state).await {
+        Ok(size) => {
+            println!(
+                "runtime.state.location size: {} bytes in {} objects",
+                size.bytes, size.objects
+            );
+            crate::metrics::STATE_LOCATION_SIZE_BYTES.record(size.bytes, &[]);
+        }
+        Err(e) => println!("Could not measure the size of runtime.state.location: {e}"),
+    }
+}
+
+async fn state_location_size(app: &App, state: &RuntimeState) -> anyhow::Result<LocationSize> {
+    // Resolved as testoperator resolves it before it starts `spiced`.
+    let location = super::resolve_env_references(&state.location, |name| std::env::var(name).ok())?;
+    // The app's secret stores, and always `env`, resolve `${ secrets:KEY }` in the params.
+    let mut secrets = Secrets::new();
+    secrets
+        .load_from(&app.secrets)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to load the spicepod secrets: {e}"))?;
+    // A feature's own setting with a Cayenne feature gives the location's root as the
+    // prefix, not one feature's folder in it.
+    let target = StateLocation {
+        location,
+        params: state.params.clone(),
+        source: StateSource::FeatureSetting,
+    };
+    // The replica store does not create the location or write to it.
+    let built = build_unmetered_replica_store(
+        Arc::new(RwLock::new(secrets)),
+        Handle::current(),
+        &target,
+        StateFeature::CayenneData,
+    )
+    .await?;
+    let prefix = object_store::path::Path::from(built.prefix.as_str());
+    let mut listing = built.store.list(Some(&prefix));
+    let mut size = LocationSize {
+        bytes: 0,
+        objects: 0,
+    };
+    while let Some(meta) = listing.next().await {
+        size.bytes += meta?.size;
+        size.objects += 1;
+    }
+    Ok(size)
+}
+
+pub(crate) async fn run(args: &DatasetTestArgs, runs: Runs) -> anyhow::Result<RowCounts> {
     super::ensure_shared_client_connections(args, "bench")?;
     super::ensure_layout_applies(args)?;
     // Two SUT acquisition paths: when a system adapter is configured, delegate
@@ -101,7 +177,7 @@ pub(crate) async fn run(args: &DatasetTestArgs) -> anyhow::Result<RowCounts> {
     // From here on, we may early-return on errors but must still run adapter
     // teardown if one was opened. Wrap the rest of the run in an inner helper
     // whose `Result` we hold onto, run teardown unconditionally, then return.
-    let result = run_inner(args, app, spiced_instance).await;
+    let result = run_inner(args, runs, app, spiced_instance).await;
 
     if let Some(session) = system_adapter_session {
         session.teardown().await;
@@ -112,6 +188,7 @@ pub(crate) async fn run(args: &DatasetTestArgs) -> anyhow::Result<RowCounts> {
 
 async fn run_inner(
     args: &DatasetTestArgs,
+    runs: Runs,
     app: App,
     mut spiced_instance: SpicedInstance,
 ) -> anyhow::Result<RowCounts> {
@@ -161,7 +238,7 @@ async fn run_inner(
     // Create telemetry with resource upfront, before any metrics calls
     let telemetry = super::create_telemetry_with_resource(&args.common, benchmark_resource);
 
-    let health_monitor = HealthMonitor::spawn()?;
+    let health_monitor = HealthMonitor::spawn(spiced_instance.http_base_url())?;
 
     // Start metrics scraper if enabled
     let metrics_scraper = if args.common.scrape_spiced_metrics {
@@ -171,7 +248,10 @@ async fn run_inner(
     };
 
     // baseline run
-    println!("Running benchmark test");
+    println!(
+        "Running benchmark test: {runs:?}, {} concurrent client(s)",
+        args.concurrency
+    );
 
     // Create the appropriate query executor based on args
     let executor = super::create_query_executor(args, &spiced_instance).await?;
@@ -180,11 +260,12 @@ async fn run_inner(
         args,
         &app,
         NotStarted::new()
-            .with_parallel_count(1)
-            .with_end_condition(EndCondition::QuerySetCompleted(5))
+            .with_parallel_count(args.concurrency)
+            .with_end_condition(runs.into())
             .with_validate(args.validate)
             .with_scale_factor(args.scale_factor.unwrap_or(1.0))
             .with_query_executor(executor),
+        Some(&spiced_instance),
     )
     .await?;
 
@@ -273,6 +354,7 @@ async fn run_inner(
     if let Ok(tempdir_path) = spiced_instance.get_tempdir_path() {
         emit_acceleration_size_if_applicable(&app, &tempdir_path)?;
     }
+    emit_state_location_size_if_applicable(&app).await;
 
     let metrics = match memory_usage {
         Some((max_memory, _)) => metrics.with_memory_usage(max_memory),
@@ -356,19 +438,7 @@ const IGNORED_SNAPSHOT_RESULT_QUERIES: &[(&str, &[&str])] = {
     &[
         // This scenario has refresh_sql with limit - which makes these queries non-deterministic
         (
-            "s3[parquet]-arrow-partitioned",
-            &[
-                "clickbench_q2",
-                "clickbench_q5",
-                "clickbench_q6",
-                "clickbench_q21",
-                "clickbench_q26",
-                "clickbench_q30",
-            ],
-        ),
-        // This scenario has refresh_sql with limit - which makes these queries non-deterministic
-        (
-            "s3[parquet]-postgres",
+            "s3[parquet]-cayenne[file]-partitioned",
             &[
                 "clickbench_q2",
                 "clickbench_q5",
@@ -600,9 +670,8 @@ mod tests {
     #[test]
     fn float_source_scenarios_round_their_float_columns() {
         for scenario in [
-            "dynamodb-arrow",
             "dynamodb-federated",
-            "dynamodb-duckdb[file]",
+            "dynamodb-cayenne[file]",
             "dynamodb-scylladb-alternator-federated",
             "glue[csv]-federated",
             "iceberg[hadoop]-federated",
@@ -616,7 +685,7 @@ mod tests {
         }
         // The deny-list still wins over rounding.
         assert_eq!(
-            snapshot_predicate("dynamodb-arrow", "tpcds_q77"),
+            snapshot_predicate("dynamodb-cayenne[file]", "tpcds_q77"),
             SnapshotMode::Skip
         );
     }
@@ -629,8 +698,8 @@ mod tests {
             "glue[parquet]-federated",
             "glue[catalog]-federated",
             "iceberg[catalog]-federated",
-            "iceberg-duckdb[file]",
-            "s3[parquet]-duckdb[file]",
+            "iceberg-cayenne[file]",
+            "s3[parquet]-cayenne[file]",
         ] {
             assert_eq!(
                 snapshot_predicate(scenario, "tpch_q1"),

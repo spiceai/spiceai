@@ -315,7 +315,9 @@ def cargo_metadata(selection: Selection) -> dict:
     for line in rustc.stdout.splitlines():
         if line.startswith("host: "):
             host = line.split(": ", 1)[1]
-    cmd = ["cargo", "metadata", "--format-version", "1", "--color", "never"]
+    # Resolving metadata rewrites a stale Cargo.lock unless `--locked` is set,
+    # which would let the `--locked` build after this pass on the fixed lock.
+    cmd = ["cargo", "metadata", "--locked", "--format-version", "1", "--color", "never"]
     if host:
         cmd += ["--filter-platform", host]
     cmd += selection.feature_args

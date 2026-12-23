@@ -28,6 +28,8 @@ use object_store_occ::LocalConditionalPut;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::local_publication::hold;
+
 fn cancellation_case(shutdown: bool, queue_write: bool) {
     let directory = tempfile::tempdir().expect("directory");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -57,7 +59,10 @@ fn cancellation_case(shutdown: bool, queue_write: bool) {
     let writer = Arc::clone(&first);
     let task =
         runtime.spawn(async move { writer.put_opts(&Path::from("state"), payload, opts).await });
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // A bound on liveness, not a latency target: while other processes issue
+    // full fsyncs the filesystem holds this test's many small writes, which
+    // has stretched the publication past 20 s on a loaded machine.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut staged = None;
     while Instant::now() < deadline {
         staged = std::fs::read_dir(directory.path())
@@ -78,23 +83,35 @@ fn cancellation_case(shutdown: bool, queue_write: bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
     let staged = staged.expect("observe an active staged write");
+    // Holding the object's lock, as another process would, keeps the first
+    // write to it from publishing, so the second write to the same object
+    // stays queued behind it until after the last handle has been dropped.
+    let held = queue_write.then(|| hold(&directory.path().join("queued#0")));
     if queue_write {
-        // The active write occupies the worker, leaving exactly one queue slot.
-        // Polling this send once fills it and reaches the pending reply future.
-        let mut queued = Box::pin(first.put_opts(
+        // Polling once admits each write and reaches its pending reply future.
+        let mut blocked = Box::pin(first.put_opts(
             &queued_key,
-            Bytes::from_static(b"queued publication").into(),
+            Bytes::from_static(b"blocked publication").into(),
             PutOptions::from(PutMode::Update(UpdateVersion {
                 e_tag: queued_initial.e_tag,
                 version: queued_initial.version,
             })),
         ));
+        let mut queued = Box::pin(first.put(
+            &queued_key,
+            Bytes::from_static(b"queued publication").into(),
+        ));
         runtime.block_on(async {
+            assert!(
+                futures::poll!(&mut blocked).is_pending(),
+                "blocked caller waits for the held lock"
+            );
             assert!(
                 futures::poll!(&mut queued).is_pending(),
                 "queued caller waits for publication"
             );
         });
+        drop(blocked);
         drop(queued);
     }
     drop(first);
@@ -105,6 +122,16 @@ fn cancellation_case(shutdown: bool, queue_write: bool) {
             .expect_err("cancelled caller")
             .is_cancelled()
     );
+    if let Some(held) = held {
+        assert_eq!(
+            std::fs::read(directory.path().join("queued")).expect("read queued key"),
+            b"base",
+            "a write published under the held lock"
+        );
+        // Release well within the store's 5 s lock wait, after which the
+        // blocked write would fail instead of publishing.
+        held.unlock().expect("release queued object lock");
+    }
     // Runtime shutdown must not release a lock owned by an active publication.
     let runtime = if shutdown {
         runtime.shutdown_background();

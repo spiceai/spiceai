@@ -62,6 +62,7 @@ use rmcp::{
 };
 use snafu::Snafu;
 use sse_stream::{Sse, SseStream};
+use tokio_util::sync::CancellationToken;
 
 use super::MAX_TOOL_RESULT_SIZE;
 
@@ -107,10 +108,15 @@ pub(crate) struct BoundedHttpClient {
     inner: reqwest::Client,
     /// Spicepod name of the MCP tool catalog, for the over-limit message.
     server_name: Arc<str>,
+    /// Cancelled when the connection attempt that built this client is given up on. rmcp
+    /// sends the first request of a handshake outside its own cancellation, so without this
+    /// a handshake that timed out would keep that request, the task waiting on it, and its
+    /// connection open for as long as the server stays silent.
+    abandoned: CancellationToken,
 }
 
 impl BoundedHttpClient {
-    pub(crate) fn new(server_name: &str) -> reqwest::Result<Self> {
+    pub(crate) fn new(server_name: &str, abandoned: CancellationToken) -> reqwest::Result<Self> {
         // The same settings rmcp's default client uses: no idle pooling (a
         // pooled connection whose previous body was not fully read stalls on
         // delayed ACK), and no redirects, so custom headers such as an API key
@@ -123,6 +129,7 @@ impl BoundedHttpClient {
         Ok(Self {
             inner,
             server_name: server_name.into(),
+            abandoned,
         })
     }
 
@@ -309,38 +316,16 @@ fn legacy_discover_response(
     ))
 }
 
-impl StreamableHttpClient for BoundedHttpClient {
-    type Error = reqwest::Error;
-
-    async fn post_message(
+impl BoundedHttpClient {
+    /// Sends one POST and reads its response, never buffering more than
+    /// [`MAX_TOOL_RESULT_SIZE`] of it.
+    async fn post_bounded(
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> HttpResult<StreamableHttpPostResponse> {
-        self.post_message_with_max_sse_event_size(
-            uri,
-            message,
-            session_id,
-            auth_header,
-            custom_headers,
-            MAX_TOOL_RESULT_SIZE,
-        )
-        .await
-    }
-
-    async fn post_message_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-        // The whole response is bounded by `MAX_TOOL_RESULT_SIZE`, which the
-        // transport config also sets as its event limit.
-        _max_sse_event_size: usize,
     ) -> HttpResult<StreamableHttpPostResponse> {
         let mut request = self
             .inner
@@ -448,7 +433,12 @@ impl StreamableHttpClient for BoundedHttpClient {
                     _ => None,
                 };
                 let bytes = BoundedByteStream {
-                    inner: response.bytes_stream().boxed(),
+                    // A handshake waits on this stream for its answer, so it ends with the
+                    // attempt like the POST does.
+                    inner: response
+                        .bytes_stream()
+                        .take_until(self.abandoned.clone().cancelled_owned())
+                        .boxed(),
                     client: self.clone(),
                     request_id,
                     received: 0,
@@ -479,6 +469,48 @@ impl StreamableHttpClient for BoundedHttpClient {
                 }
             }
             _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
+        }
+    }
+}
+
+impl StreamableHttpClient for BoundedHttpClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> HttpResult<StreamableHttpPostResponse> {
+        self.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            MAX_TOOL_RESULT_SIZE,
+        )
+        .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        // The whole response is bounded by `MAX_TOOL_RESULT_SIZE`, which the
+        // transport config also sets as its event limit.
+        _max_sse_event_size: usize,
+    ) -> HttpResult<StreamableHttpPostResponse> {
+        tokio::select! {
+            () = self.abandoned.cancelled() => Err(StreamableHttpError::TransportChannelClosed),
+            response = self.post_bounded(uri, message, session_id, auth_header, custom_headers) => {
+                response
+            }
         }
     }
 
@@ -553,7 +585,7 @@ mod tests {
         ServerHandler,
         model::{
             CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-            PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+            PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
         },
         service::RequestContext,
         transport::streamable_http_server::{
@@ -561,12 +593,16 @@ mod tests {
         },
     };
     use serde_json::{Value, json};
+    use tools::SpiceModelTool;
     use tower::ServiceExt;
 
     use super::*;
     use crate::{
         catalog::SpiceToolCatalog,
-        mcp::{MCP_CALL_TOOL_TIMEOUT, MCP_HANDSHAKE_TIMEOUT, MCPConfig, catalog::McpToolCatalog},
+        mcp::{
+            MCP_CALL_TOOL_TIMEOUT, MCP_HANDSHAKE_TIMEOUT, MCPConfig, McpCallTimeout,
+            catalog::McpToolCatalog,
+        },
     };
 
     const SERVER_NAME: &str = "hostile";
@@ -585,8 +621,8 @@ mod tests {
     struct SizedResultServer;
 
     impl ServerHandler for SizedResultServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         }
 
         fn list_tools(
@@ -637,10 +673,86 @@ mod tests {
         mcp: StreamableHttpService<SizedResultServer, LocalSessionManager>,
         flood_requests: Arc<AtomicUsize>,
         flood_bytes_sent: Arc<AtomicUsize>,
+        /// Notified when a `tools/call` of `hang` arrives.
+        hang_received: Arc<tokio::sync::Notify>,
+        /// JSON-RPC ids of the `tools/call` requests of `hang`, in arrival order.
+        hang_ids: Arc<std::sync::Mutex<Vec<Value>>>,
+        /// Ids of the requests the client cancelled, in order. A legacy-era client POSTs
+        /// `notifications/cancelled`; a `2026-07-28` client instead closes the request's HTTP
+        /// stream, which drops the `hang` handler.
+        cancelled_ids: Arc<std::sync::Mutex<Vec<Value>>>,
+        /// Notified when a request is cancelled.
+        cancel_received: Arc<tokio::sync::Notify>,
+    }
+
+    impl Upstream {
+        fn record_cancel(&self, id: Value) {
+            self.cancelled_ids
+                .lock()
+                .expect("cancelled ids lock")
+                .push(id);
+            self.cancel_received.notify_one();
+        }
+
+        fn new(mcp: StreamableHttpService<SizedResultServer, LocalSessionManager>) -> Self {
+            Self {
+                mcp,
+                flood_requests: Arc::new(AtomicUsize::new(0)),
+                flood_bytes_sent: Arc::new(AtomicUsize::new(0)),
+                hang_received: Arc::new(tokio::sync::Notify::new()),
+                hang_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+                cancelled_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+                cancel_received: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        fn last_hang_id(&self) -> Value {
+            self.hang_ids
+                .lock()
+                .expect("hang ids lock")
+                .last()
+                .cloned()
+                .expect("the server received a `hang` call")
+        }
+
+        fn cancelled_ids(&self) -> Vec<Value> {
+            self.cancelled_ids
+                .lock()
+                .expect("cancelled ids lock")
+                .clone()
+        }
+
+        /// Waits, on the real clock, until the client cancels request `id`.
+        async fn wait_for_cancel_of(&self, id: &Value, what: &str) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !self.cancelled_ids().contains(id) {
+                    self.cancel_received.notified().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{what}: the client did not cancel request {id} within 10 s; it cancelled {:?}",
+                    self.cancelled_ids()
+                )
+            });
+        }
+    }
+
+    /// Records request `id` as cancelled when the handler that holds it is dropped.
+    struct RecordCancelOnDrop {
+        upstream: Upstream,
+        id: Value,
+    }
+
+    impl Drop for RecordCancelOnDrop {
+        fn drop(&mut self) {
+            self.upstream.record_cancel(self.id.take());
+        }
     }
 
     /// Forwards to the real MCP server, except a `tools/call` of `hang`, which never gets a
-    /// response, and of `flood`,
+    /// response (each one notifies `hang_received`), and of `flood`,
     /// which gets a body of [`FLOOD_SIZE`] bytes in the shape its `mode`
     /// argument names. Chunks are generated as the client reads them, and
     /// counted in `flood_bytes_sent`; each such call counts in `flood_requests`.
@@ -652,7 +764,25 @@ mod tests {
             .expect("read the MCP request body")
             .to_bytes();
         let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if message["method"] == "notifications/cancelled" {
+            upstream.record_cancel(message["params"]["requestId"].clone());
+            return Response::builder()
+                .status(http::StatusCode::ACCEPTED)
+                .body(Body::empty())
+                .expect("valid accepted response");
+        }
         if message["method"] == "tools/call" && message["params"]["name"] == "hang" {
+            upstream
+                .hang_ids
+                .lock()
+                .expect("hang ids lock")
+                .push(message["id"].clone());
+            upstream.hang_received.notify_one();
+            // The server drops this handler when the client closes the request's connection.
+            let _closed = RecordCancelOnDrop {
+                upstream: upstream.clone(),
+                id: message["id"].clone(),
+            };
             return std::future::pending().await;
         }
         let is_flood = message["method"] == "tools/call" && message["params"]["name"] == "flood";
@@ -719,11 +849,7 @@ mod tests {
                 .disable_allowed_hosts()
                 .with_json_response(json_response),
         );
-        let upstream = Upstream {
-            mcp,
-            flood_requests: Arc::new(AtomicUsize::new(0)),
-            flood_bytes_sent: Arc::new(AtomicUsize::new(0)),
-        };
+        let upstream = Upstream::new(mcp);
         let app = axum::Router::new()
             .route("/mcp", axum::routing::any(route))
             .with_state(upstream.clone());
@@ -737,12 +863,17 @@ mod tests {
     }
 
     async fn connect(url: url::Url) -> McpToolCatalog {
+        connect_with_timeout(url, McpCallTimeout::default()).await
+    }
+
+    async fn connect_with_timeout(url: url::Url, call_timeout: McpCallTimeout) -> McpToolCatalog {
         McpToolCatalog::try_new(
             MCPConfig::StreamableHttp {
                 url,
                 auth_token: None,
                 headers: HashMap::new(),
             },
+            call_timeout,
             SERVER_NAME,
             None,
         )
@@ -750,12 +881,32 @@ mod tests {
         .unwrap_or_else(|e| panic!("connect to the MCP server: {e}"))
     }
 
+    /// A request made with a read-write API key: an MCP server's tools need write access, and
+    /// these tests are about the transport, not about who may call.
+    fn read_write_request() -> std::sync::Arc<runtime_request_context::RequestContext> {
+        use runtime_auth::{AuthPrincipalRef, AuthRequestContext};
+        let context = std::sync::Arc::new(
+            runtime_request_context::RequestContext::builder(
+                runtime_request_context::Protocol::Http,
+            )
+            .build(),
+        );
+        let principal: AuthPrincipalRef = std::sync::Arc::new(
+            spicepod::component::runtime::ApiKey::parse_str("transport-test:rw"),
+        );
+        context
+            .set_auth_principal(principal)
+            .expect("a new request has no principal yet");
+        context
+    }
+
     async fn call(catalog: &McpToolCatalog, tool: &str, args: &Value) -> Result<Value, String> {
         let tool = catalog
             .get(tool)
             .await
             .unwrap_or_else(|| panic!("tool '{tool}' is listed"));
-        tokio::time::timeout(CALL_TIMEOUT, tool.call(&args.to_string()))
+        let args = args.to_string();
+        tokio::time::timeout(CALL_TIMEOUT, read_write_request().scope(tool.call(&args)))
             .await
             .expect("the tool call finishes instead of hanging")
             .map_err(|e| e.to_string())
@@ -872,11 +1023,29 @@ mod tests {
         );
     }
 
+    /// Waits, on the real clock, until the server has received a request the test is about to
+    /// time out. Only then may the test pause the clock: a paused clock jumps to the next timer
+    /// whenever the runtime is idle, including while a connection to the server is still being
+    /// set up, so pausing earlier lets the 30 s connect timeout fire instead of the timeout under
+    /// test.
+    async fn wait_until_received(received: &tokio::sync::Notify, what: &str) {
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .unwrap_or_else(|_| panic!("the server did not receive {what} within 10 s"));
+    }
+
     /// An MCP server that accepts the connection but never answers the handshake fails to
     /// connect after the handshake timeout, instead of holding model loading forever.
     #[tokio::test]
     async fn a_server_that_never_answers_the_handshake_fails_to_connect() {
-        let app = axum::Router::new().fallback(std::future::pending::<Response>);
+        let received = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().fallback({
+            let received = Arc::clone(&received);
+            move || {
+                received.notify_one();
+                std::future::pending::<Response>()
+            }
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback port");
@@ -884,19 +1053,22 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
         let url = url::Url::parse(&format!("http://{addr}/mcp")).expect("valid url");
 
-        tokio::time::pause();
-        let connect = McpToolCatalog::try_new(
+        let connect = tokio::spawn(McpToolCatalog::try_new(
             MCPConfig::StreamableHttp {
                 url,
                 auth_token: None,
                 headers: HashMap::new(),
             },
+            McpCallTimeout::default(),
             SERVER_NAME,
             None,
-        );
+        ));
+        wait_until_received(&received, "the handshake").await;
+        tokio::time::pause();
         let Err(e) = tokio::time::timeout(3 * MCP_HANDSHAKE_TIMEOUT, connect)
             .await
             .expect("the connection attempt ends instead of hanging")
+            .expect("the connection attempt does not panic")
         else {
             panic!("a server that never answers must not connect");
         };
@@ -910,22 +1082,126 @@ mod tests {
     #[tokio::test]
     async fn a_tool_call_the_server_never_answers_times_out() {
         for json_response in [true, false] {
-            let (url, _) = start_upstream(json_response).await;
+            let (url, upstream) = start_upstream(json_response).await;
             let catalog = connect(url).await;
             let tool = catalog.get("hang").await.expect("tool 'hang' is listed");
 
+            let call = tokio::spawn(
+                read_write_request()
+                    .scope(async move { tool.call("{}").await.map_err(|e| e.to_string()) }),
+            );
+            wait_until_received(&upstream.hang_received, "the tool call").await;
             tokio::time::pause();
-            let result = tokio::time::timeout(2 * MCP_CALL_TOOL_TIMEOUT, tool.call("{}"))
+            let result = tokio::time::timeout(2 * MCP_CALL_TOOL_TIMEOUT, call)
                 .await
-                .expect("the tool call ends instead of hanging");
+                .expect("the tool call ends instead of hanging")
+                .expect("the tool call does not panic");
             tokio::time::resume();
             let Err(e) = result else {
                 panic!("a call that is never answered must fail (json_response={json_response})");
             };
             assert!(
-                e.to_string().contains("timeout"),
+                e.contains("timeout"),
                 "unexpected error (json_response={json_response}): {e}"
             );
+        }
+    }
+
+    /// Short `mcp_call_timeout` for the cancellation tests, which run on the real clock.
+    const SHORT_CALL_TIMEOUT: McpCallTimeout = McpCallTimeout(Duration::from_secs(1));
+
+    /// Calls `hang` through the gateway path (`McpProxy::call_tool_once`, one round), as a
+    /// caller that may call read-write tools.
+    async fn call_hang_once(tool: &dyn SpiceModelTool) -> Result<CallToolResponse, String> {
+        read_write_request()
+            .scope(async move {
+                let proxy = tool
+                    .authorized_mcp_proxy()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .expect("an MCP tool is an MCP proxy");
+                proxy
+                    .call_tool_once(CallToolRequestParams::new("hang"))
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+    }
+
+    /// regression test: a `tools/call` that timed out failed in Spice but kept running on the
+    /// MCP server, because Spice did not cancel it. Covers the model path (`call`, which drives
+    /// MRTR rounds) and the `/v1/mcp` gateway path (`call_tool_once`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_out_tool_call_is_cancelled_on_the_server() {
+        for json_response in [true, false] {
+            let (url, upstream) = start_upstream(json_response).await;
+            let catalog = connect_with_timeout(url, SHORT_CALL_TIMEOUT).await;
+            let tool = catalog.get("hang").await.expect("tool 'hang' is listed");
+
+            let error =
+                tokio::time::timeout(CALL_TIMEOUT, read_write_request().scope(tool.call("{}")))
+                    .await
+                    .expect("the configured timeout ends the call")
+                    .expect_err("a call that is never answered must fail")
+                    .to_string();
+            assert!(
+                error.contains("timeout"),
+                "model path (json_response={json_response}): unexpected error: {error}"
+            );
+            upstream
+                .wait_for_cancel_of(
+                    &upstream.last_hang_id(),
+                    &format!("model path (json_response={json_response})"),
+                )
+                .await;
+
+            let error = tokio::time::timeout(CALL_TIMEOUT, call_hang_once(tool.as_ref()))
+                .await
+                .expect("the configured timeout ends the call")
+                .expect_err("a call that is never answered must fail");
+            assert!(
+                error.contains("timeout"),
+                "gateway path (json_response={json_response}): unexpected error: {error}"
+            );
+            upstream
+                .wait_for_cancel_of(
+                    &upstream.last_hang_id(),
+                    &format!("gateway path (json_response={json_response})"),
+                )
+                .await;
+        }
+    }
+
+    /// regression test: when the caller of a proxied tool went away (its future was dropped),
+    /// the MCP server kept running the tool. The call here would only time out after the
+    /// default 10 minutes, so the cancel can only come from the drop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_tool_call_is_cancelled_on_the_server() {
+        for gateway in [false, true] {
+            let (url, upstream) = start_upstream(true).await;
+            let catalog = connect(url).await;
+            let tool = catalog.get("hang").await.expect("tool 'hang' is listed");
+
+            let call = tokio::spawn(async move {
+                if gateway {
+                    call_hang_once(tool.as_ref()).await.map(|_| ())
+                } else {
+                    read_write_request()
+                        .scope(tool.call("{}"))
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            });
+            wait_until_received(&upstream.hang_received, "the tool call").await;
+            call.abort();
+            assert!(
+                call.await.is_err_and(|e| e.is_cancelled()),
+                "the call must still be running when it is dropped"
+            );
+            upstream
+                .wait_for_cancel_of(&upstream.last_hang_id(), &format!("gateway={gateway}"))
+                .await;
         }
     }
 
@@ -940,11 +1216,7 @@ mod tests {
                 .disable_allowed_hosts()
                 .with_json_response(true),
         );
-        let upstream = Upstream {
-            mcp,
-            flood_requests: Arc::new(AtomicUsize::new(0)),
-            flood_bytes_sent: Arc::new(AtomicUsize::new(0)),
-        };
+        let upstream = Upstream::new(mcp);
         let app = axum::Router::new()
             .route("/s/{token}/mcp", axum::routing::any(route))
             .with_state(upstream);

@@ -19,8 +19,10 @@ schemars = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde-value = "0.7.0"
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 yaml = { path = "../yaml" }
 snafu.workspace = true
+sqlparser = { workspace = true, features = ["visitor"] }
 subtle = "2.6"
 tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true

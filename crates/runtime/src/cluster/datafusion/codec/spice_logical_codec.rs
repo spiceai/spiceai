@@ -36,7 +36,6 @@ use runtime_search::full_text_udtf::TextSearchTableFunc;
 use runtime_search::rrf::ReciprocalRankFusion;
 use runtime_search::udtf::{DistanceMetric, TextSearchTableFuncArgs, VectorSearchTableFuncArgs};
 use search::provider::{SearchQueryProvider, UdtfSource};
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -117,7 +116,9 @@ impl SpiceLogicalCodec {
             Args::VectorSearch(vector_args) => {
                 let udtf = VectorSearchTableFunc::new(
                     Arc::downgrade(&runtime.df),
-                    HashMap::new(), // explicit_pks - will be inferred from table
+                    // The coordinator's configured keys (e.g. `row_id`), so executors break
+                    // score ties the same way.
+                    runtime.search_primary_keys.clone(),
                 );
                 let exprs = VectorSearchTableFuncArgs {
                     tbl: SqlTableReference::parse_str(&vector_args.table),

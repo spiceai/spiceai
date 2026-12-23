@@ -36,6 +36,10 @@ limitations under the License.
 //! any price; what `max_size` needs is a figure *proportional* to what an entry
 //! holds, and that is what a ratio checks.
 
+// Boxing `load_components` still computes the layout of its future, which nests deeper than
+// rustc's default 128-deep query limit. Matches the `recursion_limit` the `runtime` crate itself
+// and the sibling integration test crates set.
+#![recursion_limit = "256"]
 #![allow(clippy::expect_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -44,6 +48,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+// Links the Cayenne engine's registration into this test binary, whose
+// dataset it accelerates.
+use accelerator_cayenne as _;
 use app::AppBuilder;
 use runtime::Runtime;
 use runtime_request_context::{Protocol, RequestContext, UserAgent};
@@ -112,7 +119,7 @@ fn lookup_dataset(dir: &std::path::Path) -> Dataset {
     // against.
     dataset.acceleration = Some(Acceleration {
         enabled: true,
-        engine: Some("arrow".to_string()),
+        engine: Some("cayenne".to_string()),
         mode: Mode::Memory,
         refresh_mode: Some(RefreshMode::Full),
         ..Acceleration::default()

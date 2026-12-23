@@ -32,7 +32,7 @@ use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, Result, Statistics};
 use datafusion_datasource::PartitionedFile;
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Expr, col, lit};
+use datafusion_expr::{Expr, ident, lit};
 
 use super::delete::{InsertRecordHandling, is_pk_visible_i64};
 use super::deletion_index::DeletionIndex;
@@ -78,6 +78,9 @@ pub fn build_listing_pruning_predicate(
 }
 
 /// Returns `true` when the file's statistics prove the predicate cannot match any row.
+///
+/// The statistics are the file's Vortex footer bounds, so an `Inexact` min/max
+/// prunes too (see [`vortex_datafusion::file_with_footer_bounds_for_pruning`]).
 pub(crate) fn should_prune_partitioned_file(
     file: &PartitionedFile,
     schema: &SchemaRef,
@@ -87,9 +90,12 @@ pub(crate) fn should_prune_partitioned_file(
         return Ok(false);
     }
 
-    let Some(mut pruner) =
-        FilePruner::try_new(Arc::clone(predicate), schema, file, Count::default())
-    else {
+    let Some(mut pruner) = FilePruner::try_new(
+        Arc::clone(predicate),
+        schema,
+        &vortex_datafusion::file_with_footer_bounds_for_pruning(file),
+        Count::default(),
+    ) else {
         return Ok(false);
     };
 
@@ -125,11 +131,17 @@ fn i64_bound(precision: &datafusion_common::stats::Precision<ScalarValue>) -> Op
 /// Build `pk NOT IN (hidden keys)` for sparse Int64 tombstone sets so Vortex and
 /// listing-time pruning can skip rows/files before the deletion filter exec runs.
 /// Returns `None` when the set is empty, too large, or not single-column Int64.
+///
+/// `deleted_after`, when set, keeps only the keys whose newest delete is newer
+/// than it — judged on the key's fused entry, not through
+/// `min_delete_seq_to_apply`, whose run skipping can miss a re-insert recorded
+/// in a skipped run.
 pub(crate) fn tombstone_exclusion_filter(
     pk_column_name: &str,
     tombstones: &DeletionIndex,
     insert_record_handling: InsertRecordHandling,
     min_delete_seq_to_apply: Option<i64>,
+    deleted_after: Option<i64>,
     max_keys: usize,
 ) -> Option<Expr> {
     if !tombstones.has_deletions() {
@@ -137,7 +149,14 @@ pub(crate) fn tombstone_exclusion_filter(
     }
 
     let mut hidden_keys = Vec::new();
-    for (pk, _) in tombstones.iter_entries() {
+    for (pk, entry) in tombstones.iter_entries() {
+        if deleted_after.is_some_and(|after| {
+            entry
+                .delete_sequence()
+                .is_none_or(|delete_sequence| delete_sequence <= after)
+        }) {
+            continue;
+        }
         if !is_pk_visible_i64(
             pk,
             tombstones,
@@ -160,7 +179,7 @@ pub(crate) fn tombstone_exclusion_filter(
         .map(|pk| lit(ScalarValue::Int64(Some(pk))))
         .collect();
     Some(Expr::InList(datafusion_expr::expr::InList::new(
-        Box::new(col(pk_column_name)),
+        Box::new(ident(pk_column_name)),
         literals,
         true,
     )))
@@ -541,11 +560,88 @@ mod tests {
         );
     }
 
+    fn string_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]))
+    }
+
+    /// Statistics as a Vortex footer reports a string column: both bounds `Inexact`.
+    fn inexact_string_stats(min: &str, max: &str) -> Arc<Statistics> {
+        let bound = |v: &str| {
+            datafusion_common::stats::Precision::Inexact(ScalarValue::Utf8(Some(v.to_string())))
+        };
+        Arc::new(Statistics {
+            num_rows: datafusion_common::stats::Precision::Exact(10),
+            total_byte_size: datafusion_common::stats::Precision::Absent,
+            column_statistics: vec![datafusion_common::ColumnStatistics {
+                null_count: datafusion_common::stats::Precision::Exact(0),
+                min_value: bound(min),
+                max_value: bound(max),
+                sum_value: datafusion_common::stats::Precision::Absent,
+                distinct_count: datafusion_common::stats::Precision::Absent,
+                byte_size: datafusion_common::stats::Precision::Absent,
+            }],
+        })
+    }
+
+    fn string_eq(schema: &SchemaRef, value: &str) -> Arc<dyn PhysicalExpr> {
+        build_listing_pruning_predicate(schema, &[col("s").eq(lit(value))])
+            .expect("predicate")
+            .expect("some")
+    }
+
+    #[test]
+    fn prunes_file_with_inexact_string_bounds_disjoint_from_predicate() {
+        let schema = string_schema();
+        let file = PartitionedFile::new("f.vortex", 100)
+            .with_statistics(inexact_string_stats("apple", "banana"));
+
+        assert!(
+            should_prune_partitioned_file(&file, &schema, &string_eq(&schema, "zebra"))
+                .expect("prune"),
+            "file ['apple', 'banana'] must be pruned for s = 'zebra'"
+        );
+        assert!(
+            !should_prune_partitioned_file(&file, &schema, &string_eq(&schema, "apple"))
+                .expect("prune"),
+            "file ['apple', 'banana'] must be kept for s = 'apple'"
+        );
+    }
+
+    /// A truncated string max is rounded up past the true max, so a value
+    /// between the two is kept: the bound reads extra files, never too few.
+    #[test]
+    fn keeps_file_inside_rounded_up_inexact_string_max() {
+        let schema = string_schema();
+        let file = PartitionedFile::new("f.vortex", 100)
+            .with_statistics(inexact_string_stats("apple", "bb"));
+
+        for value in ["apple", "banana", "bat", "bb"] {
+            assert!(
+                !should_prune_partitioned_file(&file, &schema, &string_eq(&schema, value))
+                    .expect("prune"),
+                "file ['apple', 'bb'] must be kept for s = '{value}'"
+            );
+        }
+    }
+
+    /// In-memory segment statistics come from record batches, not Vortex footers,
+    /// so segments keep `DataFusion`'s contract and do not read `Inexact` bounds.
+    #[test]
+    fn segments_do_not_prune_on_inexact_bounds() {
+        let schema = string_schema();
+        let stats = inexact_string_stats("apple", "banana");
+
+        assert_eq!(
+            statistics_may_match(&[&stats], &schema, &string_eq(&schema, "zebra")),
+            vec![true]
+        );
+    }
+
     #[test]
     fn tombstone_exclusion_builds_negated_in_list() {
         let index = DeletionIndex::from_map(HashMap::from([(10, 1), (20, 2)]));
         let filter =
-            tombstone_exclusion_filter("id", &index, InsertRecordHandling::Ignore, None, 256)
+            tombstone_exclusion_filter("id", &index, InsertRecordHandling::Ignore, None, None, 256)
                 .expect("filter");
         let Expr::InList(in_list) = filter else {
             panic!("expected negated IN list");
@@ -554,11 +650,45 @@ mod tests {
         assert_eq!(in_list.list.len(), 2);
     }
 
+    /// Only keys whose newest delete is newer than every datalake file may be
+    /// excluded from every branch: an older delete can name a key whose live
+    /// copy is in a newer datalake file.
+    #[test]
+    fn tombstone_exclusion_keeps_only_keys_deleted_after_the_bound() {
+        let index = DeletionIndex::from_map(HashMap::from([(10, 1), (20, 5)]));
+        let filter = tombstone_exclusion_filter(
+            "id",
+            &index,
+            InsertRecordHandling::Apply,
+            None,
+            Some(3),
+            256,
+        )
+        .expect("filter");
+        let Expr::InList(in_list) = filter else {
+            panic!("expected negated IN list");
+        };
+        assert!(in_list.negated);
+        assert_eq!(in_list.list, vec![lit(ScalarValue::Int64(Some(20)))]);
+        assert!(
+            tombstone_exclusion_filter(
+                "id",
+                &index,
+                InsertRecordHandling::Apply,
+                None,
+                Some(5),
+                256
+            )
+            .is_none(),
+            "no key is deleted after the newest datalake file"
+        );
+    }
+
     #[test]
     fn tombstone_exclusion_skips_reinserted_upsert_keys() {
         let index = DeletionIndex::from_maps(HashMap::from([(10, 5)]), HashMap::from([(10, 6)]));
         assert!(
-            tombstone_exclusion_filter("id", &index, InsertRecordHandling::Apply, None, 256)
+            tombstone_exclusion_filter("id", &index, InsertRecordHandling::Apply, None, None, 256)
                 .is_none(),
             "re-inserted keys must not be pushed into NOT IN"
         );

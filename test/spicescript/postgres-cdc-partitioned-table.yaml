@@ -1,4 +1,6 @@
 name: postgres-cdc-partitioned-table
+duration: 25s
+tags: [long]
 description: >
   PostgreSQL CDC into Cayenne from a declaratively partitioned table: the
   dataset names the parent and follows inserts, updates and deletes made in
@@ -6,6 +8,21 @@ description: >
   later.
 sources:
   src: { kind: postgres }
+# The spicepod as written, and the same with the prototype object-native
+# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite, once
+# as written and once with the acceleration partitioned by the source's
+# partition column, so a row moving between partitions moves between the
+# acceleration's partitions too.
+variants:
+  as-written: federated
+  object-native: object-native
+  object-native-partitioned:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { m: { acceleration: { partition_by: [region] } } }
+
 spicepod:
   version: v1
   kind: Spicepod
@@ -33,7 +50,17 @@ steps:
   - source-exec: { src: "UPDATE m SET region = 'us' WHERE id = 2" }
   - query: SELECT * FROM m
     eventually: 30s
+  - query: SELECT * FROM m WHERE region = 'eu'
+  - query: SELECT * FROM m WHERE region = 'us'
   # A partition attached later.
   - source-exec: { src: "CREATE TABLE m_ap PARTITION OF m FOR VALUES IN ('ap'); INSERT INTO m VALUES ('ap', 5000, 5)" }
+  - query: SELECT * FROM m
+    eventually: 30s
+  # Restarted, it serves what it committed, and keeps following the source.
+  - restart: {}
+  - query: SELECT * FROM m
+  - source-exec: { src: "UPDATE m SET region = 'eu' WHERE id = 5000" }
+  - query: SELECT * FROM m WHERE region = 'eu'
+    eventually: 30s
   - query: SELECT * FROM m
     eventually: 30s

@@ -51,11 +51,13 @@ pub struct QueryBuilder {
     query_id: Uuid,
     cancellation_token: Option<CancellationToken>,
     read_only: bool,
+    read_only_for_every_caller: bool,
     results_cache_mode: ResultsCacheMode,
     runtime_binding: QueryRuntimeBinding,
     emit_tracker: bool,
     serialized_plan_cache_key: Option<Arc<str>>,
     planning_session: Option<Box<SessionState>>,
+    fetch: Option<usize>,
 }
 
 impl QueryBuilder {
@@ -68,11 +70,13 @@ impl QueryBuilder {
             table_allowlist: None,
             cancellation_token: None,
             read_only: false,
+            read_only_for_every_caller: false,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
             emit_tracker: true,
             serialized_plan_cache_key: None,
             planning_session: None,
+            fetch: None,
         }
     }
 
@@ -90,11 +94,13 @@ impl QueryBuilder {
             table_allowlist: None,
             cancellation_token: None,
             read_only: false,
+            read_only_for_every_caller: false,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
             emit_tracker: true,
             serialized_plan_cache_key: None,
             planning_session: None,
+            fetch: None,
         }
     }
 
@@ -114,12 +120,14 @@ impl QueryBuilder {
             query_id: new_query_id(),
             table_allowlist: None,
             read_only: false,
+            read_only_for_every_caller: false,
             cancellation_token: None,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
             emit_tracker: true,
             serialized_plan_cache_key: None,
             planning_session: None,
+            fetch: None,
         }
     }
 
@@ -182,6 +190,28 @@ impl QueryBuilder {
         self
     }
 
+    /// Enforce read-only SQL execution, as [`Self::read_only`] does, for a query that is
+    /// read-only whoever asks (SQL a model generated, a peer's read): a refusal does not tell
+    /// the caller to use credentials that may write, which would not help.
+    #[must_use]
+    pub fn read_only_for_every_caller(mut self) -> Self {
+        self.read_only = true;
+        self.read_only_for_every_caller = true;
+        self
+    }
+
+    /// Returns at most `rows` rows: the query runs as if it ended in `LIMIT rows`, so sources
+    /// and operators stop early and the query finishes once it has them. A statement that writes
+    /// or describes (DML, DDL, `COPY`, `EXPLAIN`, `SET`) is not limited. The limit is part of the
+    /// planned query, so the results cache keeps a limited answer apart from the full one.
+    ///
+    /// Used by the built-in `sql` tool, which shows a model only the first rows of a result.
+    #[must_use]
+    pub fn fetch(mut self, rows: usize) -> Self {
+        self.fetch = Some(rows);
+        self
+    }
+
     /// Sets how this query interacts with the SQL results cache.
     ///
     /// [`ResultsCacheMode::Bypass`] skips both lookup and storage, ensuring the
@@ -220,6 +250,7 @@ impl QueryBuilder {
         // cache warming skips it so replay does not inflate query_count.
         // `runtime.task_history.enabled` only controls what a built tracker reports.
         let tracker = self.emit_tracker.then(|| QueryTracker {
+            accelerator_engine: self.df.accelerator_engine.clone(),
             task_history_enabled: self.df.task_history_enabled,
             log_errors: self.df.query_error_logging,
             captured_output_enabled: self.df.task_history_captured_output,
@@ -258,10 +289,12 @@ impl QueryBuilder {
             query_id: self.query_id,
             cancellation_token: self.cancellation_token,
             read_only: self.read_only,
+            read_only_for_every_caller: self.read_only_for_every_caller,
             results_cache_mode: self.results_cache_mode,
             runtime_binding: self.runtime_binding,
             serialized_plan_cache_key: self.serialized_plan_cache_key,
             planning_session: self.planning_session,
+            fetch: self.fetch,
         }
     }
 }
@@ -292,7 +325,7 @@ mod tests {
 
     /// Query metrics are emitted from `QueryTracker::finish`, so the tracker must
     /// be built even when task history is disabled. End-to-end coverage:
-    /// `crates/runtime/tests/metrics.rs`.
+    /// `crates/runtime-http/tests/metrics.rs`.
     #[tokio::test]
     async fn tracker_is_built_when_task_history_is_disabled() {
         let query = QueryBuilder::new("SELECT 1", datafusion_with_task_history(false)).build();

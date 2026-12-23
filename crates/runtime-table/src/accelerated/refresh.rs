@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -38,7 +39,6 @@ use data_accelerator_api::BootstrapStatus;
 use data_components::cdc::ChangesStream;
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
-use datafusion_expr::Expr;
 use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use rand::RngExt;
@@ -52,10 +52,9 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{RwLock, Semaphore};
-use tokio::time::sleep;
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
 // The refresh-SQL types travel with their parser in `runtime-datafusion`: the
@@ -93,6 +92,21 @@ pub enum InvalidRefreshOverrides {
     /// type its `time_format` cannot read.
     #[snafu(display("Invalid refresh_sql: {source}"))]
     TimeColumnInvalid { source: Error },
+
+    /// An append override on a dataset that is not itself refreshed in append mode and
+    /// has neither a `time_column` nor a primary key: the append would read the whole
+    /// source again and insert every row a second time.
+    #[snafu(display(
+        "Append mode requires either `time_column` or `primary_key` to be specified in the dataset configuration. For details, visit: https://spiceai.org/docs/components/data-accelerators/data-refresh#append"
+    ))]
+    AppendRequiresTimeColumnOrPrimaryKey,
+
+    /// A refresh other than `append` of a dataset whose source reads no rows (`sink`,
+    /// `otlp`): it would replace every row written to the dataset with none.
+    #[snafu(display(
+        "A '{mode}' refresh of dataset '{dataset}' would replace every row written to it with its source's, and its source holds none. Refresh it with `refresh_mode: append`. See: https://spiceai.org/docs/components/data-accelerators/data-refresh"
+    ))]
+    ReplacesWrittenRows { dataset: String, mode: &'static str },
 }
 
 /// The name a refresh mode is written with in a spicepod or a refresh request.
@@ -135,6 +149,11 @@ pub struct Refresh {
     pub(crate) reload_generation: u64,
     pub(crate) mode: RefreshMode,
     pub(crate) period: Option<Duration>,
+    /// `period` stands in for `retention_period` (no `refresh_data_window` is set), so
+    /// the load window also keeps rows whose `time_column` is NULL: retention never
+    /// deletes them (`NULL < cutoff` is not true), and dropping them at load would make
+    /// the loaded set disagree with what retention keeps.
+    pub(crate) period_keeps_null_time: bool,
     pub(crate) append_overlap: Option<Duration>,
     /// Keep each key's newest version by `time_column`: only rows newer than the
     /// version of their key already kept (see `refresh_task::latest_by_time`), resolved as the
@@ -144,10 +163,6 @@ pub struct Refresh {
     pub(crate) retry_max_attempts: Option<usize>,
     /// TTL for cache entries. Data older than this is considered stale.
     pub(crate) caching_ttl: Option<Duration>,
-    /// Retention SQL delete expression to apply after a successful accelerator write.
-    /// Currently populated only for Arrow and `PartitionedArrow` accelerators;
-    /// `DuckDB` and Cayenne apply retention in their own write paths.
-    pub write_retention_sql_delete_expr: Option<Expr>,
 }
 
 /// [`RefreshOverrides`] specifies the configurable options for a individual run of a refresh task.
@@ -224,6 +239,54 @@ impl RefreshOverrides {
             }
             .fail(),
         }
+    }
+
+    /// Checks that an `append` override can run on a dataset that is not configured with
+    /// `refresh_mode: append`, which the dataset's startup check has not seen. The spicepod
+    /// rule applies: an append needs a `time_column` or a primary key, since otherwise it
+    /// has no watermark and no key, and re-inserts the whole source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidRefreshOverrides::AppendRequiresTimeColumnOrPrimaryKey`] when it
+    /// has neither.
+    pub fn validate_append_keys(
+        &self,
+        refresh: &Refresh,
+        has_primary_key: bool,
+    ) -> Result<(), InvalidRefreshOverrides> {
+        if self.mode == Some(RefreshMode::Append)
+            && refresh.mode != RefreshMode::Append
+            && refresh.time_column.is_none()
+            && !has_primary_key
+        {
+            return AppendRequiresTimeColumnOrPrimaryKeySnafu.fail();
+        }
+        Ok(())
+    }
+
+    /// Checks that the refresh keeps the rows of a dataset whose source reads none
+    /// (`sink`, `otlp`): its mode, or the dataset's own when the overrides set none, is
+    /// `append`, which adds the source's rows (none) to those written. Any other mode
+    /// replaces the written rows with the source's, deleting them all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidRefreshOverrides::ReplacesWrittenRows`] for any other mode.
+    pub fn validate_keeps_written_rows(
+        &self,
+        dataset_name: &TableReference,
+        refresh: &Refresh,
+    ) -> Result<(), InvalidRefreshOverrides> {
+        let mode = self.mode.unwrap_or(refresh.mode);
+        if mode != RefreshMode::Append {
+            return ReplacesWrittenRowsSnafu {
+                dataset: dataset_name.to_string(),
+                mode: refresh_mode_name(mode),
+            }
+            .fail();
+        }
+        Ok(())
     }
 
     /// Checks the overrides against the dataset they refresh, before the refresh is
@@ -337,6 +400,14 @@ impl Refresh {
     #[must_use]
     pub fn period(mut self, period: Duration) -> Self {
         self.period = Some(period);
+        self
+    }
+
+    /// Mark `period` as derived from `retention_period`, so the load window also keeps
+    /// rows whose `time_column` is NULL (retention never deletes them).
+    #[must_use]
+    pub fn period_keeps_null_time(mut self, keeps_null_time: bool) -> Self {
+        self.period_keeps_null_time = keeps_null_time;
         self
     }
 
@@ -732,19 +803,33 @@ fn time_format_mismatch_fix(data_type: &arrow::datatypes::DataType, format_key: 
     }
 }
 
+/// The format a time column is read with when its Spicepod sets none.
+const DEFAULT_TIME_FORMAT: TimeFormat = TimeFormat::Timestamp;
+
+/// The error for a time column whose data type does not match its format: `time_format` is the
+/// format the Spicepod sets, or `None` when it sets none and [`DEFAULT_TIME_FORMAT`] applies.
 fn time_format_mismatch_message(
     table_name: &str,
     column_name: &str,
-    time_format: TimeFormat,
+    time_format: Option<TimeFormat>,
     data_type: &arrow::datatypes::DataType,
     keys: TimeFormatConfigKeys,
 ) -> String {
+    let format_key = keys.format;
+    let configured = match time_format {
+        Some(format) => format!(
+            "`{format_key}` is configured as '{}'",
+            time_format_spicepod_name(format)
+        ),
+        None => format!(
+            "`{format_key}` is not set, so it defaults to '{}'",
+            time_format_spicepod_name(DEFAULT_TIME_FORMAT)
+        ),
+    };
     format!(
-        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but `{format_key}` is configured as '{format}'. {fix} See: {TIME_FORMAT_DOCS}",
+        "`{column_key}` '{column_name}' in dataset '{table_name}' has data type '{data_type}', but {configured}. {fix} See: {TIME_FORMAT_DOCS}",
         column_key = keys.column,
-        format_key = keys.format,
-        format = time_format_spicepod_name(time_format),
-        fix = time_format_mismatch_fix(data_type, keys.format),
+        fix = time_format_mismatch_fix(data_type, format_key),
     )
 }
 
@@ -806,8 +891,7 @@ fn validate_time_format_for_column(
         return Ok(());
     }
 
-    let time_format = time_format.unwrap_or(TimeFormat::Timestamp);
-    if time_format_matches_data_type(data_type, time_format) {
+    if time_format_matches_data_type(data_type, time_format.unwrap_or(DEFAULT_TIME_FORMAT)) {
         return Ok(());
     }
 
@@ -837,12 +921,12 @@ impl Default for Refresh {
             reload_generation: 0,
             mode: RefreshMode::Full,
             period: None,
+            period_keeps_null_time: false,
             append_overlap: None,
             versions_by_time: None,
             retry_enabled: false,
             retry_max_attempts: None,
             caching_ttl: None,
-            write_retention_sql_delete_expr: None,
         }
     }
 }
@@ -905,7 +989,9 @@ pub struct Refresher {
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Shared with the drain so it waits only for this generation's refresh saves.
+    pub(super) refresh_write: Arc<Mutex<()>>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -922,6 +1008,13 @@ pub struct Refresher {
     initial_status: Option<status::ComponentStatus>,
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<AppendCursorStore>,
+    /// Forwards committed append refreshes to the dataset's `DoExchange`
+    /// subscribers.
+    data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; the checkpoint after it records the source
+    /// schema it read.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl std::fmt::Debug for Refresher {
@@ -937,6 +1030,11 @@ impl std::fmt::Debug for Refresher {
 }
 
 impl Refresher {
+    /// The runtime's status, which tells whether it is shutting down.
+    pub(crate) fn runtime_status(&self) -> &Arc<status::RuntimeStatus> {
+        &self.runtime_status
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         runtime_status: Arc<status::RuntimeStatus>,
@@ -948,7 +1046,7 @@ impl Refresher {
         cpu_runtime: Option<Handle>,
         cdc_apply_runtime: Option<Handle>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -980,13 +1078,16 @@ impl Refresher {
             resource_monitor: None,
             query_runtime_env: None,
             accelerator_write_mutex,
+            refresh_write: Arc::default(),
             bootstrap_status: BootstrapStatus::none(),
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
             cdc_param_overrides: None,
+            data_update_publisher: None,
             initial_status: None,
             append_cursor_store: None,
+            source_schema_evolution: None,
         }
     }
 
@@ -1158,12 +1259,32 @@ impl Refresher {
         self
     }
 
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    pub fn with_source_schema_evolution(
+        &mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> &mut Self {
+        self.source_schema_evolution = evolution;
+        self
+    }
+
     /// Declare the acceleration engine's own type rewrites.
     pub fn with_engine_type_rewrites(
         &mut self,
         rules: arrow_tools::type_rewrite::TypeRewriteRules,
     ) -> &mut Self {
         self.engine_type_rewrites = rules;
+        self
+    }
+
+    /// Forward each committed append refresh to the dataset's `DoExchange`
+    /// subscribers.
+    pub fn with_data_update_publisher(
+        &mut self,
+        publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    ) -> &mut Self {
+        self.data_update_publisher = publisher;
         self
     }
 
@@ -1262,6 +1383,128 @@ impl Refresher {
         }
     }
 
+    /// A replica never starts this dataset's change stream. Indexes that skip a
+    /// replacing window while a stream is attached must clear that attachment
+    /// before the replica replays the committed acceleration.
+    pub(crate) fn prepare_replica_indexes(&self) {
+        for index in crate::accelerated::refresh_task::collect_all_indexes(
+            &self.accelerator,
+            &self.federated,
+        ) {
+            index.replica_has_no_stream();
+        }
+    }
+
+    /// The indexes of this dataset a replica keeps in step with the committed
+    /// acceleration ([`spice_table::Index::follows_committed_accelerator`]).
+    fn replica_following_indexes(&self) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
+        crate::accelerated::refresh_task::collect_all_indexes(&self.accelerator, &self.federated)
+            .into_iter()
+            .filter(|index| index.follows_committed_accelerator())
+            .collect()
+    }
+
+    /// Whether the source provider is still deferred, so indexes layered over it
+    /// have not attached yet.
+    pub(crate) fn source_pending(&self) -> bool {
+        self.federated.try_table_provider_sync().is_none()
+    }
+
+    /// Waits for a source provider that was deferred at the replica's first look
+    /// to resolve. Returns `true` when it resolved to a real provider, whether
+    /// this call waited for it or another task resolved it first, so the caller
+    /// looks again for indexes layered over the source. `false` when it fell back
+    /// (cancelled during shutdown, or the task panicked).
+    pub(crate) async fn resolve_deferred_source(&self) -> bool {
+        self.federated.try_wait_table_provider().await.is_ok()
+    }
+
+    /// Whether any index of this dataset needs a replica to replay the
+    /// committed acceleration into it. When none does, the replica has nothing
+    /// to follow beyond what Cayenne's own view refresh already does.
+    pub(crate) fn has_replica_following_indexes(&self) -> bool {
+        !self.replica_following_indexes().is_empty()
+    }
+
+    /// Confirm the object-native dataset head and return the catalog revision
+    /// this acceleration now holds. `Ok(None)` when the accelerator has no
+    /// engine store (it is not Cayenne).
+    pub(crate) async fn follow_committed_revision(
+        &self,
+    ) -> std::result::Result<Option<u64>, data_accelerator_api::store::BoxError> {
+        let Some(store) = data_accelerator_api::find_engine_store(
+            self.accelerator.as_ref(),
+            spice_table::LayerWalk::Write,
+        ) else {
+            return Ok(None);
+        };
+        store.follow_committed_revision().await.map(Some)
+    }
+
+    /// Replays the rows the accelerator holds through every index of this dataset
+    /// that reports [`spice_table::Index::follows_committed_accelerator`], in a
+    /// replacing window so a later writer refresh is not merged into a stale
+    /// replica index.
+    pub(crate) async fn replace_sidecar_indexes_from_accelerator(&self) -> super::Result<()> {
+        if self.refresh_mode().await == RefreshMode::Caching {
+            return Ok(());
+        }
+
+        let indexes = self.replica_following_indexes();
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        // Only replicas replay here. An index that attached since the last look
+        // (over a source that resolved late) is put in replica mode before its
+        // first window, so it never reaches a shared tier or re-embeds.
+        for index in &indexes {
+            index.replica_has_no_stream();
+        }
+
+        let _write_guard = self.accelerator_write_mutex.lock().await;
+        let start = std::time::Instant::now();
+        let dataset_name = self.dataset_name.clone();
+        let accelerator = Arc::clone(&self.accelerator);
+        let runtime_env = self.query_runtime_env.clone().unwrap_or_else(|| {
+            runtime_object_store::registry::default_runtime_env(self.io_runtime.clone())
+        });
+        let replace = async move {
+            super::index_rebuild::replace_indexes_from_accelerator(
+                &dataset_name,
+                &accelerator,
+                &indexes,
+                runtime_env,
+            )
+            .await
+        };
+        let result = match &self.cpu_runtime {
+            // Owned so that aborting the follower (table shutdown) aborts the replay
+            // too, rather than detaching it past the write guard it runs under.
+            Some(cpu_runtime) => tokio_util::task::AbortOnDropHandle::new(cpu_runtime.spawn(
+                tracing::Instrument::instrument(replace, tracing::Span::current()),
+            ))
+            .await
+            .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
+            None => replace.await,
+        };
+
+        match result {
+            Ok(Some(rows)) => {
+                tracing::debug!(
+                    "Rebuilt the search index of dataset '{}' from {rows} committed row(s) in {}ms.",
+                    self.dataset_name,
+                    start.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(source) => Err(super::Error::FailedToFollowReplicaIndex {
+                dataset_name: self.dataset_name.to_string(),
+                source,
+            }),
+        }
+    }
+
     /// Starts the refresh loop for `acceleration_refresh_mode`, returning the
     /// spawned task handle when the mode runs one.
     ///
@@ -1334,6 +1577,8 @@ impl Refresher {
         // (whose interval checkpoints without refreshing) nor was restored from one
         // (whose checkpoint is the snapshot's); for those, the last refresh is
         // reported once one completes.
+        // A schema recorded for an acceleration no refresh loads carries no refresh time,
+        // so it reports none.
         if self.snapshot_config.is_none()
             && !self.bootstrap_status.is_bootstrapped()
             && let Some(checkpointer) = &self.checkpointer
@@ -1371,7 +1616,21 @@ impl Refresher {
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
-            (AccelerationRefreshMode::Disabled, _) => return Ok(None),
+            (AccelerationRefreshMode::Disabled, _) => {
+                // No refresh will checkpoint this acceleration, so its schema is recorded
+                // here: a start finds it and serves the stored rows (a `sink` registers
+                // from it) instead of waiting for the next write.
+                if let Some(checkpointer) = &checkpointer
+                    && !self.bootstrap_status.is_bootstrapped()
+                    && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
+                {
+                    tracing::warn!(
+                        "{}",
+                        unrecorded_schema_warning(&dataset_name, &error.to_string())
+                    );
+                }
+                return Ok(None);
+            }
             (
                 AccelerationRefreshMode::Append(receiver)
                 | AccelerationRefreshMode::Full(receiver)
@@ -1449,7 +1708,9 @@ impl Refresher {
             .with_change_sink(self.change_sink.clone())
             .with_cache_write_sender(self.cache_write_sender.clone());
 
-        refresh_task_runner = refresh_task_runner.with_cpu_runtime(self.cpu_runtime.clone());
+        refresh_task_runner = refresh_task_runner
+            .with_cpu_runtime(self.cpu_runtime.clone())
+            .with_data_update_publisher(self.data_update_publisher.clone());
 
         if let Some(ref resource_monitor) = self.resource_monitor {
             refresh_task_runner =
@@ -1468,6 +1729,9 @@ impl Refresher {
             refresh_task_runner.with_engine_type_rewrites(self.engine_type_rewrites);
 
         refresh_task_runner =
+            refresh_task_runner.with_source_schema_evolution(self.source_schema_evolution.clone());
+
+        refresh_task_runner =
             refresh_task_runner.with_snapshot_refresh_state(self.snapshot_refresh_state.clone());
 
         refresh_task_runner =
@@ -1481,7 +1745,8 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner = refresh_task_runner.build();
+        let mut refresh_task_runner =
+            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -1501,6 +1766,7 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let accelerator = Arc::clone(&self.accelerator);
+        let source_schema_evolution = self.source_schema_evolution.clone();
 
         let synchronize_with = self.synchronize_with.clone();
 
@@ -1603,9 +1869,11 @@ impl Refresher {
         }
 
         // Spawns a tasks that both periodically refreshes the dataset, and upon request, will manually refresh the dataset.
-        // The `select!` block handle waiting on both
+        // The `select!` block waits on
         //   1. The manual refresh [`Receiver`] channel `on_start_refresh_external`
-        //   2. The sleep [`future`] `scheduled_refresh_future`.
+        //   2. The sleep [`future`] `scheduled_refresh_future`
+        //   3. A manual refresh's jitter wait, `delayed_trigger_due`
+        //   4. Refresh completions, `on_refresh_complete`.
         //
         // Doing it in this way stops
         //   1. Periodic and manual refreshes happening at the same time
@@ -1627,18 +1895,26 @@ impl Refresher {
             }
         };
         Ok(Some(tokio::spawn(async move {
-            let mut next_scheduled_refresh_timer = initial_refresh_delay.map(&schedule_refresh);
+            let mut next_scheduled_refresh_timer: Option<Pin<Box<Sleep>>> =
+                initial_refresh_delay.map(|delay| Box::pin(schedule_refresh(delay)));
+            // An external trigger waiting out its jitter, with its overrides. The loop keeps
+            // serving timers, triggers and completions while it waits.
+            let mut delayed_trigger: Option<(Pin<Box<Sleep>>, Option<RefreshOverrides>)> = None;
 
             loop {
                 let scheduled_refresh_future: BoxFuture<()> =
-                    if let Some(timer) = next_scheduled_refresh_timer.take() {
-                        Box::pin(timer)
-                    } else {
-                        Box::pin(std::future::pending())
+                    match next_scheduled_refresh_timer.as_mut() {
+                        Some(timer) => Box::pin(timer.as_mut()),
+                        None => Box::pin(std::future::pending()),
                     };
+                let delayed_trigger_due: BoxFuture<()> = match delayed_trigger.as_mut() {
+                    Some((due, _)) => Box::pin(due.as_mut()),
+                    None => Box::pin(std::future::pending()),
+                };
 
                 select! {
                     () = scheduled_refresh_future => {
+                        next_scheduled_refresh_timer = None;
                         tracing::debug!("Starting scheduled refresh");
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, None)).await {
@@ -1652,13 +1928,24 @@ impl Refresher {
                         // is added to the timer, `next_scheduled_refresh_timer`.
                         let override_jitter = overrides_opt.as_ref().and_then(|o| o.max_jitter);
                         let delay = Self::compute_delay(Duration::ZERO, override_jitter.or(max_jitter));
-                        // An external trigger replaces the interval timer. Retain its
-                        // due time until completion, including when it has no jitter.
-                        refresh_status.record_dataset_next_refresh(&dataset_name, SystemTime::now() + delay);
-                        if !delay.is_zero() {
-                            sleep(delay).await;
+                        let mut due = Box::pin(sleep(delay));
+                        // A trigger replaces one still waiting out its jitter, overrides included,
+                        // and starts no later than it, so a caller waiting on either is answered
+                        // by its refresh.
+                        if let Some((earlier, _)) = delayed_trigger.take()
+                            && earlier.deadline() < due.deadline()
+                        {
+                            due = earlier;
                         }
-
+                        let next_due = earliest_due(&due, next_scheduled_refresh_timer.as_deref());
+                        refresh_status.record_dataset_next_refresh(&dataset_name, system_time_at(next_due));
+                        delayed_trigger = Some((due, overrides_opt));
+                    },
+                    () = delayed_trigger_due => {
+                        // An external trigger's refresh replaces the interval timer, which
+                        // restarts when the refresh completes.
+                        next_scheduled_refresh_timer = None;
+                        let overrides_opt = delayed_trigger.take().and_then(|(_, overrides)| overrides);
                         // Numbered here rather than at the trigger: a caller
                         // takes its waiter before triggering, so an id issued
                         // now is one the waiter has not seen and a refresh
@@ -1723,6 +2010,21 @@ impl Refresher {
 
                         if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer {
                             let refresh_sql = refresh.read().await.sql.as_ref().map(RefreshSQL::to_sql);
+                            // Once a full refresh took a new source schema (evolving the table
+                            // to it), the checkpoint records that schema, as a restart would.
+                            let checkpoint_schema = match source_schema_evolution
+                                .as_ref()
+                                .and_then(super::refresh_task::SourceSchemaEvolution::adopted_schema)
+                            {
+                                Some(adopted_schema) => canonical_checkpoint_schema(
+                                    &accelerator.schema(),
+                                    &super::checkpoint_primary_key::with_acceleration_primary_key(
+                                        adopted_schema,
+                                        &accelerator,
+                                    ),
+                                ),
+                                None => Arc::clone(&checkpoint_schema),
+                            };
                             create_checkpoint_and_snapshot(
                                 checkpointer,
                                 snapshot_manager.as_ref(),
@@ -1749,16 +2051,21 @@ impl Refresher {
                         // Restart periodic refresh timer (after either cron or manual dataset refresh).
                         // For datasets with no periodic refresh, this will be a no-op. The next
                         // refresh is due an interval after the last successful one, so a failed
-                        // refresh retries on the timer but leaves the recorded due time, now past.
-                        if refresh_check_interval.is_none() && refresh_succeeded {
+                        // refresh retries on the timer but leaves the recorded due time, now past,
+                        // unless a trigger waits out its jitter.
+                        if refresh_check_interval.is_none() && refresh_succeeded && delayed_trigger.is_none() {
                             refresh_status.clear_dataset_next_refresh(&dataset_name);
                         }
                         if let Some(refresh_check_interval) = refresh_check_interval {
-                            next_scheduled_refresh_timer = Some(if refresh_succeeded {
+                            next_scheduled_refresh_timer = Some(Box::pin(if refresh_succeeded {
                                 schedule_refresh(refresh_check_interval)
                             } else {
                                 sleep(Self::compute_delay(refresh_check_interval, max_jitter))
-                            });
+                            }));
+                        }
+                        if let Some((due, _)) = &delayed_trigger {
+                            let next_due = earliest_due(due, next_scheduled_refresh_timer.as_deref());
+                            refresh_status.record_dataset_next_refresh(&dataset_name, system_time_at(next_due));
                         }
                     }
                 }
@@ -1847,8 +2154,9 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
 
         let refresh_completion = self.refresh_completion.clone();
+        let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build();
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,
@@ -1921,10 +2229,7 @@ pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(
-        result,
-        Ok(RefreshOutcome::Refreshed) | Err(super::Error::FailedToApplyRetentionSql { .. })
-    )
+    matches!(result, Ok(RefreshOutcome::Refreshed))
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -1981,6 +2286,19 @@ fn issue_refresh_request(refresh_completion: Option<&RefreshCompletion>) -> Refr
     refresh_completion.map_or(0, RefreshCompletion::issue)
 }
 
+/// The due time recorded while a trigger waits out its jitter: the earlier of the
+/// trigger's and the interval timer's.
+fn earliest_due(trigger: &Sleep, timer: Option<&Sleep>) -> Instant {
+    timer.map_or(trigger.deadline(), |timer| {
+        timer.deadline().min(trigger.deadline())
+    })
+}
+
+/// The wall-clock time of a timer's `deadline`.
+fn system_time_at(deadline: Instant) -> SystemTime {
+    SystemTime::now() + deadline.saturating_duration_since(Instant::now())
+}
+
 /// Publishes `at` as `dataset_name`'s last refresh time, with the labels a completed
 /// refresh publishes it with.
 async fn record_last_refresh_metric(
@@ -2022,8 +2340,24 @@ async fn record_refresh_done(
     false
 }
 
+/// The warning for an acceleration no refresh writes whose schema could not be recorded.
+fn unrecorded_schema_warning(dataset: &TableReference, cause: &str) -> String {
+    format!(
+        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// The warning names the dataset and what the user observes, with the cause.
+    #[test]
+    fn unrecorded_schema_warning_names_the_dataset_and_its_effect() {
+        assert_eq!(
+            super::unrecorded_schema_warning(&TableReference::bare("kept"), "disk full"),
+            "Failed to record the schema of dataset 'kept', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
+        );
+    }
+
     use arrow::{
         array::{
             Array, ArrowNativeTypeOp, RecordBatch, StringArray, StructArray, TimestampSecondArray,
@@ -2093,6 +2427,86 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn an_append_override_needs_a_time_column_or_primary_key() {
+        let append = RefreshOverrides {
+            sql: None,
+            mode: Some(RefreshMode::Append),
+            max_jitter: None,
+        };
+        let full = Refresh::new(RefreshMode::Full);
+        let err = append
+            .validate_append_keys(&full, false)
+            .expect_err("an append with no watermark and no key is rejected");
+        assert!(
+            matches!(
+                err,
+                InvalidRefreshOverrides::AppendRequiresTimeColumnOrPrimaryKey
+            ) && err
+                .to_string()
+                .contains("Append mode requires either `time_column` or `primary_key`"),
+            "{err}"
+        );
+        append
+            .validate_append_keys(&full, true)
+            .expect("a primary key is enough");
+        append
+            .validate_append_keys(&full.clone().time_column("ts".to_string()), false)
+            .expect("a time column is enough");
+        // A dataset refreshed in append mode passed the startup check, as did its
+        // changes stream.
+        append
+            .validate_append_keys(&Refresh::new(RefreshMode::Append), false)
+            .expect("checked at startup");
+        for mode in [None, Some(RefreshMode::Full)] {
+            RefreshOverrides {
+                mode,
+                ..append.clone()
+            }
+            .validate_append_keys(&full, false)
+            .expect("only an append override is checked");
+        }
+    }
+
+    /// A dataset whose rows all arrive by write keeps them only through an append, which
+    /// adds its source's rows (none); any other mode replaces them with none.
+    #[test]
+    fn a_refresh_of_written_rows_must_append() {
+        let dataset = TableReference::bare("otel_traces");
+        let overrides = |mode| RefreshOverrides {
+            sql: None,
+            mode,
+            max_jitter: None,
+        };
+        let append = Refresh::new(RefreshMode::Append);
+        for mode in [None, Some(RefreshMode::Append)] {
+            overrides(mode)
+                .validate_keeps_written_rows(&dataset, &append)
+                .expect("an append keeps the written rows");
+        }
+        let err = overrides(Some(RefreshMode::Full))
+            .validate_keeps_written_rows(&dataset, &append)
+            .expect_err("a full refresh would replace them");
+        assert_eq!(
+            err.to_string(),
+            "A 'full' refresh of dataset 'otel_traces' would replace every row written to it with its source's, and its source holds none. Refresh it with `refresh_mode: append`. See: https://spiceai.org/docs/components/data-accelerators/data-refresh"
+        );
+        // With no mode of its own, the refresh runs in the dataset's.
+        let err = overrides(None)
+            .validate_keeps_written_rows(&dataset, &Refresh::new(RefreshMode::Full))
+            .expect_err("the dataset refreshes in full");
+        assert!(
+            matches!(
+                err,
+                InvalidRefreshOverrides::ReplacesWrittenRows { mode: "full", .. }
+            ),
+            "{err}"
+        );
+        overrides(Some(RefreshMode::Append))
+            .validate_keeps_written_rows(&dataset, &Refresh::new(RefreshMode::Full))
+            .expect("an append override keeps them");
     }
 
     #[test]
@@ -2339,6 +2753,12 @@ mod tests {
             // Not needed for this test
             Ok(())
         }
+        async fn record_schema(
+            &self,
+            _schema: &SchemaRef,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
 
         async fn last_checkpoint_time(
             &self,
@@ -2577,15 +2997,6 @@ mod tests {
             RefreshOutcome::UpToDate
         )));
 
-        assert!(refresh_result_changed_accelerator(&Err(
-            super::super::Error::FailedToApplyRetentionSql {
-                dataset_name: "retained_table".to_string(),
-                source: datafusion::error::DataFusionError::Execution(
-                    "retention failed after write".to_string(),
-                ),
-            }
-        )));
-
         assert!(!refresh_result_changed_accelerator(&Err(
             super::super::Error::FailedToRefreshDataset {
                 source: datafusion::error::DataFusionError::Execution(
@@ -2600,6 +3011,19 @@ mod tests {
     /// refresh task alive.
     async fn started_full_refresher(
         status: Arc<status::RuntimeStatus>,
+    ) -> (
+        Arc<Refresher>,
+        RefreshCompletion,
+        mpsc::Sender<Option<RefreshOverrides>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        started_refresher(status, Refresh::new(RefreshMode::Full)).await
+    }
+
+    /// [`started_full_refresher`] with the given refresh settings.
+    async fn started_refresher(
+        status: Arc<status::RuntimeStatus>,
+        refresh: Refresh,
     ) -> (
         Arc<Refresher>,
         RefreshCompletion,
@@ -2629,12 +3053,12 @@ mod tests {
             TableReference::bare("test"),
             federated,
             Some("mem_table".to_string()),
-            Arc::new(RwLock::new(Refresh::new(RefreshMode::Full))),
+            Arc::new(RwLock::new(refresh)),
             accelerator,
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -2650,6 +3074,73 @@ mod tests {
             trigger,
             refresh_handle,
         )
+    }
+
+    #[tokio::test]
+    async fn a_trigger_waiting_out_its_jitter_does_not_hold_back_later_triggers() {
+        let (_refresher, completion, trigger, handle) =
+            started_full_refresher(status::RuntimeStatus::new()).await;
+        let jittered = Some(RefreshOverrides {
+            sql: None,
+            mode: None,
+            max_jitter: Some(Duration::from_secs(3600)),
+        });
+        timeout(Duration::from_secs(10), async {
+            // A trigger waits out its jitter half the time, so some of these wait.
+            for _ in 0..20 {
+                trigger
+                    .send(jittered.clone())
+                    .await
+                    .expect("refresher takes the trigger");
+            }
+            let refreshed = completion.next();
+            trigger
+                .send(None)
+                .await
+                .expect("refresher takes the trigger");
+            assert_eq!(
+                refreshed.wait().await,
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
+            );
+        })
+        .await
+        .expect("a trigger without jitter refreshes while earlier ones wait out theirs");
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn interval_refreshes_continue_while_a_trigger_waits_out_its_jitter() {
+        let (_refresher, completion, trigger, handle) = started_refresher(
+            status::RuntimeStatus::new(),
+            Refresh::new(RefreshMode::Full).check_interval(Duration::from_millis(100)),
+        )
+        .await;
+        let jittered = Some(RefreshOverrides {
+            sql: None,
+            mode: None,
+            max_jitter: Some(Duration::from_secs(3600)),
+        });
+        timeout(Duration::from_secs(10), async {
+            // A trigger waits out its jitter half the time; a refresh must still land after
+            // each one.
+            for _ in 0..10 {
+                trigger
+                    .send(jittered.clone())
+                    .await
+                    .expect("refresher takes the trigger");
+                assert_eq!(
+                    completion.next().wait().await,
+                    crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
+                );
+            }
+        })
+        .await
+        .expect("interval refreshes land while a trigger waits out its jitter");
+        if let Some(handle) = handle {
+            handle.abort();
+        }
     }
 
     #[tokio::test]
@@ -2768,6 +3259,30 @@ mod tests {
         let (_refresher, refresh_completion, trigger, open, entered, refresh_handle) =
             started_gated_refresher().await;
 
+        // A full refresher with no checkpoint schedules a startup refresh, which
+        // races a trigger sent now. Let it finish with the gate open first, so
+        // the refresh the gate holds below is the one this test triggers, and
+        // its id is issued before the waiters are taken.
+        open.send_replace(true);
+        assert_eq!(
+            timeout(Duration::from_secs(5), refresh_completion.any().wait())
+                .await
+                .expect("the startup refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the startup refresh succeeds"
+        );
+        open.send_replace(false);
+        let settled = refresh_completion.completed_requests();
+        assert_eq!(
+            refresh_completion.issued_requests(),
+            settled,
+            "no refresh may be pending once the startup refresh has completed"
+        );
+
+        // Taken before the trigger, so it is answered by the triggered refresh
+        // itself: how the test knows that refresh finished without polling.
+        let first_done = refresh_completion.next();
+
         // Trigger the first refresh and wait until it is inside the source scan,
         // where the gate holds it. It cannot complete from here.
         let mut entered_rx = entered.subscribe();
@@ -2779,30 +3294,39 @@ mod tests {
 
         // Independent waiters, both taken with that refresh in flight: one to
         // prove it does not answer them, one left for the refresh triggered
-        // afterwards. `first_done` is how the test knows the first refresh
-        // finished without polling for it.
+        // afterwards.
         let in_flight_waiter = refresh_completion.next();
         let next_request_waiter = refresh_completion.next();
-        let first_done = refresh_completion.any();
         assert_eq!(
-            refresh_completion.completed_requests(),
-            0,
-            "the gate must hold the first refresh open until its waiters are taken"
+            (
+                refresh_completion.issued_requests(),
+                refresh_completion.completed_requests()
+            ),
+            (settled + 1, settled),
+            "the held refresh must be the triggered one, numbered before its waiters were taken and not yet complete"
         );
 
         open.send_replace(true);
-        timeout(Duration::from_secs(5), first_done.wait())
-            .await
-            .expect("the released refresh completes");
+        assert_eq!(
+            timeout(Duration::from_secs(5), first_done.wait())
+                .await
+                .expect("the released refresh completes"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the released refresh succeeds"
+        );
 
         let _ = timeout(Duration::from_millis(500), in_flight_waiter.wait())
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
         trigger.send(None).await.expect("trigger is accepted");
-        timeout(Duration::from_secs(5), next_request_waiter.wait())
-            .await
-            .expect("the refresh requested after the waiter must answer it");
+        assert_eq!(
+            timeout(Duration::from_secs(5), next_request_waiter.wait())
+                .await
+                .expect("the refresh requested after the waiter must answer it"),
+            crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered,
+            "the refresh requested after the waiter succeeds"
+        );
 
         drop(refresh_handle);
     }
@@ -2853,7 +3377,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -2959,7 +3483,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.caching(&Some(Arc::clone(&caching)));
@@ -3099,7 +3623,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.checkpointer(Some(MockCheckpointer::new_arc(
@@ -3297,7 +3821,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.set_initial_status(Some(status::ComponentStatus::Ready));
         refresher
@@ -3362,7 +3886,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
 
         refresher.with_refresh_completion(refresh_completion.clone());
@@ -3571,7 +4095,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -3723,7 +4247,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -3859,7 +4383,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4065,7 +4589,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4490,7 +5014,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Utf8,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4522,7 +5046,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "ts",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &data_type,
                 TIME_COLUMN_FORMAT_KEYS,
             )
@@ -4632,7 +5156,7 @@ mod tests {
             time_format_mismatch_message(
                 "events",
                 "day",
-                TimeFormat::UnixSeconds,
+                Some(TimeFormat::UnixSeconds),
                 &DataType::Date32,
                 TIME_PARTITION_FORMAT_KEYS,
             )
@@ -4648,6 +5172,24 @@ mod tests {
         assert!(
             message.contains("`time_partition_column` 'day'"),
             "{message}"
+        );
+    }
+
+    /// A Spicepod that sets no `time_format` is not told it configured the default.
+    #[test]
+    fn test_validate_time_column_without_time_format_says_it_defaulted() {
+        let refresh = Refresh::new(RefreshMode::Append).time_column("ts".to_string());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )]));
+        let err = refresh
+            .validate_time_format("events", &schema)
+            .expect_err("the default `timestamp` format does not match a timestamptz column");
+        assert_eq!(
+            err.to_string(),
+            "`time_column` 'ts' in dataset 'events' has data type 'Timestamp(µs, \"UTC\")', but `time_format` is not set, so it defaults to 'timestamp'. Set `time_format` to `timestamptz`. See: https://spiceai.org/docs/reference/spicepod/datasets#time_format"
         );
     }
 

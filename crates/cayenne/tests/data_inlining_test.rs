@@ -37,26 +37,44 @@ use std::sync::Arc;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-test_with_backends!(test_inlined_data_crud);
-test_with_backends!(test_small_insert_inlined);
-test_with_backends!(test_inlined_data_visible_in_scan);
-test_with_backends!(test_limit_on_inlined_scan);
-test_with_backends!(test_roundtrip_preserves_values);
-test_with_backends!(test_roundtrip_preserves_nulls);
-test_with_backends!(test_roundtrip_mixed_types);
-test_with_backends!(test_roundtrip_many_small_batches);
-test_with_backends!(test_inline_write_coalesces_into_one_batch);
-test_with_backends!(test_inline_scan_batches_scale_with_writes_not_rows);
-test_with_backends!(test_wide_rows_still_reach_the_coalesce);
-test_with_backends!(test_roundtrip_mixed_inline_and_vortex);
-test_with_backends!(test_roundtrip_across_reopen);
-test_with_backends!(test_roundtrip_exceeds_byte_threshold);
-test_with_backends!(test_pk_upsert_inline_mutation);
-test_with_backends!(test_pk_delete_inline_mutation);
-test_with_backends!(test_pk_auto_checkpoint_preserves_rows);
-test_with_backends!(test_inline_memtable_segment_pressure_checkpoints);
-test_with_backends!(test_inline_writer_fallback_preserves_buffered_and_remaining_batches);
-test_with_backends!(test_compaction_runs_after_inline_memtable_checkpoint);
+test_on_data_store!(test_inlined_data_crud);
+test_on_data_store!(test_small_insert_inlined);
+test_on_data_store!(test_inlined_data_visible_in_scan);
+test_on_data_store!(test_limit_on_inlined_scan);
+test_on_data_store!(test_roundtrip_preserves_values);
+test_on_data_store!(test_roundtrip_preserves_nulls);
+test_on_data_store!(test_roundtrip_mixed_types);
+test_on_data_store!(test_roundtrip_many_small_batches);
+test_on_data_store!(test_inline_write_coalesces_into_one_batch);
+test_on_data_store!(test_inline_scan_batches_scale_with_writes_not_rows);
+test_on_data_store!(test_wide_rows_still_reach_the_coalesce);
+test_on_data_store!(test_roundtrip_mixed_inline_and_vortex);
+test_on_data_store!(test_roundtrip_across_reopen);
+test_on_data_store!(test_large_inline_entry_is_stored_compressed);
+
+#[test]
+fn test_large_inline_entry_is_stored_compressed_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_large_inline_entry_is_stored_compressed,
+    )
+}
+
+#[test]
+fn test_unknown_inline_encoding_is_refused_and_kept_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_unknown_inline_encoding_is_refused_and_kept,
+    )
+}
+test_on_data_store!(test_roundtrip_exceeds_byte_threshold);
+test_on_data_store!(test_pk_upsert_inline_mutation);
+test_on_data_store!(test_pk_delete_inline_mutation);
+test_on_data_store!(test_pk_auto_checkpoint_preserves_rows);
+test_on_data_store!(test_inline_memtable_segment_pressure_checkpoints);
+test_on_data_store!(test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed);
+test_on_data_store!(test_inline_writer_fallback_preserves_buffered_and_remaining_batches);
+test_on_data_store!(test_compaction_runs_after_inline_memtable_checkpoint);
 
 #[tokio::test]
 #[ignore = "performance regression coverage; run explicitly with --ignored"]
@@ -126,7 +144,7 @@ async fn test_inlined_data_crud(
             schema: Arc::clone(&schema),
             primary_key: vec![],
             on_conflict: None,
-            base_path: fixture.data_path.to_string_lossy().to_string(),
+            base_path: fixture.data_store.base_path("inline_crud_test"),
             partition_column: None,
             vortex_config: cayenne::metadata::VortexConfig::default(),
         })
@@ -155,12 +173,13 @@ async fn test_inlined_data_crud(
             table_id: table_id.clone(),
             partition_key: None,
             data_ipc: ipc_buf,
+            encoding: cayenne::inline_payload::Encoding::ArrowIpc,
             record_count: 3,
             sequence_number: 0,
             created_at: String::new(),
         })
         .await?;
-    assert!(!id.is_empty());
+    assert_ne!(id, "");
 
     // Verify count
     assert_eq!(catalog.get_inlined_data_count(&table_id).await?, 3);
@@ -186,7 +205,6 @@ async fn test_small_insert_inlined(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -194,20 +212,22 @@ async fn test_small_insert_inlined(
     ]));
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
-        CreateTableOptions {
-            table_name: "small_inline_test".to_string(),
-            schema: Arc::clone(&schema),
-            primary_key: vec![],
-            on_conflict: None,
-            base_path: data_path.to_string_lossy().to_string(),
-            partition_column: None,
-            vortex_config: cayenne::metadata::VortexConfig::default(),
-        },
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(
+            Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+            CreateTableOptions {
+                table_name: "small_inline_test".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_store.base_path("small_inline_test"),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            },
+        )
+        .await?;
 
     let table_id = catalog.get_table("small_inline_test").await?.table_id;
 
@@ -237,7 +257,6 @@ async fn test_inlined_data_visible_in_scan(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -245,20 +264,22 @@ async fn test_inlined_data_visible_in_scan(
     ]));
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
-        CreateTableOptions {
-            table_name: "scan_inline_test".to_string(),
-            schema: Arc::clone(&schema),
-            primary_key: vec![],
-            on_conflict: None,
-            base_path: data_path.to_string_lossy().to_string(),
-            partition_column: None,
-            vortex_config: cayenne::metadata::VortexConfig::default(),
-        },
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(
+            Arc::clone(catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+            CreateTableOptions {
+                table_name: "scan_inline_test".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_store.base_path("scan_inline_test"),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            },
+        )
+        .await?;
 
     // Insert small batch (should be inlined)
     let batch = RecordBatch::try_new(
@@ -351,20 +372,22 @@ async fn create_table(
     schema: Arc<Schema>,
 ) -> Result<(CayenneTableProvider, SessionContext), Box<dyn std::error::Error>> {
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-        CreateTableOptions {
-            table_name: name.to_string(),
-            schema,
-            primary_key: vec![],
-            on_conflict: None,
-            base_path: fixture.data_path.to_string_lossy().to_string(),
-            partition_column: None,
-            vortex_config: cayenne::metadata::VortexConfig::default(),
-        },
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema,
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_store.base_path(name),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            },
+        )
+        .await?;
     Ok((table, ctx))
 }
 
@@ -379,22 +402,24 @@ async fn create_pk_upsert_table(
 
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-            CreateTableOptions {
-                table_name: name.to_string(),
-                schema,
-                primary_key: vec!["id".to_string()],
-                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                    "id".to_string(),
-                ]))),
-                base_path: fixture.data_path.to_string_lossy().to_string(),
-                partition_column: None,
-                vortex_config: cayenne::metadata::VortexConfig::default(),
-            },
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                ctx.runtime_env(),
+                CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema,
+                    primary_key: vec!["id".to_string()],
+                    on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]))),
+                    base_path: fixture.data_store.base_path(name),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                },
+            )
+            .await?,
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
     let table_id = fixture.catalog.get_table(name).await?.table_id;
@@ -641,6 +666,81 @@ async fn test_inline_memtable_segment_pressure_checkpoints(
     Ok(())
 }
 
+/// A write that crosses the segment cap after a checkpoint pass read the corpus,
+/// while that pass still holds its slot, is still checkpointed: its signal marks
+/// the pass dirty, and the pass looks at the corpus again before it ends.
+async fn test_a_write_crossing_the_segment_cap_as_a_pass_ends_is_checkpointed(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use cayenne::provider::InlineFlushStep;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let (table, ctx) =
+        create_table(&fixture, "inline_segment_cap_race", Arc::clone(&schema)).await?;
+    let table_id = fixture
+        .catalog
+        .get_table("inline_segment_cap_race")
+        .await?
+        .table_id;
+    let row = |row_id: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![row_id])),
+                Arc::new(StringArray::from(vec![format!("name_{row_id}")])),
+            ],
+        )
+    };
+
+    // 64 single-row segments: at the 64-segment cap, not over it.
+    for row_id in 0..63_i64 {
+        common::insert_batch(&table, row(row_id)?).await?;
+    }
+    table.drain_in_flight_maintenance().await?;
+    let mut pass_end = table.hold_inline_flush_at(InlineFlushStep::PassEnd).await;
+    common::insert_batch(&table, row(63)?).await?;
+    // The pass that 64th segment scheduled finds the corpus at the cap and ends,
+    // held before it frees its slot.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        pass_end.wait_until_reached(),
+    )
+    .await
+    .map_err(|_| "the checkpoint pass never reached its end")??;
+
+    // The 65th segment crosses the cap while that pass still holds its slot.
+    common::insert_batch(&table, row(64)?).await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        65,
+        "precondition: nothing is flushed while the pass is held"
+    );
+    drop(pass_end);
+
+    assert_eq!(
+        common::poll_inlined_data_count_zero(&fixture.catalog, &table_id).await?,
+        0,
+        "the 65th segment crossed the cap after the pass read the corpus, so the pass must look again"
+    );
+    ctx.register_table("inline_segment_cap_race", Arc::new(table))?;
+    let got = collect_sorted(
+        &ctx,
+        "SELECT id, name FROM inline_segment_cap_race ORDER BY id",
+    )
+    .await?;
+    let ids = got
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("id");
+    assert_eq!(ids.values().to_vec(), (0..65_i64).collect::<Vec<_>>());
+
+    Ok(())
+}
+
 async fn test_inline_writer_fallback_preserves_buffered_and_remaining_batches(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -718,12 +818,15 @@ async fn test_inline_writer_fallback_preserves_buffered_and_remaining_batches(
 }
 
 /// Collect all rows from `SELECT * FROM t ORDER BY <key>` into a single batch.
-/// Batches an inline entry actually holds, decoded from its stored IPC blob.
+/// Batches an inline entry actually holds, decoded from its stored payload.
 ///
 /// `deserialize_ipc_to_batch` is module-private to the crate, so an integration
-/// test cannot call it; this is the same `StreamReader` round-trip.
+/// test cannot call it; this is the same `StreamReader` round-trip, over the IPC
+/// stream the crate's own decoder takes out of the payload.
 fn inline_entry_batches(entry: &cayenne::metadata::InlinedData) -> Vec<RecordBatch> {
-    arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(entry.data_ipc.as_slice()), None)
+    let stream = cayenne::inline_payload::ipc_stream(entry.encoding, &entry.data_ipc)
+        .expect("inline entry payload is not readable");
+    arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(stream.as_ref()), None)
         .expect("inline entry is not a readable IPC stream")
         .collect::<Result<_, _>>()
         .expect("inline entry batches")
@@ -1113,12 +1216,14 @@ async fn test_roundtrip_across_reopen(
     drop(table);
 
     let ctx2 = SessionContext::new();
-    let reopened = cayenne::CayenneTableProviderBuilder::new(
-        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-        ctx2.runtime_env(),
-    )
-    .open("rt_reopen")
-    .await?;
+    let reopened = fixture
+        .data_store
+        .open(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            ctx2.runtime_env(),
+            "rt_reopen",
+        )
+        .await?;
 
     ctx2.register_table("rt_reopen", Arc::new(reopened))?;
     let got = collect_sorted(&ctx2, "SELECT id, name FROM rt_reopen ORDER BY id").await?;
@@ -1144,6 +1249,233 @@ async fn test_roundtrip_across_reopen(
     // Inlined count should still be 3 after reopen (blob lives in metastore).
     assert_eq!(fixture.catalog.get_inlined_data_count(&table_id).await?, 3);
 
+    Ok(())
+}
+
+/// An inline entry whose IPC stream reaches the compression floor is stored
+/// compressed on the object-native metastore and raw on SQLite, and its rows
+/// read back exactly either way: from the stored payload, and from a reopened
+/// table that must decode it from the metastore.
+async fn test_large_inline_entry_is_stored_compressed(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const ROWS: i64 = 1_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let (table, _ctx) = create_table(&fixture, "rt_compressed", Arc::clone(&schema)).await?;
+    let table_id = fixture.catalog.get_table("rt_compressed").await?.table_id;
+
+    let ids: Vec<i64> = (0..ROWS).collect();
+    let bodies: Vec<Option<String>> = ids
+        .iter()
+        .map(|i| {
+            (i % 97 != 0).then(|| {
+                format!(
+                    "2026-12-05T04:10:{:02}Z INFO checkout-service pod=checkout-{} request {i} completed status=200 path=/api/cart",
+                    i % 60,
+                    i % 7
+                )
+            })
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(bodies.clone())),
+        ],
+    )?;
+    let mut raw_stream = Vec::new();
+    {
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut raw_stream, &schema)?;
+        writer.write(&batch)?;
+        writer.finish()?;
+    }
+    assert!(
+        raw_stream.len() >= cayenne::inline_payload::COMPRESS_MIN_BYTES,
+        "the test batch must reach the compression floor: {} bytes",
+        raw_stream.len()
+    );
+    common::insert_batch(&table, batch.clone()).await?;
+
+    let entries = fixture.catalog.get_inlined_data(&table_id).await?;
+    assert_eq!(
+        entries.len(),
+        1,
+        "one write should produce one inline entry"
+    );
+    let stored = &entries[0].data_ipc;
+    if matches!(fixture.backend_type, common::BackendType::ObjectNative) {
+        assert_eq!(
+            entries[0].encoding,
+            cayenne::inline_payload::Encoding::ArrowIpcZstdFramed,
+            "a {}-byte stream must be stored compressed, and the entry must record it",
+            raw_stream.len()
+        );
+        assert!(
+            stored.len() * 4 < raw_stream.len(),
+            "{} raw bytes stored as {}",
+            raw_stream.len(),
+            stored.len()
+        );
+    } else {
+        assert_eq!(
+            entries[0].encoding,
+            cayenne::inline_payload::Encoding::ArrowIpc
+        );
+        assert_eq!(
+            stored,
+            &raw_stream,
+            "the SQLite metastore stores a {}-byte stream raw",
+            raw_stream.len()
+        );
+    }
+    let decoded = inline_entry_batches(&entries[0]);
+    assert_eq!(decoded.len(), 1);
+    assert!(
+        decoded[0].columns() == batch.columns(),
+        "the stored payload must decode to the written rows"
+    );
+
+    drop(table);
+    let ctx2 = SessionContext::new();
+    let reopened = fixture
+        .data_store
+        .open(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            ctx2.runtime_env(),
+            "rt_compressed",
+        )
+        .await?;
+    ctx2.register_table("rt_compressed", Arc::new(reopened))?;
+    let got = collect_sorted(&ctx2, "SELECT id, body FROM rt_compressed ORDER BY id").await?;
+    let got_ids = got
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("id");
+    let got_bodies = got
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("body");
+    assert_eq!(got_ids.values(), ids.as_slice());
+    let got_bodies: Vec<Option<String>> =
+        got_bodies.iter().map(|v| v.map(str::to_string)).collect();
+    assert_eq!(
+        got_bodies, bodies,
+        "a reopened table must read the stored entry's rows"
+    );
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        ROWS,
+        "the rows are still inline after the reopen"
+    );
+    Ok(())
+}
+
+/// An inline entry whose recorded encoding this build does not know, as a later
+/// build would write, is never read as no rows and never dropped: a read of
+/// the table and a flush of its inline rows fail with the error that says to
+/// upgrade, and the entry stays stored with the bytes and the encoding it
+/// recorded, through both failures and a reopen.
+async fn test_unknown_inline_encoding_is_refused_and_kept(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const REFUSAL: &str = "A write-buffer entry's stored rows use encoding 7, which this version of Spice does not read: a later version wrote them. Upgrade Spice to that version. Do not delete the acceleration data: a `sink` or `otlp` dataset cannot reload its rows. See: https://spiceai.org/docs/components/data-accelerators";
+    const LATER_BYTES: &[u8] = b"rows in an encoding of a later build";
+    let later = cayenne::inline_payload::Encoding::Unrecognized(7);
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let (table, _ctx) = create_table(&fixture, "rt_later_encoding", Arc::clone(&schema)).await?;
+    let table_id = fixture
+        .catalog
+        .get_table("rt_later_encoding")
+        .await?
+        .table_id;
+    common::insert_batch(
+        &table,
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64]))],
+        )?,
+    )
+    .await?;
+    drop(table);
+    fixture
+        .catalog
+        .add_inlined_data(cayenne::InlinedData {
+            inlined_id: String::new(),
+            table_id: table_id.clone(),
+            partition_key: None,
+            data_ipc: LATER_BYTES.to_vec(),
+            encoding: later,
+            record_count: 2,
+            sequence_number: 0,
+            created_at: String::new(),
+        })
+        .await?;
+
+    let stored_as_recorded = || async {
+        let entries = fixture.catalog.get_inlined_data(&table_id).await?;
+        let kept: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.encoding == later)
+            .map(|entry| (entry.data_ipc.clone(), entry.record_count))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![(LATER_BYTES.to_vec(), 2)],
+            "the entry keeps its bytes, its row count and its encoding"
+        );
+        assert_eq!(entries.len(), 2, "beside the readable entry");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    stored_as_recorded().await?;
+
+    for attempt in ["first open", "reopen"] {
+        let ctx = SessionContext::new();
+        let reopened = Arc::new(
+            fixture
+                .data_store
+                .open(
+                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    "rt_later_encoding",
+                )
+                .await?,
+        );
+        ctx.register_table(
+            "rt_later_encoding",
+            Arc::clone(&reopened) as Arc<dyn TableProvider>,
+        )?;
+        let read = ctx
+            .sql("SELECT id FROM rt_later_encoding")
+            .await?
+            .collect()
+            .await;
+        let error = match read {
+            Ok(batches) => {
+                return Err(format!(
+                    "{attempt}: the read returned {} rows instead of refusing the entry",
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(REFUSAL), "{attempt}: read error: {error}");
+
+        let flush = reopened.checkpoint_inlined_data().await;
+        let Err(error) = flush else {
+            return Err(format!("{attempt}: the flush of the inline rows succeeded").into());
+        };
+        let error = error.to_string();
+        assert!(error.contains(REFUSAL), "{attempt}: flush error: {error}");
+        stored_as_recorded().await?;
+    }
     Ok(())
 }
 
@@ -1237,20 +1569,22 @@ async fn test_compaction_runs_after_inline_memtable_checkpoint(
 
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-            CreateTableOptions {
-                table_name: "inline_then_compaction".to_string(),
-                schema: Arc::clone(&schema),
-                primary_key: vec![],
-                on_conflict: None,
-                base_path: fixture.data_path.to_string_lossy().to_string(),
-                partition_column: None,
-                vortex_config,
-            },
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                ctx.runtime_env(),
+                CreateTableOptions {
+                    table_name: "inline_then_compaction".to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path("inline_then_compaction"),
+                    partition_column: None,
+                    vortex_config,
+                },
+            )
+            .await?,
     );
     ctx.register_table(
         "inline_then_compaction",
@@ -1326,7 +1660,7 @@ async fn test_compaction_runs_after_inline_memtable_checkpoint(
 
 // ─── inline-memtable cache invalidation ────────────────────────────────────
 
-test_with_backends!(test_inlined_cache_generation_invariants);
+test_on_data_store!(test_inlined_cache_generation_invariants);
 
 /// Verify that the inline-memtable cache generation counter is bumped correctly.
 ///
@@ -1347,20 +1681,22 @@ async fn test_inlined_cache_generation_invariants(fixture: common::TestFixture) 
 
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-            cayenne::metadata::CreateTableOptions {
-                table_name: "inlined_cache_gen".to_string(),
-                schema: Arc::clone(&schema),
-                primary_key: vec![],
-                on_conflict: None,
-                base_path: fixture.data_path.to_string_lossy().to_string(),
-                partition_column: None,
-                vortex_config: cayenne::metadata::VortexConfig::default(),
-            },
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                ctx.runtime_env(),
+                cayenne::metadata::CreateTableOptions {
+                    table_name: "inlined_cache_gen".to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path("inlined_cache_gen"),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                },
+            )
+            .await?,
     );
     ctx.register_table(
         "inlined_cache_gen",
@@ -1678,5 +2014,130 @@ async fn test_wide_rows_still_reach_the_coalesce(
             "wide rows reached the inline path but were not coalesced into one batch"
         );
     }
+    Ok(())
+}
+
+/// A keyed table's inline flush on the SQLite metastore makes its new snapshot
+/// live and clears the flushed inline rows. A failure between the two, injected
+/// here by a trigger that aborts the clear, stands in for a crash at that point.
+/// After a restart every key must be served once, with the value inserted.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_inline_flush_failure_before_clear_serves_each_row_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    const KEYS: i64 = 100;
+    let tmp = tempfile::TempDir::new()?;
+    let connection = format!("sqlite://{}", tmp.path().join("catalog.db").display());
+    let data_path = tmp.path().join("data");
+    std::fs::create_dir_all(&data_path)?;
+    let catalog = Arc::new(cayenne::CayenneCatalog::new(connection.clone())?);
+    catalog.init().await?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, false),
+    ]));
+    let ctx = SessionContext::new();
+    let table = CayenneTableProvider::create_table(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        CreateTableOptions {
+            table_name: "flush_crash".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_path.to_string_lossy().to_string(),
+            partition_column: None,
+            vortex_config: cayenne::metadata::VortexConfig::default(),
+        },
+        ctx.runtime_env(),
+    )
+    .await?;
+    assert!(
+        !table.is_position_based(),
+        "the keyed flush under test publishes a new snapshot"
+    );
+    let table_id = catalog.get_table("flush_crash").await?.table_id;
+    let ids = (1..=KEYS).collect::<Vec<_>>();
+    let names = ids
+        .iter()
+        .map(|id| format!("name_{id}"))
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(names.clone())),
+        ],
+    )?;
+    common::insert_batch(&table, batch).await?;
+    assert_eq!(catalog.get_inlined_data_count(&table_id).await?, KEYS);
+    let snapshots_before = catalog.get_all_snapshot_sequences(&table_id).await?.len();
+
+    let set_trigger = |sql: &'static str| {
+        let catalog = Arc::clone(&catalog);
+        async move {
+            let tx = catalog.begin_transaction().await?;
+            tx.execute(cayenne::metastore::ExecuteParams {
+                sql,
+                params: vec![],
+            })
+            .await?;
+            tx.commit().await
+        }
+    };
+    set_trigger(
+        "CREATE TRIGGER fail_inline_clear BEFORE DELETE ON cayenne_inlined_data \
+         BEGIN SELECT RAISE(ABORT, 'inline clear injected failure'); END",
+    )
+    .await?;
+    let error = table
+        .checkpoint_inlined_data()
+        .await
+        .expect_err("the injected failure aborts the flush");
+    assert!(
+        error.to_string().contains("inline clear injected failure"),
+        "{error}"
+    );
+    set_trigger("DROP TRIGGER fail_inline_clear").await?;
+    // The injected failure struck after the flush reached the metastore.
+    assert_eq!(catalog.get_inlined_data_count(&table_id).await?, KEYS);
+    let snapshots_after_failure = catalog.get_all_snapshot_sequences(&table_id).await?.len();
+    drop(table);
+    drop(ctx);
+    drop(catalog);
+
+    let catalog = Arc::new(cayenne::CayenneCatalog::new(connection)?);
+    let ctx = SessionContext::new();
+    let reopened = cayenne::CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .open("flush_crash")
+    .await?;
+    ctx.register_table("flush_crash", Arc::new(reopened))?;
+    let got = collect_sorted(&ctx, "SELECT id, name FROM flush_crash ORDER BY id").await?;
+    let got_ids = got
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("id");
+    let got_names = got
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("name");
+    eprintln!(
+        "snapshot sequences before flush: {snapshots_before}, after failed flush: {snapshots_after_failure}; rows after reopen: {} for {KEYS} keys",
+        got.num_rows()
+    );
+    assert_eq!(got_ids.values(), ids.as_slice(), "one row per key");
+    assert_eq!(
+        got_names
+            .iter()
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>(),
+        names.iter().map(String::as_str).collect::<Vec<_>>()
+    );
     Ok(())
 }

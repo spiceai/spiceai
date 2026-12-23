@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::{Runtime, dataaccelerator::AccelerationSource};
 
 pub mod builder;
-pub(crate) mod snapshot_source;
+pub mod snapshot_source;
 
 #[cfg(test)]
 mod moved_tests;
@@ -32,7 +32,7 @@ mod moved_tests;
 // (`crate::component::dataset::{DatasetSpec, Acceleration, acceleration, ...}`).
 pub use runtime_component::dataset::{
     CheckAvailability, DatasetSpec, Error, FullTextSearchDatasetConfig, InvalidColumnTypeSnafu,
-    InvalidConfigurationSnafu, OnSchemaChange, ReadyState, Result, TimeFormat,
+    InvalidConfigurationSnafu, OnSchemaChange, ReadyState, ResolvedTimeColumns, Result, TimeFormat,
     UnsupportedTypeAction, acceleration, declared_schema, declared_type, metadata, replication,
     schema_inference,
 };
@@ -186,6 +186,10 @@ impl AccelerationSource for Dataset {
         self.app()
     }
 
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.runtime.state_location_check()
+    }
+
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
         self.runtime.secrets()
     }
@@ -214,6 +218,17 @@ impl AccelerationSource for Dataset {
         Some(self.on_schema_change)
     }
 
+    fn definition(&self) -> runtime_acceleration::DefinitionFuture<'_> {
+        Box::pin(async move {
+            let connection = crate::dataconnector::parameters::source_identity(self).await?;
+            Ok(Some(runtime_acceleration::SourceDefinition {
+                from: self.from.clone(),
+                connection,
+                reads: Vec::new(),
+            }))
+        })
+    }
+
     fn allows_write(&self) -> bool {
         // A read-write dataset requires BOTH `access: read_write` and a ReadWrite API
         // key, and `access()` is the check that folds those together.
@@ -222,6 +237,10 @@ impl AccelerationSource for Dataset {
 
     fn time_column(&self) -> Option<&str> {
         self.time_column.as_deref()
+    }
+
+    fn native_full_text_column(&self) -> Option<&str> {
+        DatasetSpec::native_full_text_column(self)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -247,18 +266,6 @@ impl AccelerationSource for Dataset {
                     .into_iter()
                     .map(|ds| ds as Arc<dyn runtime_acceleration::AccelerationSource>)
                     .collect();
-            #[cfg(feature = "duckdb")]
-            {
-                let views: Vec<Arc<dyn runtime_acceleration::AccelerationSource>> =
-                    Arc::clone(&runtime)
-                        .get_initialized_views(&app, crate::LogErrors(false))
-                        .await
-                        .into_iter()
-                        .map(|v| v as Arc<dyn runtime_acceleration::AccelerationSource>)
-                        .collect();
-                datasets.into_iter().chain(views).collect()
-            }
-            #[cfg(not(feature = "duckdb"))]
             datasets
         })
     }

@@ -27,10 +27,13 @@ pub mod fibonacci_backoff;
 pub mod home_dir;
 pub mod instance_id;
 pub mod levenshtein;
+pub mod net;
 pub mod retry_strategy;
 #[cfg(feature = "datafusion")]
 pub mod security;
 pub mod spice_paths;
+#[cfg(feature = "datafusion")]
+pub mod sql_string_literal;
 pub mod topological_ordering;
 pub mod tracers;
 pub use backoff::Error as RetryError;

@@ -33,7 +33,7 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     functions_aggregate::expr_fn::{array_agg, first_value},
     logical_expr::{Aggregate, LogicalPlan, LogicalPlanBuilder, Sort, SortExpr, expr::Alias},
-    prelude::{Expr, ExprFunctionExt, col},
+    prelude::{Expr, ExprFunctionExt},
 };
 use datafusion_expr::ident;
 use itertools::Itertools;
@@ -84,6 +84,10 @@ pub struct ChunkedSearchIndex {
     /// is open therefore evicts nothing and leaves that row's previous chunks searchable; #13727
     /// owns scoping the suppression to the replacing write's own batches.
     replace_window: Arc<AtomicBool>,
+    /// Set by [`Index::replica_has_no_stream`]: every write replays committed rows, whose
+    /// per-chunk vectors are passed through to the inner index (flattened alongside the chunks)
+    /// so it can reuse them instead of embedding every chunk again.
+    replica: Arc<AtomicBool>,
     /// Set once [`Self::remove_superseded_chunks`] has told the user that the inner index cannot
     /// remove the chunks a shorter text no longer produces, so the write path says it once per
     /// index rather than on every write. Shared by clones for the same reason as
@@ -105,6 +109,16 @@ impl Index for ChunkedSearchIndex {
                 && *s != Self::chunking_offset_col(self.search_column().as_str())
         });
         cols
+    }
+
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        let mut cols = self.inner.primary_key_columns()?;
+        cols.retain(|s| s != CHUNKED_INDEX_CHUNK_KEY);
+        Some(cols)
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        self.inner.requires_external_sync()
     }
 
     /// One batch after another, in the order given — not concurrently. A write is an upsert of
@@ -148,6 +162,10 @@ impl Index for ChunkedSearchIndex {
     async fn on_write_failed(&self) -> Result<(), DataFusionError> {
         self.replace_window.store(false, Ordering::Release);
         self.inner.on_write_failed().await
+    }
+
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.inner.truncate().await
     }
 
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
@@ -207,6 +225,15 @@ impl Index for ChunkedSearchIndex {
 
     fn requires_rebuild(&self) -> bool {
         self.inner.requires_rebuild()
+    }
+
+    fn follows_committed_accelerator(&self) -> bool {
+        self.inner.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.replica.store(true, Ordering::Release);
+        self.inner.replica_has_no_stream();
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -402,6 +429,7 @@ impl ChunkedSearchIndex {
             inner,
             chunker,
             replace_window: Arc::new(AtomicBool::new(false)),
+            replica: Arc::new(AtomicBool::new(false)),
             superseded_chunks_unreachable_warned: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -707,8 +735,20 @@ impl ChunkedSearchIndex {
             .enumerate()
             .filter_map(|(i, arr)| {
                 let field = schema.field(i).clone();
-                if field.name() == &self.embedding_col_name || field.name() == &self.offset_col_name
-                {
+                if field.name() == &self.embedding_col_name {
+                    // A replica passes the committed per-chunk vectors through, one per chunk,
+                    // so the inner index can reuse them; otherwise they are recomputed.
+                    if !self.replica.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    return flatten_saved_chunk_vectors(arr, group_repeats).map(|flat| {
+                        Ok((
+                            Field::new(field.name(), flat.data_type().clone(), true),
+                            flat,
+                        ))
+                    });
+                }
+                if field.name() == &self.offset_col_name {
                     return None;
                 }
                 let result = if i == search_field_idx {
@@ -756,6 +796,32 @@ impl ChunkedSearchIndex {
             .context(WriteFailedConstructRecordBatchSnafu)
             .boxed()
     }
+}
+
+/// The committed per-chunk vectors of `saved` (one list of chunk vectors per row) flattened to
+/// one vector per chunk, or `None` when they do not line up with this write's chunks: a row
+/// whose list is null or holds a different number of vectors than it now has chunks, or a value
+/// type other than a fixed-size list of `f32`.
+fn flatten_saved_chunk_vectors(saved: &ArrayRef, repeats: &[usize]) -> Option<ArrayRef> {
+    let list = saved.as_any().downcast_ref::<ListArray>()?;
+    if list.len() != repeats.len() {
+        return None;
+    }
+    if !matches!(list.value_type(), DataType::FixedSizeList(inner, _) if inner.data_type() == &DataType::Float32)
+    {
+        return None;
+    }
+    for (row, &chunks) in repeats.iter().enumerate() {
+        // A null row must also span no values, or the flat slice below would shift.
+        let saved_chunks = usize::try_from(list.value_length(row)).ok()?;
+        if saved_chunks != chunks || (list.is_null(row) && saved_chunks != 0) {
+            return None;
+        }
+    }
+    let offsets = list.value_offsets();
+    let start = usize::try_from(*offsets.first()?).ok()?;
+    let end = usize::try_from(*offsets.last()?).ok()?;
+    Some(list.values().slice(start, end - start))
 }
 
 /// Group consecutive input rows into slices `(start, length)` such that each slice's
@@ -1010,7 +1076,7 @@ impl SearchIndex for ChunkedSearchIndex {
         let tbl = self.inner.query_table_provider(query)?;
         let schema = tbl.schema();
 
-        let mut sort_order_by = vec![SortExpr::new(col(SEARCH_SCORE_COLUMN_NAME), false, false)];
+        let mut sort_order_by = vec![SortExpr::new(ident(SEARCH_SCORE_COLUMN_NAME), false, false)];
 
         let pk_order_by: Vec<SortExpr> = pk_expr
             .iter()
@@ -1054,7 +1120,7 @@ impl SearchIndex for ChunkedSearchIndex {
         let agg = LogicalPlan::Aggregate(Aggregate::try_new(tbl, pk_expr, aggr_expr.clone())?);
 
         let final_sort = LogicalPlan::Sort(Sort {
-            expr: vec![SortExpr::new(col(SEARCH_SCORE_COLUMN_NAME), false, false)],
+            expr: vec![SortExpr::new(ident(SEARCH_SCORE_COLUMN_NAME), false, false)],
             input: agg.into(),
             fetch: None,
         });
@@ -1223,6 +1289,14 @@ impl Index for ChunkedVectorIndex {
         self.delegate.required_columns()
     }
 
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        self.delegate.primary_key_columns()
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        self.delegate.requires_external_sync()
+    }
+
     /// Compute the index - if the index data is represented in the batch itself (i.e. a vector
     /// "*_embedding" column) then modify the provided batches to include the computed column.
     async fn compute_index(
@@ -1240,6 +1314,10 @@ impl Index for ChunkedVectorIndex {
 
     async fn on_write_failed(&self) -> Result<(), DataFusionError> {
         self.delegate.on_write_failed().await
+    }
+
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.delegate.truncate().await
     }
 
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
@@ -1285,6 +1363,15 @@ impl Index for ChunkedVectorIndex {
 
     fn requires_rebuild(&self) -> bool {
         self.inner.requires_rebuild()
+    }
+
+    fn follows_committed_accelerator(&self) -> bool {
+        self.inner.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        // The delegate wraps the same inner index and records the replica for chunked writes.
+        self.delegate.replica_has_no_stream();
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1353,9 +1440,8 @@ impl Chunker for DelimChunker {
 #[cfg(test)]
 #[expect(
     clippy::cast_precision_loss,
-    clippy::float_cmp,
     reason = "test data uses small integer values encoded in f32 to verify ordering; \
-              precision and exact equality are both fine in this synthetic setup"
+              precision loss is fine in this synthetic setup"
 )]
 mod tests {
     use super::*;
@@ -1377,7 +1463,10 @@ mod tests {
 
     #[test]
     fn group_rows_by_chunk_budget_empty() {
-        assert!(group_rows_by_chunk_budget(&[], 100).is_empty());
+        assert_eq!(
+            group_rows_by_chunk_budget(&[], 100),
+            [] as [(usize, usize); 0]
+        );
     }
 
     #[test]
@@ -1567,6 +1656,8 @@ mod tests {
         group_remainder_unsupported: bool,
         /// Member batches handed to [`Index::delete_group_remainder`].
         remainders: std::sync::Mutex<Vec<RecordBatch>>,
+        /// How many times [`Index::truncate`] was called.
+        truncates: AtomicUsize,
     }
 
     impl RecordingInner {
@@ -1587,6 +1678,7 @@ mod tests {
                 listings: AtomicUsize::new(0),
                 group_remainder_unsupported: false,
                 remainders: std::sync::Mutex::new(Vec::new()),
+                truncates: AtomicUsize::new(0),
             }
         }
 
@@ -1671,6 +1763,10 @@ mod tests {
         }
         async fn delete_by_keys(&self, keys: RecordBatch) -> DataFusionResult<()> {
             self.deleted.lock().expect("mutex").push(keys);
+            Ok(())
+        }
+        async fn truncate(&self) -> DataFusionResult<()> {
+            self.truncates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn deletes_by_partial_key(&self) -> bool {
@@ -1886,6 +1982,26 @@ mod tests {
             chunker(),
         );
         assert!(fatal.write_complete_failure_is_fatal());
+    }
+
+    /// A CDC truncate reaches the index a chunked wrapper holds, so its entries go too.
+    #[tokio::test]
+    async fn chunked_indexes_forward_a_truncate() {
+        let chunker = || Arc::new(DelimChunker { delim: ' ' }) as Arc<dyn Chunker>;
+
+        let inner = Arc::new(RecordingInner::new("content"));
+        ChunkedSearchIndex::new(Arc::clone(&inner) as Arc<dyn SearchIndex>, chunker())
+            .truncate()
+            .await
+            .expect("truncate");
+        assert_eq!(inner.truncates.load(Ordering::SeqCst), 1);
+
+        let inner = Arc::new(RecordingInner::new("content"));
+        ChunkedVectorIndex::new(Arc::clone(&inner) as Arc<dyn VectorIndex>, chunker())
+            .truncate()
+            .await
+            .expect("truncate");
+        assert_eq!(inner.truncates.load(Ordering::SeqCst), 1);
     }
 
     /// The start-fatality flag has to forward on its own, not ride along with the
@@ -2265,7 +2381,7 @@ mod tests {
             matches!(err, DataFusionError::NotImplemented(_)),
             "unexpected error: {err}"
         );
-        assert!(inner.deletes().is_empty());
+        assert_eq!(inner.deletes(), [] as [(Vec<String>, Vec<i64>); 0]);
     }
 
     /// Both chunked wrappers must forward the capability — inheriting the trait default would
@@ -3359,7 +3475,7 @@ mod tests {
             .expect("the write lands even though the eviction cannot");
 
         assert_eq!(out.num_rows(), 2);
-        assert!(inner.deletes().is_empty());
+        assert_eq!(inner.deletes(), [] as [(Vec<String>, Vec<i64>); 0]);
     }
 
     #[tokio::test]

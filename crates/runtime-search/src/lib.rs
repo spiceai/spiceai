@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 pub mod candidate;
+pub mod delegated;
 pub mod embeddings;
 pub mod error;
 pub mod full_text;
@@ -25,5 +26,6 @@ pub mod rrf;
 pub mod search_engine;
 pub mod store_params;
 pub mod table_provider_explorer;
+pub mod text_match;
 pub mod types;
 pub mod udtf;

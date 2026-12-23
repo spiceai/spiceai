@@ -815,6 +815,7 @@ fn chat_stream_choice(
     ChatChoiceStream {
         index,
         delta: ChatCompletionStreamResponseDelta {
+            reasoning_content: None,
             content,
             function_call: None,
             tool_calls,
@@ -1020,6 +1021,7 @@ mod tests {
                     refusal: None,
                     name: None,
                     audio: None,
+                    reasoning_content: None,
                     tool_calls: Some(vec![ChatCompletionMessageToolCalls::Function(
                         ChatCompletionMessageToolCall {
                             id: "call_123".to_string(),
@@ -1085,6 +1087,7 @@ mod tests {
                     refusal: None,
                     name: None,
                     audio: None,
+                    reasoning_content: None,
                     tool_calls: Some(vec![
                         ChatCompletionMessageToolCalls::Function(ChatCompletionMessageToolCall {
                             id: "fc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

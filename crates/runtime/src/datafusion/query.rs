@@ -47,7 +47,7 @@ use datafusion::{
     common::TableReference,
     error::{DataFusionError, Result as DataFusionResult},
     execution::{SendableRecordBatchStream, TaskContext, memory_pool::MemoryLimit},
-    logical_expr::LogicalPlan,
+    logical_expr::{LogicalPlan, LogicalPlanBuilder},
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, execute_stream, repartition::RepartitionExec,
         sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
@@ -67,6 +67,7 @@ pub mod builder;
 pub use builder::QueryBuilder;
 mod cache;
 mod cache_warming;
+mod search_dependencies;
 mod warmup_plan;
 pub(crate) use cache_warming::{
     ResultsCacheWarmer, build_results_cache_warmer, default_warmup_store_path,
@@ -106,7 +107,7 @@ use super::managed_runtime;
 use crate::datafusion::{
     DataFusion,
     query::cache::RequestCacheManager,
-    sql_validator::{validate_sql_query_operations, validate_sql_query_read_only},
+    sql_validator::{ReadOnlyCaller, validate_sql_query_operations, validate_sql_query_read_only},
 };
 use crate::task_history::correlation;
 use managed_runtime::ManagedRuntimeError;
@@ -114,6 +115,7 @@ use opentelemetry::KeyValue;
 use runtime_auth::AuthRequestContext;
 use runtime_datafusion::config::request_context_config::SpiceRequestContextConfig;
 use runtime_query_engine::allowlist::ResolvedTableAwareAllowlist;
+use runtime_query_engine::query_engine::fetch_applies_to;
 use runtime_request_context::{AsyncMarker, CacheControl, Protocol, RequestContext};
 use tokio::runtime::Handle;
 use util::session_state::builder_from_existing;
@@ -300,11 +302,16 @@ pub struct Query {
     /// regardless of per-catalog writability. Set via [`QueryBuilder::read_only`];
     /// used by `/v1/tools/sql` and `/v1/nsql` to contain LLM-generated SQL.
     read_only: bool,
+    /// When true, the query is read-only whoever asks, so a refusal names no credentials
+    /// that could write. Set via [`QueryBuilder::read_only_for_every_caller`].
+    read_only_for_every_caller: bool,
     /// Controls results-cache lookup and storage. Set via
     /// [`QueryBuilder::results_cache_mode`].
     results_cache_mode: ResultsCacheMode,
     /// Where this query executes and whether it is gated by query admission.
     runtime_binding: QueryRuntimeBinding,
+    /// The most rows the query returns, as a `LIMIT` on its plan. Set via [`QueryBuilder::fetch`].
+    fetch: Option<usize>,
 }
 
 macro_rules! handle_error {
@@ -437,6 +444,19 @@ impl Drop for QueryTimeoutTimerGuard {
 }
 
 impl Query {
+    /// Whom a refusal of a write in this read-only query is explained to: a read-only key is
+    /// told to use one that may write only when its key is why the query is read-only.
+    /// `for_every_caller` is the query's `read_only_for_every_caller`.
+    fn read_only_caller(
+        for_every_caller: bool,
+        request_context: &runtime_request_context::RequestContext,
+    ) -> ReadOnlyCaller {
+        match ReadOnlyCaller::of(request_context) {
+            ReadOnlyCaller::ReadOnlyKey if for_every_caller => ReadOnlyCaller::Principal,
+            caller => caller,
+        }
+    }
+
     fn ensure_not_cancelled(
         token: &tokio_util::sync::CancellationToken,
         query_id: &str,
@@ -507,7 +527,7 @@ impl Query {
             self.query_id,
             sql_preview.as_ref(),
             request_context.protocol(),
-            Arc::from(request_context.cache_namespace().storage_id()),
+            Arc::from(request_context.caller_namespace().storage_id()),
             cancel_token.clone(),
         );
         QueryLifetimeGuards {
@@ -1016,7 +1036,7 @@ impl Query {
                         )
                         .await?
                     };
-                    (plan, tracker, None)
+                    (limit_query_rows(plan, self.fetch)?, tracker, None)
                 } else {
                     // Use the existing get_plan_or_cached which handles all cache
                     // control, stale-while-revalidate, and query tracking. The
@@ -1035,6 +1055,7 @@ impl Query {
                                 pre_parsed_plan,
                                 None,
                                 self.serialized_plan_cache_key.as_deref(),
+                                self.fetch,
                             )
                             .await?
                         }
@@ -1047,6 +1068,7 @@ impl Query {
                                 parameters,
                                 tracker,
                                 pre_parsed_plan,
+                                self.fetch,
                             )
                             .await?
                         }
@@ -1173,7 +1195,10 @@ impl Query {
             return Err(Error::UnableToExecuteQuery { source: e });
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) = validate_sql_query_read_only(
+                &plan,
+                Self::read_only_caller(self.read_only_for_every_caller, &request_context),
+            )
         {
             let e = find_datafusion_root(e);
             return Err(Error::UnableToExecuteQuery { source: e });
@@ -1347,10 +1372,10 @@ impl Query {
                     .map(|query_result| {
                         // Hop the assembled serve stream onto this runtime.
                         // Cancellation and the tracker wrap that same stream.
-                        let cache_status = query_result.cache_status;
+                        let cache_outcome = query_result.cache_outcome();
                         let physical_plan = query_result.physical_plan();
                         (
-                            (cache_status, physical_plan),
+                            (cache_outcome, physical_plan),
                             query_result.into_record_batch_stream(),
                         )
                     })
@@ -1366,9 +1391,10 @@ impl Query {
             },
         })?;
 
-        let ((cache_status, physical_plan), stream) = managed_stream.into_parts();
+        let ((cache_outcome, physical_plan), stream) = managed_stream.into_parts();
 
-        let query_result = QueryResult::new(stream, cache_status);
+        let query_result =
+            QueryResult::new(stream, cache_outcome.status).with_cache_age(cache_outcome.age);
         Ok(match physical_plan {
             Some(physical_plan) => query_result.with_physical_plan(physical_plan),
             None => query_result,
@@ -1495,7 +1521,16 @@ impl Query {
 
                 // Get the `LogicalPlan` or cached results. Match by value so a
                 // pre-parsed plan / parameters can be moved rather than deep-cloned.
-                let (plan, mut tracker, cache_manager) = match ctx.sql {
+                let replan_text = match &ctx.sql {
+                    QueryMethod::Text { sql, parameters, table_allowlist, pre_parsed_plan: None }
+                        if ctx.serialized_plan_cache_key.is_none()
+                            && !matches!(request_context.protocol(), Protocol::Flight | Protocol::FlightSQL) =>
+                    {
+                        Some((Arc::clone(sql), parameters.clone(), table_allowlist.clone()))
+                    }
+                    _ => None,
+                };
+                let (mut plan, mut tracker, mut cache_manager) = match ctx.sql {
                     QueryMethod::Text {
                         sql,
                         parameters,
@@ -1549,6 +1584,7 @@ impl Query {
                             &query_id_str,
                             &timeout_state,
                         )?;
+                        let plan = Box::new(limit_query_rows(*plan, ctx.fetch)?);
                         let tables_referenced = plan.as_table_refs();
                         if let Some(disallowed_table) = tables_referenced
                             .iter()
@@ -1583,6 +1619,7 @@ impl Query {
                                     pre_parsed_plan,
                                     already_looked_up,
                                     ctx.serialized_plan_cache_key.as_deref(),
+                                    ctx.fetch,
                                 )
                                 .await?
                             }
@@ -1595,6 +1632,7 @@ impl Query {
                                     parameters,
                                     tracker,
                                     pre_parsed_plan,
+                                    ctx.fetch,
                                 )
                                 .await?
                             }
@@ -1663,7 +1701,7 @@ impl Query {
                 }
 
                 if ctx.read_only
-                    && let Err(e) = validate_sql_query_read_only(&plan)
+                    && let Err(e) = validate_sql_query_read_only(&plan, Self::read_only_caller(ctx.read_only_for_every_caller, &request_context))
                 {
                     let e = find_datafusion_root(e);
                     handle_error!(
@@ -1693,31 +1731,8 @@ impl Query {
                     );
                 }
 
-                let input_tables = get_logical_plan_input_tables(&plan);
-                if input_tables
-                    .iter()
-                    .any(|tr| matches!(tr.schema(), Some(SPICE_RUNTIME_SCHEMA)))
-                {
-                    inner_span.record("runtime_query", true);
-                }
-
-                // If any of the input tables are accelerated, mark the query as accelerated
-                let mut is_accelerated = false;
-                for tr in &input_tables {
-                    if ctx.df.is_accelerated(tr).await {
-                        is_accelerated = true;
-                        break;
-                    }
-                }
-                if is_accelerated {
-                    tracker = tracker.map(|mut t| {
-                        t.is_accelerated = Some(true);
-                        t
-                    });
-                }
-
-                let datasets = Arc::new(input_tables);
-                tracker = tracker.map(|t| t.datasets(Arc::clone(&datasets)));
+                let mut datasets;
+                (datasets, tracker) = query_datasets(&ctx.df, &plan, tracker, &inner_span).await;
 
                 // Start the timer for the query execution
                 tracker = tracker.map(|mut t| {
@@ -1736,8 +1751,9 @@ impl Query {
                 // Acquired AFTER the results-cache check above (a cache hit
                 // returned early is never gated) and held — via the cancellation
                 // guard attached to the result stream below — until the stream is
-                // fully drained, so the permit spans the real execution lifetime
-                // (the lazy Flight drain and the managed-runtime driver included).
+                // fully drained or the query is cancelled, so the permit spans the
+                // real execution lifetime (the lazy Flight drain and the
+                // managed-runtime driver included).
                 // No-op when `query_admission_semaphore` is unset (unbounded).
                 //
                 // Only plans that actually EXECUTE a (potentially heavy) query are
@@ -1816,6 +1832,17 @@ impl Query {
                     };
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                    // An EXECUTEd write reads each table as it is now; the DataFrame owns a
+                    // copy of the session state, so the session's own state stays unmarked.
+                    let dataframe = if plan_writes(dataframe.logical_plan()) {
+                        let (mut state, logical) = dataframe.into_parts();
+                        state
+                            .config_mut()
+                            .set_extension(Arc::new(util::session_state::CurrentScanView));
+                        datafusion::dataframe::DataFrame::new(state, logical)
+                    } else {
+                        dataframe
+                    };
                     // Create a physical plan from the dataframe and execute it with our own TaskContext
                     // that includes the request context. This ensures BytesProcessedExec has access to it.
                     let df_plan = match dataframe.create_physical_plan().await {
@@ -1856,14 +1883,89 @@ impl Query {
                 } else {
                     // For regular plans, use the standard physical plan execution
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
-                    let point_lookup = super::point_lookup::is_point_lookup(&plan);
-                    let mut physical_plan = match super::point_lookup::create_physical_plan(
-                        &mut session,
-                        &plan,
-                        point_lookup,
-                    )
-                    .await
-                    {
+                    // A write statement reads each table as it is now, so it never
+                    // writes from a view older than a commit acknowledged before it.
+                    if plan_writes(&plan) {
+                        session
+                            .config_mut()
+                            .set_extension(Arc::new(util::session_state::CurrentScanView));
+                    }
+                    let engine = ctx.df.accelerator_engine.as_deref();
+                    let mut template_attempted = false;
+                    let template = ctx.df.federated_template_plan(&session, &request_context, &plan, &mut template_attempted).await;
+                    let mut point_lookup = super::point_lookup::is_point_lookup(&plan);
+                    let planned = match template {
+                        Some(physical_plan) => super::check_scanned_schemas(&plan, engine)
+                            .map(|()| physical_plan)
+                            .map_err(|source| super::point_lookup::PlanningError::Physical { source }),
+                        None => super::point_lookup::create_physical_plan_by_phase(&mut session, &plan, point_lookup, engine).await,
+                    };
+                    let planned = match planned {
+                        Err(error)
+                            if !template_attempted
+                                && let Some((sql, parameters, allowlist)) = replan_text
+                                && match &error {
+                                    super::point_lookup::PlanningError::Logical { .. } => !super::plan_matches_current_scans(&plan, engine),
+                                    super::point_lookup::PlanningError::NativeScan { .. } => true,
+                                    super::point_lookup::PlanningError::Physical { .. } => false,
+                                }
+                                && safe_to_reoptimize(&plan)
+                                && simple_read_sql(&session, &sql) =>
+                        {
+                            Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                            let origin = if let super::point_lookup::PlanningError::NativeScan { origin, .. } = &error {
+                                Some(Arc::clone(origin))
+                            } else {
+                                None
+                            };
+                            let original = error.into_inner();
+                            let fresh = match Self::get_plan(&ctx.df, &session, &sql, None, parameters)
+                                .await
+                                .and_then(|fresh| limit_query_rows(fresh, ctx.fetch))
+                            {
+                                Ok(fresh) => fresh,
+                                Err(error) => {
+                                    let code = match &error {
+                                        Error::UnableToExecuteQuery { source } | Error::BindingParameters { source } => ErrorCode::from(source),
+                                        _ => ErrorCode::QueryPlanningError,
+                                    };
+                                    if let Some(t) = tracker {
+                                        t.finish_with_error(&request_context, error.to_string(), code);
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            if safe_to_reoptimize(&fresh) && super::plan_matches_current_scans(&fresh, engine)
+                                && origin.as_ref().is_none_or(|provider| fresh_scan_matches(&fresh, provider, scan_schema_change(&original)))
+                            {
+                                if let Some(allowlist) = allowlist
+                                    && let Some(table) = fresh.as_table_refs().iter().find(|t| !allowlist.table_is_allowed(t))
+                                {
+                                    let error = Error::TableAccessDisallowed { table: table.to_string() };
+                                    if let Some(t) = tracker {
+                                        t.finish_with_error(&request_context, error.to_string(), ErrorCode::QueryPlanningError);
+                                    }
+                                    return Err(error);
+                                }
+                                if let Err(error) = validate_sql_query_operations(&fresh, &ctx.df)
+                                    .and_then(|()| validate_sql_query_read_only(&fresh, Self::read_only_caller(ctx.read_only_for_every_caller, &request_context)))
+                                {
+                                    handle_error!(tracker, &request_context, ErrorCode::QueryPlanningError, error, UnableToExecuteQuery)
+                                }
+                                *plan = fresh;
+                                (datasets, tracker) = query_datasets(&ctx.df, &plan, tracker, &inner_span).await;
+                                // The original lookup and key describe the old schema.
+                                cache_manager.cache_status = CacheStatus::CacheDisabled;
+                                point_lookup = super::point_lookup::is_point_lookup(&plan);
+                                Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
+                                super::point_lookup::create_physical_plan(&mut session, &plan, point_lookup, engine).await
+                            } else {
+                                Err(original)
+                            }
+                        }
+                        result => result.map_err(super::point_lookup::PlanningError::into_inner),
+                    };
+                    let mut physical_plan = match planned {
                         Ok(stream) => stream,
                         Err(e) => {
                             let e = find_datafusion_root(e);
@@ -1895,6 +1997,7 @@ impl Query {
                             &mut adaptive_session,
                             &plan,
                             point_lookup,
+                            engine,
                         )
                         .await
                         {
@@ -2039,7 +2142,8 @@ impl Query {
                     // lifetime, not merely until `run` returns (Flight drains
                     // the stream lazily; the managed runtime drives it on a
                     // separate task), and the timeout timer is disarmed at the
-                    // same moment.
+                    // same moment. A cancelled query releases them at once, also
+                    // while nothing polls its stream.
                     (active_query_guard, admission_permit, timeout_timer_guard),
                 );
 
@@ -2117,8 +2221,10 @@ impl Query {
             query_id: builder::new_query_id(),
             cancellation_token: None,
             read_only: false,
+            read_only_for_every_caller: false,
             results_cache_mode: ResultsCacheMode::default(),
             runtime_binding: QueryRuntimeBinding::QueryRuntime,
+            fetch: None,
         }
     }
 
@@ -2172,7 +2278,14 @@ impl Query {
                 let cached_plan_key = Self::shared_plans_cache_key(&self.df, sql, &request_context);
                 let cached_plan = match cached_plan_key.as_ref() {
                     Some(key) => match self.df.plans_cache_provider() {
-                        Some(plans) => plans.get_raw_key(&key.as_u64()).await,
+                        Some(plans) => {
+                            plans
+                                .get_raw_key_validated(
+                                    &key.as_u64(),
+                                    &crate::datafusion::plan_matches_scanned_tables,
+                                )
+                                .await
+                        }
                         None => None,
                     },
                     None => None,
@@ -2227,7 +2340,10 @@ impl Query {
             return Err(e);
         }
         if self.read_only
-            && let Err(e) = validate_sql_query_read_only(&plan)
+            && let Err(e) = validate_sql_query_read_only(
+                &plan,
+                Self::read_only_caller(self.read_only_for_every_caller, &request_context),
+            )
         {
             let e = find_datafusion_root(e);
             self.handle_schema_error(&request_context, &e);
@@ -2333,7 +2449,7 @@ fn parameter_schema_for_plan(plan: &LogicalPlan) -> Result<Option<Schema>, DataF
 /// Only the logged copy is collapsed — the body keeps what the engine wrote —
 /// and a message with nothing to collapse is borrowed, so the common path does
 /// not allocate.
-pub(crate) fn single_line(message: &str) -> Cow<'_, str> {
+pub fn single_line(message: &str) -> Cow<'_, str> {
     if message.contains(char::is_control) {
         Cow::Owned(
             message
@@ -2344,6 +2460,34 @@ pub(crate) fn single_line(message: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(message)
     }
+}
+
+// DataFusion's spill writer currently reports its own budget refusal as an
+// untyped I/O error. Match only that diagnostic, never a filesystem failure.
+const SPILL_LIMIT: &str = "The shared spill limit of ";
+const DATAFUSION_SPILL_LIMIT: &str =
+    "The used disk space during the spilling process has exceeded the allowable limit of ";
+
+fn stream_error(error: DataFusionError) -> DataFusionError {
+    let error = find_datafusion_root(error);
+    let io = match error.find_root() {
+        DataFusionError::ArrowError(source, _) => match source.as_ref() {
+            arrow_schema::ArrowError::IoError(_, io) => io,
+            _ => return error,
+        },
+        DataFusionError::IoError(io) => io,
+        _ => return error,
+    };
+    if let Some((limit, _)) = io
+        .to_string()
+        .strip_prefix(DATAFUSION_SPILL_LIMIT)
+        .and_then(|message| message.split_once(". Please try increasing the config"))
+    {
+        return DataFusionError::ResourcesExhausted(format!(
+            "{SPILL_LIMIT}{limit} was reached. Process fewer rows per query or retry after other spills finish."
+        ));
+    }
+    error
 }
 
 /// The `err_code` a failure raised while batches are being polled is recorded
@@ -2483,7 +2627,7 @@ where
                 Poll::Ready(None)
             }
             Poll::Ready(Some(item)) => {
-                let item = item.map_err(find_datafusion_root);
+                let item = item.map_err(stream_error);
                 match &item {
                     Ok(batch) => {
                         let record_batch = batch.as_record_batch();
@@ -2786,64 +2930,119 @@ where
     I: Send + 'static,
     G: Send + 'static,
 {
-    struct State<S, G> {
-        stream: Option<S>,
+    /// The query's stream and guard. The stream is polled in place, and a
+    /// watcher task empties the slot as soon as the query is cancelled (it waits
+    /// for a poll in progress without holding a thread), so a
+    /// cancelled query stops and releases its plan, the memory the plan holds,
+    /// its admission permit and its registry entry also while nothing polls this
+    /// stream: a consumer that stops reading, such as a client that keeps its
+    /// connection open or a driver task blocked on a full channel, does not keep
+    /// them. Output this stream already returned stays with the consumer until
+    /// it is read or dropped.
+    type Slot<S, G> = Arc<tokio::sync::Mutex<Option<(S, G)>>>;
+
+    struct Cancellable<S, G> {
+        slot: Slot<S, G>,
         token: tokio_util::sync::CancellationToken,
+        /// Wakes a consumer that waits on the stream when the query is cancelled.
+        on_cancel: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
         query_id: Arc<str>,
         timeout: QueryTimeoutState,
-        guard: Option<G>,
-        emitted_cancel: bool,
+        ended: bool,
+        /// Dropped when the stream ends, which ends the watcher.
+        watching: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
-    impl<S, G> State<S, G> {
-        /// Ends the stream with its cancellation error, releasing the query's
-        /// resources first.
-        fn cancelled<I>(mut self) -> (Result<I, DataFusionError>, Self) {
-            self.emitted_cancel = true;
-            self.stream.take();
-            self.guard.take();
-            let error = DataFusionError::External(Box::new(
+    impl<S, G> Cancellable<S, G> {
+        /// Ends the stream and releases the query's resources. A locked slot
+        /// means the watcher is releasing them.
+        fn end(&mut self) {
+            self.ended = true;
+            self.watching = None;
+            let query = self.slot.try_lock().ok().and_then(|mut slot| slot.take());
+            drop(query);
+        }
+
+        /// Ends the stream with its cancellation error.
+        fn cancelled<I>(&mut self) -> Poll<Option<Result<I, DataFusionError>>> {
+            self.end();
+            Poll::Ready(Some(Err(DataFusionError::External(Box::new(
                 self.timeout.cancellation_error(&self.query_id),
-            ));
-            (Err(error), self)
+            )))))
         }
     }
 
-    let state = State {
-        stream: Some(stream),
-        token: cancellation_token,
-        query_id,
-        timeout: timeout_state,
-        guard: Some(guard),
-        emitted_cancel: false,
-    };
+    impl<S, I, G> Stream for Cancellable<S, G>
+    where
+        S: Stream<Item = Result<I, DataFusionError>> + Unpin,
+    {
+        type Item = Result<I, DataFusionError>;
 
-    let wrapped = futures::stream::unfold(state, |mut state| async move {
-        if state.emitted_cancel {
-            return None;
-        }
-        state.timeout.cancel_if_expired(&state.token);
-        if state.token.is_cancelled() {
-            return Some(state.cancelled());
-        }
-        let token = state.token.clone();
-        let mut stream = state.stream.take()?;
-        tokio::select! {
-            biased;
-            () = token.cancelled() => Some(state.cancelled()),
-            next = stream.next() => {
-                state.stream = Some(stream);
-                state.timeout.cancel_if_expired(&state.token);
-                if state.token.is_cancelled() {
-                    Some(state.cancelled())
-                } else {
-                    next.map(|item| (item, state))
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            this.timeout.cancel_if_expired(&this.token);
+            if this.token.is_cancelled() {
+                return this.cancelled();
+            }
+            // Only the watcher locks the slot from outside, after the query is
+            // cancelled: a locked slot means it is releasing the query, an empty
+            // slot that it has released it.
+            let next = this.slot.try_lock().ok().and_then(|mut slot| {
+                slot.as_mut()
+                    .map(|(stream, _guard)| stream.poll_next_unpin(cx))
+            });
+            let Some(next) = next else {
+                return this.cancelled();
+            };
+            match next {
+                Poll::Pending => {
+                    if this.on_cancel.as_mut().poll(cx).is_ready() {
+                        return this.cancelled();
+                    }
+                    Poll::Pending
+                }
+                Poll::Ready(item) => {
+                    this.timeout.cancel_if_expired(&this.token);
+                    if this.token.is_cancelled() {
+                        return this.cancelled();
+                    }
+                    if item.is_none() {
+                        this.end();
+                    }
+                    Poll::Ready(item)
                 }
             }
         }
+    }
+
+    let slot: Slot<S, G> = Arc::new(tokio::sync::Mutex::new(Some((stream, guard))));
+    let (watching, unwatched) = tokio::sync::oneshot::channel::<()>();
+    let watched = Arc::downgrade(&slot);
+    let watch_token = cancellation_token.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = watch_token.cancelled() => {
+                if let Some(slot) = watched.upgrade() {
+                    let query = slot.lock().await.take();
+                    drop(query);
+                }
+            }
+            _ = unwatched => {}
+        }
     });
 
-    Box::pin(wrapped)
+    Box::pin(Cancellable {
+        slot,
+        on_cancel: Box::pin(cancellation_token.clone().cancelled_owned()),
+        token: cancellation_token,
+        query_id,
+        timeout: timeout_state,
+        ended: false,
+        watching: Some(watching),
+    })
 }
 
 fn attach_query_tracker_to_cached_raw(
@@ -2975,6 +3174,267 @@ fn collect_physical_plan_metrics(plan: &dyn ExecutionPlan, totals: &mut Physical
     }
 }
 
+async fn query_datasets(
+    df: &DataFusion,
+    plan: &LogicalPlan,
+    tracker: Option<QueryTracker>,
+    span: &Span,
+) -> (
+    Arc<std::collections::HashSet<TableReference>>,
+    Option<QueryTracker>,
+) {
+    let input_tables = Arc::new(get_logical_plan_input_tables(plan));
+    span.record(
+        "runtime_query",
+        input_tables
+            .iter()
+            .any(|t| matches!(t.schema(), Some(SPICE_RUNTIME_SCHEMA))),
+    );
+    let mut accelerated = false;
+    for table in input_tables.iter() {
+        if df.is_accelerated(table).await {
+            accelerated = true;
+            break;
+        }
+    }
+    // The tables a search table function reads are recorded for the results
+    // cache (see `search_dependencies`), and reported as datasets.
+    let datasets = search_dependencies::with_searched_tables(plan, &input_tables);
+    let tracker = tracker.map(|mut t| {
+        t.is_accelerated = accelerated.then_some(true);
+        t.datasets(search_dependencies::without_search_function_dependencies(
+            Arc::clone(&datasets),
+        ))
+    });
+    (datasets, tracker)
+}
+
+pub(super) fn scan_schema_change(
+    error: &DataFusionError,
+) -> Option<&runtime_datafusion::error::ScanSchemaChanged> {
+    let DataFusionError::External(inner) = error.find_root() else {
+        return None;
+    };
+    inner.downcast_ref()
+}
+
+/// Only a single direct scan can vouch for everything that physical preparation
+/// has done. A read-discovery walk can pass through routers and effectful layers.
+fn single_scan(plan: &LogicalPlan) -> Option<&datafusion::logical_expr::logical_plan::TableScan> {
+    // These unary read nodes are the only accepted paths. Walking a join or a
+    // subquery to pick the first matching table would ignore other scans.
+    let mut current = plan;
+    loop {
+        if let LogicalPlan::TableScan(scan) = current {
+            return Some(scan);
+        }
+        let inputs = current.inputs();
+        let [input] = inputs.as_slice() else {
+            return None;
+        };
+        current = input;
+    }
+}
+
+pub(super) fn repeatable_scan_origin(
+    plan: &LogicalPlan,
+    optimized: &LogicalPlan,
+    engine: &dyn data_accelerator_api::DataAccelerator,
+) -> Option<Arc<dyn datafusion::catalog::TableProvider>> {
+    if !safe_to_reoptimize(plan) || !safe_to_reoptimize(optimized) {
+        return None;
+    }
+    let scan = single_scan(plan)?;
+    if !Arc::ptr_eq(&scan.source, &single_scan(optimized)?.source) {
+        return None;
+    }
+    let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+    let raw = direct_scan_origin(&provider)?;
+    engine
+        .supports_scan_replanning(raw.as_ref())
+        .then(|| Arc::clone(raw))
+}
+
+fn fresh_scan_matches(
+    plan: &LogicalPlan,
+    origin: &Arc<dyn datafusion::catalog::TableProvider>,
+    change: Option<&runtime_datafusion::error::ScanSchemaChanged>,
+) -> bool {
+    let Some(scan) = single_scan(plan) else {
+        return false;
+    };
+    let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) else {
+        return false;
+    };
+    let matches = |left: &arrow_schema::Field, right: &arrow_schema::Field| {
+        left.name() == right.name()
+            && left.data_type() == right.data_type()
+            && left.is_nullable() == right.is_nullable()
+    };
+    let native_schema = origin.schema();
+    direct_scan_origin(&provider).is_some_and(|raw| Arc::ptr_eq(raw, origin))
+        && scan.projected_schema.fields().iter().all(|bound| {
+            native_schema
+                .field_with_name(bound.name())
+                .is_ok_and(|live| matches(bound, live))
+        })
+        && change.is_none_or(|changed| {
+            changed.captured.fields().iter().all(|expected| {
+                scan.projected_schema
+                    .fields()
+                    .iter()
+                    .any(|bound| matches(bound, expected))
+            })
+        })
+}
+
+pub(super) fn direct_scan_origin(
+    mut provider: &Arc<dyn datafusion::catalog::TableProvider>,
+) -> Option<&Arc<dyn datafusion::catalog::TableProvider>> {
+    loop {
+        if let Some(adaptor) =
+            provider.downcast_ref::<datafusion_federation::FederatedTableProviderAdaptor>()
+        {
+            provider = adaptor.table_provider.as_ref()?;
+        } else if let Some(layer) = provider.downcast_ref::<spice_table::SpiceTable>() {
+            if let Some(accelerated) = layer.layer_as::<crate::accelerated::AcceleratedTable>() {
+                provider = accelerated.direct_scan_provider()?;
+            } else if let Some(poly) = layer.layer_as::<data_components::poly::PolyTableProvider>()
+            {
+                // Cayenne attaches accelerator metadata with a read/write split
+                // whose two routes point to the very same storage provider.
+                let below = layer.below();
+                if !poly.routes_only_to(below) {
+                    return None;
+                }
+                provider = below;
+            } else {
+                layer.layer_as::<data_components::MetadataEnrichedTableProvider>()?;
+                provider = layer.below();
+            }
+        } else {
+            return Some(provider);
+        }
+    }
+}
+
+/// A table function can be lowered to a normal table scan, losing its origin.
+fn simple_read_sql(session: &SessionState, sql: &str) -> bool {
+    use datafusion::sql::{
+        parser::Statement,
+        sqlparser::ast::{self, Visit, Visitor},
+    };
+    use std::ops::ControlFlow;
+    struct BaseTables;
+    impl Visitor for BaseTables {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Function(call) = expr
+                && !matches!(
+                    call.name.to_string().to_ascii_lowercase().as_str(),
+                    "arrow_typeof" | "count" | "max" | "coalesce" | "concat" | "replace"
+                )
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &ast::TableFactor) -> ControlFlow<()> {
+            if matches!(
+                factor,
+                ast::TableFactor::Table { args: None, .. }
+                    | ast::TableFactor::Derived { .. }
+                    | ast::TableFactor::NestedJoin { .. }
+            ) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+    }
+    matches!(super::planner::parse_sql_statement(sql, session), Ok(Statement::Statement(s))
+        if matches!(s.as_ref(), ast::Statement::Query(_)) && s.visit(&mut BaseTables).is_continue())
+}
+
+/// Only expressions whose optimization cannot invoke a user function may be repeated.
+/// Check the implementation of `arrow_typeof`: a session can shadow its name.
+pub(super) fn safe_to_reoptimize(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::Expr;
+    let mut safe = true;
+    let walk = plan.apply_with_subqueries(|node| {
+        safe &= match node {
+            LogicalPlan::Aggregate(_)
+            | LogicalPlan::Projection(_)
+            | LogicalPlan::Filter(_)
+            | LogicalPlan::Sort(_)
+            | LogicalPlan::Limit(_)
+            | LogicalPlan::SubqueryAlias(_) => true,
+            LogicalPlan::TableScan(scan) => {
+                scan.source.table_type() == datafusion::datasource::TableType::Base
+                    && scan.source.get_logical_plan().is_none()
+            }
+            _ => false,
+        };
+        if safe {
+            node.apply_expressions(|e| {
+                e.apply(|expr| {
+                    safe &= match expr {
+                        Expr::Case(_)
+                        | Expr::Alias(_)
+                        | Expr::Column(_)
+                        | Expr::Literal(_, _)
+                        | Expr::BinaryExpr(_)
+                        | Expr::Cast(_)
+                        | Expr::TryCast(_)
+                        | Expr::IsNull(_)
+                        | Expr::IsNotNull(_) => true,
+                        Expr::ScalarFunction(f) => {
+                            let implementation = f.func.inner();
+                            implementation
+                                .is::<datafusion::functions::core::arrowtypeof::ArrowTypeOfFunc>()
+                                || implementation
+                                    .is::<datafusion::functions::core::coalesce::CoalesceFunc>()
+                                || implementation
+                                    .is::<datafusion::functions::string::concat::ConcatFunc>()
+                                || implementation
+                                    .is::<datafusion_spark::function::string::concat::SparkConcat>()
+                                || implementation
+                                    .is::<datafusion::functions::string::replace::ReplaceFunc>()
+                                || super::output_reservation::is_reserved_replace(
+                                    implementation.as_ref(),
+                                )
+                                || runtime_datafusion::checked_arithmetic::is_checked_integer_op(
+                                    implementation.as_ref(),
+                                )
+                        }
+                        Expr::AggregateFunction(f) => {
+                            f.func
+                                .inner()
+                                .is::<datafusion::functions_aggregate::count::Count>()
+                                || f.func
+                                    .inner()
+                                    .is::<datafusion::functions_aggregate::min_max::Max>()
+                        }
+                        _ => false,
+                    };
+                    Ok(if safe {
+                        TreeNodeRecursion::Continue
+                    } else {
+                        TreeNodeRecursion::Stop
+                    })
+                })
+            })?;
+        }
+        Ok(if safe {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    });
+    walk.is_ok() && safe
+}
+
 fn execute_stream_preserving_output_order(
     plan: Arc<dyn ExecutionPlan>,
     context: Arc<TaskContext>,
@@ -3102,7 +3562,8 @@ fn write_to_json_bytes_with_arrow(
 /// buffered responses. The buffer can be drained incrementally via
 /// `writer.get_mut()` to stream the array batch-by-batch (see the HTTP `/v1/sql`
 /// streaming path).
-pub(crate) fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
+#[must_use]
+pub fn json_array_writer() -> arrow_json::Writer<Vec<u8>, JsonArray> {
     arrow_json::WriterBuilder::new()
         .with_explicit_nulls(true)
         .build::<Vec<u8>, JsonArray>(Vec::new())
@@ -3115,7 +3576,8 @@ fn record_batch_has_union_columns(batch: &RecordBatch) -> bool {
 /// Returns `true` when any (possibly nested) field in `schema` is a union type.
 /// Union columns aren't rendered by the arrow-json array writer, so responses
 /// containing them fall back to the buffered JSON path.
-pub(crate) fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
+#[must_use]
+pub fn schema_has_union_columns(schema: &arrow::datatypes::Schema) -> bool {
     schema
         .fields()
         .iter()
@@ -3552,6 +4014,41 @@ fn extract_dml_target_table(plan: &LogicalPlan) -> Option<TableReference> {
     }
 }
 
+/// Whether any node of `plan` writes: DML, a CTAS, or a DDL/DML extension node.
+fn plan_writes(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::logical_expr::DdlStatement;
+    plan.exists(|node| {
+        Ok(match node {
+            LogicalPlan::Dml(_) | LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(_)) => true,
+            LogicalPlan::Extension(ext) => {
+                ::cache::WRITE_CAPABLE_EXTENSION_NAMES.contains(&ext.node.name())
+            }
+            _ => false,
+        })
+    })
+    // A plan that cannot be walked is treated as a write: a strict read is never wrong.
+    .unwrap_or(true)
+}
+
+/// `plan` cut to its first `fetch` rows when it is a query, or `plan` itself when `fetch` is
+/// `None` or the plan is a statement (see [`fetch_applies_to`]) or one of the extension nodes
+/// that carry DDL and DML.
+fn limit_query_rows(plan: LogicalPlan, fetch: Option<usize>) -> Result<LogicalPlan> {
+    let Some(fetch) = fetch else {
+        return Ok(plan);
+    };
+    let writes = matches!(&plan, LogicalPlan::Extension(extension)
+        if ::cache::WRITE_CAPABLE_EXTENSION_NAMES.contains(&extension.node.name()));
+    if writes || !fetch_applies_to(&plan) {
+        return Ok(plan);
+    }
+    LogicalPlanBuilder::from(plan)
+        .limit(0, Some(fetch))
+        .and_then(LogicalPlanBuilder::build)
+        .map_err(|source| Error::UnableToExecuteQuery { source })
+}
+
 /// Returns `true` if the plan is a DML extension node.
 ///
 /// Used to skip schema verification for DML extension nodes, whose output
@@ -3703,6 +4200,13 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn stream_error_preserves_other_io_errors() {
+        let io = std::io::Error::other("write failed");
+        let error = stream_error(arrow_schema::ArrowError::from(io).into());
+        assert!(matches!(error, DataFusionError::ArrowError(..)));
+    }
+
     /// A pool refusal is the one condition this site names, in every wrapper
     /// the join and execution paths produce.
     #[test]
@@ -3799,6 +4303,741 @@ mod tests {
         let target = extract_dml_target_table(&plan).expect("should find MERGE target");
         assert_eq!(target.to_string(), "catalog.schema.target");
         assert!(is_dml_extension(&plan));
+    }
+
+    /// A schema publisher flips between SQL binding and logical optimization. Only the
+    /// publication is scripted: both optimizer passes, parameter binding, physical
+    /// planning and execution are the runtime's, and both generations have real rows.
+    #[tokio::test]
+    async fn read_rebinds_widened_column_before_physical_planning() {
+        use arrow::array::{Float64Array, Int32Array};
+        use datafusion::catalog::{Session, TableProvider};
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::datasource::{MemTable, TableType};
+        use datafusion::optimizer::AnalyzerRule;
+        use futures::TryStreamExt;
+
+        #[derive(Debug)]
+        struct Published {
+            current: parking_lot::RwLock<Arc<MemTable>>,
+            widened: Arc<MemTable>,
+        }
+        #[async_trait::async_trait]
+        impl TableProvider for Published {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                self.current.read().schema()
+            }
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[datafusion::logical_expr::Expr],
+                limit: Option<usize>,
+            ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+                let current = Arc::clone(&self.current.read());
+                current.scan(state, projection, filters, limit).await
+            }
+        }
+        impl AnalyzerRule for Published {
+            fn name(&self) -> &'static str {
+                "publish_widened_schema"
+            }
+            fn analyze(
+                &self,
+                plan: LogicalPlan,
+                _: &ConfigOptions,
+            ) -> DataFusionResult<LogicalPlan> {
+                *self.current.write() = Arc::clone(&self.widened);
+                Ok(plan)
+            }
+        }
+        fn table(values: ArrayRef) -> Arc<MemTable> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", values.data_type().clone(), true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(vec![1, 2])), values],
+            )
+            .expect("seed rows");
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("seed table"))
+        }
+        fn assert_schema_compatibility_error(error: Error) {
+            let source = error
+                .attempt_internal_datafusion_err()
+                .expect("query execution error");
+            let DataFusionError::Internal(message) = find_datafusion_root(source) else {
+                panic!("expected an internal schema compatibility error");
+            };
+            assert!(message.starts_with(
+                "Assertion failed: compatible: Failed due to a difference in schemas:"
+            ));
+            assert!(message.contains("data_type: Int32"));
+            assert!(message.contains("data_type: Float64"));
+        }
+
+        let narrow = table(Arc::new(Int32Array::from(vec![Some(1), None])));
+        let published = Arc::new(Published {
+            current: parking_lot::RwLock::new(Arc::clone(&narrow)),
+            widened: table(Arc::new(Float64Array::from(vec![Some(1.5), None]))),
+        });
+        let cache = Arc::new(
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("results cache"),
+        );
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .with_caching(Arc::new(
+                Caching::new().with_results_cache(Arc::clone(&cache)),
+            ))
+            .with_analyzer_rules(vec![Arc::<Published>::clone(&published)])
+            .build(),
+        );
+        df.ctx
+            .register_table("w", Arc::<Published>::clone(&published))
+            .expect("register changing table");
+        let sql = "SELECT id, k, arrow_typeof(k) AS t FROM w ORDER BY id";
+        // An already published result schema is part of the request contract.
+        for protocol in [Protocol::Flight, Protocol::FlightSQL] {
+            let request = Arc::new(RequestContext::builder(protocol).build());
+            let err = request
+                .scope(QueryBuilder::new(sql, Arc::clone(&df)).build().run())
+                .await
+                .expect_err("retain the advertised narrow schema");
+            assert_schema_compatibility_error(err);
+            *published.current.write() = Arc::clone(&narrow);
+        }
+        let fixed = df
+            .ctx
+            .state()
+            .create_logical_plan(sql)
+            .await
+            .expect("bind narrow schema");
+        let err = Query::from_logical_plan(&df, fixed)
+            .run()
+            .await
+            .expect_err("a fixed plan cannot be rebound");
+        assert_schema_compatibility_error(err);
+        *published.current.write() = Arc::clone(&narrow);
+
+        let query = QueryBuilder::new(sql, Arc::clone(&df))
+            .build()
+            .run()
+            .await
+            .expect("query across widening");
+        assert_eq!(query.cache_status, CacheStatus::CacheDisabled);
+        assert_eq!(query.data.schema().field(1).data_type(), &DataType::Float64);
+        let schema = query.data.schema();
+        let batches: Vec<RecordBatch> = query.data.try_collect().await.expect("read widened rows");
+        cache.run_pending_tasks().await;
+        assert_eq!(
+            cache.item_count().await,
+            0,
+            "do not store a repaired result under the initial key"
+        );
+        let batch = arrow::compute::concat_batches(&schema, &batches).expect("combine rows");
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ids")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("k")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1.5), None]
+        );
+        assert_eq!(
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("type names")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("Float64"), Some("Float64")]
+        );
+
+        // The same publication must retain bound values, row limits and table
+        // authorization when the fresh logical plan is constructed.
+        // The output type of this aggregate is fixed. Even if optimization
+        // succeeds, binding its input against the old type must not truncate 1.5.
+        *published.current.write() = Arc::clone(&narrow);
+        let invariant = QueryBuilder::new(
+            "SELECT count(*) FILTER (WHERE id = 1 AND CAST(k AS DOUBLE) IS DISTINCT FROM 1.5) AS bad FROM w",
+            Arc::clone(&df),
+        ).build().run().await.expect("fresh binding for fixed output");
+        let result_schema = invariant.data.schema();
+        let batches: Vec<RecordBatch> = invariant
+            .data
+            .try_collect()
+            .await
+            .expect("aggregate answer");
+        let row =
+            arrow::compute::concat_batches(&result_schema, &batches).expect("single aggregate");
+        assert_eq!(row.num_rows(), 1);
+        assert_eq!(
+            row.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("bad row count")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(0)]
+        );
+
+        *published.current.write() = narrow;
+        let allowlist = ResolvedTableAwareAllowlist::with_defaults(
+            crate::datafusion::SPICE_DEFAULT_CATALOG,
+            crate::datafusion::SPICE_DEFAULT_SCHEMA,
+        )
+        .with_table_patterns(vec!["w".to_string()])
+        .expect("allow the source table");
+        let parameters = convert_json_to_param_values(json!([40])).expect("bound offset");
+        let result = QueryBuilder::new(
+            "SELECT id + CAST($1 AS BIGINT) AS shifted, k, arrow_typeof(k) AS t FROM w ORDER BY id",
+            df,
+        )
+        .parameters(Some(parameters))
+        .fetch(1)
+        .allow_tables(allowlist)
+        .build()
+        .run()
+        .await
+        .expect("rebind with parameters, row limit and authorization");
+        let schema = result.data.schema();
+        let batches: Vec<RecordBatch> = result.data.try_collect().await.expect("read limited rows");
+        let batch =
+            arrow::compute::concat_batches(&schema, &batches).expect("combine limited rows");
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("shifted id")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(41)]
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("wide value")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1.5)]
+        );
+        assert_eq!(
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("wide type")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some("Float64")]
+        );
+    }
+
+    #[tokio::test]
+    async fn production_replanning_recognizes_live_schema_diagnostic_reads() {
+        let df = DataFusionBuilder::new(
+            RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::new()),
+            Handle::current(),
+        )
+        .accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::default(),
+        )))
+        .build();
+        df.ctx
+            .register_batch(
+                "w",
+                RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+                    (
+                        "k",
+                        Arc::new(arrow::array::Int32Array::from(vec![
+                            Some(10),
+                            Some(20),
+                            Some(30),
+                        ])) as ArrayRef,
+                    ),
+                ])
+                .expect("pre-widening rows"),
+            )
+            .expect("table");
+        let state = df.ctx.state();
+        let (one_column, _) = df
+            .create_logical_plan(&state, "SELECT k FROM w", None)
+            .await
+            .expect("control query");
+        assert!(safe_to_reoptimize(&one_column));
+        for (name, sql) in [
+            ("observed", "SELECT 100 * count(*) FILTER (WHERE id = 4 AND arrow_typeof(k) IS DISTINCT FROM 'Float64')
+               + count(*) FILTER (WHERE id = 4 AND CAST(k AS DOUBLE) IS DISTINCT FROM 1.5) AS bad
+          FROM w"),
+            ("raw_row", "SELECT replace(COALESCE(max(CASE WHEN id = 4 THEN
+                concat(arrow_typeof(k), '|', CAST(CAST(k AS DOUBLE) AS VARCHAR))
+              END), 'Float64|1.5'), 'Float64|1.5', 'ok') AS observed
+            FROM w"),
+        ] {
+            assert!(simple_read_sql(&state, sql), "SQL syntax: {name}");
+            let (bound, _) = df
+                .create_logical_plan(&state, sql, None)
+                .await
+                .expect("bind read");
+            let optimized = state.optimize(&bound).expect("optimize read");
+            for (phase, plan) in [("bound", &bound), ("optimized", &optimized)] {
+                assert!(
+                    safe_to_reoptimize(plan),
+                    "{name}/{phase}: {}",
+                    plan.display_indent_schema(),
+                );
+            }
+        }
+    }
+
+    /// Native-provider identity, a plan bound through a metadata layer before a
+    /// widening, and an opaque intervening layer decide whether a completed scan can
+    /// be planned again.
+    #[tokio::test]
+    async fn native_replanning_requires_one_exact_provider_and_current_bound_fields() {
+        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+        use cayenne::{
+            CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog,
+            metadata::CreateTableOptions,
+        };
+        use data_accelerator_api::DataAccelerator;
+        use datafusion::catalog::TableProvider;
+
+        let ctx = SessionContext::new();
+        let tmp = tempfile::tempdir().expect("local catalog");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", tmp.path().display()))
+                .expect("catalog"),
+        );
+        catalog.init().await.expect("initialize catalog");
+        let narrow = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let wide = Arc::new(Schema::new(vec![Field::new("k", DataType::Float64, true)]));
+        let provider = Arc::new(
+            CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+                .create(CreateTableOptions {
+                    table_name: "w".to_string(),
+                    schema: Arc::clone(&narrow),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: tmp.path().join("data").to_string_lossy().into_owned(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                })
+                .await
+                .expect("native storage"),
+        );
+        provider.init_scan_view_cache();
+        let raw: Arc<dyn TableProvider> = Arc::<cayenne::CayenneTableProvider>::clone(&provider);
+        let other: Arc<dyn TableProvider> = Arc::new(
+            datafusion::datasource::MemTable::try_new(Arc::clone(&narrow), vec![vec![]])
+                .expect("same schema, different provider"),
+        );
+        let poly = Arc::new(
+            data_components::poly::PolyTableProvider::new_with_schema_metadata(
+                Arc::clone(&raw),
+                Arc::clone(&raw),
+                std::collections::HashMap::from([(
+                    "spice.accelerator".to_owned(),
+                    "cayenne".to_owned(),
+                )]),
+            ),
+        );
+        let same_routes = Arc::clone(&poly).into_table();
+        let wrong_below = spice_table::SpiceTable::over(poly, Arc::clone(&other));
+        let split_routes = Arc::new(data_components::poly::PolyTableProvider::new(
+            Arc::clone(&raw),
+            other,
+        ))
+        .into_table();
+        for (name, table) in [
+            ("same_routes", same_routes),
+            ("wrong_below", wrong_below),
+            ("split_routes", split_routes),
+        ] {
+            ctx.register_table(name, table).expect("poly table");
+        }
+        let wrapped = spice_table::SpiceTable::over(
+            Arc::new(data_components::MetadataEnrichedTableProvider::new(
+                &raw,
+                std::collections::HashMap::from([(
+                    "source_owner".to_string(),
+                    "analytics".to_string(),
+                )]),
+            )),
+            Arc::clone(&raw),
+        );
+        let opaque = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::new()),
+            Arc::clone(&raw),
+        );
+        ctx.register_table("w", Arc::clone(&raw))
+            .expect("native table");
+        ctx.register_table("wrapped", wrapped)
+            .expect("metadata layer");
+        ctx.register_table("opaque", opaque)
+            .expect("unknown routing");
+        let state = ctx.state();
+        let engine = accelerator_cayenne::CayenneAccelerator::default();
+        for (sql, is_single) in [
+            ("SELECT k FROM same_routes", true),
+            ("SELECT k FROM wrong_below", false),
+            ("SELECT k FROM split_routes", false),
+        ] {
+            let bound = state.create_logical_plan(sql).await.expect("poly binding");
+            let optimized = state.optimize(&bound).expect("optimized poly scan");
+            let origin = repeatable_scan_origin(&bound, &optimized, &engine);
+            if is_single {
+                assert!(Arc::ptr_eq(&origin.expect("single native route"), &raw));
+            } else {
+                assert!(origin.is_none(), "{sql} cannot certify a native scan");
+            }
+        }
+        let masked = state
+            .create_logical_plan("SELECT k FROM wrapped")
+            .await
+            .expect("narrow binding");
+        let direct = state
+            .create_logical_plan("SELECT k FROM w")
+            .await
+            .expect("direct binding");
+        let unknown = state
+            .create_logical_plan("SELECT k FROM opaque")
+            .await
+            .expect("unknown layer binding");
+        let joined = state
+            .create_logical_plan("SELECT l.k FROM w l JOIN w r ON l.k=r.k")
+            .await
+            .expect("self join");
+        assert!(engine.supports_scan_replanning(raw.as_ref()));
+        let same = repeatable_scan_origin(
+            &direct,
+            &state.optimize(&direct).expect("optimized scan"),
+            &engine,
+        )
+        .expect("one native scan");
+        assert!(Arc::ptr_eq(&same, &raw));
+        assert!(
+            repeatable_scan_origin(&direct, &masked, &engine).is_none(),
+            "different outer table sources"
+        );
+        assert!(
+            repeatable_scan_origin(&unknown, &unknown, &engine).is_none(),
+            "unknown wrapper"
+        );
+        assert!(
+            repeatable_scan_origin(&joined, &joined, &engine).is_none(),
+            "two scans"
+        );
+
+        let SchemaEvolution::Widening(evolution) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("legal widening")
+        };
+        provider
+            .evolve_schema_live(&evolution)
+            .await
+            .expect("live widening");
+        assert!(
+            !crate::datafusion::plan_matches_scanned_tables(&masked),
+            "the metadata layer advertises the widened schema of the table beneath it"
+        );
+        assert!(
+            !crate::datafusion::plan_matches_current_scans(&masked, Some(&engine)),
+            "native storage now binds Float64"
+        );
+        let fresh = state
+            .create_logical_plan("SELECT k FROM w")
+            .await
+            .expect("fresh binding");
+        let marker = runtime_datafusion::error::ScanSchemaChanged {
+            table: "w".to_owned(),
+            column: "k".to_owned(),
+            old_type: DataType::Int32,
+            new_type: DataType::Float64,
+            old_nullable: true,
+            new_nullable: true,
+            planned: narrow,
+            captured: wide,
+            origin: Some(Arc::downgrade(&raw)),
+        };
+        assert!(fresh_scan_matches(&fresh, &raw, Some(&marker)));
+        assert!(!fresh_scan_matches(&masked, &raw, Some(&marker)));
+        let rebound = state
+            .create_logical_plan("SELECT k FROM wrapped")
+            .await
+            .expect("binding through the metadata layer after the widening");
+        assert!(
+            crate::datafusion::plan_matches_current_scans(&rebound, Some(&engine)),
+            "a query bound after the widening reads the widened type through the metadata layer"
+        );
+        assert!(fresh_scan_matches(&rebound, &raw, Some(&marker)));
+        let foreign: Arc<dyn TableProvider> = Arc::new(
+            datafusion::datasource::MemTable::try_new(raw.schema(), vec![vec![]])
+                .expect("same schema, different provider"),
+        );
+        assert!(!fresh_scan_matches(&fresh, &foreign, Some(&marker)));
+    }
+
+    /// The table widens, and takes a row only the wider type can hold, after a query's
+    /// scan captured its rows. The query answers with the rows and types it captured.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_widened_after_planning_does_not_fail_the_read() {
+        use arrow::array::{Float64Array, Int32Array};
+        use arrow_tools::schema_evolution::{
+            EvolutionContext, SchemaEvolution, WideningPlan, classify,
+        };
+        use cayenne::{
+            CayenneCatalog, CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog,
+            metadata::CreateTableOptions,
+        };
+        use datafusion::catalog::{Session, TableProvider};
+        use datafusion::datasource::TableType;
+        use datafusion::logical_expr::dml::InsertOp;
+        use futures::TryStreamExt;
+
+        async fn insert(storage: &CayenneTableProvider, values: ArrayRef) {
+            let ctx = SessionContext::new();
+            let batch = RecordBatch::try_new(storage.schema(), vec![values]).expect("rows");
+            let rows = ctx
+                .read_batch(batch)
+                .expect("read rows")
+                .create_physical_plan()
+                .await
+                .expect("plan rows");
+            let write = storage
+                .insert_into(&ctx.state(), rows, InsertOp::Append)
+                .await
+                .expect("plan insert");
+            datafusion::physical_plan::collect(write, ctx.task_ctx())
+                .await
+                .expect("insert rows");
+        }
+
+        async fn read(df: &Arc<DataFusion>) -> RecordBatch {
+            let query = QueryBuilder::new("SELECT k FROM w ORDER BY k", Arc::clone(df))
+                .build()
+                .run()
+                .await
+                .expect("read across the widening");
+            let schema = query.data.schema();
+            let batches: Vec<RecordBatch> = query.data.try_collect().await.expect("rows");
+            arrow::compute::concat_batches(&schema, &batches).expect("one batch")
+        }
+
+        /// Widens once, right after planning has compared the schema of the scan it
+        /// built with the one the query was bound to.
+        #[derive(Debug)]
+        struct WidensOncePlanned {
+            storage: Arc<CayenneTableProvider>,
+            before_scan: parking_lot::Mutex<Option<WideningPlan>>,
+            after_scan: parking_lot::Mutex<Option<WideningPlan>>,
+        }
+        #[async_trait::async_trait]
+        impl TableProvider for WidensOncePlanned {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                let schema = self.storage.schema();
+                let widening = self.after_scan.lock().take();
+                if let Some(widening) = widening {
+                    tokio::task::block_in_place(|| {
+                        Handle::current().block_on(async {
+                            self.storage
+                                .evolve_schema_live(&widening)
+                                .await
+                                .expect("widen the column");
+                            insert(
+                                &self.storage,
+                                Arc::new(Float64Array::from(vec![1.5])) as ArrayRef,
+                            )
+                            .await;
+                        });
+                    });
+                }
+                schema
+            }
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[datafusion::logical_expr::Expr],
+                limit: Option<usize>,
+            ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+                let plan = self.storage.scan(state, projection, filters, limit).await?;
+                let widening = self.before_scan.lock().take();
+                if widening.is_some() {
+                    *self.after_scan.lock() = widening;
+                }
+                Ok(plan)
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("local catalog");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", tmp.path().display()))
+                .expect("catalog"),
+        );
+        catalog.init().await.expect("initialize catalog");
+        let narrow = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let wide = Arc::new(Schema::new(vec![Field::new("k", DataType::Float64, true)]));
+        let SchemaEvolution::Widening(widening) = classify(
+            &narrow,
+            &wide,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("legal widening")
+        };
+        let storage = Arc::new(
+            CayenneTableProviderBuilder::new(catalog, SessionContext::new().runtime_env())
+                .create(CreateTableOptions {
+                    table_name: "w".to_string(),
+                    schema: narrow,
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: tmp.path().join("data").to_string_lossy().into_owned(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig::default(),
+                })
+                .await
+                .expect("native storage"),
+        );
+        storage.init_scan_view_cache();
+        insert(&storage, Arc::new(Int32Array::from(vec![10])) as ArrayRef).await;
+
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .accelerator_engine(Some(Arc::new(
+                accelerator_cayenne::CayenneAccelerator::default(),
+            )))
+            .build(),
+        );
+        df.ctx
+            .register_table(
+                "w",
+                Arc::new(WidensOncePlanned {
+                    storage,
+                    before_scan: parking_lot::Mutex::new(Some(widening)),
+                    after_scan: parking_lot::Mutex::new(None),
+                }),
+            )
+            .expect("register table");
+
+        let captured = read(&df).await;
+        assert_eq!(
+            captured.column(0).as_ref(),
+            &Int32Array::from(vec![10]) as &dyn arrow::array::Array
+        );
+        let widened = read(&df).await;
+        assert_eq!(
+            widened.column(0).as_ref(),
+            &Float64Array::from(vec![1.5, 10.0]) as &dyn arrow::array::Array
+        );
+    }
+
+    #[tokio::test]
+    async fn reoptimization_checks_function_identity_in_every_projection() {
+        use datafusion::logical_expr::{Volatility, create_udf};
+        let ctx = SessionContext::new();
+        let rows =
+            RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+                .expect("one row");
+        ctx.register_batch("w", rows).expect("table");
+        ctx.register_udf(create_udf(
+            "arrow_typeof",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        ctx.register_udf(create_udf(
+            "concat",
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        ctx.register_udf(create_udf(
+            "__spice_checked_add",
+            vec![DataType::Int64, DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        ));
+        let replace = create_udf(
+            "replace",
+            vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        );
+        ctx.register_udf(replace.clone());
+        let mut state = ctx.state();
+        let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+        super::super::output_reservation::reserve_argument_sized_outputs(&mut state, &pool);
+        let wrapped = state
+            .scalar_functions()
+            .get("replace")
+            .expect("reserved impostor");
+        assert!(!Arc::ptr_eq(wrapped.inner(), replace.inner()));
+        assert!(super::super::output_reservation::runs(wrapped, &replace));
+        let ctx = SessionContext::new_with_state(state);
+        for sql in [
+            "SELECT k, arrow_typeof(k) FROM w",
+            "SELECT arrow_typeof(k), k FROM w",
+            "SELECT 1 + arrow_typeof(k) FROM w",
+            "SELECT concat(CAST(k AS VARCHAR), 'suffix') FROM w",
+            "SELECT __spice_checked_add(k, 1) FROM w",
+            "SELECT replace(CAST(k AS VARCHAR), 'old', 'new') FROM w",
+            "SELECT k FROM w WHERE k IN (SELECT arrow_typeof(k) FROM w)",
+        ] {
+            let plan = ctx
+                .state()
+                .create_logical_plan(sql)
+                .await
+                .expect("logical plan");
+            assert!(!safe_to_reoptimize(&plan), "{sql}");
+        }
     }
 
     /// The ids `sql` returns through the runtime query path (runtime planner,
@@ -4910,6 +6149,186 @@ mod tests {
         }
     }
 
+    /// [query admission] A query whose result stream nobody reads (a client that
+    /// stopped reading but keeps its connection open) is released when its
+    /// `runtime.query.timeout` fires: it leaves the active-query registry and
+    /// gives its admission permit back, so the next query is admitted although
+    /// the timed-out stream is never polled or dropped.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_query_is_released_when_it_times_out() {
+        use ::cache::result::query::QueryResultSource;
+        use std::time::Duration;
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+
+        // A takes the only permit; its result stream is held and never polled.
+        let query_a_id = uuid::Uuid::new_v4();
+        let df_a = Arc::clone(&df);
+        let query_a = Arc::new(
+            RequestContext::builder(Protocol::Http)
+                .with_query_timeout(Some(Duration::from_millis(500)))
+                .build(),
+        )
+        .scope(async move {
+            QueryBuilder::new("SELECT 42 AS value", df_a)
+                .query_id(query_a_id)
+                .build()
+                .run()
+                .await
+        })
+        .await
+        .expect("query A should run");
+
+        let df_b = Arc::clone(&df);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            QueryBuilder::new("SELECT 43 AS value", df_b)
+                .build()
+                .run()
+                .await
+                .map(|_query| ())
+        })
+        .await
+        .expect("query B must be admitted once A times out, although A's stream is never read")
+        .expect("query B should run");
+        assert!(
+            df.query_cancel_registry()
+                .list_all()
+                .iter()
+                .all(|info| info.query_id != query_a_id),
+            "the timed-out query A must leave the active-query registry"
+        );
+
+        // Read later, A's stream reports its timeout, then ends.
+        let QueryResultSource::Stream {
+            data: mut a_data, ..
+        } = query_a.into_source()
+        else {
+            panic!("query A must not be a results-cache hit");
+        };
+        let error = a_data
+            .next()
+            .await
+            .expect("the timed-out stream must report its timeout")
+            .expect_err("the timed-out stream must not return rows");
+        assert!(
+            error
+                .to_string()
+                .contains("exceeded the configured timeout"),
+            "expected the timeout error, got {error}"
+        );
+        assert!(a_data.next().await.is_none());
+    }
+
+    /// Registers `waiting`, a table whose scan returns at once but whose rows
+    /// never arrive, like a source that stops answering after a query starts
+    /// reading it.
+    fn register_waiting_table(df: &crate::datafusion::DataFusion) {
+        #[derive(Debug)]
+        struct NoRows(arrow::datatypes::SchemaRef);
+
+        impl datafusion::physical_plan::streaming::PartitionStream for NoRows {
+            fn schema(&self) -> &arrow::datatypes::SchemaRef {
+                &self.0
+            }
+
+            fn execute(
+                &self,
+                _ctx: Arc<datafusion::execution::TaskContext>,
+            ) -> datafusion::execution::SendableRecordBatchStream {
+                Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        Arc::clone(&self.0),
+                        futures::stream::pending(),
+                    ),
+                )
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let table = datafusion::catalog::streaming::StreamingTable::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(NoRows(schema))],
+        )
+        .expect("build the table");
+        df.ctx
+            .register_table("waiting", Arc::new(table))
+            .expect("register the table");
+    }
+
+    /// [query admission] A query whose last read found no row yet (its source
+    /// has not answered) and that is then no longer read is released when its
+    /// `runtime.query.timeout` fires, so the next query is admitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_left_waiting_on_its_source_is_released_when_it_times_out() {
+        use ::cache::result::query::QueryResultSource;
+        use futures::FutureExt as _;
+        use std::time::Duration;
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+        register_waiting_table(&df);
+
+        let query_a_id = uuid::Uuid::new_v4();
+        let df_a = Arc::clone(&df);
+        let query_a = Arc::new(
+            RequestContext::builder(Protocol::Http)
+                .with_query_timeout(Some(Duration::from_millis(500)))
+                .build(),
+        )
+        .scope(async move {
+            QueryBuilder::new("SELECT id FROM waiting", df_a)
+                .query_id(query_a_id)
+                .build()
+                .run()
+                .await
+        })
+        .await
+        .expect("query A should run");
+        let QueryResultSource::Stream {
+            data: mut a_data, ..
+        } = query_a.into_source()
+        else {
+            panic!("query A must not be a results-cache hit");
+        };
+        // One read finds no row yet; after it, nothing reads A again.
+        assert!(
+            a_data.next().now_or_never().is_none(),
+            "query A's source has no rows to return"
+        );
+
+        let df_b = Arc::clone(&df);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            QueryBuilder::new("SELECT 43 AS value", df_b)
+                .build()
+                .run()
+                .await
+                .map(|_query| ())
+        })
+        .await
+        .expect("query B must be admitted once A times out, although A is no longer read")
+        .expect("query B should run");
+        assert!(
+            df.query_cancel_registry()
+                .list_all()
+                .iter()
+                .all(|info| info.query_id != query_a_id),
+            "the timed-out query A must leave the active-query registry"
+        );
+    }
+
     /// A table whose `scan` never returns, like a source that stops answering
     /// while the query is planned.
     #[derive(Debug)]
@@ -5864,6 +7283,68 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
+    /// A read that waits on a stream that never wakes its reader ends with the
+    /// cancellation error when the query is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waiting_on_a_silent_stream_ends_when_the_query_is_cancelled() {
+        let cancel_token = CancellationToken::new();
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
+        let mut stream = attach_cancellation_to_item_stream(
+            futures::stream::pending::<Result<RecordBatch, DataFusionError>>(),
+            cancel_token.clone(),
+            Arc::clone(&query_id),
+            QueryTimeoutState::default(),
+            DropFlag::new(Arc::clone(&guard_dropped)),
+        );
+        let read = tokio::spawn(async move { stream.next().await });
+        // The read polls the stream and waits.
+        tokio::task::yield_now().await;
+        assert!(!read.is_finished());
+
+        cancel_token.cancel();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the waiting read must end when the query is cancelled")
+            .expect("the read task should not panic")
+            .expect("the read should return the cancellation error");
+        assert_query_cancelled(
+            item.expect_err("the read should return the cancellation error"),
+            &query_id,
+        );
+        assert!(guard_dropped.load(Ordering::SeqCst));
+    }
+
+    /// A stream read to its end releases the query at once, also while the
+    /// consumer still holds the stream (a cached raw result is served through
+    /// the item wrapper with no adapter that drops it at its end).
+    #[tokio::test]
+    async fn a_stream_read_to_its_end_releases_the_query_while_it_is_held() {
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let mut stream = attach_cancellation_to_item_stream(
+            futures::stream::iter([Ok::<_, DataFusionError>(42)]),
+            CancellationToken::new(),
+            Arc::from(uuid::Uuid::new_v4().to_string()),
+            QueryTimeoutState::default(),
+            DropFlag::new(Arc::clone(&guard_dropped)),
+        );
+        assert_eq!(
+            stream
+                .next()
+                .await
+                .expect("the stream should return its item")
+                .expect("the item should succeed"),
+            42
+        );
+        assert!(!guard_dropped.load(Ordering::SeqCst));
+        assert!(stream.next().await.is_none());
+        assert!(
+            guard_dropped.load(Ordering::SeqCst),
+            "the query must be released when its stream ends"
+        );
+        drop(stream);
+    }
+
     #[tokio::test]
     async fn a_cancelled_cache_hit_finishes_through_the_tracker() {
         // source → cancel → tracker: a token that is already cancelled is an
@@ -5884,6 +7365,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -5945,6 +7427,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6013,6 +7496,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6146,6 +7630,7 @@ mod tests {
             .expect("batch")
         };
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: true,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: true,
@@ -6389,7 +7874,7 @@ mod tests {
         assert!(reconciled.schema().field(0).is_nullable());
 
         let batches = collect_stream(reconciled).await;
-        assert!(batches.is_empty());
+        assert_eq!(batches, [] as [RecordBatch; 0]);
     }
 
     #[tokio::test]
@@ -6532,15 +8017,15 @@ mod placeholder_type_inference {
             state
                 .analyzer()
                 .execute_and_check(plan, state.config_options(), |_, _| {})?;
-        Ok(parameter_schema_for_plan(&analyzed)?
-            .map(|schema| {
+        Ok(
+            parameter_schema_for_plan(&analyzed)?.map_or_default(|schema| {
                 schema
                     .fields()
                     .iter()
                     .map(|field| (field.name().clone(), field.data_type().clone()))
                     .collect()
-            })
-            .unwrap_or_default())
+            }),
+        )
     }
 
     /// The parameter types of `sql` as planned, before the analyzer runs.
@@ -6727,5 +8212,41 @@ mod placeholder_type_inference {
         );
         // A bound parameter may be NULL whatever the column says.
         assert!(field.is_nullable());
+    }
+}
+
+#[cfg(test)]
+mod plan_writes_tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+
+    use super::plan_writes;
+
+    async fn writes(sql: &str) -> bool {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        for name in ["s", "t"] {
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("memtable should build");
+            ctx.register_table(name, Arc::new(table))
+                .expect("table should register");
+        }
+        let plan = ctx
+            .state()
+            .create_logical_plan(sql)
+            .await
+            .expect("statement should plan");
+        plan_writes(&plan)
+    }
+
+    #[tokio::test]
+    async fn marks_only_statements_that_write() {
+        assert!(writes("INSERT INTO t SELECT * FROM s").await);
+        assert!(writes("CREATE TABLE u AS SELECT * FROM s").await);
+        assert!(!writes("SELECT * FROM s").await);
+        assert!(!writes("EXPLAIN SELECT * FROM s").await);
     }
 }

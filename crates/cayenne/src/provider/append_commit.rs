@@ -17,7 +17,6 @@ limitations under the License.
 //! Atomic publication of a fully validated append snapshot.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tokio::sync::OwnedMutexGuard;
@@ -30,7 +29,6 @@ use super::on_conflict::{OnConflictDeletions, PreparedOnConflictDeletionPublish}
 use super::pk_index::PkDigestSet;
 use super::table::{CayenneTableProvider, record_cayenne_write_phase};
 use super::{Error, Result};
-use crate::CayenneCatalog;
 use crate::catalog::{CatalogResult, MetadataCatalog};
 use crate::metastore::MetastoreTransaction;
 
@@ -61,13 +59,17 @@ pub(super) struct PreparedResolvedAppend {
     pub superseded: usize,
     pub into_empty_table: bool,
     pub first_load_pk_bloom: Option<FirstLoadPkFilter>,
+    /// The write's admission (`super::hand_over`), held by `commit`'s task
+    /// until the publication ends, so a provider opened over this one's pins
+    /// waits for it even once the requesting task is cancelled.
+    pub _permit: super::hand_over::WritePermit,
 }
 
 /// A failed publication, and whether its snapshot's files must be kept because
 /// the catalog may reference them.
-struct Failure {
-    error: Error,
-    keep_files: bool,
+pub(super) struct Failure {
+    pub(super) error: Error,
+    pub(super) keep_files: bool,
 }
 
 impl Failure {
@@ -83,6 +85,8 @@ impl PreparedResolvedAppend {
     pub async fn commit(mut self) -> Result<u64> {
         let table_name = self.table.table_name().to_string();
         tokio::spawn(async move {
+            #[cfg(test)]
+            self.table.run_test_detached_publish_hook().await;
             match self.commit_inner().await {
                 Ok(rows) => Ok(rows),
                 Err(Failure { error, keep_files }) => {
@@ -110,14 +114,7 @@ impl PreparedResolvedAppend {
             super::staged_upsert::cleanup_orphan_snapshot_dir(&self.table, &self.snapshot_id).await;
             return Ok(0);
         }
-        let catalog = self
-            .table
-            .catalog()
-            .as_any()
-            .downcast_ref::<CayenneCatalog>()
-            .ok_or(Failure::discard(Error::Unsupported {
-                operation: "atomic append with a non-Cayenne metadata catalog",
-            }))?;
+        let catalog = self.table.catalog().as_ref();
         self.table
             .sync_local_snapshot_dir(&self.snapshot_id)
             .await
@@ -126,6 +123,20 @@ impl PreparedResolvedAppend {
         if let Some(pause) = test_seams::take_pause(self.table.table_id()) {
             pause().await;
         }
+        // The commit names the new snapshot's files with their digests; hash
+        // them now, before the locks scans also take.
+        let _prehashed = self
+            .table
+            .prehash_new_snapshot_digests(&self.snapshot_id)
+            .await;
+        let lookup_runs = self
+            .table
+            .stage_lookup_runs(
+                &self.snapshot_id,
+                &self.table.uncommitted_files().files(&self.snapshot_id),
+            )
+            .await
+            .map_err(Failure::discard)?;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
@@ -144,19 +155,63 @@ impl PreparedResolvedAppend {
         prepared.publish_as_protected_snapshot = true;
         // The replacement snapshot and its inline tombstone become durable in
         // the same transaction. Restart must not depend on a later flag update.
+        // The commit and the publish below run under the listing fence taken
+        // above, so nothing is left to activate or flip at the publish.
         if let Some(payload) = prepared.durable_payload.as_mut()
             && let Some(tombstone) = payload.inline_tombstone.as_mut()
         {
             tombstone.published = true;
+            prepared.tombstone_activation = super::on_conflict::TombstoneActivation::Committed;
         }
         let sequence = prepared.snapshot_sequence;
+        // Named in the record that makes the snapshot live, so no crash leaves
+        // its files named but never live.
+        let manifest = self
+            .table
+            .new_protected_snapshot_manifest(&self.snapshot_id, sequence)
+            .await
+            .map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
-        commit_metadata(catalog, &mut prepared).await?;
+        let full_text_runs = self
+            .table
+            .stage_full_text_run(
+                &self.snapshot_id,
+                &self.snapshot_id,
+                &self.table.uncommitted_files().files(&self.snapshot_id),
+            )
+            .await
+            .map_err(Failure::discard)?;
+        // Held until the publish below, released if the commit did not happen,
+        // and kept after an unknown outcome (see `hold_tombstone_until_publish`).
+        let held_tombstone = (prepared.tombstone_activation
+            == super::on_conflict::TombstoneActivation::Committed)
+            .then(|| prepared.inlined_delete_id.clone())
+            .flatten();
+        if let Some(inlined_id) = held_tombstone.as_deref() {
+            self.table.hold_tombstone_until_publish(inlined_id);
+        }
+        if let Err(failure) = commit_metadata(
+            catalog,
+            &mut prepared,
+            &manifest,
+            &full_text_runs,
+            &lookup_runs,
+        )
+        .await
+        {
+            if !failure.keep_files
+                && let Some(inlined_id) = held_tombstone.as_deref()
+            {
+                self.table.release_uncommitted_tombstone(inlined_id);
+            }
+            return Err(failure);
+        }
+        self.table.uncommitted_files().forget(&self.snapshot_id);
 
         let cas_start = Instant::now();
         self.table.publish_prepared_on_conflict_deletions(prepared);
         self.table.feed_staged_ivm_under_fence(None);
-        let published_delta = reserved_delta.published();
+        let published_delta = reserved_delta.published(self.table.statistics_epoch());
         let retention = self.table.has_retention_delete_filters();
         let delta = i64::try_from(self.rows)
             .unwrap_or(i64::MAX)
@@ -184,23 +239,42 @@ impl PreparedResolvedAppend {
     }
 }
 
+/// Commit the publications' tables at the append's acknowledgement point.
+async fn commit_tables_at_acknowledgement(
+    catalog: &dyn MetadataCatalog,
+    publications: &[crate::catalog::CatalogPublication<'_>],
+) -> crate::catalog::CatalogResult<()> {
+    for publication in publications {
+        crate::catalog::commit_at_acknowledgement_for(catalog, publication.table_id).await?;
+    }
+    Ok(())
+}
+
 async fn commit_metadata(
-    catalog: &CayenneCatalog,
+    catalog: &dyn MetadataCatalog,
     prepared: &mut PreparedOnConflictDeletionPublish,
+    files: &[crate::metadata::SnapshotFile],
+    full_text_runs: &[crate::metadata::IndexRunRecord],
+    lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> std::result::Result<(), Failure> {
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {
-        let mut txn = catalog
-            .begin_transaction()
-            .await
-            .map_err(Failure::discard)?;
-        if let Err(error) = catalog
-            .apply_prepared_on_conflict_in_txn(txn.as_mut(), prepared)
-            .await
-        {
-            let _ = txn.rollback().await;
-            return Err(Failure::discard(error));
-        }
-        match commit_transaction(txn, prepared.table.table_id()).await {
+        let publications: Vec<_> = prepared
+            .catalog_publication()
+            .into_iter()
+            .map(|mut publication| {
+                publication.files = files;
+                publication.full_text_runs = full_text_runs;
+                publication.lookup_runs = lookup_runs;
+                publication
+            })
+            .collect();
+        // The append is acknowledged when this returns, so its metastore change
+        // commits now rather than waiting in a buffering catalog.
+        let committed = match catalog.commit_publications(&publications).await {
+            Ok(()) => commit_tables_at_acknowledgement(catalog, &publications).await,
+            Err(error) => Err(error),
+        };
+        match committed {
             Ok(()) => {
                 prepared.mark_catalog_committed();
                 return Ok(());
@@ -224,19 +298,32 @@ async fn commit_metadata(
 /// before anything is discarded: present, the publication stands; absent, it
 /// never happened; unreadable, the files are kept and the table refuses writes
 /// until it is reloaded.
-async fn resolve_failed_commit(
-    catalog: &CayenneCatalog,
+pub(super) async fn resolve_failed_commit(
+    catalog: &dyn MetadataCatalog,
     prepared: &mut PreparedOnConflictDeletionPublish,
     error: Error,
 ) -> std::result::Result<(), Failure> {
     let table = prepared.table.table_name().to_string();
-    match snapshot_sequence(
-        catalog,
-        prepared.table.table_id(),
-        &prepared.target_snapshot_id,
-    )
-    .await
-    {
+    // A table in the object-native location reads its state back in the
+    // background after a commit whose outcome is unknown, so its read-back
+    // waits for that, rather than leaving the table unable to take writes until
+    // a restart: the answer then says whether the publication stands.
+    let read_back = if prepared.table.data_in_object_native_location() {
+        snapshot_sequence_once_readable(
+            catalog,
+            prepared.table.table_id(),
+            &prepared.target_snapshot_id,
+        )
+        .await
+    } else {
+        snapshot_sequence(
+            catalog,
+            prepared.table.table_id(),
+            &prepared.target_snapshot_id,
+        )
+        .await
+    };
+    match read_back {
         Ok(Some(sequence)) if sequence == prepared.snapshot_sequence => {
             tracing::warn!(
                 "Dataset '{table}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}"
@@ -247,17 +334,15 @@ async fn resolve_failed_commit(
         Ok(_) => Err(Failure::discard(error)),
         Err(read_error) => {
             prepared.retain_files_for_wal_recovery();
-            prepared
-                .table
-                .publication_outcome_unknown()
-                .store(true, Ordering::Release);
+            prepared.table.mark_publication_outcome_unknown();
             Err(Failure {
-                error: Error::IncompleteWrite {
+                error: super::table::unresolved_commit_error(
                     table,
-                    message: format!(
-                        "a write's commit failed ({error}), and reading back whether it committed failed too ({read_error}). Its files are kept, and writes are refused until the table is reloaded from its catalog. Restart Spice to reload it"
-                    ),
-                },
+                    "a write",
+                    &error,
+                    &read_error,
+                    prepared.table.data_in_object_native_location(),
+                ),
                 keep_files: true,
             })
         }
@@ -265,7 +350,7 @@ async fn resolve_failed_commit(
 }
 
 #[cfg(not(test))]
-pub(super) async fn commit_transaction(
+pub(crate) async fn commit_transaction(
     txn: Box<dyn MetastoreTransaction>,
     _table_id: &str,
 ) -> CatalogResult<()> {
@@ -274,15 +359,62 @@ pub(super) async fn commit_transaction(
 
 #[cfg(not(test))]
 pub(super) async fn snapshot_sequence(
-    catalog: &CayenneCatalog,
+    catalog: &dyn MetadataCatalog,
     table_id: &str,
     snapshot_id: &str,
 ) -> CatalogResult<Option<i64>> {
     catalog.get_snapshot_sequence(table_id, snapshot_id).await
 }
 
+/// How long a write whose commit's outcome is unknown waits for its dataset to
+/// read its state back before it gives up and reports the outcome as unknown.
+const UNKNOWN_OUTCOME_READ_BACK_WAIT: std::time::Duration =
+    crate::metastore::object_native::READ_BACK_WAIT;
+
+/// [`snapshot_sequence`], retried while the dataset's state cannot be read (see
+/// [`once_readable`]).
+pub(super) async fn snapshot_sequence_once_readable(
+    catalog: &dyn MetadataCatalog,
+    table_id: &str,
+    snapshot_id: &str,
+) -> CatalogResult<Option<i64>> {
+    once_readable(|| snapshot_sequence(catalog, table_id, snapshot_id)).await
+}
+
+/// `read`, retried with a doubling wait while the dataset's state cannot be
+/// read (it is reading its state back after a commit whose outcome is unknown),
+/// for up to [`UNKNOWN_OUTCOME_READ_BACK_WAIT`]. The deadline bounds each read
+/// too, since a read can wait for the read-back itself.
+pub(super) async fn once_readable<T, F, Fut>(mut read: F) -> CatalogResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = CatalogResult<T>>,
+{
+    let deadline = tokio::time::Instant::now() + UNKNOWN_OUTCOME_READ_BACK_WAIT;
+    let mut wait = std::time::Duration::from_millis(20);
+    loop {
+        let error = match tokio::time::timeout_at(deadline, read()).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => error,
+            Err(_) => {
+                return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "the dataset did not finish reading its state back within {} s",
+                        UNKNOWN_OUTCOME_READ_BACK_WAIT.as_secs()
+                    ),
+                });
+            }
+        };
+        if tokio::time::Instant::now() + wait >= deadline {
+            return Err(error);
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_secs(2));
+    }
+}
+
 #[cfg(test)]
-pub(super) async fn commit_transaction(
+pub(crate) async fn commit_transaction(
     txn: Box<dyn MetastoreTransaction>,
     table_id: &str,
 ) -> CatalogResult<()> {
@@ -303,7 +435,7 @@ pub(super) async fn commit_transaction(
 
 #[cfg(test)]
 pub(super) async fn snapshot_sequence(
-    catalog: &CayenneCatalog,
+    catalog: &dyn MetadataCatalog,
     table_id: &str,
     snapshot_id: &str,
 ) -> CatalogResult<Option<i64>> {

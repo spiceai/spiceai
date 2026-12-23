@@ -29,12 +29,12 @@ use runtime_checkpoint_api::{
 
 use crate::{downcast_failed, store_error};
 
-const MYSQL_BINLOG_TABLE_NAME: &str = "spice_sys_mysql_binlog";
+pub(crate) const MYSQL_BINLOG_TABLE_NAME: &str = "spice_sys_mysql_binlog";
 
 /// Idempotent migration adding the columns that postdate the initial schema.
 /// `SQLite`'s `ALTER TABLE ADD COLUMN` has no `IF NOT EXISTS`, so a duplicate
 /// column (already migrated) or missing table errors — both are ignored.
-fn migrate_columns(conn: &rusqlite::Connection) {
+pub(crate) fn migrate_columns(conn: &rusqlite::Connection) {
     for column in ["gtid_executed TEXT", "cursor_type TEXT"] {
         let _ = conn.execute(
             &format!("ALTER TABLE {MYSQL_BINLOG_TABLE_NAME} ADD COLUMN {column}"),
@@ -136,7 +136,7 @@ impl MySqlBinlogStore for SqliteMySqlBinlogStore {
                 // table created before they were added (ignored otherwise).
                 migrate_columns(conn);
                 let query = format!(
-                    "SELECT binlog_file, binlog_pos, schema_json, gtid_executed, cursor_type, strftime('%s', updated_at) FROM {MYSQL_BINLOG_TABLE_NAME} WHERE dataset_name = ?"
+                    "SELECT binlog_file, binlog_pos, schema_json, gtid_executed, cursor_type, CAST(strftime('%s', updated_at) AS INTEGER) FROM {MYSQL_BINLOG_TABLE_NAME} WHERE dataset_name = ?"
                 );
                 let mut stmt = conn.prepare(&query)?;
                 let mut rows = stmt.query([dataset_name])?;

@@ -118,6 +118,7 @@ pub struct InternalAccelerationSource {
     name: TableReference,
     acceleration: Acceleration,
     secrets: Arc<RwLock<Secrets>>,
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
 }
 
 impl InternalAccelerationSource {
@@ -156,6 +157,7 @@ impl InternalAccelerationSource {
             name,
             acceleration,
             secrets,
+            state_location_check: runtime.state_location_check().cloned(),
         })
     }
 }
@@ -172,6 +174,10 @@ impl AccelerationSource for InternalAccelerationSource {
 
     fn app(&self) -> Arc<app::App> {
         Arc::clone(&self.app)
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
     }
 
     fn secrets(&self) -> Arc<RwLock<Secrets>> {
@@ -203,6 +209,11 @@ impl AccelerationSource for InternalAccelerationSource {
         None
     }
 
+    fn definition(&self) -> runtime_acceleration::DefinitionFuture<'_> {
+        // No Spicepod defines an internal table: the runtime does.
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
     fn allows_write(&self) -> bool {
         // The runtime writes these tables directly, so a scan must read its own writes.
         true
@@ -210,6 +221,11 @@ impl AccelerationSource for InternalAccelerationSource {
 
     fn time_column(&self) -> Option<&str> {
         // Retention is the accelerated table's (`Retention`), not the accelerator's.
+        None
+    }
+
+    fn native_full_text_column(&self) -> Option<&str> {
+        // Internal tables have no Spicepod columns and no full-text search.
         None
     }
 

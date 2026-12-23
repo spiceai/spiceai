@@ -42,6 +42,7 @@ use tokio::sync::oneshot;
 use crate::{TEST_ARGS, init_tracing};
 
 mod create;
+mod evaluate;
 mod responses;
 mod streaming_tests;
 
@@ -174,6 +175,17 @@ static TEST_MODELS: LazyLock<Vec<TestModel>> = LazyLock::new(|| {
             }),
         },
         TestModel {
+            name: "azure",
+            fetch_repo: None,
+            create: Box::new(|| {
+                Box::pin(async {
+                    create::create_azure()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("failed to create azure model: {e}"))
+                })
+            }),
+        },
+        TestModel {
             name: "openai",
             fetch_repo: None,
             create: Box::new(|| Box::pin(async { create::create_openai(OPENAI_MODEL).await })),
@@ -237,7 +249,7 @@ fn is_local_model(model_name: &str) -> bool {
 /// A small local model cannot be relied on to follow an instruction: asked to quote back
 /// `pong`, Phi-3-mini answers with the wrong word or with an essay about the arcade game.
 /// Its reply is therefore asserted for shape, not for wording — the same split
-/// `normalize_chat_completion_response` draws in `crates/runtime/tests/models/mod.rs`,
+/// `normalize_chat_completion_response` draws in `crates/runtime-http/tests/models/mod.rs`,
 /// where local models pass `normalize_message_content: true` and hosted models `false`.
 /// See <https://github.com/spiceai/spiceai/issues/3426>.
 const ANY_CONTENT: &str = "(?s).";
@@ -614,6 +626,7 @@ async fn test_basic(
     #[values(
         "anthropic",
         "openai",
+        "azure",
         "xai",
         "local_phi3",
         "hf_phi3",
@@ -667,6 +680,7 @@ async fn test_usage(
     #[values(
         "anthropic",
         "openai",
+        "azure",
         "xai",
         "local_phi3",
         "hf_phi3",
@@ -771,7 +785,16 @@ async fn test_reasoning_usage(
 #[rstest]
 #[tokio::test]
 async fn test_system_prompt(
-    #[values("anthropic", "openai", "xai", "local_phi3", "hf_phi3", "google")] model_name: &str,
+    #[values(
+        "anthropic",
+        "openai",
+        "azure",
+        "xai",
+        "local_phi3",
+        "hf_phi3",
+        "google"
+    )]
+    model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req: CreateChatCompletionRequest = serde_json::from_value(json!({
@@ -818,6 +841,7 @@ async fn test_supports_basic_message_roles(
     #[values(
         "anthropic",
         "openai",
+        "azure",
         "xai",
         "local_phi3",
         "hf_phi3",
@@ -864,7 +888,7 @@ async fn test_supports_basic_message_roles(
 #[rstest]
 #[tokio::test]
 async fn test_supports_all_message_roles(
-    #[values("anthropic", "openai", "xai", "bedrock", "google")] model_name: &str,
+    #[values("anthropic", "openai", "azure", "xai", "bedrock", "google")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     let req: CreateChatCompletionRequest = serde_json::from_value(json!({
@@ -927,7 +951,7 @@ async fn test_supports_all_message_roles(
 #[rstest]
 #[tokio::test]
 async fn test_tool_use(
-    #[values("anthropic", "openai", "google", "xai", "bedrock")] model_name: &str,
+    #[values("anthropic", "openai", "azure", "google", "xai", "bedrock")] model_name: &str,
     #[values(false, true)] as_stream: bool,
 ) {
     // serde_json::from_value(
@@ -1181,7 +1205,7 @@ async fn a_caller_that_waits_for_a_creation_takes_its_cached_value() {
 
 /// The built-in Anthropic default has to satisfy two things no unit test can check: Anthropic
 /// still serves it, and it still accepts the sampling controls the adapter forwards. Anthropic's
-/// newest generation answers ``temperature` is deprecated for this model.` and rejects the request
+/// newest generation answers `` `temperature` is deprecated for this model. `` and rejects the request
 /// outright (#13564), so a default bumped onto such a model would turn every configuration that
 /// sets `temperature` into a guaranteed 400 — while every test that sets none of these stays green.
 /// This is the guard for that, and it is why the default trails Anthropic's newest model.

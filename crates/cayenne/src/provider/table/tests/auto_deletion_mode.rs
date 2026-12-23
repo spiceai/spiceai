@@ -392,10 +392,9 @@ async fn an_empty_reclaim_preserves_a_concurrent_upsert() {
             .await
             .expect("plan all-row delete");
         collect(delete, ctx.task_ctx()).await.expect("delete rows");
-        assert!(
-            collect_id_value_pairs(&ctx, &provider, &name)
-                .await
-                .is_empty()
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, &name).await,
+            [] as [(i64, i64); 0]
         );
         assert_eq!(provider.deletion_index_len(), 4);
 
@@ -961,7 +960,7 @@ async fn a_keyset_checked_out_before_the_switch_records_no_position_delete_after
 
 /// The whole-table reclaim of an auto table on position deletes takes no permit
 /// from the process-global encode budget, so a write never waits out its encode.
-/// Here a writer holds the budget's only permit while the reclaim runs; holding a
+/// Here a writer holds the whole budget while the reclaim runs; holding a
 /// permit itself, the reclaim would wait for that writer, and a writer asking for
 /// the budget's whole width would wait for the reclaim.
 #[tokio::test]
@@ -976,7 +975,10 @@ async fn an_auto_tables_position_reclaim_takes_no_encode_permit() {
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
         .await;
-    crate::provider::write_budget::set_global_encode_concurrency(1);
+    // A budget of 2, held whole by a writer: on a budget of 1 a maintenance
+    // write takes no permit of the budget (`maintenance_main_cap`), so that
+    // would not tell an exempt reclaim from a maintenance one.
+    crate::provider::write_budget::set_global_encode_concurrency(2);
     let _installed = InstalledBudget;
 
     let name = "auto_reclaim_unbudgeted";
@@ -1000,7 +1002,7 @@ async fn an_auto_tables_position_reclaim_takes_no_encode_permit() {
     );
 
     let held = crate::provider::write_budget::acquire_encode_permits(
-        1,
+        2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
     )
@@ -1354,11 +1356,13 @@ async fn a_reclaim_waiting_for_a_permit_holds_back_no_reclaim_over_the_memory_ce
     assert_eq!(rows, expected, "every key shows its row, once");
 }
 
-/// Quiescing a table ends its post-write pass's wait for a reclaim permit. The
-/// runtime quiesces a table before it reloads or removes its dataset, and
-/// `quiesce` waits for the post-write pass to finish; a pass still waiting for a
-/// permit would hold the reload until other tables' reclaims freed one. It stops
-/// at its next re-check instead, having rewritten nothing.
+/// Quiescing a table ends its post-write pass's wait for a reclaim permit at
+/// once. The runtime quiesces a table before it reloads or removes its dataset,
+/// and `quiesce` waits for the post-write pass to finish; a pass still waiting
+/// for a permit would hold the reload until other tables' reclaims freed one, or
+/// until its next re-check of the memory ceiling. That re-check is moved past the
+/// test's bound here, so only the close can end the wait. The pass returns, having
+/// rewritten nothing.
 #[tokio::test]
 async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     let name = "auto_quiesce_waiting_reclaim";
@@ -1382,7 +1386,16 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         "premise: the index is under its memory ceiling"
     );
 
+    // The wait's re-check of the memory ceiling does not come round during the
+    // test, so only the close can end it.
+    *provider.compaction_lock.reclaim_recheck_override.lock() = Some(Duration::from_secs(3600));
     let held = hold_every_reclaim_permit().await;
+    // Installed with every permit held, so the wait that takes this seam is one
+    // that cannot be granted.
+    let (waiting, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.compaction_lock.reclaim_permit_hook.lock() = Some(Box::new(move || {
+        let _ = waiting.send(());
+    }));
     // Stand in for the appends that make a post-write pass due; the pass then
     // waits for a permit to reclaim the index.
     provider.new_files_since_last_compaction.store(
@@ -1394,9 +1407,19 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
         "premise: a post-write pass is due"
     );
     provider.schedule_post_write_compaction();
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), waiting_rx)
+        .await
+        .expect("premise: the post-write pass waits for a reclaim permit")
+        .expect("premise: the wait's seam fired");
+    // Installed while that pass waits, so the pass that takes this seam, which
+    // the write-driven task runs after a pass returns, is the waiting one. A pass
+    // that panicked would not reach it.
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pass_returned = Arc::clone(&returned);
+    *provider.compaction_lock.pass_ran_hook.lock() = Some(Box::new(move || {
+        pass_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }));
     assert_ne!(
         provider
             .post_write_compaction_state
@@ -1412,23 +1435,25 @@ async fn quiescing_a_table_ends_its_wait_for_a_reclaim_permit() {
     drop(held);
     assert_eq!(
         (
+            returned.load(std::sync::atomic::Ordering::SeqCst),
             provider.get_current_snapshot_id(),
             provider.last_small_file_compact_path(),
             provider.deletion_index_len(),
         ),
         (
+            true,
             snapshot_before,
             LastSmallFileCompactPath::None,
             index_before
         ),
-        "the waiting pass rewrote nothing"
+        "the waiting pass returned and rewrote nothing"
     );
 }
 
 /// The whole-table reclaim of an auto table on key deletes takes no permit from
 /// the process-global encode budget either, while what it rewrites is within the
 /// bound: here a table that keeps key deletes from the start, as on a small host,
-/// seeded by an overwrite. A writer holds the budget's only permit while the
+/// seeded by an overwrite. A writer holds the whole budget while the
 /// reclaim runs; holding a permit itself, the reclaim would wait for that writer.
 #[tokio::test]
 async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_permit() {
@@ -1442,7 +1467,10 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
         .await;
-    crate::provider::write_budget::set_global_encode_concurrency(1);
+    // A budget of 2, held whole by a writer: on a budget of 1 a maintenance
+    // write takes no permit of the budget (`maintenance_main_cap`), so that
+    // would not tell an exempt reclaim from a maintenance one.
+    crate::provider::write_budget::set_global_encode_concurrency(2);
     let _installed = InstalledBudget;
 
     let name = "auto_key_reclaim_unbudgeted";
@@ -1462,7 +1490,7 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
     );
 
     let held = crate::provider::write_budget::acquire_encode_permits(
-        1,
+        2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
     )
@@ -1492,8 +1520,8 @@ async fn an_auto_tables_reclaim_on_key_deletes_within_its_bound_takes_no_encode_
 
 /// The whole-table reclaim of an auto table past its bound takes no permit from
 /// the encode budget either: here a table that keeps key deletes from the start,
-/// seeded by an overwrite to past a 32 KiB bound. A writer holds the budget's only
-/// permit while the reclaim runs; holding a permit itself, the reclaim would make
+/// seeded by an overwrite to past a 32 KiB bound. A writer holds the whole budget
+/// while the reclaim runs; holding a permit itself, the reclaim would make
 /// every write that asks for the budget's whole width wait out its encode, for as
 /// long as the table takes to rewrite.
 #[tokio::test]
@@ -1508,7 +1536,10 @@ async fn an_auto_tables_reclaim_past_its_bound_takes_no_encode_permit() {
     let _serialized = crate::provider::write_budget::GLOBAL_ENCODE_BUDGET_TEST_LOCK
         .lock()
         .await;
-    crate::provider::write_budget::set_global_encode_concurrency(1);
+    // A budget of 2, held whole by a writer: on a budget of 1 a maintenance
+    // write takes no permit of the budget (`maintenance_main_cap`), so that
+    // would not tell an exempt reclaim from a maintenance one.
+    crate::provider::write_budget::set_global_encode_concurrency(2);
     let _installed = InstalledBudget;
 
     let name = "auto_key_reclaim_past_bound_unbudgeted";
@@ -1558,7 +1589,7 @@ async fn an_auto_tables_reclaim_past_its_bound_takes_no_encode_permit() {
     );
 
     let held = crate::provider::write_budget::acquire_encode_permits(
-        1,
+        2,
         crate::provider::delta_encoding::WriteClass::Delta,
         false,
     )
@@ -2115,7 +2146,7 @@ async fn an_auto_table_is_sized_by_its_live_snapshots_not_the_storage_figures() 
     write(&provider, &keys, 100).await;
     let table_id = provider.table_metadata.table_id.clone();
     catalog
-        .set_snapshot_sequence(&table_id, "replaced-protected-snapshot", 1)
+        .set_snapshot_sequence(&table_id, "replaced-protected-snapshot", 1, None)
         .await
         .expect("register the replaced snapshot");
     catalog
@@ -2128,6 +2159,9 @@ async fn an_auto_table_is_sized_by_its_live_snapshots_not_the_storage_figures() 
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         })
         .await
         .expect("register its file");

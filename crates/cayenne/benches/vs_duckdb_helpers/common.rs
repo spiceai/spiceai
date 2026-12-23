@@ -303,6 +303,7 @@ pub async fn setup_cayenne_custom(
 /// production-faithful plans:
 ///
 /// * `CayenneDynamicFilterSharing` — cross-scan join dynamic-filter sharing.
+/// * `CayenneTopKFileOrder` — reads a top-K scan's files best first.
 /// * `CayenneMaintainedAggregateRewriter` — serves declared maintained views
 ///   (a no-op when none are declared, as in these benches).
 /// * `CayenneStatsAggregateRewriter` — folds whole-table `SUM`/`AVG` (and mixed
@@ -328,13 +329,14 @@ pub async fn setup_cayenne_custom(
 fn cayenne_session_state_builder() -> datafusion::execution::session_state::SessionStateBuilder {
     use cayenne::optimizer_rules::{
         CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing,
-        CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter,
+        CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter, CayenneTopKFileOrder,
     };
     use datafusion::execution::session_state::SessionStateBuilder;
 
     SessionStateBuilder::new()
         .with_default_features()
         .with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()))
+        .with_physical_optimizer_rule(Arc::new(CayenneTopKFileOrder::new()))
         .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()))
         .with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()))
         .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()))
@@ -369,9 +371,9 @@ pub fn warm_session_with_runtime(
 
 /// A clean `DuckDB` file-mode database with the same schema.
 ///
-/// File-backed (not in-memory) for parity with Cayenne, which only supports
-/// `mode: file`. Comparing Cayenne-file vs `DuckDB`-memory would not be fair
-/// (see `tools/testoperator/dispatch/perf-cayenne-vs-duckdb/README.md`).
+/// File-backed (not in-memory) so it does the same disk work as the Cayenne
+/// side: comparing Cayenne on disk against an in-memory `DuckDB` would not be
+/// fair.
 pub struct DuckDbFixture {
     pub temp_dir: TempDir,
     pub conn: Connection,

@@ -57,28 +57,35 @@ limitations under the License.
 
 use super::PartitionedWal;
 use super::Result;
+use super::column_stats::ColumnStatsAccumulator;
 use super::constants::{STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME};
+use super::maintenance::OutstandingLiveRowsDelta;
 use super::on_conflict::{PostValidationState, PreparedOnConflictDeletionPublish};
 use super::table::{CayenneTableProvider, PreparedAppendSnapshotPublish};
+use super::uncommitted_files::DiscardedFinalKeyWrite;
 use crate::metadata::SnapshotFile;
 use crate::metastore::MetastoreTransaction;
-use crate::provider::Error;
+use crate::provider::{Error, InternalSnafu};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectStorePath;
+use snafu::ensure;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::OwnedMutexGuard;
 
+/// The message of the error a staged append gets on a table in the
+/// object-native location
+/// ([`CayenneTableProvider::begin_deferred_snapshot_append`]).
+const STAGED_APPEND_IN_OBJECT_NATIVE_LOCATION: &str = "A staged append was begun on a table in the object-native location, which never stages, copies or moves data files, so the append was refused and nothing was written";
+
 /// Coordinates staged writes and the staging WAL lifecycle for a Cayenne table.
 ///
 /// This struct supports two usage patterns:
-/// - Granular orchestration via `write_wal`, `move_staged_files`,
-///   `remove_wal`, and `refresh_listing_table`
 /// - One-shot orchestration via `finalize_staged_write`
 /// - Two-phase commit via [`CayenneStagedAppend::prepare`] →
 ///   [`PreparedStagedAppend::apply_under_barrier`] → [`PreparedStagedAppend::finish`].
@@ -95,6 +102,16 @@ pub struct CayenneStagedAppend {
     target_snapshot_id: String,
     target_kind: StagingWalTargetKind,
     row_count: u64,
+    /// The append's write at final keys, until [`Self::prepare`] hands it to the
+    /// prepared append; dropped with this handle, it ends the write.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+    /// The append's admission as a write of its table, held until it commits
+    /// or is dropped (see [`super::hand_over`]); `None` for an append that is
+    /// part of a write holding one.
+    permit: Option<super::hand_over::WritePermit>,
+    /// The statistics of the rows it staged, recorded once they are visible;
+    /// `None` for an append whose write records its own.
+    statistics: Option<Arc<ColumnStatsAccumulator>>,
 }
 
 impl std::fmt::Debug for CayenneStagedAppend {
@@ -107,6 +124,9 @@ impl std::fmt::Debug for CayenneStagedAppend {
             .field("target_snapshot_id", &self.target_snapshot_id)
             .field("target_kind", &self.target_kind)
             .field("row_count", &self.row_count)
+            .field("writes_at_final_keys", &self.final_key_write.is_some())
+            .field("admitted", &self.permit.is_some())
+            .field("has_statistics", &self.statistics.is_some())
             .finish()
     }
 }
@@ -163,7 +183,13 @@ impl CayenneStagedAppend {
         staging_snapshot_id: String,
         row_count: u64,
     ) -> Self {
-        let target_snapshot_id = table.get_current_snapshot_id();
+        // An append at its final keys commits to the snapshot it wrote into, or
+        // to one a compaction rewrite published in its place while it wrote
+        // (`PreparedStagedAppend::snapshot_to_commit_into`).
+        let target_snapshot_id = table
+            .uncommitted_files()
+            .final_key_directory(&staging_snapshot_id)
+            .unwrap_or_else(|| table.get_current_snapshot_id());
         Self {
             table,
             write_guard,
@@ -172,6 +198,9 @@ impl CayenneStagedAppend {
             target_snapshot_id,
             target_kind: StagingWalTargetKind::CurrentSnapshot,
             row_count,
+            final_key_write: None,
+            permit: None,
+            statistics: None,
         }
     }
 
@@ -192,7 +221,40 @@ impl CayenneStagedAppend {
             target_snapshot_id,
             target_kind,
             row_count,
+            final_key_write: None,
+            permit: None,
+            statistics: None,
         }
+    }
+
+    /// Records `statistics`, the staged rows' statistics, in the table's
+    /// statistics once the append makes them visible.
+    #[must_use]
+    pub(crate) fn with_statistics(mut self, statistics: Arc<ColumnStatsAccumulator>) -> Self {
+        self.statistics = Some(statistics);
+        self
+    }
+
+    /// Holds the append's write at final keys (its guard from
+    /// [`CayenneTableProvider::begin_append_into_current_snapshot`] or
+    /// [`CayenneTableProvider::begin_append_into_new_snapshot`]), so that
+    /// dropping this handle before it is prepared or finalized ends the write
+    /// rather than leaving it to block compaction of its snapshot.
+    #[must_use]
+    pub(crate) fn holding_final_key_write(
+        mut self,
+        write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+    ) -> Self {
+        self.final_key_write = write;
+        self
+    }
+
+    /// Holds the append's admission as a write of its table until it commits or
+    /// is dropped, for an append that is a write of its own.
+    #[must_use]
+    pub(crate) fn holding_permit(mut self, permit: super::hand_over::WritePermit) -> Self {
+        self.permit = Some(permit);
+        self
     }
 
     /// Returns the number of rows staged for commit.
@@ -229,21 +291,29 @@ impl CayenneStagedAppend {
         }
     }
 
-    /// Moves staged files into the configured target snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if moving the staged files fails.
-    pub async fn move_staged_files(&self) -> Result<()> {
-        if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
-            self.table
-                .move_staged_files_to_current_snapshot(&self.staging_snapshot_id)
-                .await
+    async fn stage_lookup_runs(&self) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        self.table
+            .stage_final_key_lookup_runs(&self.staging_snapshot_id)
+            .await
+    }
+
+    async fn move_staged_files_with_lookup_runs(
+        &self,
+        lookup_runs: &[crate::metadata::IndexRunRecord],
+    ) -> Result<()> {
+        let target = if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
+            self.table.get_current_snapshot_id()
         } else {
-            self.table
-                .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
-                .await
-        }
+            self.target_snapshot_id.clone()
+        };
+        self.table
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target,
+                self.target_kind,
+                lookup_runs,
+            )
+            .await
     }
 
     /// Removes the staging WAL after a successful move.
@@ -282,13 +352,27 @@ impl CayenneStagedAppend {
         self.write_wal().await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_wal_write", wal_start);
 
+        // The appended files' digests, hashed before the locks scans also take
+        // and recorded below before the append is acknowledged.
+        let staged_digests = if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
+            self.table
+                .hash_staged_plain_append(&self.staging_snapshot_id)
+                .await
+        } else {
+            Vec::new()
+        };
+
+        let lookup_runs = self.stage_lookup_runs().await?;
+
         let lock_start = Instant::now();
-        let _visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
-        let _fence = self.table.lock_listing_fence_write_owned().await;
+        let visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
+        let fence = self.table.lock_listing_fence_write_owned().await;
         record_cayenne_write_phase(self.table.table_name(), "publish_lock_wait", lock_start);
+        let moved_into = self.table.get_current_snapshot_id();
 
         let move_start = Instant::now();
-        self.move_staged_files().await?;
+        self.move_staged_files_with_lookup_runs(&lookup_runs)
+            .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_move_files", move_start);
 
         let commit_start = Instant::now();
@@ -297,6 +381,21 @@ impl CayenneStagedAppend {
             .publish_current_snapshot_files_changed_under_held_fence();
         self.table.mark_maintained_aggregates_stale();
         record_cayenne_write_phase(self.table.table_name(), "publish_commit", commit_start);
+        drop(fence);
+        drop(visibility_guard);
+
+        // The rows are already visible, so a failure here does not fail the
+        // append: post-write maintenance records the files, hashing them then.
+        if let Err(error) = self
+            .table
+            .record_staged_plain_append_digests(&moved_into, staged_digests)
+            .await
+        {
+            tracing::warn!(
+                "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
+                self.table.table_name(),
+            );
+        }
         Ok(())
     }
 
@@ -336,6 +435,7 @@ impl CayenneStagedAppend {
         // append can be a fresh table's very first write, and its committed
         // keys must land in live caches for the warm-index invariant to hold.
         self.table.maybe_install_warm_pk_caches().await;
+        let lookup_runs = self.stage_lookup_runs().await?;
         // Register the in-flight append BEFORE its WAL becomes discoverable on
         // disk. Recovery treats any committed WAL whose id is not in the
         // in-flight set as a crash leftover; writing the WAL first opened a
@@ -369,6 +469,14 @@ impl CayenneStagedAppend {
         // WAL is durable; hand the in-flight registration to the receipt, whose
         // `Drop` now owns the unregister.
         inflight_guard.disarm();
+        // Likewise the write at final keys: the receipt's `Drop` ends it.
+        if let Some(write) = self.final_key_write {
+            write.disarm();
+        }
+        // Reserved before the rows are published, as a write's claim is.
+        let statistics = self
+            .statistics
+            .map(|statistics| (statistics, self.table.reserve_live_rows_delta()));
         Ok(PreparedStagedAppend {
             table: self.table,
             // Retain the per-table write guard through finalize ONLY for the
@@ -397,9 +505,13 @@ impl CayenneStagedAppend {
             ivm_feed_batches: None,
             prepared_on_conflict: None,
             deferred_manifest: None,
+            lookup_runs,
             validated_file_keys: None,
             append_sequence: None,
             overlay: false,
+            permit: self.permit,
+            statistics,
+            published_epoch: parking_lot::Mutex::new(None),
         })
     }
 
@@ -451,12 +563,22 @@ pub struct PreparedStagedAppend {
     ivm_feed_batches: Option<Arc<Vec<RecordBatch>>>,
     prepared_on_conflict: Option<PreparedOnConflictDeletionPublish>,
     deferred_manifest: Option<Vec<SnapshotFile>>,
+    pub(crate) lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     validated_file_keys: Option<super::pk_index::PkDigestSet>,
     append_sequence: Option<i64>,
     /// The target holds only this append's rows and publishes as a protected
     /// snapshot over the unchanged current snapshot, rather than replacing the
     /// current snapshot. See [`CayenneTableProvider::begin_deferred_snapshot_append`].
     overlay: bool,
+    /// The append's admission as a write of its table, until the prepared
+    /// append drops (see [`super::hand_over`]).
+    permit: Option<super::hand_over::WritePermit>,
+    /// The staged rows' statistics, with the live-rows claim reserved before
+    /// they are published, queued by [`Self::finish`].
+    statistics: Option<(Arc<ColumnStatsAccumulator>, OutstandingLiveRowsDelta)>,
+    /// The statistics epoch the rows were published in, set under the
+    /// listing fence that publishes them.
+    published_epoch: parking_lot::Mutex<Option<u64>>,
 }
 
 /// Object-store handle, table-level WAL prefix, and canonical backend identity.
@@ -475,12 +597,16 @@ impl std::fmt::Debug for PreparedStagedAppend {
             .field("has_ivm_feed", &self.ivm_feed_batches.is_some())
             .field("has_on_conflict", &self.prepared_on_conflict.is_some())
             .field("has_deferred_manifest", &self.deferred_manifest.is_some())
+            .field("lookup_run_count", &self.lookup_runs.len())
             .field(
                 "has_validated_file_keys",
                 &self.validated_file_keys.is_some(),
             )
             .field("append_sequence", &self.append_sequence)
             .field("overlay", &self.overlay)
+            .field("admitted", &self.permit.is_some())
+            .field("has_statistics", &self.statistics.is_some())
+            .field("published_epoch", &*self.published_epoch.lock())
             .finish()
     }
 }
@@ -489,6 +615,21 @@ impl Drop for PreparedStagedAppend {
     fn drop(&mut self) {
         self.table
             .unregister_inflight_staging_append(&self.staging_snapshot_id);
+        // An append at its final keys that ends here without being discarded
+        // keeps its files: committed, they are the table's; otherwise they are
+        // orphans for the orphan sweep.
+        let ended = self
+            .table
+            .uncommitted_files()
+            .discard_final_key_write(&self.staging_snapshot_id);
+        // A keyed write into a new protected snapshot recorded its keys in the
+        // primary-key cache when it prepared, so that the next write validates
+        // against them. Ending uncommitted, those keys are not the table's.
+        if self.target_kind == StagingWalTargetKind::ProtectedSnapshot
+            && matches!(ended, DiscardedFinalKeyWrite::Uncommitted { .. })
+        {
+            self.table.clear_cached_pk_keyset();
+        }
     }
 }
 
@@ -497,6 +638,43 @@ impl PreparedStagedAppend {
     #[must_use]
     pub fn row_count(&self) -> u64 {
         self.row_count
+    }
+
+    /// Whether this is a keyed write into a new protected snapshot that wrote
+    /// its files at their final keys: it commits once, in one record that names
+    /// the files and makes the snapshot live
+    /// ([`super::table::CayenneCdcWrite::finish`]).
+    pub(crate) fn writes_new_protected_snapshot_at_final_keys(&self) -> bool {
+        self.target_kind == StagingWalTargetKind::ProtectedSnapshot
+            && self.table.is_final_key_write(&self.staging_snapshot_id)
+    }
+
+    /// Whether this write publishes into the current snapshot, which it does
+    /// under `write_lock`.
+    #[cfg(test)]
+    pub(crate) fn publishes_into_current_snapshot(&self) -> bool {
+        self.target_kind == StagingWalTargetKind::CurrentSnapshot
+    }
+
+    /// The files this write put at their final keys, with their sizes.
+    pub(crate) fn final_key_files(&self) -> Vec<(String, u64)> {
+        self.table
+            .uncommitted_files()
+            .files(&self.staging_snapshot_id)
+    }
+
+    /// Record that the commit naming this write's final-key files was accepted.
+    pub(crate) fn mark_final_key_files_committed(&self) {
+        self.table
+            .uncommitted_files()
+            .mark_final_key_write_committed(&self.staging_snapshot_id);
+    }
+
+    /// Feed the maintained-aggregate registry from this write, under the
+    /// listing fence the caller holds (see [`Self::apply_under_held_barrier`]).
+    pub(crate) fn feed_ivm_under_held_fence(&self) {
+        self.table
+            .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
     }
 
     /// Attach the IVM insert batches captured at Stage A (write path → receipt),
@@ -634,10 +812,7 @@ impl PreparedStagedAppend {
     /// cannot be loaded, or the target manifest is inconsistent.
     pub async fn prepare_deferred_manifest(&mut self) -> Result<()> {
         if self.overlay {
-            // A protected snapshot records no manifest, as the single-table write's
-            // does not: its files are listed from its own directory.
-            self.deferred_manifest = None;
-            return Ok(());
+            return self.prepare_overlay_manifest().await;
         }
         let source_snapshot_id =
             self.source_snapshot_id
@@ -658,16 +833,7 @@ impl PreparedStagedAppend {
             .into_iter()
             .map(|(file, _)| file)
             .collect::<std::collections::HashSet<_>>();
-        let new_sequence = if let Some(prepared) = &self.prepared_on_conflict {
-            prepared.snapshot_sequence
-        } else if let Some(sequence) = self.append_sequence {
-            sequence
-        } else {
-            return Err(Error::Internal {
-                table: self.table.table_name().to_string(),
-                message: "Deferred append manifest has no reserved append sequence".to_string(),
-            });
-        };
+        let new_sequence = self.manifest_sequence()?;
         let listed_files = self
             .table
             .list_snapshot_files_with_sizes(&self.target_snapshot_id)
@@ -704,30 +870,42 @@ impl PreparedStagedAppend {
             listed_files
                 .iter()
                 .filter(|(name, _)| source_names.contains(name) && !manifest_names.contains(name))
-                .map(|(file_path, file_size_bytes)| SnapshotFile {
-                    table_id: self.table.table_id().to_string(),
-                    snapshot_id: self.target_snapshot_id.clone(),
-                    file_path: file_path.clone(),
-                    row_count: 0,
-                    file_size_bytes: i64::try_from(*file_size_bytes).unwrap_or(i64::MAX),
-                    min_sequence: 0,
-                    max_sequence: new_sequence,
-                    digest: None,
+                .map(|(file_path, file_size_bytes)| {
+                    let record = self.table.file_record_to_commit(file_path, None);
+                    SnapshotFile {
+                        table_id: self.table.table_id().to_string(),
+                        snapshot_id: self.target_snapshot_id.clone(),
+                        file_path: file_path.clone(),
+                        row_count: record.rows,
+                        file_size_bytes: i64::try_from(*file_size_bytes).unwrap_or(i64::MAX),
+                        min_sequence: 0,
+                        max_sequence: new_sequence,
+                        digest: None,
+                        recorded_statistics: record.statistics,
+                        partition_values: record.partition_values,
+                        sketch_pending: record.sketch_pending,
+                    }
                 }),
         );
         manifest.extend(
             listed_files
                 .into_iter()
                 .filter(|(name, _)| !source_names.contains(name))
-                .map(|(file_path, file_size_bytes)| SnapshotFile {
-                    table_id: self.table.table_id().to_string(),
-                    snapshot_id: self.target_snapshot_id.clone(),
-                    file_path,
-                    row_count: 0,
-                    file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
-                    min_sequence: new_sequence,
-                    max_sequence: new_sequence,
-                    digest: None,
+                .map(|(file_path, file_size_bytes)| {
+                    let record = self.table.file_record_to_commit(&file_path, None);
+                    SnapshotFile {
+                        table_id: self.table.table_id().to_string(),
+                        snapshot_id: self.target_snapshot_id.clone(),
+                        row_count: record.rows,
+                        file_path,
+                        file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
+                        min_sequence: new_sequence,
+                        max_sequence: new_sequence,
+                        digest: None,
+                        recorded_statistics: record.statistics,
+                        partition_values: record.partition_values,
+                        sketch_pending: record.sketch_pending,
+                    }
                 }),
         );
         manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
@@ -742,6 +920,78 @@ impl PreparedStagedAppend {
                 ),
             });
         }
+        if self.table.records_data_file_digests() {
+            // Only the files this append wrote are hashed. A file the source
+            // snapshot already had keeps the digest its row records, or none when
+            // it was written before digests were recorded: hashing it now would
+            // take whatever it holds at this moment as its true contents.
+            for file in manifest
+                .iter_mut()
+                .filter(|file| file.digest.is_none() && !source_names.contains(&file.file_path))
+            {
+                file.digest = self
+                    .table
+                    .data_file_digest(&self.target_snapshot_id, &file.file_path)
+                    .await;
+            }
+        }
+        self.deferred_manifest = Some(manifest);
+        Ok(())
+    }
+
+    /// The sequence this append's files are tagged with in its manifest.
+    fn manifest_sequence(&self) -> Result<i64> {
+        if let Some(prepared) = &self.prepared_on_conflict {
+            Ok(prepared.snapshot_sequence)
+        } else if let Some(sequence) = self.append_sequence {
+            Ok(sequence)
+        } else {
+            Err(Error::Internal {
+                table: self.table.table_name().to_string(),
+                message: "Deferred append manifest has no reserved append sequence".to_string(),
+            })
+        }
+    }
+
+    /// The manifest of an overlay's protected snapshot, which holds only the files
+    /// this append wrote, each tagged `[sequence, sequence]` as the post-write
+    /// rebuild tags a protected snapshot. A table that records data-file digests
+    /// commits it with the overlay, so the open-time check has a digest for every
+    /// file the append added from the moment it is visible; a table that does not
+    /// records no manifest here, and the post-write rebuild lists the snapshot's
+    /// directory.
+    async fn prepare_overlay_manifest(&mut self) -> Result<()> {
+        self.deferred_manifest = None;
+        if !self.table.records_data_file_digests() {
+            return Ok(());
+        }
+        let sequence = self.manifest_sequence()?;
+        let mut manifest = Vec::new();
+        for (file_path, file_size_bytes) in self
+            .table
+            .list_snapshot_files_with_sizes(&self.target_snapshot_id)
+            .await?
+        {
+            let record = self.table.file_record_to_commit(&file_path, None);
+            let digest = self
+                .table
+                .data_file_digest(&self.target_snapshot_id, &file_path)
+                .await;
+            manifest.push(SnapshotFile {
+                table_id: self.table.table_id().to_string(),
+                snapshot_id: self.target_snapshot_id.clone(),
+                row_count: record.rows,
+                file_path,
+                file_size_bytes: i64::try_from(file_size_bytes).unwrap_or(i64::MAX),
+                min_sequence: sequence,
+                max_sequence: sequence,
+                digest,
+                recorded_statistics: record.statistics,
+                partition_values: record.partition_values,
+                sketch_pending: record.sketch_pending,
+            });
+        }
+        manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
         self.deferred_manifest = Some(manifest);
         Ok(())
     }
@@ -795,14 +1045,36 @@ impl PreparedStagedAppend {
         }
     }
 
-    fn ensure_current_snapshot_target_unchanged(&self) -> Result<()> {
+    /// The snapshot this append commits into, read under the caller's
+    /// `write_lock` and listing fence: its target, or for a current-snapshot
+    /// append at its final keys whose target a compaction rewrite replaced while
+    /// it wrote ([`CayenneTableProvider::final_key_write_may_follow`]) the
+    /// snapshot current now. A current-snapshot append whose target was
+    /// replaced any other way is refused: one at its final keys conflicts and
+    /// can be retried, and one with a staging WAL needs it resolved.
+    fn snapshot_to_commit_into(&self) -> Result<String> {
         if self.target_kind != StagingWalTargetKind::CurrentSnapshot {
-            return Ok(());
+            return Ok(self.target_snapshot_id.clone());
         }
 
         let current_snapshot_id = self.table.get_current_snapshot_id();
         if current_snapshot_id == self.target_snapshot_id {
-            return Ok(());
+            return Ok(current_snapshot_id);
+        }
+        // An append at its final keys has no staging WAL to resolve. It commits
+        // into a snapshot a rewrite published while it wrote; after any other
+        // replacement it is not committed, its files are orphans, and it can be
+        // retried.
+        if self.table.is_final_key_write(&self.staging_snapshot_id) {
+            if self
+                .table
+                .final_key_write_may_follow(&self.staging_snapshot_id, &current_snapshot_id)
+            {
+                return Ok(current_snapshot_id);
+            }
+            return Err(Error::WriteConflict {
+                table: self.table.table_name().to_string(),
+            });
         }
 
         Err(Error::IncompleteWrite {
@@ -834,10 +1106,12 @@ impl PreparedStagedAppend {
     /// 6) uses [`Self::apply_under_held_barrier`] instead so it can hold the
     /// fences on every participating partition for one shared barrier window.
     ///
+    /// Returns the statistics epoch the files were published under.
+    ///
     /// # Errors
     ///
     /// Returns an error if moving the staged files or removing the WAL fails.
-    pub async fn apply_under_barrier(&self) -> Result<()> {
+    pub async fn apply_under_barrier(&self) -> Result<u64> {
         let _write_guard = self.lock_current_snapshot_for_apply().await;
         let _visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
         // Hold the listing fence for the entire move + WAL removal + listing
@@ -845,9 +1119,14 @@ impl PreparedStagedAppend {
         // holds `listing_fence.read()` across DataFusion's listing call) can
         // interleave with the move and observe a torn directory snapshot.
         let _fence = self.table.lock_listing_fence_write_owned().await;
-        self.ensure_current_snapshot_target_unchanged()?;
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target_snapshot_id,
+                self.target_kind,
+                &self.lookup_runs,
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -862,7 +1141,9 @@ impl PreparedStagedAppend {
         // (non-IVM table, or a non-incremental write) marks stale instead.
         self.table
             .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
-        Ok(())
+        let epoch = self.table.statistics_epoch();
+        *self.published_epoch.lock() = Some(epoch);
+        Ok(epoch)
     }
 
     /// Apply the staged write ASSUMING the caller already holds this
@@ -885,9 +1166,14 @@ impl PreparedStagedAppend {
     /// Returns an error if moving the staged files or removing the WAL fails.
     pub async fn apply_under_held_barrier(&self) -> Result<()> {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
-        self.ensure_current_snapshot_target_unchanged()?;
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
-            .move_staged_files_to_snapshot(&self.staging_snapshot_id, &self.target_snapshot_id)
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target_snapshot_id,
+                self.target_kind,
+                &self.lookup_runs,
+            )
             .await?;
         if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
@@ -902,6 +1188,7 @@ impl PreparedStagedAppend {
         // (non-IVM table, or a non-incremental write) marks stale instead.
         self.table
             .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
+        *self.published_epoch.lock() = Some(self.table.statistics_epoch());
         Ok(())
     }
 
@@ -913,7 +1200,10 @@ impl PreparedStagedAppend {
     }
 
     /// The snapshot containing this prepared append's complete post-commit
-    /// contents.
+    /// contents. A current-snapshot append at its final keys that may follow a
+    /// rewrite commits into the snapshot a rewrite published meanwhile instead
+    /// (`Self::snapshot_to_commit_into`); the cross-partition barrier, which
+    /// records this snapshot, pins its appends to it.
     #[must_use]
     pub fn target_snapshot_id(&self) -> &str {
         &self.target_snapshot_id
@@ -993,8 +1283,12 @@ impl PreparedStagedAppend {
         if !self.overlay
             && let Some(source_snapshot_id) = &self.source_snapshot_id
         {
-            self.table
-                .retire_snapshot_dirs(std::iter::once(source_snapshot_id.as_str()));
+            if self.table.reclaims_retired_files() {
+                self.table.schedule_retired_file_sweep();
+            } else {
+                self.table
+                    .retire_snapshot_dirs(std::iter::once(source_snapshot_id.as_str()));
+            }
         }
     }
 
@@ -1079,11 +1373,28 @@ impl PreparedStagedAppend {
         clippy::unused_async_trait_impl,
         reason = "API symmetry / forward-compat — see body"
     )]
-    pub async fn finish(self) -> Result<u64> {
+    pub async fn finish(mut self) -> Result<u64> {
         // Async kept so a future cross-partition coordinator can call
         // `prep.finish().await` uniformly without callers having to know
         // whether finish is sync or async for this mode.
         self.mark_inflight_complete();
+        // The rows are visible: queue their statistics and their count,
+        // stamped with the epoch they were published in, so an overwrite or
+        // full rewrite since then drops them. `row_count` is the rows the
+        // append made live, after its repeats of one key were folded; the
+        // drain counts it exact only on a table without `on_conflict`, where
+        // an append supersedes no stored row.
+        if let Some((statistics, reserved)) = self.statistics.take()
+            && let Some(epoch) = *self.published_epoch.lock()
+        {
+            self.table.schedule_post_write_maintenance(
+                Some(statistics),
+                false,
+                false,
+                i64::try_from(self.row_count).unwrap_or(i64::MAX),
+                reserved.published(epoch),
+            );
+        }
         Ok(self.row_count)
     }
 
@@ -1098,10 +1409,13 @@ impl PreparedStagedAppend {
     ///
     /// Returns an error if clearing the staging directory fails.
     pub async fn rollback(self) -> Result<()> {
+        // A write at its final keys deletes exactly the files it wrote when it
+        // is discarded; its target directory holds nothing else to clear.
+        let final_keys = self.table.is_final_key_write(&self.staging_snapshot_id);
         self.table
             .clear_staging_snapshot_dir(&self.staging_snapshot_id)
             .await?;
-        if self.target_kind == StagingWalTargetKind::ProtectedSnapshot {
+        if self.target_kind == StagingWalTargetKind::ProtectedSnapshot && !final_keys {
             self.table
                 .clear_snapshot_dir(&self.target_snapshot_id)
                 .await?;
@@ -1115,8 +1429,10 @@ impl PreparedStagedAppend {
 ///
 /// Written to `_staging/<id>/_wal.json` after all data files are staged but
 /// before the move-to-snapshot operation begins. Records the intent so that
-/// an interrupted move can be detected on the next table open.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+/// an interrupted move can be detected on the next table open. Stored as a
+/// [`StagingWalRecord`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(into = "StagingWalRecord", try_from = "StagingWalRecord")]
 pub(crate) struct StagingWal {
     /// The table this WAL entry belongs to.
     pub table_name: String,
@@ -1124,12 +1440,100 @@ pub(crate) struct StagingWal {
     pub target_snapshot: String,
     /// Whether `target_snapshot` is the table's active snapshot or a protected
     /// replacement snapshot that will be published separately after recovery or finalize.
-    #[serde(default)]
     pub target_kind: StagingWalTargetKind,
     /// Names of the data files in the staging directory.
     pub staged_files: Vec<String>,
     /// ISO-8601 timestamp when this WAL entry was created.
     pub created_at: String,
+    /// The inline entries whose rows the staged files hold, when they are an
+    /// inline flush's file. Such an append commits with the metastore
+    /// transaction that removes these entries and names the staged files in
+    /// the target's manifest, not with the move: recovery moves the files only
+    /// when that manifest names them, and discards them otherwise. Empty for
+    /// every other append.
+    pub replaces_inlined: Vec<String>,
+}
+
+/// A [`StagingWal`] as `_wal.json` stores it.
+///
+/// An inline flush's record names its target kind `inline_flush`, a value no
+/// build that predates [`StagingWal::replaces_inlined`] reads. Such a build
+/// would read the record as an append to finish, and publish its file while the
+/// metastore may still hold the same rows inline. It refuses the table's writes
+/// instead, as it does for any record it cannot read, until a build that reads
+/// the record recovers it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagingWalRecord {
+    table_name: String,
+    target_snapshot: String,
+    #[serde(default)]
+    target_kind: StagingWalRecordKind,
+    staged_files: Vec<String>,
+    created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaces_inlined: Vec<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StagingWalRecordKind {
+    #[default]
+    CurrentSnapshot,
+    ProtectedSnapshot,
+    /// [`StagingWalTargetKind::CurrentSnapshot`], for an inline flush's file.
+    InlineFlush,
+}
+
+impl From<StagingWal> for StagingWalRecord {
+    fn from(wal: StagingWal) -> Self {
+        let target_kind = match wal.target_kind {
+            StagingWalTargetKind::CurrentSnapshot if !wal.replaces_inlined.is_empty() => {
+                StagingWalRecordKind::InlineFlush
+            }
+            StagingWalTargetKind::CurrentSnapshot => StagingWalRecordKind::CurrentSnapshot,
+            StagingWalTargetKind::ProtectedSnapshot => StagingWalRecordKind::ProtectedSnapshot,
+        };
+        Self {
+            table_name: wal.table_name,
+            target_snapshot: wal.target_snapshot,
+            target_kind,
+            staged_files: wal.staged_files,
+            created_at: wal.created_at,
+            replaces_inlined: wal.replaces_inlined,
+        }
+    }
+}
+
+impl TryFrom<StagingWalRecord> for StagingWal {
+    type Error = &'static str;
+
+    fn try_from(record: StagingWalRecord) -> std::result::Result<Self, Self::Error> {
+        let inline_flush = matches!(record.target_kind, StagingWalRecordKind::InlineFlush);
+        if inline_flush == record.replaces_inlined.is_empty() {
+            return Err(
+                "a staging WAL names inline entries if and only if it is an inline flush's",
+            );
+        }
+        // Recovery decides an inline flush's commit by its files: with none
+        // named, every manifest would name them all.
+        if inline_flush && record.staged_files.is_empty() {
+            return Err("an inline flush's staging WAL names no staged file");
+        }
+        let target_kind = match record.target_kind {
+            StagingWalRecordKind::CurrentSnapshot | StagingWalRecordKind::InlineFlush => {
+                StagingWalTargetKind::CurrentSnapshot
+            }
+            StagingWalRecordKind::ProtectedSnapshot => StagingWalTargetKind::ProtectedSnapshot,
+        };
+        Ok(Self {
+            table_name: record.table_name,
+            target_snapshot: record.target_snapshot,
+            target_kind,
+            staged_files: record.staged_files,
+            created_at: record.created_at,
+            replaces_inlined: record.replaces_inlined,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -1140,11 +1544,47 @@ pub(crate) enum StagingWalTargetKind {
     ProtectedSnapshot,
 }
 
+/// One child of a local table's `_staging/`, as recovery sees it.
+#[derive(Debug)]
+struct LocalStagingEntry {
+    /// `_staging/<name>`, the id a live writer registers under.
+    staging_snapshot_id: String,
+    is_dir: bool,
+}
+
 #[derive(Debug)]
 struct LocatedStagingWal {
     staging_snapshot_id: String,
     outcome: StagingWalOutcome,
     location: String,
+}
+
+/// The bytes of a staging WAL file, as recovery reads them.
+#[derive(Debug)]
+pub(crate) enum StagingWalRead {
+    /// A record that read back and (when framed) passed its checksum.
+    Parsed(StagingWal),
+    /// A checksum-framed record that failed its integrity check, with the
+    /// reason. Recovery discards the write it belongs to.
+    Corrupt(String),
+    /// Intact bytes that are not a record this build reads. Recovery refuses
+    /// the table, and moves no file, rather than drop a write that may have
+    /// committed.
+    Unreadable(serde_json::Error),
+}
+
+/// Read the bytes of a staging WAL file. The checksum envelope is detected, so
+/// a framed record and a plain JSON one both read. Recovery reads every WAL
+/// through this, and so does the check of a table's files that runs before the
+/// table, and its recovery, exists.
+pub(crate) fn read_staging_wal(bytes: &[u8]) -> StagingWalRead {
+    match super::wal_checksum::verify(bytes) {
+        Ok(payload) => match serde_json::from_slice::<StagingWal>(payload.bytes()) {
+            Ok(wal) => StagingWalRead::Parsed(wal),
+            Err(source) => StagingWalRead::Unreadable(source),
+        },
+        Err(checksum) => StagingWalRead::Corrupt(checksum.to_string()),
+    }
 }
 
 /// The result of reading one staging-WAL record on recovery.
@@ -1171,10 +1611,16 @@ impl CayenneTableProvider {
     /// Returns an error if object-store configuration or the canonical table
     /// prefix cannot be resolved.
     pub fn partitioned_wal_object_store(&self) -> Result<Option<PartitionedWalObjectStore>> {
-        if !self.table_path().starts_with("s3://") {
+        if !self.data_in_store() {
             return Ok(None);
         }
         let config = self.require_object_store()?;
+        // Partitions are compared by the storage service their data lives in, not by
+        // their own store's URL, which is per table.
+        let backend = self.dataset_storage().map_or_else(
+            || config.url.to_string(),
+            |storage| storage.recorded_authority().to_string(),
+        );
         let snapshot_id = self.get_current_snapshot_id();
         let partition_prefix = self
             .snapshot_object_store_prefix(&snapshot_id)?
@@ -1195,7 +1641,7 @@ impl CayenneTableProvider {
         Ok(Some((
             Arc::clone(&config.store),
             ObjectStorePath::from(prefix),
-            config.url.to_string(),
+            backend,
         )))
     }
 
@@ -1224,6 +1670,8 @@ impl CayenneTableProvider {
                 "Cayenne write lock acquisition exceeded threshold in begin_staged_append"
             );
         }
+        // Held by the returned append until it commits or is dropped.
+        let permit = self.admit_write()?;
 
         self.ensure_no_incomplete_write().await?;
 
@@ -1248,12 +1696,21 @@ impl CayenneTableProvider {
         }
 
         let staging_snapshot_id = Self::new_staging_snapshot_id();
-        self.clear_staging_snapshot_dir(&staging_snapshot_id)
-            .await?;
+        // Its caller may publish it through a cross-partition barrier that
+        // records the snapshot it commits into, so it stays pinned to that one.
+        let (_, final_key_write) = self
+            .begin_append_into_current_snapshot(
+                &staging_snapshot_id,
+                super::uncommitted_files::FinalKeyTarget::Pinned,
+            )
+            .await;
+        if final_key_write.is_none() {
+            self.clear_new_staging_snapshot_dir(&staging_snapshot_id)
+                .await?;
+            self.mark_staging_may_have_files(&staging_snapshot_id);
+        }
 
-        self.staging_may_have_files().store(true, Ordering::Release);
-
-        let (row_count, _writer_ops, _stats_acc) = match self
+        let (row_count, _writer_ops, statistics) = match self
             .write_to_snapshot(
                 prepared_insert.stream,
                 self.target_file_size_bytes(),
@@ -1285,7 +1742,10 @@ impl CayenneTableProvider {
             Some(write_guard),
             staging_snapshot_id,
             row_count,
-        ))
+        )
+        .with_statistics(statistics)
+        .holding_final_key_write(final_key_write)
+        .holding_permit(permit))
     }
 
     /// Begin a staged append whose visibility a cross-partition commit decides.
@@ -1306,7 +1766,8 @@ impl CayenneTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the source snapshot cannot be cloned, the append
+    /// Returns an error if the table is in the object-native location, where no
+    /// write is staged, or if the source snapshot cannot be cloned, the append
     /// cannot be staged, or its exact target manifest cannot be prepared.
     pub async fn begin_deferred_snapshot_append(
         &self,
@@ -1358,7 +1819,20 @@ impl CayenneTableProvider {
                 }
             }
         }
+        // This append stages its files under `_staging/` and is published by
+        // moving them, which in an object store is a copy of every object and a
+        // delete. A table in the object-native location never stages: its writes
+        // put their files at their final keys.
+        ensure!(
+            !self.data_in_object_native_location(),
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: STAGED_APPEND_IN_OBJECT_NATIVE_LOCATION.to_string(),
+            }
+        );
         let write_guard = self.write_lock_arc().lock_owned().await;
+        // Held by the returned append until it is published or dropped.
+        let permit = self.admit_write()?;
         self.ensure_no_incomplete_write().await?;
 
         let current_snapshot_id = self.get_current_snapshot_id();
@@ -1371,7 +1845,7 @@ impl CayenneTableProvider {
 
         let staging_snapshot_id = Self::new_staging_snapshot_id();
         setup_cleanup.snapshots.push(staging_snapshot_id.clone());
-        self.clear_staging_snapshot_dir(&staging_snapshot_id)
+        self.clear_new_staging_snapshot_dir(&staging_snapshot_id)
             .await?;
         // A partition's append is one statement over its whole input: the keys
         // it repeats are resolved after it is staged. Its staged files move into
@@ -1436,8 +1910,8 @@ impl CayenneTableProvider {
                 .await
             }
         };
-        let row_count = match staged {
-            Ok(row_count) => row_count,
+        let (row_count, statistics) = match staged {
+            Ok(staged) => staged,
             Err(error) => {
                 self.clear_staging_snapshot_dir(&staging_snapshot_id)
                     .await?;
@@ -1487,7 +1961,9 @@ impl CayenneTableProvider {
             target_snapshot_id,
             StagingWalTargetKind::ProtectedSnapshot,
             row_count,
-        );
+        )
+        .with_statistics(statistics)
+        .holding_permit(permit);
         let mut prepared = staged.prepare().await?;
         if let Some(on_conflict) = prepared_on_conflict {
             prepared.set_prepared_on_conflict(on_conflict);
@@ -1527,14 +2003,108 @@ impl CayenneTableProvider {
         target_snapshot: &str,
         target_kind: StagingWalTargetKind,
     ) -> Result<()> {
-        if self.table_path().starts_with("s3://") {
-            self.write_staging_wal_s3(staging_snapshot_id, target_snapshot, target_kind)
-                .await?;
+        self.write_staging_wal_replacing(
+            staging_snapshot_id,
+            target_snapshot,
+            target_kind,
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// Write the staging WAL of an inline flush's file, which `replaces_inlined`
+    /// names the inline entries of (see [`StagingWal::replaces_inlined`]).
+    ///
+    /// `encoded_files` are the data files the flush's encode left in its staging
+    /// directory: the WAL is refused unless it lists exactly those, so the
+    /// commit that removes the entries never follows a file that went missing.
+    pub(crate) async fn write_inline_flush_staging_wal(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot: &str,
+        replaces_inlined: &[String],
+        encoded_files: &[String],
+    ) -> Result<()> {
+        let mut expected = encoded_files.to_vec();
+        expected.sort_unstable();
+        ensure!(
+            !expected.is_empty(),
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: "An inline flush staged no data file for its rows, so it was not published; the rows stay inline".to_string(),
+            }
+        );
+        self.write_staging_wal_replacing(
+            staging_snapshot_id,
+            target_snapshot,
+            StagingWalTargetKind::CurrentSnapshot,
+            replaces_inlined,
+            Some(&expected),
+        )
+        .await
+    }
+
+    async fn write_staging_wal_replacing(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot: &str,
+        target_kind: StagingWalTargetKind,
+        replaces_inlined: &[String],
+        expected_files: Option<&[String]>,
+    ) -> Result<()> {
+        // An append at its final keys commits by naming its files in one
+        // record, so there is no move for a staging WAL to make recoverable.
+        if self.is_final_key_write(staging_snapshot_id) {
+            return Ok(());
+        }
+        if self.data_in_store() {
+            self.write_staging_wal_s3(
+                staging_snapshot_id,
+                target_snapshot,
+                target_kind,
+                replaces_inlined,
+                expected_files,
+            )
+            .await?;
         } else {
-            self.write_staging_wal_local(staging_snapshot_id, target_snapshot, target_kind)
-                .await?;
+            self.write_staging_wal_local(
+                staging_snapshot_id,
+                target_snapshot,
+                target_kind,
+                replaces_inlined,
+                expected_files,
+            )
+            .await?;
         }
         self.staging_wal_present().store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refuse a staging WAL whose staged data files are not exactly `expected`,
+    /// when the writer says what it staged.
+    fn ensure_staged_files_are(
+        &self,
+        staging_snapshot_id: &str,
+        staged_files: &[String],
+        expected: Option<&[String]>,
+    ) -> Result<()> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let mut staged = staged_files.to_vec();
+        staged.sort_unstable();
+        ensure!(
+            staged.as_slice() == expected,
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "The staging directory '{staging_snapshot_id}' holds {} data file(s), not the {} its write staged, so the write was not published",
+                    staged.len(),
+                    expected.len()
+                ),
+            }
+        );
         Ok(())
     }
 
@@ -1544,6 +2114,8 @@ impl CayenneTableProvider {
         staging_snapshot_id: &str,
         target_snapshot: &str,
         target_kind: StagingWalTargetKind,
+        replaces_inlined: &[String],
+        expected_files: Option<&[String]>,
     ) -> Result<()> {
         let staging_dir =
             Self::snapshot_dir_path(self.table_path(), self.table_id(), staging_snapshot_id);
@@ -1561,12 +2133,14 @@ impl CayenneTableProvider {
             }
         }
 
+        self.ensure_staged_files_are(staging_snapshot_id, &staged_files, expected_files)?;
         let wal = StagingWal {
             table_name: self.table_name().to_string(),
             target_snapshot: target_snapshot.to_string(),
             target_kind,
             staged_files,
             created_at: chrono::Utc::now().to_rfc3339(),
+            replaces_inlined: replaces_inlined.to_vec(),
         };
 
         let wal_path = staging_dir.join(STAGING_WAL_FILENAME);
@@ -1582,8 +2156,12 @@ impl CayenneTableProvider {
         })?;
         // With integrity checksums enabled, wrap the JSON payload in a checksum
         // envelope so a corrupt/torn record is detected on recovery instead of
-        // parsed as garbage. Off → byte-identical legacy pure-JSON.
-        let record_bytes: Vec<u8> = if self.integrity_checksums() {
+        // parsed as garbage. Off → byte-identical legacy pure-JSON. An inline
+        // flush's WAL is never framed: recovery discards a framed record that
+        // fails its checksum, as an uncommitted append, but such a flush may
+        // have committed before its move. Unframed, a corrupt record does not
+        // parse, and recovery refuses instead.
+        let record_bytes: Vec<u8> = if self.integrity_checksums() && replaces_inlined.is_empty() {
             super::wal_checksum::frame(content.as_bytes())
         } else {
             content.into_bytes()
@@ -1648,6 +2226,8 @@ impl CayenneTableProvider {
         staging_snapshot_id: &str,
         target_snapshot: &str,
         target_kind: StagingWalTargetKind,
+        replaces_inlined: &[String],
+        expected_files: Option<&[String]>,
     ) -> Result<()> {
         let config = self.require_object_store()?;
 
@@ -1655,40 +2235,48 @@ impl CayenneTableProvider {
             return Ok(());
         };
 
-        // List staged data files (exclude WAL bookkeeping objects).
-        let objects: Vec<_> = config
-            .store
-            .list(Some(&staging_prefix))
-            .try_collect()
-            .await
-            .map_err(|e| Error::ObjectStore {
-                operation: "list staging objects for WAL",
-                table: self.table_name().to_string(),
-                source: e,
-            })?;
+        // The staged data files: the ones this write put there, for a table in
+        // the object-native location, or a listing of the write's own staging
+        // prefix (excluding WAL bookkeeping objects).
+        let staged_files: Vec<String> = if self.data_in_object_native_location() {
+            self.uncommitted_files()
+                .files(staging_snapshot_id)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        } else {
+            let objects: Vec<_> = config
+                .store
+                .list(Some(&staging_prefix))
+                .try_collect()
+                .await
+                .map_err(|e| Error::ObjectStore {
+                    operation: "list staging objects for WAL",
+                    table: self.table_name().to_string(),
+                    source: e,
+                })?;
+            objects
+                .iter()
+                .filter_map(|meta| {
+                    let name = crate::object_relative(&staging_prefix, &meta.location)
+                        .unwrap_or(meta.location.as_ref());
+                    if name == STAGING_WAL_FILENAME || name == STAGING_WAL_TMP_FILENAME {
+                        None
+                    } else {
+                        Some(name.to_string())
+                    }
+                })
+                .collect()
+        };
 
-        let staged_files: Vec<String> = objects
-            .iter()
-            .filter_map(|meta| {
-                let name = meta
-                    .location
-                    .as_ref()
-                    .strip_prefix(staging_prefix.as_ref())
-                    .unwrap_or(meta.location.as_ref());
-                if name == STAGING_WAL_FILENAME || name == STAGING_WAL_TMP_FILENAME {
-                    None
-                } else {
-                    Some(name.to_string())
-                }
-            })
-            .collect();
-
+        self.ensure_staged_files_are(staging_snapshot_id, &staged_files, expected_files)?;
         let wal = StagingWal {
             table_name: self.table_name().to_string(),
             target_snapshot: target_snapshot.to_string(),
             target_kind,
             staged_files,
             created_at: chrono::Utc::now().to_rfc3339(),
+            replaces_inlined: replaces_inlined.to_vec(),
         };
 
         // Compact serialization: see `write_staging_wal_local` for the
@@ -1699,15 +2287,15 @@ impl CayenneTableProvider {
             message: format!("Failed to serialize staging WAL: {e}"),
         })?;
         // See `write_staging_wal_local`: frame with a checksum envelope when
-        // integrity checksums are enabled, else write byte-identical legacy JSON.
-        let record_bytes: Vec<u8> = if self.integrity_checksums() {
+        // integrity checksums are enabled, else write byte-identical legacy JSON,
+        // and never frame an inline flush's WAL.
+        let record_bytes: Vec<u8> = if self.integrity_checksums() && replaces_inlined.is_empty() {
             super::wal_checksum::frame(content.as_bytes())
         } else {
             content.into_bytes()
         };
 
-        let wal_key =
-            ObjectStorePath::from(format!("{}{STAGING_WAL_FILENAME}", staging_prefix.as_ref()));
+        let wal_key = crate::object_child(&staging_prefix, STAGING_WAL_FILENAME);
         config
             .store
             .put(&wal_key, record_bytes.into())
@@ -1733,13 +2321,41 @@ impl CayenneTableProvider {
     /// removal fails, the commit is not reported as complete: callers must retain
     /// the recovery intent and surface the failure.
     pub(crate) async fn remove_staging_wal_for(&self, staging_snapshot_id: &str) -> Result<()> {
-        if self.table_path().starts_with("s3://") {
+        // An append at its final keys wrote no staging WAL; this is where its
+        // write ends.
+        if self.is_final_key_write(staging_snapshot_id) {
+            self.uncommitted_files()
+                .end_final_key_write(staging_snapshot_id);
+            return Ok(());
+        }
+        // Inside a same-record scope the write's changes are only buffered, so
+        // the WAL that lets recovery finish it stays until they commit.
+        if crate::catalog::deletes_wait_for_commit() {
+            let table = self.clone_for_write();
+            let id = staging_snapshot_id.to_string();
+            let delete = Box::pin(async move {
+                table
+                    .remove_staging_wal_now(&id)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            if let Some(delete) = self.delete_staging_after_commit(staging_snapshot_id, delete) {
+                delete.await.map_err(|message| Error::Internal {
+                    table: self.table_name().to_string(),
+                    message,
+                })?;
+            }
+            return Ok(());
+        }
+        self.remove_staging_wal_now(staging_snapshot_id).await
+    }
+
+    /// [`Self::remove_staging_wal_for`], sent now.
+    async fn remove_staging_wal_now(&self, staging_snapshot_id: &str) -> Result<()> {
+        if self.data_in_store() {
             let config = self.require_object_store()?;
             if let Some(staging_prefix) = self.snapshot_object_store_prefix(staging_snapshot_id)? {
-                let wal_key = ObjectStorePath::from(format!(
-                    "{}{STAGING_WAL_FILENAME}",
-                    staging_prefix.as_ref()
-                ));
+                let wal_key = crate::object_child(&staging_prefix, STAGING_WAL_FILENAME);
                 match config.store.delete(&wal_key).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {
                         if !self.has_inflight_staging_appends() {
@@ -1832,14 +2448,18 @@ impl CayenneTableProvider {
     ///    finalize's move**, so even at the instant of hand-off there is no torn
     ///    concurrent directory mutation (see the lock note below).
     /// 3. **Roll-forward vs roll-back is decided by the DURABLE snapshot sequence,
-    ///    not the provider pointer.** A single-table CDC upsert commits its
-    ///    `snapshot_sequence` synchronously in Stage A
+    ///    not the provider pointer.** A single-table CDC upsert that stages
+    ///    commits its `snapshot_sequence` in Stage A
     ///    (`commit_on_conflict_deletions_with_tombstone`), which runs *before*
-    ///    `finish()`. Since `not-in-flight ⟹ finish() ran (or the receipt was
-    ///    dropped)`, a *committed* upsert always has a durable sequence when
-    ///    recovery sees its WAL ⟹ it is always rolled FORWARD, never back. An
-    ///    append abandoned *before* its sequence commit has no durable sequence
-    ///    and is correctly rolled back (it published no rows).
+    ///    `finish()`; inside a same-record scope that commit is buffered, and the
+    ///    WAL and staged files stay until the scope's record commits. Since
+    ///    `not-in-flight ⟹ finish() ran (or the receipt was dropped)`, a
+    ///    *committed* upsert always has a durable sequence when recovery sees its
+    ///    WAL ⟹ it is always rolled FORWARD, never back. An append abandoned
+    ///    *before* its sequence commit has no durable sequence and is correctly
+    ///    rolled back (it published no rows). A table that writes at final keys
+    ///    stages no upsert: it commits each in one record, and recovery has
+    ///    nothing to finish.
     /// 4. **The roll-forward move is idempotent.**
     ///    `move_staged_files_to_snapshot` renames whatever is in the (uuid-named)
     ///    `_staging/<id>/` dir into the target; once finalize has moved the files
@@ -1854,23 +2474,12 @@ impl CayenneTableProvider {
     /// after a successful move fails.
     pub(crate) async fn ensure_no_incomplete_write(&self) -> Result<()> {
         self.ensure_publication_outcome_known()?;
+        let local = !self.data_in_store();
         if !self.staging_wal_present().load(Ordering::Acquire)
             && !self.staging_may_have_files().load(Ordering::Acquire)
+            && (!local || self.local_staging_entries().await?.is_empty())
         {
-            if self.table_path().starts_with("s3://") {
-                return Ok(());
-            }
-
-            let staging_root =
-                Self::snapshot_dir_path(self.table_path(), self.table_id(), STAGING_DIR_NAME);
-            let mut entries = match tokio::fs::read_dir(&staging_root).await {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(Error::IoError { source: e }),
-            };
-            if entries.next_entry().await?.is_none() {
-                return Ok(());
-            }
+            return Ok(());
         }
 
         // Exclude the pipelined staged-commit finalize while recovering. The
@@ -1887,6 +2496,26 @@ impl CayenneTableProvider {
         // publish order `write_lock → visibility_lock`; the finalize task
         // never takes `write_lock`, so no inversion exists.
         let _visibility = self.visibility_lock_arc().lock_owned().await;
+
+        // A local table whose `_staging/` holds only the directories of live
+        // writers in this process (a staged append, an inline flush, or a delete
+        // left for its record's commit) has nothing to recover: the pass below
+        // would skip each of those WALs and remove no entry. Its flags are then
+        // corrected as the pass's tail corrects them, from one listing instead
+        // of a read of every live writer's WAL and a second listing.
+        if local {
+            let entries = self.local_staging_entries().await?;
+            if entries.iter().all(|entry| {
+                entry.is_dir && self.staging_append_is_inflight(&entry.staging_snapshot_id)
+            }) {
+                if !self.has_inflight_staging_appends() {
+                    self.staging_may_have_files()
+                        .store(!entries.is_empty(), Ordering::Release);
+                    self.staging_wal_present().store(false, Ordering::Release);
+                }
+                return Ok(());
+            }
+        }
 
         let mut located_wals = self.read_staging_wals().await?;
         // Sort by the staging snapshot id rather than `wal.created_at`. The
@@ -1966,6 +2595,68 @@ impl CayenneTableProvider {
                         break;
                     }
                 }
+            }
+
+            // An inline flush's file commits with the metastore transaction that
+            // removes the inline entries it holds and names the file in the
+            // target's manifest, not with its move. The file's name is unique to
+            // its write, so a manifest that names every staged file is this
+            // flush's own commit: its move is finished. Otherwise the flush never
+            // committed and its file is discarded, even when its entries are
+            // gone, since a later flush or a delete may have removed them.
+            let recovering_inline_flush = !wal.replaces_inlined.is_empty();
+            if recovering_inline_flush {
+                let committed = self
+                    .manifest_names_every_file(
+                        &wal.target_snapshot,
+                        wal.staged_files.iter().map(String::as_str),
+                    )
+                    .await
+                    .map_err(|source| super::Error::Catalog { source })?;
+                if !committed {
+                    tracing::debug!(
+                        table = table_name.as_str(),
+                        staging_snapshot_id = staging_snapshot_id.as_str(),
+                        "Discarding an inline flush's staged file: the flush never committed"
+                    );
+                    self.clear_staging_snapshot_dir(&staging_snapshot_id)
+                        .await?;
+                    continue;
+                }
+            }
+
+            // A table in the object-native location commits an append when its
+            // moved files are recorded in the target's manifest, so recovery never
+            // moves anything: a committed append only leaves its staging behind,
+            // and one whose files are not all recorded never committed and was
+            // never acknowledged, so recovery discards it rather than adopt it; this is
+            // also what keeps a write fenced by another instance's takeover out
+            // of the dataset. Copies it left in the target are orphans, which the
+            // orphan sweep reclaims. A table that writes at final keys stages no
+            // write at all, so a staging WAL it finds, whatever its target, was
+            // left by an earlier build and is cleared the same way.
+            if self.data_in_object_native_location()
+                && (wal.target_kind == StagingWalTargetKind::CurrentSnapshot
+                    || self.writes_at_final_keys())
+            {
+                let named: std::collections::HashSet<String> = self
+                    .metadata_catalog()
+                    .get_snapshot_files(self.table_id(), &wal.target_snapshot)
+                    .await?
+                    .into_iter()
+                    .map(|file| file.file_path)
+                    .collect();
+                let committed = wal.staged_files.iter().all(|file| named.contains(file));
+                tracing::debug!(
+                    table = table_name.as_str(),
+                    target_snapshot = wal.target_snapshot.as_str(),
+                    staged_files = wal.staged_files.len(),
+                    committed,
+                    "Clearing a staged append: committed ones are already named, the others never committed"
+                );
+                self.clear_staging_snapshot_dir(&staging_snapshot_id)
+                    .await?;
+                continue;
             }
 
             // The provider-local pointer can be stale if cancellation happens
@@ -2075,7 +2766,7 @@ impl CayenneTableProvider {
             // empty, recovery is just a WAL unlink) from "filesystem-level
             // corruption that lost staged files" (file in neither location).
             // Only the former should self-heal.
-            if !self.table_path().starts_with("s3://") && !wal.staged_files.is_empty() {
+            if !self.data_in_store() && !wal.staged_files.is_empty() {
                 let staging_dir = Self::snapshot_dir_path(
                     self.table_path(),
                     self.table_id(),
@@ -2121,7 +2812,7 @@ impl CayenneTableProvider {
                         ),
                     });
                 }
-            } else if self.table_path().starts_with("s3://") && !wal.staged_files.is_empty() {
+            } else if self.data_in_store() && !wal.staged_files.is_empty() {
                 // Pre-recovery audit (S3): symmetric to the local-FS audit.
                 // List the staging prefix and the target snapshot prefix. Every
                 // WAL-listed file must appear in at least one of those prefixes.
@@ -2146,7 +2837,7 @@ impl CayenneTableProvider {
                 };
 
                 let Some(target_prefix) = self
-                    .snapshot_object_store_prefix(&wal.target_snapshot)
+                    .data_files_prefix(&wal.target_snapshot)
                     .map_err(|error| Error::IncompleteWrite {
                         table: table_name.clone(),
                         message: format!(
@@ -2171,7 +2862,7 @@ impl CayenneTableProvider {
                 let expected = wal
                     .staged_files
                     .iter()
-                    .map(String::as_str)
+                    .map(|f| f.trim_start_matches('/'))
                     .collect::<std::collections::HashSet<_>>();
 
                 let mut staging_objects = config.store.list(Some(&staging_prefix));
@@ -2184,7 +2875,7 @@ impl CayenneTableProvider {
                             wal.target_snapshot
                         ),
                     })?;
-                    if let Some(rel) = meta.location.as_ref().strip_prefix(staging_prefix.as_ref())
+                    if let Some(rel) = crate::object_relative(&staging_prefix, &meta.location)
                         && expected.contains(rel)
                     {
                         reachable.insert(rel.to_string());
@@ -2194,7 +2885,48 @@ impl CayenneTableProvider {
                     }
                 }
 
-                if reachable.len() != expected.len() {
+                // A table in the object-native location never lists where its
+                // files live: each file still missing is looked up by name.
+                if reachable.len() != expected.len() && self.data_in_object_native_location() {
+                    let missing: Vec<String> = expected
+                        .iter()
+                        .filter(|name| !reachable.contains(**name))
+                        .map(|name| (*name).to_string())
+                        .collect();
+                    let mut heads = futures::stream::iter(missing)
+                        .map(|name| {
+                            let target_prefix = &target_prefix;
+                            async move {
+                                let result = config
+                                    .store
+                                    .head(&crate::object_child(target_prefix, &name))
+                                    .await;
+                                (name, result)
+                            }
+                        })
+                        .buffer_unordered(super::table::OBJECT_STORE_MOVE_CONCURRENCY);
+                    while let Some((name, result)) = heads.next().await {
+                        match result {
+                            Ok(_) => {
+                                reachable.insert(name);
+                            }
+                            Err(object_store::Error::NotFound { .. }) => {}
+                            Err(error) => {
+                                return Err(Error::IncompleteWrite {
+                                    table: table_name.clone(),
+                                    message: format!(
+                                        "A previous write was interrupted while moving {} file(s) to '{}'. Failed to look up a moved file during the pre-recovery audit ({error}); refusing automated recovery because file reachability is unknown. Manual resolution is required. The WAL file is located at '{wal_location}'.{extra}",
+                                        wal.staged_files.len(),
+                                        wal.target_snapshot
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                // The lookups by name above answer for every file of such a
+                // table, whose target is its whole flat directory.
+                if reachable.len() != expected.len() && !self.data_in_object_native_location() {
                     let mut target_objects = config.store.list(Some(&target_prefix));
                     while let Some(meta) = target_objects.next().await {
                         let meta = meta.map_err(|error| Error::IncompleteWrite {
@@ -2205,8 +2937,7 @@ impl CayenneTableProvider {
                                 wal.target_snapshot
                             ),
                         })?;
-                        if let Some(rel) =
-                            meta.location.as_ref().strip_prefix(target_prefix.as_ref())
+                        if let Some(rel) = crate::object_relative(&target_prefix, &meta.location)
                             && expected.contains(rel)
                         {
                             reachable.insert(rel.to_string());
@@ -2219,7 +2950,7 @@ impl CayenneTableProvider {
 
                 let mut missing_files: Vec<String> = Vec::new();
                 for staged_file in &wal.staged_files {
-                    if !reachable.contains(staged_file) {
+                    if !reachable.contains(staged_file.trim_start_matches('/')) {
                         missing_files.push(staged_file.clone());
                     }
                 }
@@ -2255,11 +2986,28 @@ impl CayenneTableProvider {
                 "Incomplete staged append detected — attempting automated recovery"
             );
 
+            // A committed inline flush's rows are no longer inline, so its files
+            // must become visible together with the inline view's rebuild: under
+            // the listing fence, so no scan reads the rows twice or not at all.
+            let inline_flush_fence = if recovering_inline_flush {
+                Some(self.lock_listing_fence_write_owned().await)
+            } else {
+                None
+            };
             match self
-                .move_staged_files_to_snapshot(&staging_snapshot_id, &wal.target_snapshot)
+                .move_staged_files_to_snapshot(
+                    &staging_snapshot_id,
+                    &wal.target_snapshot,
+                    wal.target_kind,
+                    &[],
+                )
                 .await
             {
                 Ok(()) => {
+                    if inline_flush_fence.is_some() {
+                        self.publish_recovered_inline_flush_under_held_fence()
+                            .await?;
+                    }
                     if let Err(e) = self.remove_staging_wal_for(&staging_snapshot_id).await {
                         tracing::error!(
                             table = table_name.as_str(),
@@ -2361,8 +3109,69 @@ impl CayenneTableProvider {
         self.ensure_no_incomplete_write().await
     }
 
+    /// The children of a local table's `_staging/` (none when it does not
+    /// exist), listed in one blocking call: the pre-write gate lists it on
+    /// every write, and each `tokio::fs` step is a trip of its own to the
+    /// blocking pool. An entry whose type cannot be read is listed as a file,
+    /// which sends recovery down its full pass.
+    async fn local_staging_entries(&self) -> Result<Vec<LocalStagingEntry>> {
+        let staging_root =
+            Self::snapshot_dir_path(self.table_path(), self.table_id(), STAGING_DIR_NAME);
+        tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&staging_root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok(LocalStagingEntry {
+                        staging_snapshot_id: format!(
+                            "{STAGING_DIR_NAME}/{}",
+                            entry.file_name().to_string_lossy()
+                        ),
+                        is_dir: entry.file_type().is_ok_and(|t| t.is_dir()),
+                    })
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await
+        .map_err(|join_error| Error::Internal {
+            table: self.table_name().to_string(),
+            message: format!("Failed to list the table's staging directory: {join_error}"),
+        })?
+        .map_err(|source| Error::IoError { source })
+    }
+
+    /// The files the staging WALs that target `snapshot_id` name: those a
+    /// write has staged for the snapshot and may not have moved into it yet. A
+    /// write's WAL names its files from before its commit until after its move.
+    /// `None` when a WAL fails its checksum, so what it stages is not known.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the staging WALs cannot be listed, read or parsed.
+    pub(crate) async fn files_staged_for(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<std::collections::HashSet<String>>> {
+        let mut staged = std::collections::HashSet::new();
+        for located in self.read_staging_wals().await? {
+            match located.outcome {
+                StagingWalOutcome::Parsed(wal) => {
+                    if wal.target_snapshot == snapshot_id {
+                        staged.extend(wal.staged_files);
+                    }
+                }
+                StagingWalOutcome::Corrupt(_) => return Ok(None),
+            }
+        }
+        Ok(Some(staged))
+    }
+
     async fn read_staging_wals(&self) -> Result<Vec<LocatedStagingWal>> {
-        if self.table_path().starts_with("s3://") {
+        if self.data_in_store() {
             self.read_staging_wals_s3().await
         } else {
             self.read_staging_wals_local().await
@@ -2420,30 +3229,28 @@ impl CayenneTableProvider {
         // envelope is auto-detected, so both framed and legacy pure-JSON records
         // are handled regardless of the current `integrity_checksums` setting.
         match tokio::fs::read(&wal_path).await {
-            Ok(bytes) => match super::wal_checksum::verify(&bytes) {
-                Ok(payload) => match serde_json::from_slice::<StagingWal>(payload.bytes()) {
-                    Ok(wal) => Ok(Some(LocatedStagingWal {
-                        staging_snapshot_id: staging_snapshot_id.to_string(),
-                        outcome: StagingWalOutcome::Parsed(wal),
-                        location,
-                    })),
-                    // The bytes are intact (checksum passed, or legacy
-                    // unchecksummed) but do not parse as a `StagingWal`. Keep the
-                    // conservative refuse-and-flag behavior: the record is not
-                    // corrupt, so we must not silently drop a possibly committed
-                    // append.
-                    Err(e) => Err(Error::IncompleteWrite {
-                        table: self.table_name().to_string(),
-                        message: format!(
-                            "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
-                        ),
-                    }),
-                },
+            Ok(bytes) => match read_staging_wal(&bytes) {
+                StagingWalRead::Parsed(wal) => Ok(Some(LocatedStagingWal {
+                    staging_snapshot_id: staging_snapshot_id.to_string(),
+                    outcome: StagingWalOutcome::Parsed(wal),
+                    location,
+                })),
+                // The bytes are intact (checksum passed, or legacy
+                // unchecksummed) but do not parse as a `StagingWal`. Keep the
+                // conservative refuse-and-flag behavior: the record is not
+                // corrupt, so we must not silently drop a possibly committed
+                // append.
+                StagingWalRead::Unreadable(e) => Err(Error::IncompleteWrite {
+                    table: self.table_name().to_string(),
+                    message: format!(
+                        "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
+                    ),
+                }),
                 // The checksum envelope failed to verify → corrupt/torn record.
                 // Signal it up so recovery discards the staging dir.
-                Err(checksum_err) => Ok(Some(LocatedStagingWal {
+                StagingWalRead::Corrupt(reason) => Ok(Some(LocatedStagingWal {
                     staging_snapshot_id: staging_snapshot_id.to_string(),
-                    outcome: StagingWalOutcome::Corrupt(checksum_err.to_string()),
+                    outcome: StagingWalOutcome::Corrupt(reason),
                     location,
                 })),
             },
@@ -2470,8 +3277,7 @@ impl CayenneTableProvider {
 
         let mut wals = Vec::new();
         for meta in objects {
-            let Some(relative) = meta.location.as_ref().strip_prefix(staging_prefix.as_ref())
-            else {
+            let Some(relative) = crate::object_relative(&staging_prefix, &meta.location) else {
                 continue;
             };
             let staging_snapshot_id = if relative == STAGING_WAL_FILENAME {
@@ -2506,21 +3312,19 @@ impl CayenneTableProvider {
             })?;
             // Auto-detect the checksum envelope (both framed and legacy
             // pure-JSON records are handled regardless of `integrity_checksums`).
-            let outcome = match super::wal_checksum::verify(&bytes) {
-                Ok(payload) => match serde_json::from_slice::<StagingWal>(payload.bytes()) {
-                    Ok(wal) => StagingWalOutcome::Parsed(wal),
-                    Err(e) => {
-                        // Intact bytes that do not parse as a `StagingWal`:
-                        // conservatively refuse (not corruption).
-                        return Err(Error::IncompleteWrite {
-                            table: self.table_name().to_string(),
-                            message: format!(
-                                "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
-                            ),
-                        });
-                    }
-                },
-                Err(checksum_err) => StagingWalOutcome::Corrupt(checksum_err.to_string()),
+            let outcome = match read_staging_wal(&bytes) {
+                StagingWalRead::Parsed(wal) => StagingWalOutcome::Parsed(wal),
+                StagingWalRead::Unreadable(e) => {
+                    // Intact bytes that do not parse as a `StagingWal`:
+                    // conservatively refuse (not corruption).
+                    return Err(Error::IncompleteWrite {
+                        table: self.table_name().to_string(),
+                        message: format!(
+                            "Found unreadable staging WAL at '{location}': {e}. Refusing writes to avoid ignoring a possibly committed staged append. Manual resolution is required."
+                        ),
+                    });
+                }
+                StagingWalRead::Corrupt(reason) => StagingWalOutcome::Corrupt(reason),
             };
             wals.push(LocatedStagingWal {
                 staging_snapshot_id,
@@ -2530,5 +3334,109 @@ impl CayenneTableProvider {
         }
 
         Ok(wals)
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{StagingWal, StagingWalTargetKind};
+
+    /// The staging WAL record of the builds before inline flushes staged their
+    /// files: no `replaces_inlined`, and two target kinds.
+    #[derive(Debug, serde::Deserialize)]
+    #[expect(dead_code, reason = "only whether the record parses is asserted")]
+    struct EarlierStagingWal {
+        table_name: String,
+        target_snapshot: String,
+        #[serde(default)]
+        target_kind: EarlierTargetKind,
+        staged_files: Vec<String>,
+        created_at: String,
+    }
+
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum EarlierTargetKind {
+        #[default]
+        CurrentSnapshot,
+        ProtectedSnapshot,
+    }
+
+    fn wal(replaces_inlined: &[&str]) -> StagingWal {
+        StagingWal {
+            table_name: "logs".to_string(),
+            target_snapshot: "s1".to_string(),
+            target_kind: StagingWalTargetKind::CurrentSnapshot,
+            staged_files: vec!["a.vortex".to_string()],
+            created_at: "2026-12-10T00:00:00Z".to_string(),
+            replaces_inlined: replaces_inlined.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// An append's record is the record earlier builds wrote and read. An inline
+    /// flush's names a target kind they do not know, so they refuse it rather
+    /// than finish it as an append; this build reads both back as written.
+    #[test]
+    fn an_inline_flush_record_is_one_earlier_builds_refuse() {
+        let append = serde_json::to_string(&wal(&[])).expect("serialize an append's record");
+        assert_eq!(
+            append,
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"current_snapshot","staged_files":["a.vortex"],"created_at":"2026-12-10T00:00:00Z"}"#
+        );
+        let flush = serde_json::to_string(&wal(&["e1", "e2"])).expect("serialize a flush's record");
+        assert_eq!(
+            flush,
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":["a.vortex"],"created_at":"2026-12-10T00:00:00Z","replaces_inlined":["e1","e2"]}"#
+        );
+
+        serde_json::from_str::<EarlierStagingWal>(&append)
+            .expect("an earlier build reads an append's record");
+        let refused = serde_json::from_str::<EarlierStagingWal>(&flush)
+            .expect_err("an earlier build must not read an inline flush's record");
+        assert!(
+            refused
+                .to_string()
+                .contains("unknown variant `inline_flush`"),
+            "{refused}"
+        );
+
+        let read: StagingWal = serde_json::from_str(&flush).expect("read a flush's record");
+        assert_eq!(read.target_kind, StagingWalTargetKind::CurrentSnapshot);
+        assert_eq!(read.replaces_inlined, ["e1", "e2"]);
+        let read: StagingWal = serde_json::from_str(&append).expect("read an append's record");
+        assert_eq!(read.replaces_inlined, Vec::<String>::new());
+    }
+
+    /// A record whose kind and entries disagree is not one this build wrote, so
+    /// it is not read as either kind.
+    #[test]
+    fn a_record_whose_kind_and_entries_disagree_is_refused() {
+        for record in [
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":[],"created_at":"t"}"#,
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"current_snapshot","staged_files":[],"created_at":"t","replaces_inlined":["e1"]}"#,
+        ] {
+            let refused = serde_json::from_str::<StagingWal>(record)
+                .expect_err("a record whose kind and entries disagree");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("names inline entries if and only if it is an inline flush's"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inline_flush_record_that_names_no_file_is_refused() {
+        let refused = serde_json::from_str::<StagingWal>(
+            r#"{"table_name":"logs","target_snapshot":"s1","target_kind":"inline_flush","staged_files":[],"created_at":"t","replaces_inlined":["e1"]}"#,
+        )
+        .expect_err("an inline flush's record that names no staged file");
+        assert!(
+            refused
+                .to_string()
+                .contains("an inline flush's staging WAL names no staged file"),
+            "{refused}"
+        );
     }
 }

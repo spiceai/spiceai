@@ -1,0 +1,623 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Metastore placement and lifecycle of Cayenne full-text index runs.
+//!
+//! The publication contract is to upload the run first, then add its
+//! [`IndexRunRecord`] in the transaction that publishes the covered data files.
+//! Readers use the data snapshot and its deletion vectors to decide which
+//! postings are visible. When compaction replaces some covered files, the run
+//! can still serve its other files. Reclamation waits until no retained snapshot
+//! can read any covered file. Reclamation therefore uses run coverage and the
+//! retained snapshots, including for objects under `_fts_index/`. Uploaded
+//! objects with unresolved publication outcomes must survive orphan collection.
+//! Inline and memory-tier rows get persisted runs when a checkpoint writes
+//! their Vortex files.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use parking_lot::Mutex;
+
+use crate::provider::uncommitted_files::UncommittedFiles;
+use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
+use cayenne_text_search::{EncodedRun, FullTextColumn};
+use object_store::path::Path;
+
+use crate::metadata::IndexRunRecord;
+
+type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
+type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
+
+/// Full-text indexing for one physical column, supplied by the table's caller.
+pub struct FullTextWrite {
+    column: String,
+    analyzer_id: String,
+    analyze: Arc<Analyzer>,
+    search: NativeTextSearchConfig,
+}
+
+/// A nonzero `usize` known at compile time.
+const fn nonzero(value: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(value) {
+        Some(value) => value,
+        None => panic!("value must be nonzero"),
+    }
+}
+
+/// Full-text index state shared by every table on one [`CayenneContext`](crate::CayenneContext).
+#[derive(Debug)]
+pub(crate) struct FullTextIndexState {
+    run_headers: RunHeaderCache,
+}
+
+impl FullTextIndexState {
+    pub(crate) fn new(config: FullTextIndexConfig) -> Self {
+        Self {
+            run_headers: RunHeaderCache::new(config.run_header_cache_bytes),
+        }
+    }
+
+    /// Decoded run headers kept between native searches.
+    pub(crate) fn run_headers(&self) -> &RunHeaderCache {
+        &self.run_headers
+    }
+}
+
+const DEFAULT_RUN_HEADER_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(1 << 30) {
+    Some(bytes) => bytes,
+    None => panic!("the default run header cache size is nonzero"),
+};
+
+/// Sizes of the full-text index state that a [`CayenneContext`](crate::CayenneContext) holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullTextIndexConfig {
+    /// Bytes of encoded run headers kept in memory between searches.
+    pub run_header_cache_bytes: NonZeroU64,
+}
+
+impl Default for FullTextIndexConfig {
+    fn default() -> Self {
+        Self {
+            run_header_cache_bytes: DEFAULT_RUN_HEADER_CACHE_BYTES,
+        }
+    }
+}
+
+/// Tuning for the native full-text index: how runs upload, and how `text_search` and
+/// `text_match` read them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeTextSearchConfig {
+    /// Tuning passed to the run reader.
+    pub text_search: TextSearchConfig,
+    /// Data files read at the same time when matching rows are read back.
+    pub hydrate_concurrency: NonZeroUsize,
+    /// Rows per output batch when no data file is read.
+    pub output_batch_rows: NonZeroUsize,
+    /// When and how a run uploads in parts.
+    pub multipart: MultipartUpload,
+    /// Data-file rows per run that a publication stages. Bounds the memory one run takes to
+    /// encode, and lets the runs of a large write encode in parallel. A file is never split.
+    pub run_target_rows: NonZeroUsize,
+    /// Runs a publication encodes and uploads at the same time, at most the available
+    /// parallelism.
+    pub run_max_parallel: NonZeroUsize,
+}
+
+impl Default for NativeTextSearchConfig {
+    fn default() -> Self {
+        Self {
+            text_search: TextSearchConfig::default(),
+            hydrate_concurrency: nonzero(8),
+            output_batch_rows: nonzero(8192),
+            multipart: MultipartUpload::default(),
+            run_target_rows: nonzero(1_000_000),
+            run_max_parallel: nonzero(8),
+        }
+    }
+}
+
+/// Multipart upload sizes for index runs. A part is never larger than the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipartUpload {
+    threshold_bytes: NonZeroUsize,
+    part_bytes: NonZeroUsize,
+}
+
+/// A multipart part size that is larger than its threshold.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display(
+    "Multipart part size {part_bytes} bytes is larger than the multipart threshold {threshold_bytes} bytes"
+))]
+pub struct PartLargerThanThreshold {
+    part_bytes: usize,
+    threshold_bytes: usize,
+}
+
+impl MultipartUpload {
+    /// Runs larger than `threshold_bytes` upload in parts of `part_bytes`.
+    ///
+    /// # Errors
+    /// Returns an error if `part_bytes` is larger than `threshold_bytes`.
+    pub fn new(
+        threshold_bytes: NonZeroUsize,
+        part_bytes: NonZeroUsize,
+    ) -> Result<Self, PartLargerThanThreshold> {
+        if part_bytes > threshold_bytes {
+            return Err(PartLargerThanThreshold {
+                part_bytes: part_bytes.get(),
+                threshold_bytes: threshold_bytes.get(),
+            });
+        }
+        Ok(Self {
+            threshold_bytes,
+            part_bytes,
+        })
+    }
+
+    /// Runs larger than this upload in parts.
+    #[must_use]
+    pub fn threshold_bytes(self) -> NonZeroUsize {
+        self.threshold_bytes
+    }
+
+    /// Part size of a multipart run upload.
+    #[must_use]
+    pub fn part_bytes(self) -> NonZeroUsize {
+        self.part_bytes
+    }
+}
+
+impl Default for MultipartUpload {
+    fn default() -> Self {
+        Self {
+            threshold_bytes: nonzero(64 << 20),
+            part_bytes: nonzero(32 << 20),
+        }
+    }
+}
+
+pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
+
+pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
+    use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .build()
+}
+
+impl FullTextWrite {
+    /// Index text with the analyzer used by the local native search demo.
+    #[must_use]
+    pub fn for_local_search(column: String) -> Self {
+        use tantivy::tokenizer::TokenStream;
+        Self::new(column, SIMPLE_ANALYZER.to_owned(), |text, emit| {
+            let mut analyzer = demo_analyzer();
+            let mut tokens = analyzer.token_stream(text);
+            while tokens.advance() {
+                let token = tokens.token();
+                emit(&token.text, token.position as u64)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Describe the indexed column and the analyzer used for every row.
+    ///
+    /// An analyzer emits each normalized term and its row-relative position.
+    /// It must stop and propagate an error from the emitter.
+    pub fn new(
+        column: String,
+        analyzer_id: String,
+        analyze: impl Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            column,
+            analyzer_id,
+            analyze: Arc::new(analyze),
+            search: NativeTextSearchConfig::default(),
+        }
+    }
+
+    /// Replace the default tuning of index uploads and native searches.
+    #[must_use]
+    pub fn with_search_config(mut self, search: NativeTextSearchConfig) -> Self {
+        self.search = search;
+        self
+    }
+
+    pub(crate) fn search_config(&self) -> NativeTextSearchConfig {
+        self.search
+    }
+
+    pub(crate) fn validate(
+        &self,
+        schema: &arrow_schema::Schema,
+    ) -> crate::catalog::CatalogResult<()> {
+        if self.analyzer_id.is_empty()
+            || !schema.field_with_name(&self.column).is_ok_and(|field| {
+                matches!(
+                    field.data_type(),
+                    arrow_schema::DataType::Utf8
+                        | arrow_schema::DataType::LargeUtf8
+                        | arrow_schema::DataType::Utf8View
+                )
+            })
+        {
+            return Err(crate::CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "Full-text indexing requires a UTF-8 column '{}' and an analyzer identity",
+                    self.column
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn column(&self) -> FullTextColumn<'_> {
+        FullTextColumn {
+            name: &self.column,
+            analyzer: &self.analyzer_id,
+        }
+    }
+
+    pub(crate) fn observer(
+        self: &Arc<Self>,
+        snapshot: String,
+        files: Arc<UncommittedFiles>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Arc<WriteObserver> {
+        Arc::new(WriteObserver {
+            config: Arc::clone(self),
+            snapshot,
+            files,
+            pool: Arc::clone(pool),
+            pending: Mutex::default(),
+        })
+    }
+}
+
+pub(crate) fn validate_storage(
+    catalog: &dyn crate::MetadataCatalog,
+    path: &str,
+    has_store: bool,
+    memory_mode: bool,
+) -> crate::catalog::CatalogResult<()> {
+    if !has_store
+        || !crate::metastore_layout::is_object_native_data_path(path)
+        || memory_mode
+        || !catalog
+            .as_any()
+            .is::<crate::metastore::object_native::ObjectNativeCatalog>()
+    {
+        return Err(crate::CatalogError::InvalidOperationNoSource {
+            message: "Full-text run writing requires object-native file storage".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
+
+struct PendingFile {
+    rows: u64,
+    arrays: Vec<ArrayRef>,
+    memory: MemoryReservation,
+}
+
+impl PendingFile {
+    fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        Self {
+            rows: 0,
+            arrays: Vec::new(),
+            memory: MemoryConsumer::new("CayenneFullTextWrite").register(pool),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ObservedFile {
+    arrays: Vec<ArrayRef>,
+    _memory: MemoryReservation,
+}
+
+impl ObservedFile {
+    /// Physical rows captured for the file.
+    pub(crate) fn row_count(&self) -> usize {
+        self.arrays.iter().map(arrow::array::Array::len).sum()
+    }
+}
+
+pub(crate) struct WriteObserver {
+    config: Arc<FullTextWrite>,
+    snapshot: String,
+    files: Arc<UncommittedFiles>,
+    pool: Arc<dyn MemoryPool>,
+    pending: Mutex<HashMap<String, Result<PendingFile, String>>>,
+}
+
+impl fmt::Debug for WriteObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FullTextWriteObserver")
+            .field("snapshot", &self.snapshot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl vortex_datafusion::VortexWriteObserver for WriteObserver {
+    fn batch_written(&self, path: &Path, first: u64, batch: &RecordBatch) {
+        let Some(name) = path.filename() else {
+            return;
+        };
+        let mut pending = self.pending.lock();
+        let capture = pending
+            .entry(name.to_owned())
+            .or_insert_with(|| Ok(PendingFile::new(&self.pool)));
+        let Ok(file) = capture else {
+            return;
+        };
+        if file.rows != first {
+            *capture = Err(format!("Invalid physical row offset for '{name}'"));
+            return;
+        }
+        let Some(column) = batch.column_by_name(&self.config.column) else {
+            *capture = Err(format!(
+                "Missing full-text column '{}' in '{name}'",
+                self.config.column
+            ));
+            return;
+        };
+        if let Err(error) = file.memory.try_grow(column.get_array_memory_size()) {
+            *capture = Err(error.to_string());
+            return;
+        }
+        let Some(rows) = file.rows.checked_add(batch.num_rows() as u64) else {
+            *capture = Err(format!("Physical row count overflow for '{name}'"));
+            return;
+        };
+        file.rows = rows;
+        file.arrays.push(Arc::clone(column));
+    }
+
+    fn file_written(
+        &self,
+        path: &Path,
+        _size: u64,
+        footer: &vortex::file::Footer,
+        _partition: Option<&[datafusion::scalar::ScalarValue]>,
+        _digest: Option<u128>,
+    ) {
+        let Some(name) = path.filename() else {
+            return;
+        };
+        let captured = self
+            .pending
+            .lock()
+            .remove(name)
+            .unwrap_or_else(|| Ok(PendingFile::new(&self.pool)));
+        let captured = captured.and_then(|file| {
+            if file.rows != footer.row_count() {
+                return Err(format!(
+                    "Captured {} full-text rows for '{name}', expected {}",
+                    file.rows,
+                    footer.row_count()
+                ));
+            }
+            Ok(Arc::new(ObservedFile {
+                arrays: file.arrays,
+                _memory: file.memory,
+            }))
+        });
+        self.files.note_full_text(&self.snapshot, name, captured);
+    }
+}
+
+/// Memory reserved per row while a run is built: its length in the builder and the output.
+const RUN_BYTES_PER_ROW: usize = 64;
+/// Memory reserved per token while a run is built: its position and listing share in the
+/// builder, the same again in the output, and the term's share of the dictionary.
+const RUN_BYTES_PER_TOKEN: usize = 48;
+
+pub(crate) fn encode_observed(
+    config: &FullTextWrite,
+    files: &[(String, Arc<ObservedFile>)],
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), String> {
+    use cayenne_text_search::RunBuilder;
+
+    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
+    // Tokens go straight into the builder's posting lists; no analyzed copy of the snapshot
+    // is kept.
+    let mut builder = RunBuilder::default();
+    for (name, file) in files {
+        builder
+            .start_file(name)
+            .map_err(|error| error.to_string())?;
+        for array in &file.arrays {
+            for row in 0..array.len() {
+                let text = string_at(array, row)?;
+                memory
+                    .try_grow(RUN_BYTES_PER_ROW)
+                    .map_err(|error| error.to_string())?;
+                if !text.is_empty() {
+                    (config.analyze)(text, &mut |term, position| {
+                        memory
+                            .try_grow(RUN_BYTES_PER_TOKEN.saturating_add(term.len()))
+                            .map_err(|error| error.to_string())?;
+                        builder
+                            .add_token(term, position)
+                            .map_err(|error| error.to_string())
+                    })?;
+                }
+                builder
+                    .end_row(text.len() as u64)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    let run = builder.finish().map_err(|error| error.to_string())?;
+    Ok((run, memory))
+}
+
+fn string_at(array: &ArrayRef, row: usize) -> Result<&str, String> {
+    if array.is_null(row) {
+        return Ok("");
+    }
+    let array = array.as_any();
+    if let Some(values) = array.downcast_ref::<StringViewArray>() {
+        return Ok(values.value(row));
+    }
+    if let Some(values) = array.downcast_ref::<StringArray>() {
+        return Ok(values.value(row));
+    }
+    if let Some(values) = array.downcast_ref::<LargeStringArray>() {
+        return Ok(values.value(row));
+    }
+    Err("Full-text index requires a UTF-8 column".to_owned())
+}
+
+pub(crate) async fn upload(
+    store: &Arc<dyn object_store::ObjectStore>,
+    path: &Path,
+    bytes: Vec<u8>,
+    multipart: MultipartUpload,
+) -> object_store::Result<()> {
+    use object_store::{ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
+
+    let bytes = bytes::Bytes::from(bytes);
+    if bytes.len() > multipart.threshold_bytes().get() {
+        // A run's name is the hash of its bytes, so writing over an existing object writes
+        // the same bytes: a large run needs no create-only condition, which multipart
+        // uploads do not support.
+        let mut upload = WriteMultipart::new_with_chunk_size(
+            store.put_multipart(path).await?,
+            multipart.part_bytes().get(),
+        );
+        upload.put(bytes);
+        upload.finish().await?;
+        return Ok(());
+    }
+    match store
+        .put_opts(
+            path,
+            bytes.clone().into(),
+            PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. })
+            if store.get(path).await?.bytes().await? == bytes =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Create the metastore record for an uploaded full-text run.
+#[must_use]
+pub fn index_run_record(
+    table_id: &str,
+    column: &FullTextColumn<'_>,
+    run: &EncodedRun,
+) -> IndexRunRecord {
+    IndexRunRecord {
+        table_id: table_id.to_owned(),
+        index_key: column.index_key(),
+        run_name: run.run_name(),
+        row_count: run.row_count,
+        size_bytes: run.bytes.len() as u64,
+    }
+}
+
+/// Object-store path of a full-text run under a table's storage root.
+#[must_use]
+pub fn object_path(table_root: &Path, record: &IndexRunRecord) -> Path {
+    cayenne_text_search::object_path(table_root, &record.index_key, &record.run_name)
+}
+
+/// Whether a metastore row belongs to the reserved full-text index namespace.
+pub(crate) fn owns_index_key(key: &str) -> bool {
+    key.starts_with("fts-")
+}
+
+#[cfg(test)]
+mod tests {
+    use cayenne_text_search::{IndexedFile, IndexedRow, encode_run};
+
+    use super::*;
+
+    #[test]
+    fn multipart_part_cannot_exceed_threshold() {
+        let default = MultipartUpload::default();
+        assert!(default.part_bytes() <= default.threshold_bytes());
+        assert_eq!(
+            MultipartUpload::new(nonzero(10), nonzero(10)).ok(),
+            Some(MultipartUpload {
+                threshold_bytes: nonzero(10),
+                part_bytes: nonzero(10),
+            })
+        );
+        assert!(matches!(
+            MultipartUpload::new(nonzero(10), nonzero(11)),
+            Err(PartLargerThanThreshold {
+                part_bytes: 11,
+                threshold_bytes: 10,
+            })
+        ));
+    }
+
+    #[test]
+    fn metastore_record_names_the_encoded_run() {
+        let column = FullTextColumn {
+            name: "body",
+            analyzer: "example-analyzer-v1",
+        };
+        let run = encode_run(&[IndexedFile {
+            name: "a.vortex",
+            rows: &[IndexedRow {
+                byte_len: 0,
+                tokens: &[],
+            }],
+        }])
+        .expect("encode one null physical row");
+        let key = column.index_key();
+        let run_name = run.run_name();
+        let record = index_run_record("table-id", &column, &run);
+        assert_eq!(
+            record,
+            IndexRunRecord {
+                table_id: "table-id".to_owned(),
+                index_key: key.clone(),
+                run_name: run_name.clone(),
+                row_count: 1,
+                size_bytes: 72,
+            }
+        );
+        assert_eq!(
+            object_path(&Path::from("table-id"), &record).as_ref(),
+            format!("table-id/_fts_index/{key}/{run_name}"),
+        );
+    }
+}

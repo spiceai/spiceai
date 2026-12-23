@@ -30,6 +30,12 @@ limitations under the License.
 //! `drain_in_flight_maintenance`, so they exercise production scheduling rather
 //! than the deterministic `drain_orphan_dv_sweep` drain the collector's own tests
 //! use.
+//!
+//! The scenarios on the object-native location run twice: with deletion vectors
+//! written as objects ([`InlineDeletionVectors::Never`]), whose files the sweep
+//! must unlink, and at the default, where a table there carries each small
+//! vector inline in its metastore record and the sweep reclaims catalog entries
+//! only. The rest write objects.
 
 #![allow(clippy::expect_used)]
 
@@ -38,6 +44,7 @@ use crate::common;
 use arrow::array::{BinaryArray, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use cayenne::metadata::{CreateTableOptions, DeleteFile, DeletionMode, DeletionType, VortexConfig};
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneContext, CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use common::TestFixture;
 use datafusion::datasource::TableProvider;
@@ -58,9 +65,12 @@ const SWEEP_MIN_FILES: usize = 20;
 /// trigger fires and each test drives the floor-advancing pass itself.
 const NO_AUTOMATIC_COMPACTION: usize = 1_000_000;
 
-test_with_backends!(bake_publication_schedules_orphan_dv_cleanup_impl);
-test_with_backends!(protected_subset_merge_schedules_orphan_dv_cleanup_impl);
-test_with_backends!(scheduled_cleanup_keeps_a_deletion_vector_still_needed_impl);
+test_on_data_store!(bake_publication_schedules_orphan_dv_cleanup_impl);
+test_on_data_store!(bake_publication_schedules_orphan_dv_cleanup_inline_impl);
+test_on_data_store!(protected_subset_merge_schedules_orphan_dv_cleanup_impl);
+test_on_data_store!(protected_subset_merge_schedules_orphan_dv_cleanup_inline_impl);
+test_on_data_store!(scheduled_cleanup_keeps_a_deletion_vector_still_needed_impl);
+test_on_data_store!(scheduled_cleanup_keeps_a_deletion_vector_still_needed_inline_impl);
 test_with_backends!(provider_open_replays_an_orphan_backlog_left_by_a_crash_impl);
 test_with_backends!(scheduled_cleanup_waits_for_the_orphan_threshold_impl);
 test_with_backends!(scheduled_cleanup_keeps_a_deletion_vector_the_cold_tier_needs_impl);
@@ -73,10 +83,22 @@ test_with_backends!(scheduled_cleanup_keeps_a_deletion_vector_the_cold_tier_need
 /// every DV it orphaned on disk and in `cayenne_delete_file`, so it must signal
 /// the sweep that reclaims them.
 async fn bake_publication_schedules_orphan_dv_cleanup_impl(fixture: TestFixture) -> TestResult {
+    bake_publication_schedules_orphan_dv_cleanup(fixture, InlineDeletionVectors::Never).await
+}
+
+async fn bake_publication_schedules_orphan_dv_cleanup_inline_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    bake_publication_schedules_orphan_dv_cleanup(fixture, InlineDeletionVectors::default()).await
+}
+
+async fn bake_publication_schedules_orphan_dv_cleanup(
+    fixture: TestFixture,
+    vectors: InlineDeletionVectors,
+) -> TestResult {
     let table_name = "orphan_dv_bake";
     let ctx = SessionContext::new();
-    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env()).await?;
-    let base_dir = fixture.data_path.join(table_name);
+    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env(), vectors).await?;
 
     // One key, upserted repeatedly: every upsert but the first writes a key DV
     // that shadows the previous copy, and lands its own protected snapshot.
@@ -89,8 +111,8 @@ async fn bake_publication_schedules_orphan_dv_cleanup_impl(fixture: TestFixture)
         "precondition: more than the sweep threshold of key DVs exist, got {before}"
     );
     assert_eq!(
-        count_arrow_files(&base_dir),
-        before,
+        count_arrow_files(&fixture, &table).await,
+        vector_objects(&fixture, vectors, before),
         "every catalog key-DV row has its .arrow file on disk before the bake"
     );
 
@@ -106,8 +128,8 @@ async fn bake_publication_schedules_orphan_dv_cleanup_impl(fixture: TestFixture)
         "the bake must schedule the orphaned-DV sweep: {before} key DVs before, {after} after"
     );
     assert_eq!(
-        count_arrow_files(&base_dir),
-        after,
+        count_arrow_files(&fixture, &table).await,
+        vector_objects(&fixture, vectors, after),
         "reclaimed .arrow files must be unlinked, not just dropped from the catalog"
     );
     assert_eq!(
@@ -125,10 +147,23 @@ async fn bake_publication_schedules_orphan_dv_cleanup_impl(fixture: TestFixture)
 async fn protected_subset_merge_schedules_orphan_dv_cleanup_impl(
     fixture: TestFixture,
 ) -> TestResult {
+    protected_subset_merge_schedules_orphan_dv_cleanup(fixture, InlineDeletionVectors::Never).await
+}
+
+async fn protected_subset_merge_schedules_orphan_dv_cleanup_inline_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    protected_subset_merge_schedules_orphan_dv_cleanup(fixture, InlineDeletionVectors::default())
+        .await
+}
+
+async fn protected_subset_merge_schedules_orphan_dv_cleanup(
+    fixture: TestFixture,
+    vectors: InlineDeletionVectors,
+) -> TestResult {
     let table_name = "orphan_dv_subset";
     let ctx = SessionContext::new();
-    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env()).await?;
-    let base_dir = fixture.data_path.join(table_name);
+    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env(), vectors).await?;
 
     upsert_key(&fixture, &table, 1, 0..=SWEEP_MIN_FILES + 5).await?;
     quiesce(&table).await?;
@@ -139,7 +174,8 @@ async fn protected_subset_merge_schedules_orphan_dv_cleanup_impl(
         "precondition: more than the sweep threshold of key DVs exist, got {before}"
     );
 
-    let table = reopen_with_size_tier_merge_armed(&fixture, table_name, ctx.runtime_env()).await?;
+    let table =
+        reopen_with_size_tier_merge_armed(&fixture, table_name, ctx.runtime_env(), vectors).await?;
     // Settle the reopen's own startup pass before the merge, so what is reclaimed
     // below is attributable to the merge's signal and not to a startup worker
     // still in flight.
@@ -163,8 +199,8 @@ async fn protected_subset_merge_schedules_orphan_dv_cleanup_impl(
          {after} after"
     );
     assert_eq!(
-        count_arrow_files(&base_dir),
-        after,
+        count_arrow_files(&fixture, &table).await,
+        vector_objects(&fixture, vectors, after),
         "reclaimed .arrow files must be unlinked, not just dropped from the catalog"
     );
     assert_eq!(
@@ -184,10 +220,27 @@ async fn protected_subset_merge_schedules_orphan_dv_cleanup_impl(
 async fn scheduled_cleanup_keeps_a_deletion_vector_still_needed_impl(
     fixture: TestFixture,
 ) -> TestResult {
+    scheduled_cleanup_keeps_a_deletion_vector_still_needed(fixture, InlineDeletionVectors::Never)
+        .await
+}
+
+async fn scheduled_cleanup_keeps_a_deletion_vector_still_needed_inline_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    scheduled_cleanup_keeps_a_deletion_vector_still_needed(
+        fixture,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+async fn scheduled_cleanup_keeps_a_deletion_vector_still_needed(
+    fixture: TestFixture,
+    vectors: InlineDeletionVectors,
+) -> TestResult {
     let table_name = "orphan_dv_needed";
     let ctx = SessionContext::new();
-    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env()).await?;
-    let base_dir = fixture.data_path.join(table_name);
+    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env(), vectors).await?;
 
     upsert_key(&fixture, &table, 1, 0..=SWEEP_MIN_FILES + 5).await?;
     quiesce(&table).await?;
@@ -201,7 +254,8 @@ async fn scheduled_cleanup_keeps_a_deletion_vector_still_needed_impl(
     // snapshots unmerged with their own thresholds. The floor lands on the older
     // of those, below the newest DVs — which still shadow rows in the snapshots
     // the merge did not touch.
-    let table = reopen_with_size_tier_merge_armed(&fixture, table_name, ctx.runtime_env()).await?;
+    let table =
+        reopen_with_size_tier_merge_armed(&fixture, table_name, ctx.runtime_env(), vectors).await?;
     // Settle the reopen's own startup pass before the merge, so what is reclaimed
     // below is attributable to the merge's signal and not to a startup worker
     // still in flight.
@@ -228,8 +282,8 @@ async fn scheduled_cleanup_keeps_a_deletion_vector_still_needed_impl(
         "a DV above the surviving-sequence floor must be RETAINED, not swept"
     );
     assert_eq!(
-        count_arrow_files(&base_dir),
-        after,
+        count_arrow_files(&fixture, &table).await,
+        vector_objects(&fixture, vectors, after),
         "the retained DV keeps its .arrow file; only the reclaimed ones are unlinked"
     );
     assert_eq!(
@@ -240,7 +294,7 @@ async fn scheduled_cleanup_keeps_a_deletion_vector_still_needed_impl(
 
     // A reopen reloads the deletion index from the retained `.arrow` files and
     // errors if one the floor still needs went missing.
-    let reopened = reopen(&fixture, table_name, ctx.runtime_env()).await?;
+    let reopened = reopen(&fixture, table_name, ctx.runtime_env(), vectors).await?;
     assert_eq!(
         read_ids(&ctx, &reopened, table_name).await?,
         vec![1],
@@ -265,8 +319,13 @@ async fn provider_open_replays_an_orphan_backlog_left_by_a_crash_impl(
 ) -> TestResult {
     let table_name = "orphan_dv_startup";
     let ctx = SessionContext::new();
-    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env()).await?;
-    let base_dir = fixture.data_path.join(table_name);
+    let table = create_key_upsert_table(
+        &fixture,
+        table_name,
+        ctx.runtime_env(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
 
     insert_row(&table, 1, 100).await?;
     quiesce(&table).await?;
@@ -281,7 +340,13 @@ async fn provider_open_replays_an_orphan_backlog_left_by_a_crash_impl(
         "precondition: the crashed process left a backlog above the sweep threshold"
     );
 
-    let reopened = reopen(&fixture, table_name, ctx.runtime_env()).await?;
+    let reopened = reopen(
+        &fixture,
+        table_name,
+        ctx.runtime_env(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
     reopened.drain_in_flight_maintenance().await?;
 
     assert_eq!(
@@ -297,7 +362,7 @@ async fn provider_open_replays_an_orphan_backlog_left_by_a_crash_impl(
         );
     }
     assert_eq!(
-        count_arrow_files(&base_dir),
+        count_arrow_files(&fixture, &table).await,
         0,
         "no orphaned .arrow file survives the startup replay"
     );
@@ -317,7 +382,13 @@ async fn provider_open_replays_an_orphan_backlog_left_by_a_crash_impl(
 async fn scheduled_cleanup_waits_for_the_orphan_threshold_impl(fixture: TestFixture) -> TestResult {
     let table_name = "orphan_dv_threshold";
     let ctx = SessionContext::new();
-    let table = create_key_upsert_table(&fixture, table_name, ctx.runtime_env()).await?;
+    let table = create_key_upsert_table(
+        &fixture,
+        table_name,
+        ctx.runtime_env(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
 
     insert_row(&table, 1, 100).await?;
     quiesce(&table).await?;
@@ -325,7 +396,13 @@ async fn scheduled_cleanup_waits_for_the_orphan_threshold_impl(fixture: TestFixt
     let below = SWEEP_MIN_FILES - 1;
     seed_orphan_delete_files(&fixture, &table, below, 0).await?;
 
-    let reopened = reopen(&fixture, table_name, ctx.runtime_env()).await?;
+    let reopened = reopen(
+        &fixture,
+        table_name,
+        ctx.runtime_env(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
     reopened.drain_in_flight_maintenance().await?;
     assert_eq!(
         key_dv_count(&fixture, &table).await,
@@ -335,7 +412,13 @@ async fn scheduled_cleanup_waits_for_the_orphan_threshold_impl(fixture: TestFixt
 
     // One more orphan reaches the threshold.
     seed_orphan_delete_files(&fixture, &reopened, 1, 0).await?;
-    let reopened = reopen(&fixture, table_name, ctx.runtime_env()).await?;
+    let reopened = reopen(
+        &fixture,
+        table_name,
+        ctx.runtime_env(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
     reopened.drain_in_flight_maintenance().await?;
     assert_eq!(
         key_dv_count(&fixture, &table).await,
@@ -384,7 +467,13 @@ async fn scheduled_cleanup_keeps_a_deletion_vector_the_cold_tier_needs_impl(
     let backlog = SWEEP_MIN_FILES + 1;
     let seeded = seed_orphan_delete_files(&fixture, &table, backlog, cold_min + 1).await?;
 
-    let reopened = reopen(&fixture, table_name, ctx.runtime_env()).await?;
+    let reopened = reopen(
+        &fixture,
+        table_name,
+        ctx.runtime_env(),
+        InlineDeletionVectors::Never,
+    )
+    .await?;
     reopened.drain_in_flight_maintenance().await?;
 
     assert_eq!(
@@ -426,10 +515,8 @@ async fn create_key_upsert_table(
     fixture: &TestFixture,
     table_name: &str,
     runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    vectors: InlineDeletionVectors,
 ) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join(table_name);
-    std::fs::create_dir_all(&table_dir)?;
-
     let options = CreateTableOptions {
         table_name: table_name.to_string(),
         schema: table_schema(),
@@ -437,7 +524,7 @@ async fn create_key_upsert_table(
         on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
             "id".to_string(),
         ]))),
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path(table_name),
         partition_column: None,
         vortex_config: parked_config(),
     };
@@ -445,10 +532,28 @@ async fn create_key_upsert_table(
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     Ok(Arc::new(
-        CayenneTableProviderBuilder::new(catalog, runtime_env)
-            .create(options)
+        fixture
+            .data_store
+            .create_with(catalog, runtime_env, options, |builder| {
+                builder.with_inline_deletion_vectors(vectors)
+            })
             .await?,
     ))
+}
+
+/// How many of `vectors_in_catalog` key deletion vectors are objects: all of
+/// them when the table writes objects or is not in the object-native location,
+/// and none when it carries these small vectors inline in its metastore record.
+fn vector_objects(
+    fixture: &TestFixture,
+    vectors: InlineDeletionVectors,
+    vectors_in_catalog: usize,
+) -> usize {
+    if vectors == InlineDeletionVectors::Never || fixture.data_store.config.is_none() {
+        vectors_in_catalog
+    } else {
+        0
+    }
 }
 
 /// Key deletion mode with every automatic compaction trigger parked, so the test
@@ -499,6 +604,7 @@ async fn create_cold_tier_table(
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     Ok(Arc::new(
         CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .with_inline_deletion_vectors(InlineDeletionVectors::Never)
             .create(options)
             .await?,
     ))
@@ -526,12 +632,16 @@ async fn reopen(
     fixture: &TestFixture,
     table_name: &str,
     runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    vectors: InlineDeletionVectors,
 ) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     Ok(Arc::new(
-        CayenneTableProviderBuilder::new(catalog, runtime_env)
-            .open(table_name)
+        fixture
+            .data_store
+            .open_with(catalog, runtime_env, table_name, |builder| {
+                builder.with_inline_deletion_vectors(vectors)
+            })
             .await?,
     ))
 }
@@ -545,6 +655,7 @@ async fn reopen_with_size_tier_merge_armed(
     fixture: &TestFixture,
     table_name: &str,
     runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    vectors: InlineDeletionVectors,
 ) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
     let config = VortexConfig {
         compaction_trigger_protected_snapshots: VortexConfig::default()
@@ -554,9 +665,13 @@ async fn reopen_with_size_tier_merge_armed(
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     Ok(Arc::new(
-        CayenneTableProviderBuilder::new(catalog, Arc::clone(&runtime_env))
-            .with_context(CayenneContext::new(&config, runtime_env, table_name))
-            .open(table_name)
+        fixture
+            .data_store
+            .open_with(catalog, Arc::clone(&runtime_env), table_name, |builder| {
+                builder
+                    .with_inline_deletion_vectors(vectors)
+                    .with_context(CayenneContext::new(&config, runtime_env, table_name))
+            })
             .await?,
     ))
 }
@@ -622,9 +737,7 @@ async fn seed_orphan_delete_files(
     sequence: i64,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     let table_id = table.metadata().table_id.clone();
-    let dir = fixture
-        .data_path
-        .join(table.metadata().table_name.clone())
+    let dir = Path::new(&table.metadata().path)
         .join(table.current_snapshot_id())
         .join("deletions");
     std::fs::create_dir_all(&dir)?;
@@ -648,6 +761,7 @@ async fn seed_orphan_delete_files(
                 deletion_type: DeletionType::KeyBased,
                 sequence_number: sequence,
                 reinsert_sequence: None,
+                inline: None,
             })
             .await?;
         paths.push(path);
@@ -675,24 +789,19 @@ fn write_empty_key_deletion_vector(path: &Path) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Count `.arrow` deletion-vector files physically present anywhere under `root`.
-fn count_arrow_files(root: &Path) -> usize {
-    fn walk(dir: &Path, count: &mut usize) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.filter_map(std::result::Result::ok) {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, count);
-            } else if path.extension().is_some_and(|ext| ext == "arrow") {
-                *count += 1;
-            }
-        }
-    }
-    let mut count = 0;
-    walk(root, &mut count);
-    count
+/// Count the deletion vectors the store holds under the table's data path, once
+/// the files a table in the object-native location keeps for the data-file
+/// retention are deleted ([`common::reclaim_delayed_deletes`]).
+async fn count_arrow_files(fixture: &TestFixture, table: &CayenneTableProvider) -> usize {
+    common::reclaim_delayed_deletes(fixture, table).await;
+    fixture
+        .data_store
+        .list_files(&table.metadata().path)
+        .await
+        .expect("list the table's data path")
+        .iter()
+        .filter(|file| file.is_deletion_vector())
+        .count()
 }
 
 async fn read_ids(

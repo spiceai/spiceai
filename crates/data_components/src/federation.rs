@@ -1237,16 +1237,11 @@ mod tests {
 
     /// Sorted rows as text, with `None` for NULL, so two engines' answers compare
     /// as multisets.
-    #[cfg(feature = "sqlite")]
     type Rows = Vec<Vec<Option<String>>>;
 
     /// What `DataFusion` returns for `plan`: the oracle the unparsed SQL is held
     /// to. Executing a plan shares no code with unparsing it.
-    #[cfg(feature = "sqlite")]
     async fn datafusion_rows(plan: &LogicalPlan) -> Rows {
-        use datafusion::arrow::array::{Array, AsArray};
-        use datafusion::arrow::compute::cast;
-
         let batches = SessionContext::new()
             .execute_logical_plan(plan.clone())
             .await
@@ -1254,6 +1249,21 @@ mod tests {
             .collect()
             .await
             .expect("execute the oracle");
+        rows_of(&batches)
+    }
+
+    /// `batches` as sorted text rows.
+    fn rows_of(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
+        let mut rows = rows_in_order(batches);
+        rows.sort();
+        rows
+    }
+
+    /// `batches` as text rows, in the order they hold them.
+    fn rows_in_order(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::compute::cast;
+
         let mut rows = Rows::new();
         for batch in batches {
             let columns = batch
@@ -1273,14 +1283,23 @@ mod tests {
                 );
             }
         }
-        rows.sort();
         rows
     }
 
-    /// What `SQLite` returns for `sql` over `tables`, each `name(id TEXT)`.
-    #[cfg(feature = "sqlite")]
+    /// What `SQLite` returns for `sql` over `tables`, each `name(id TEXT)`. A
+    /// `schema.table` name is created in an attached database of that name.
     fn sqlite_rows(tables: &[(&str, &[&str])], sql: &str) -> Rows {
         let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let mut schemas: Vec<&str> = tables
+            .iter()
+            .filter_map(|(name, _)| name.split_once('.').map(|(schema, _)| schema))
+            .collect();
+        schemas.sort_unstable();
+        schemas.dedup();
+        for schema in schemas {
+            conn.execute(&format!("ATTACH DATABASE ':memory:' AS {schema}"), [])
+                .expect("attach a schema");
+        }
         for (name, ids) in tables {
             conn.execute(&format!("CREATE TABLE {name} (id TEXT NOT NULL)"), [])
                 .expect("create a table");
@@ -1308,7 +1327,6 @@ mod tests {
 
     /// Unparses `plan` for `SQLite`, runs it over `tables`, and demands the rows
     /// `DataFusion` returns for the plan itself.
-    #[cfg(feature = "sqlite")]
     async fn assert_sqlite_returns_the_plans_rows(
         shape: &str,
         plan: &LogicalPlan,
@@ -1370,7 +1388,6 @@ mod tests {
                 nested(id_table_where("b", b, "1"), JoinType::Left),
             ),
         ];
-        #[cfg(feature = "sqlite")]
         {
             let tables = [("a", a), ("b", b), ("c", c)];
             for (shape, plan) in &shapes {
@@ -1437,7 +1454,6 @@ mod tests {
                 ),
             ),
         ];
-        #[cfg(feature = "sqlite")]
         {
             let tables = [("b", b), ("c", c)];
             for (shape, plan) in &shapes {
@@ -1453,6 +1469,743 @@ mod tests {
                  of its own: {sql}"
             );
         }
+    }
+
+    /// A `SessionContext` holding `tables`, each `name(id TEXT)`; a
+    /// `schema.table` name is created in a schema of that name.
+    async fn id_session(tables: &[(&str, &[&str])]) -> SessionContext {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let ctx = SessionContext::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        for (name, ids) in tables {
+            if let Some((schema_name, _)) = name.split_once('.') {
+                ctx.sql(&format!("CREATE SCHEMA IF NOT EXISTS {schema_name}"))
+                    .await
+                    .expect("create a schema");
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(ids.to_vec()))],
+            )
+            .expect("build the id batch");
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+                .expect("build the id table");
+            ctx.register_table(*name, Arc::new(table))
+                .expect("register a table");
+        }
+        ctx
+    }
+
+    /// A plan `SessionContext` builds from `sql` over `tables`, each
+    /// `name(id TEXT)`, analyzed but not optimized: the shape the SQL spells.
+    async fn sql_plan(tables: &[(&str, &[&str])], sql: &str) -> LogicalPlan {
+        id_session(tables)
+            .await
+            .sql(sql)
+            .await
+            .expect("plan the SQL")
+            .logical_plan()
+            .clone()
+    }
+
+    /// Unparses `plan` and runs the SQL on `DataFusion` and on `SQLite` over
+    /// `tables`, demanding the rows `DataFusion` returns for the plan itself.
+    async fn assert_unparsed_sql_returns_the_plans_rows(
+        shape: &str,
+        plan: &LogicalPlan,
+        tables: &[(&str, &[&str])],
+    ) {
+        let expected = datafusion_rows(plan).await;
+        assert!(
+            expected.len() > 1,
+            "{shape}: the plan returns {} row(s), too few for a wrong scope to change",
+            expected.len()
+        );
+        let sql = unparse_with("default", &DefaultDialect {}, plan);
+        let batches = id_session(tables)
+            .await
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: DataFusion refused {sql}: {error}"))
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: DataFusion could not run {sql}: {error}"));
+        assert_eq!(
+            rows_of(&batches),
+            expected,
+            "{shape}: DataFusion returned other rows than the plan for: {sql}"
+        );
+        assert_sqlite_returns_the_plans_rows(shape, plan, tables).await;
+    }
+
+    /// Regression test for #17396: unparsing is top-down, and each row limit was
+    /// written over the one already on the query, so `LIMIT 3 OFFSET 2` over
+    /// `LIMIT 5` came out as `LIMIT 5 OFFSET 2` and returned five rows. Stacked
+    /// limits are merged, and a limit that runs before another clause reads its
+    /// rows from a named derived table (spiceai/datafusion#269), so the outer
+    /// clause cannot decide which rows the limit keeps. Guards the fork's
+    /// row-limit fixes (spiceai/datafusion#331, spiceai/datafusion#269).
+    #[tokio::test]
+    async fn stacked_row_limits_return_the_plans_rows() {
+        let a: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
+        let sorted = || {
+            LogicalPlanBuilder::from(id_table("a", a))
+                .sort(vec![col("a.id").sort(true, false)])
+                .expect("sort")
+        };
+        let shapes = [
+            (
+                "LIMIT 3 OFFSET 2 over LIMIT 5",
+                sorted()
+                    .limit(0, Some(5))
+                    .expect("inner limit")
+                    .limit(2, Some(3))
+                    .expect("outer limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                "LIMIT 2 over ORDER BY id DESC over ORDER BY id ASC",
+                sorted()
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // A sort over a limit runs after it. One `SELECT` cannot state that,
+                // because its `ORDER BY` would decide which rows the `LIMIT` keeps,
+                // so the limited rows come from a derived table.
+                "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // Rows are compared as sets, so the outer limit is what makes a
+                // lost outer sort visible: it keeps 3 and 2, not 1 and 2.
+                "LIMIT 2 over ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("outer limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                "UNION ALL of (a LIMIT 1) and b",
+                LogicalPlanBuilder::from(
+                    sorted()
+                        .limit(0, Some(1))
+                        .expect("limit")
+                        .build()
+                        .expect("build"),
+                )
+                .union(id_table("b", &["x", "y"]))
+                .expect("union")
+                .build()
+                .expect("build"),
+            ),
+        ];
+        let tables = [("a", a), ("b", &["x", "y"][..])];
+        for (shape, plan) in &shapes {
+            assert_unparsed_sql_returns_the_plans_rows(shape, plan, &tables).await;
+        }
+    }
+
+    /// Regression test for #17399: a join input that projects a filtered scan
+    /// was emitted as a derived table, which hides the scan's name from the
+    /// join's `ON` (`no such column: a.id`). Guards the fork's join-input fix
+    /// (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_join_input_projecting_a_filtered_scan_keeps_its_name() {
+        let a: &[&str] = &["1", "2", "3"];
+        let b: &[&str] = &["2", "3", "4"];
+        let input = LogicalPlanBuilder::from(id_table("a", a))
+            .filter(col("a.id").gt(lit("1")))
+            .expect("filter")
+            .project(vec![col("a.id")])
+            .expect("projection")
+            .build()
+            .expect("build input");
+        let plan = LogicalPlanBuilder::from(input)
+            .join(
+                id_table("b", b),
+                JoinType::Inner,
+                (vec!["a.id"], vec!["b.id"]),
+                None,
+            )
+            .expect("join")
+            .project(vec![col("a.id"), col("b.id")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        assert_unparsed_sql_returns_the_plans_rows(
+            "(a WHERE id > '1') JOIN b",
+            &plan,
+            &[("a", a), ("b", b)],
+        )
+        .await;
+    }
+
+    /// A volatile filter on a join input is drawn once per row of that input in
+    /// the plan. Written into the join's `ON` or `WHERE`, it would be drawn once
+    /// per joined row, keeping a row for some of its matches and dropping it for
+    /// others, so the unparser refuses the input. Guards the fork's refusal
+    /// (spiceai/datafusion#332).
+    #[test]
+    fn a_volatile_filter_on_a_join_input_is_refused() {
+        use datafusion::functions::expr_fn::random;
+
+        for projected in [true, false] {
+            for join_type in [JoinType::Inner, JoinType::Left] {
+                let filtered = LogicalPlanBuilder::from(id_table("b", &["1"]))
+                    .filter(random().lt(lit(0.5)))
+                    .expect("filter");
+                let filtered = if projected {
+                    filtered.project(vec![col("b.id")]).expect("project")
+                } else {
+                    filtered
+                };
+                let plan = LogicalPlanBuilder::from(id_table("a", &["1", "1"]))
+                    .join(
+                        filtered.build().expect("build input"),
+                        join_type,
+                        (vec!["a.id"], vec!["b.id"]),
+                        None,
+                    )
+                    .expect("join")
+                    .project(vec![col("a.id"), col("b.id")])
+                    .expect("project")
+                    .build()
+                    .expect("build");
+                let error = Unparser::new(&DefaultDialect {})
+                    .plan_to_sql(&plan)
+                    .map(|statement| statement.to_string())
+                    .expect_err("a volatile filter on a join input must be refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Unparsing a volatile filter on a join input is not supported"),
+                    "projected={projected} {join_type}: refused for another reason: {error}"
+                );
+            }
+        }
+    }
+
+    /// `SQLite` flattens a derived table into the query that selects from it and
+    /// then evaluates a volatile output once for each reference to it, unless a
+    /// `LIMIT` inside the derived table stops it. So the `ORDER BY` and `LIMIT`
+    /// below a projection must stay inside the derived table, or each row of
+    /// `SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM t ORDER BY id
+    /// LIMIT 10)` holds two different values. Runs the unparsed SQL on `SQLite`,
+    /// which draws a new `random()` on every call. Guards spiceai/datafusion#343.
+    #[test]
+    fn a_row_limit_beside_a_volatile_output_keeps_one_value_per_row() {
+        use rusqlite::types::Value;
+
+        let ids: Vec<String> = (1..=20).map(|id| format!("{id:02}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let plan = LogicalPlanBuilder::from(id_table("t", &id_refs))
+            .project(vec![col("t.id"), random_call().alias("r")])
+            .expect("project")
+            .sort(vec![col("t.id").sort(true, false)])
+            .expect("sort")
+            .limit(0, Some(10))
+            .expect("limit")
+            .project(vec![
+                col("t.id").alias("k"),
+                col("r").alias("s"),
+                col("r").alias("u"),
+            ])
+            .expect("project twice")
+            .build()
+            .expect("build");
+        let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        conn.execute("CREATE TABLE t (id TEXT NOT NULL)", [])
+            .expect("create t");
+        for id in &ids {
+            conn.execute("INSERT INTO t VALUES (?1)", [id])
+                .expect("insert a row");
+        }
+        let mut statement = conn
+            .prepare(&sql)
+            .unwrap_or_else(|error| panic!("SQLite refused {sql}: {error}"));
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Value>(1)?,
+                    row.get::<_, Value>(2)?,
+                ))
+            })
+            .unwrap_or_else(|error| panic!("SQLite could not run {sql}: {error}"))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| panic!("SQLite failed reading the rows of {sql}: {error}"));
+
+        let keys: Vec<&str> = rows.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            id_refs[..10],
+            "the first ten ids, in order, for: {sql}"
+        );
+        for (k, s, u) in &rows {
+            assert!(
+                matches!(s, Value::Integer(_)),
+                "row {k}: `s` is {s:?}, not the value of SQLite's random(), for: {sql}"
+            );
+            assert_eq!(
+                s, u,
+                "row {k}: one output read twice gave two values, for: {sql}"
+            );
+        }
+    }
+
+    /// The rows `SQLite` returns for `sql` over `t(id, g, v)` and `u(id, g)`
+    /// holding the rows of [`substrait_round_trip_context`], as text in the order
+    /// `SQLite` returns them.
+    fn sqlite_rows_over_t_and_u(sql: &str) -> Result<Rows, String> {
+        use rusqlite::types::ValueRef;
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER NOT NULL, g TEXT, v INTEGER);
+             INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40), (5, 'b', 50), (6, NULL, 60);
+             CREATE TABLE u (id INTEGER NOT NULL, g TEXT);
+             INSERT INTO u VALUES (1, 'a'), (2, 'c'), (3, 'd'), (4, NULL);",
+        )
+        .expect("create t and u");
+        let mut statement = conn
+            .prepare(sql)
+            .map_err(|error| format!("SQLite refused it: {error}"))?;
+        let width = statement.column_count();
+        let rows = statement
+            .query_map([], |row| {
+                (0..width)
+                    .map(|index| {
+                        Ok(match row.get_ref(index)? {
+                            ValueRef::Null => None,
+                            ValueRef::Integer(value) => Some(value.to_string()),
+                            ValueRef::Real(value) => Some(value.to_string()),
+                            ValueRef::Text(text) | ValueRef::Blob(text) => {
+                                Some(String::from_utf8_lossy(text).into_owned())
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()
+            })
+            .and_then(Iterator::collect::<Result<Rows, _>>)
+            .map_err(|error| format!("SQLite failed running it: {error}"))?;
+        Ok(rows)
+    }
+
+    /// `t(id, g, v)` and `u(id, g)`: `t` has groups `a`, `b`, `c` with two rows in
+    /// `a` and `b`, and `u` shares `a` and `c` with it and adds `d`, so a join that
+    /// lost its grouping returns duplicate rows. Each has a row whose `g` is NULL,
+    /// which is a group of its own, sorts last, and joins nothing.
+    fn substrait_round_trip_context() -> SessionContext {
+        use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let ctx = SessionContext::new();
+        let t = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("g", DataType::Utf8, true),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let t_rows = RecordBatch::try_new(
+            Arc::clone(&t),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("a"),
+                    Some("c"),
+                    Some("b"),
+                    None,
+                ])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60])),
+            ],
+        )
+        .expect("build t");
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(t, vec![vec![t_rows]]).expect("t")),
+        )
+        .expect("register t");
+        let u = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("g", DataType::Utf8, true),
+        ]));
+        let u_rows = RecordBatch::try_new(
+            Arc::clone(&u),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("c"),
+                    Some("d"),
+                    None,
+                ])),
+            ],
+        )
+        .expect("build u");
+        ctx.register_table(
+            "u",
+            Arc::new(MemTable::try_new(u, vec![vec![u_rows]]).expect("u")),
+        )
+        .expect("register u");
+        ctx
+    }
+
+    /// Regression test for #17555, #17556 and #17557. A sidecar sends its
+    /// optimized plan to the upstream as Substrait, which has no subquery alias,
+    /// so the plan the upstream decodes has derived tables with no name while the
+    /// columns above them still name the relation inside; the unparser must name
+    /// those derived tables so the columns still bind. Each query goes the
+    /// sidecar's way, through Substrait, and the decoded plan, as decoded and once
+    /// optimized again as the upstream does, is unparsed for `SQLite` and must
+    /// return `DataFusion`'s rows for the query, in order for a query that sorts.
+    /// Guards spiceai/datafusion#344 and spiceai/datafusion#346.
+    #[tokio::test]
+    async fn a_plan_decoded_from_substrait_unparses_to_the_querys_rows() {
+        use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
+        use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+
+        let ctx = substrait_round_trip_context();
+        let mut failures = Vec::new();
+        // Rows are compared in order for the queries whose top level sorts on a
+        // unique key, and as a multiset for the rest.
+        let ordered = [
+            "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g",
+            "SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC, g",
+        ];
+        let queries = [
+            ordered[0],
+            ordered[1],
+            "SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g",
+            "SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g",
+            "SELECT g FROM t WHERE v > 15 INTERSECT SELECT g FROM u",
+            "SELECT g FROM t INTERSECT SELECT g FROM u",
+            "SELECT g FROM t EXCEPT SELECT g FROM u",
+            "SELECT g FROM u EXCEPT SELECT g FROM t WHERE v > 15",
+            "SELECT o.id, u.g FROM (SELECT id, g FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+            "SELECT o.id, u.g FROM (SELECT * FROM t ORDER BY id LIMIT 2) o JOIN u ON o.g = u.g",
+            "SELECT s.g, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 2) s JOIN u ON u.g = s.g",
+            "SELECT t.id FROM (SELECT DISTINCT g FROM t) s JOIN t ON t.g = s.g",
+        ];
+        for query in queries {
+            let in_order = ordered.contains(&query);
+            let batches = ctx
+                .sql(query)
+                .await
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"))
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("run {query}: {error}"));
+            let expected = if in_order {
+                rows_in_order(&batches)
+            } else {
+                rows_of(&batches)
+            };
+            assert!(!expected.is_empty(), "{query}: the oracle returned no rows");
+            let sent = ctx
+                .sql(query)
+                .await
+                .expect("plan")
+                .into_optimized_plan()
+                .unwrap_or_else(|error| panic!("optimize {query}: {error}"));
+            let substrait = to_substrait_plan(&sent, &ctx.state())
+                .unwrap_or_else(|error| panic!("encode {query} as Substrait: {error}"));
+            let decoded = from_substrait_plan(&ctx.state(), &substrait)
+                .await
+                .unwrap_or_else(|error| panic!("decode {query} from Substrait: {error}"));
+            let optimized = ctx
+                .state()
+                .optimize(&decoded)
+                .unwrap_or_else(|error| panic!("optimize the decoded {query}: {error}"));
+            for (stage, plan) in [("decoded", &decoded), ("optimized", &optimized)] {
+                let sql = match Unparser::new(&SqliteDialect {}).plan_to_sql(plan) {
+                    Ok(statement) => statement.to_string(),
+                    Err(error) => {
+                        failures.push(format!("{query} ({stage}): not unparsed: {error}"));
+                        continue;
+                    }
+                };
+                match sqlite_rows_over_t_and_u(&sql).map(|mut rows| {
+                    if !in_order {
+                        rows.sort();
+                    }
+                    rows
+                }) {
+                    Ok(rows) if rows == expected => {}
+                    Ok(rows) => failures.push(format!(
+                        "{query} ({stage}): SQLite returned {rows:?}, not {expected:?}, for {sql}"
+                    )),
+                    Err(error) => failures.push(format!("{query} ({stage}): {error}: {sql}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} unparsed queries did not return the query's rows:\n{}",
+            failures.len(),
+            2 * queries.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Regression test for #17402: a derived table wrote a window column as its
+    /// bare expression, while the enclosing query reads it by the plan's name
+    /// for it, which the source then cannot resolve. A limit, a sort or a
+    /// `DISTINCT` in the subquery makes the derived table as well. Guards the
+    /// fork's window naming fix (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_window_column_read_through_a_derived_table_is_named() {
+        let tables = [("a", &["1", "2", "3"][..])];
+        for (shape, subquery) in [
+            (
+                "projection",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a",
+            ),
+            (
+                "limit",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a LIMIT 5",
+            ),
+            (
+                "sort",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a ORDER BY id DESC",
+            ),
+            (
+                "sort with fetch",
+                "SELECT id, row_number() OVER (ORDER BY id) FROM a ORDER BY id LIMIT 2",
+            ),
+            (
+                "distinct",
+                "SELECT DISTINCT id, row_number() OVER (ORDER BY id) FROM a",
+            ),
+        ] {
+            let plan = sql_plan(
+                &tables,
+                &format!(
+                    r#"SELECT id, CAST("row_number() ORDER BY [a.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" + count(*) OVER () AS VARCHAR) AS x FROM ({subquery})"#
+                ),
+            )
+            .await;
+            // `DataFusion` names the window column as the plan does, so only the
+            // name in the SQL tells a derived table that leaves it unnamed apart.
+            let sql = unparse_with("default", &DefaultDialect {}, &plan);
+            assert!(
+                sql.contains(") AS \"row_number() ORDER BY"),
+                "{shape}: the derived table leaves its window column unnamed: {sql}"
+            );
+            assert_unparsed_sql_returns_the_plans_rows(shape, &plan, &tables).await;
+        }
+    }
+
+    /// A join input that is a sort with a fetch selects that input's top rows.
+    /// Written on the enclosing query, its `ORDER BY` and `LIMIT` would order and
+    /// bound the join's output instead, and return one row. Guards the fork's
+    /// join-input sort fix (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_join_input_keeps_its_own_top_rows() {
+        let ids: &[&str] = &["1", "2", "3"];
+        let top_c = || {
+            LogicalPlanBuilder::from(id_table("c", ids))
+                .sort_with_limit(vec![col("c.id").sort(false, false)], Some(1))
+                .expect("sort")
+                .build()
+                .expect("build")
+        };
+        for (shape, join_type) in [("FULL JOIN", JoinType::Full), ("LEFT JOIN", JoinType::Left)] {
+            let plan = LogicalPlanBuilder::from(id_table("b", ids))
+                .join(top_c(), join_type, (vec!["b.id"], vec!["c.id"]), None)
+                .expect("join")
+                .build()
+                .expect("build");
+            assert_unparsed_sql_returns_the_plans_rows(
+                &format!("b {shape} (top row of c)"),
+                &plan,
+                &[("b", ids), ("c", ids)],
+            )
+            .await;
+        }
+    }
+
+    /// Under `SELECT *`, a join input's projection decides which of its columns
+    /// the query returns, so it stays a derived table rather than being read as
+    /// the table it projects. Guards the fork's join-input projection fix
+    /// (spiceai/datafusion#331).
+    #[tokio::test]
+    async fn a_join_input_projection_is_kept_under_a_wildcard() {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::datasource::{MemTable, provider_as_source};
+
+        let ctx = SessionContext::new();
+        let source = |name: &str, columns: &[&str]| {
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|column| Field::new(*column, DataType::Utf8, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                columns
+                    .iter()
+                    .map(|column| {
+                        Arc::new(StringArray::from(vec![
+                            format!("{column}1"),
+                            format!("{column}2"),
+                        ])) as datafusion::arrow::array::ArrayRef
+                    })
+                    .collect(),
+            )
+            .expect("build a batch");
+            let table =
+                Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("build a table"));
+            ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+                .expect("register a table");
+            LogicalPlanBuilder::scan(name, provider_as_source(table), None).expect("scan")
+        };
+        let a = source("a", &["id"]).build().expect("build");
+        let b = source("b", &["x", "y", "z"])
+            .project(vec![col("b.y"), col("b.x")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        let plan = LogicalPlanBuilder::from(a)
+            .cross_join(b)
+            .expect("cross join")
+            .alias("q")
+            .expect("alias")
+            .build()
+            .expect("build");
+
+        let expected = rows_of(
+            &ctx.execute_logical_plan(plan.clone())
+                .await
+                .expect("plan the oracle")
+                .collect()
+                .await
+                .expect("execute the oracle"),
+        );
+        let sql = unparse_with("default", &DefaultDialect {}, &plan);
+        let actual = rows_of(
+            &ctx.sql(&sql)
+                .await
+                .unwrap_or_else(|error| panic!("DataFusion refused {sql}: {error}"))
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("DataFusion could not run {sql}: {error}")),
+        );
+        assert_eq!(expected.len(), 4, "the plan's rows: {expected:?}");
+        assert_eq!(
+            actual, expected,
+            "DataFusion returned other rows than the plan for: {sql}"
+        );
+    }
+
+    /// The clauses between a projection and the UNNEST it reads are written
+    /// once, and a dialect that could only place a limit over the UNNEST's
+    /// input, bounding the source rows rather than the unnested ones, refuses
+    /// the plan. Guards the fork's UNNEST fix (spiceai/datafusion#331).
+    #[test]
+    fn unnest_clauses_are_written_once() {
+        use datafusion::sql::unparser::dialect::SnowflakeDialect;
+
+        let schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+            true,
+        )]);
+        let unnest = || {
+            datafusion::logical_expr::table_scan(Some("source"), &schema, None)
+                .expect("scan")
+                .project(vec![col("items").alias("__unnest_placeholder(items)")])
+                .expect("projection")
+                .unnest_column("__unnest_placeholder(items)")
+                .expect("unnest")
+        };
+        let over_filter = unnest()
+            .filter(col("__unnest_placeholder(items)").is_not_null())
+            .expect("filter")
+            .limit(1, Some(2))
+            .expect("limit")
+            .project(vec![col("__unnest_placeholder(items)").alias("item")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        for (name, dialect) in [
+            (
+                "snowflake",
+                Arc::new(SnowflakeDialect::new()) as Arc<dyn Dialect>,
+            ),
+            ("bigquery", Arc::new(BigQueryDialect::new())),
+        ] {
+            let sql = unparse_with(name, dialect.as_ref(), &over_filter);
+            assert_eq!(sql.matches("LIMIT 2 OFFSET 1").count(), 1, "{name}: {sql}");
+        }
+
+        let direct = unnest()
+            .limit(1, Some(2))
+            .expect("limit")
+            .project(vec![col("__unnest_placeholder(items)")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        let error = Unparser::new(&DefaultDialect {})
+            .plan_to_sql(&direct)
+            .expect_err("a limit between a projection and its UNNEST is refused");
+        assert!(
+            error.to_string().contains(
+                "Unparsing a row limit or sort between a projection and the UNNEST it reads is not supported"
+            ),
+            "refused for another reason: {error}"
+        );
+    }
+
+    /// Regression test for #17399 on 2.4: a join of two schema-qualified tables
+    /// sharing a column name lost the column qualifiers, which named no relation
+    /// in the `FROM` by the table's full name, and sent an ambiguous
+    /// `SELECT id, id`. Guards the fork's dangling-qualifier fix
+    /// (spiceai/datafusion#246).
+    #[tokio::test]
+    async fn a_join_of_schema_qualified_tables_keeps_its_qualifiers() {
+        let a: &[&str] = &["1", "2", "3"];
+        let b: &[&str] = &["2", "3"];
+        let plan = LogicalPlanBuilder::from(id_table("s.a", a))
+            .join(
+                id_table("s.b", b),
+                JoinType::Inner,
+                (vec!["s.a.id"], vec!["s.b.id"]),
+                None,
+            )
+            .expect("join")
+            .project(vec![col("s.a.id"), col("s.b.id")])
+            .expect("projection")
+            .build()
+            .expect("build");
+        assert_unparsed_sql_returns_the_plans_rows(
+            "s.a JOIN s.b",
+            &plan,
+            &[("s.a", a), ("s.b", b)],
+        )
+        .await;
     }
 
     fn federation_dialects() -> Vec<(&'static str, Arc<dyn Dialect>)> {
@@ -2176,6 +2929,39 @@ mod tests {
         &sql[start..]
     }
 
+    /// The alias the unparser gave a derived table itself (`) AS derived_limit`,
+    /// spiceai/datafusion#269), when that alias is what qualifies `reference`.
+    ///
+    /// A shape with no relation alias of its own can still reach the enclosing
+    /// scope through a derived table the unparser named, and then the enclosing
+    /// reference is qualified by that name. The derived table still has to name
+    /// the column half, so the guard strips the qualifier the statement chose.
+    fn derived_alias_qualifying<'a>(sql: &'a str, reference: &str) -> Option<&'a str> {
+        from_clause(sql)
+            .match_indices(") AS ")
+            .find_map(|(at, marker)| {
+                let rest = &from_clause(sql)[at + marker.len()..];
+                let alias = if let Some(quote @ ('"' | '`')) = rest.chars().next() {
+                    let close = rest[1..].find(quote)?;
+                    &rest[1..=close]
+                } else {
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    &rest[..end]
+                };
+                let qualifies = !alias.is_empty()
+                    && [
+                        format!("{alias}."),
+                        format!("\"{alias}\"."),
+                        format!("`{alias}`."),
+                    ]
+                    .iter()
+                    .any(|prefix| reference.starts_with(prefix.as_str()));
+                qualifies.then_some(alias)
+            })
+    }
+
     /// The column half of a reference the enclosing scope qualifies by `relation`.
     ///
     /// Spelled as the three ways a dialect writes the relation name rather than by
@@ -2269,6 +3055,10 @@ mod tests {
                     // enclosing scope uses. `AS <column>` cannot be satisfied by the
                     // derived table's own alias — that names the relation, not a column,
                     // and it is a different identifier (`derived_projection`, `x`).
+                    let relation = match relation {
+                        Some(relation) => Some(relation),
+                        None => derived_alias_qualifying(&sql, reference),
+                    };
                     let column = column_of(reference, relation);
                     let binding = format!("AS {column}");
                     let Some(binding_at) = sql.find(&binding) else {
@@ -2787,6 +3577,123 @@ mod tests {
                 );
                 assert_order_by_reads_the_derived_table(&arm, &sql, "FROM (SELECT ");
             }
+        }
+    }
+
+    /// `PostgreSQL` keeps the first 63 bytes of an identifier and drops the rest
+    /// without an error, so two outputs of a derived table whose names agree in
+    /// those bytes become one column, and the `SELECT` that reads the table by
+    /// name fails with `column reference "ooo…o" is ambiguous`. For `PostgreSQL`
+    /// the unparser refuses both derived tables it reads by name, the scope a sort
+    /// key over a volatile output builds and a projected `EXISTS` input, rather
+    /// than send that SQL. Names that still differ once shortened are built as
+    /// before, and so is every name for a dialect that compares names whole
+    /// (spiceai/datafusion#282).
+    #[test]
+    fn outputs_postgresql_shortens_to_one_name_are_refused_in_a_derived_table() {
+        fn sort_scope(one: &str, two: &str) -> LogicalPlan {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![
+                    col("t.a").alias(one),
+                    (col("t.a") + lit(1)).alias(two),
+                    random_call().alias("r"),
+                ])
+                .expect("project")
+                .sort(vec![(col("r") + lit(1.0)).sort(true, true)])
+                .expect("sort")
+                .build()
+                .expect("build")
+        }
+        fn exists_input(one: &str, two: &str) -> LogicalPlan {
+            let probe = LogicalPlanBuilder::scan("p", two_column_source(), Some(vec![0]))
+                .expect("scan p")
+                .build()
+                .expect("build the probe");
+            let build = LogicalPlanBuilder::scan("person", two_column_source(), Some(vec![0]))
+                .expect("scan person")
+                .project(vec![
+                    col("person.a").alias(one),
+                    (col("person.a") + lit(1)).alias(two),
+                ])
+                .expect("project")
+                .alias("b")
+                .expect("alias")
+                .build()
+                .expect("build the build side");
+            LogicalPlanBuilder::from(probe)
+                .join(
+                    build,
+                    JoinType::LeftSemi,
+                    (
+                        vec![Column::new(Some("p"), "a")],
+                        vec![Column::new(Some("b"), one)],
+                    ),
+                    None,
+                )
+                .expect("semi join")
+                .build()
+                .expect("build")
+        }
+
+        // Past 63 ASCII bytes, and past a two-byte character that straddles byte
+        // 63, which `PostgreSQL` drops whole, keeping 62.
+        let ascii = "o".repeat(63);
+        let straddling = "o".repeat(62);
+        for (one, two) in [
+            (format!("{ascii}_one"), format!("{ascii}_two")),
+            (format!("{straddling}é_one"), format!("{straddling}è_two")),
+        ] {
+            for (shape, plan, refusal) in [
+                (
+                    "sort scope",
+                    sort_scope(&one, &two),
+                    format!(
+                        "This feature is not implemented: Unparsing a sort key reading a \
+                         projection output that cannot be repeated is not supported when two \
+                         outputs the derived table exposes, {one} and {two}, become one name \
+                         once the dialect shortens each to at most 63 bytes"
+                    ),
+                ),
+                (
+                    "projected EXISTS input",
+                    exists_input(&one, &two),
+                    "This feature is not implemented: A projected EXISTS input requires unique \
+                     output names"
+                        .to_string(),
+                ),
+            ] {
+                match Unparser::new(&PostgreSqlDialect {}).plan_to_sql(&plan) {
+                    Ok(sql) => panic!(
+                        "{shape}: PostgreSQL reads {one} and {two} as one name, so the derived \
+                         table has to be refused rather than sent: {sql}"
+                    ),
+                    Err(error) => assert_eq!(
+                        error.strip_backtrace(),
+                        refusal,
+                        "{shape}: refused for another reason"
+                    ),
+                }
+                let sql = unparse_with("default", &DefaultDialect {}, &plan);
+                assert!(
+                    sql.contains(one.as_str()) && sql.contains(two.as_str()),
+                    "{shape}: a dialect that compares names whole keeps both outputs: {sql}"
+                );
+            }
+        }
+
+        // Long names that differ within the first 63 bytes stay distinct once
+        // `PostgreSQL` shortens them, so it is the shared prefix that is refused.
+        let (one, two) = (format!("one_{ascii}"), format!("two_{ascii}"));
+        for (shape, plan) in [
+            ("sort scope", sort_scope(&one, &two)),
+            ("projected EXISTS input", exists_input(&one, &two)),
+        ] {
+            let sql = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
+            assert!(
+                sql.contains(one.as_str()) && sql.contains(two.as_str()),
+                "{shape}: names PostgreSQL keeps apart are emitted: {sql}"
+            );
         }
     }
 
@@ -3967,19 +4874,6 @@ mod tests {
         referenced && !declared
     }
 
-    /// Prepares `sql` against an in-memory `DuckDB` holding the two tables the
-    /// plans below read, which binds every reference without running anything.
-    #[cfg(feature = "duckdb")]
-    fn duckdb_binds(sql: &str) -> Result<(), duckdb::Error> {
-        let conn = duckdb::Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE products (category_id INTEGER NOT NULL, name VARCHAR NOT NULL, \
-             price INTEGER NOT NULL); \
-             CREATE TABLE categories (category_id INTEGER NOT NULL, name VARCHAR NOT NULL);",
-        )?;
-        conn.prepare(sql).map(|_| ())
-    }
-
     /// Regression test for the `spiceai/datafusion` fork's Date32 literal fix
     /// (spiceai/datafusion#237, refs spiceai/spiceai#14491): the unparser spelled
     /// every date literal `CAST('…' AS DATE)`, which `SQLite` reads as the number
@@ -4008,7 +4902,6 @@ mod tests {
             "a date literal must not be cast to DATE for SQLite, which reads it as a number: {sql}"
         );
 
-        #[cfg(feature = "sqlite")]
         {
             let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
             conn.execute_batch(
@@ -4236,16 +5129,6 @@ mod tests {
                     assert!(
                         sql[..first_offset_of(&sql, " FROM ")].contains(output),
                         "{dialect_name}/{shape}: the outer SELECT lost its `{output}` output: {sql}"
-                    );
-                }
-            }
-
-            #[cfg(feature = "duckdb")]
-            {
-                let sql = unparse_with("duckdb", &DuckDBDialect::new(), plan);
-                if let Err(error) = duckdb_binds(&sql) {
-                    panic!(
-                        "duckdb/{shape}: DuckDB refused the federated statement: {error}: {sql}"
                     );
                 }
             }

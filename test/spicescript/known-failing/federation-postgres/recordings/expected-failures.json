@@ -1,4 +1,32 @@
 {
+  "postgres-datafusion-functions": [
+    {
+      "run": "postgres-datafusion-functions",
+      "who": "federated",
+      "key": "query: SELECT id, to_unixtime(ts) FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nQuery execution failed.\\nERROR: function to_unixtime(timestamp without time zone) does not exist\\nHINT: No function matches the given name and argument types. You might need to ad",
+      "group": "federation-postgres"
+    },
+    {
+      "run": "postgres-datafusion-functions",
+      "who": "federated",
+      "key": "query: SELECT id, to_char(ts, '%Y-%m-%d') FROM t",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"to_char(t.ts,Utf8(\\\"%Y-%m-%d\\\"))\", row_number: 1, expected: \"\\\"2024-05-24\\\"\", actual: \"\\\"%4-%m-%6\\\"\" }",
+      "group": "federation-postgres"
+    }
+  ],
+  "postgres-timestamp-after-nanosecond-range": [
+    {
+      "run": "postgres-timestamp-after-nanosecond-range",
+      "who": "default",
+      "key": "query: SELECT id, ts FROM t",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to convert query result to Arrow.\\nInteger overflow when converting u128 to i64: number too large to fit in target type\\nReport a bug to request support: https://github.com",
+      "group": "federation-postgres"
+    }
+  ],
   "postgres-timestamp-before-epoch": [
     {
       "run": "postgres-timestamp-before-epoch",
@@ -18,22 +46,6 @@
     },
     {
       "run": "postgres-timestamp-before-epoch",
-      "who": "duckdb",
-      "key": "query: SELECT id, ts FROM p",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "duckdb",
-      "key": "query: SELECT id, ts FROM p WHERE ts < TIMESTAMP '1970-01-01 00:00:00'",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
       "who": "federated",
       "key": "query: SELECT id, ts FROM p",
       "kind": "error",
@@ -46,6 +58,22 @@
       "key": "query: SELECT id, ts FROM p WHERE ts < TIMESTAMP '1970-01-01 00:00:00'",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to convert query result to Arrow.\\nFailed to build record batch: Invalid argument error: all columns in a record batch mus",
+      "group": "federation-postgres"
+    },
+    {
+      "run": "postgres-timestamp-before-epoch",
+      "who": "cayenne-object-native",
+      "key": "query: SELECT id, ts FROM p",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
+      "group": "federation-postgres"
+    },
+    {
+      "run": "postgres-timestamp-before-epoch",
+      "who": "cayenne-object-native",
+      "key": "query: SELECT id, ts FROM p WHERE ts < TIMESTAMP '1970-01-01 00:00:00'",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
       "group": "federation-postgres"
     }
   ],

@@ -21,16 +21,16 @@ use super::refresh_completion::RefreshRequestId;
 use super::sink::AccelerationSink;
 use super::synchronized_table::SynchronizedTable;
 use crate::accelerated::caching::CacheRefreshHelper;
-use crate::accelerated::retention;
 use crate::accelerated::timestamp_metrics_utils::with_find_max_timestamp_in_stream;
 use crate::federated::FederatedTable;
 use crate::filter_converter::TimestampFilterConvert;
 use crate::filter_converter::create_timestamp_filter_convert;
-use arrow::compute::{SortOptions, filter_record_batch};
+use arrow::compute::filter_record_batch;
 use arrow::{
-    array::{Array, RecordBatch, StructArray, TimestampNanosecondArray, make_comparator},
+    array::{Array, ArrayRef, RecordBatch, TimestampNanosecondArray},
     datatypes::DataType,
     error::ArrowError,
+    row::{RowConverter, Rows, SortField},
 };
 use arrow_schema::{Schema, SchemaRef};
 use arrow_tools::record_batch::{slice_memory_size, try_cast_to};
@@ -56,7 +56,7 @@ use datafusion::{
     dataframe::DataFrame,
     datasource::TableProvider,
     error::DataFusionError,
-    logical_expr::{Expr, Operator, col},
+    logical_expr::{Expr, col},
     physical_plan::stream::RecordBatchStreamAdapter,
 };
 use datafusion_expr::{LogicalPlanBuilder, UNNAMED_TABLE, ident};
@@ -67,7 +67,7 @@ use datafusion_table_providers::util::retriable_error::{
 };
 use futures::{StreamExt, stream};
 use opentelemetry::KeyValue;
-use runtime_acceleration::dataupdate::{StreamingDataUpdate, UpdateType};
+use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
 use runtime_acceleration::{SnapshotPoll, SnapshotPollOutcome};
 use runtime_component::dataset::TimeFormat;
 use runtime_component::dataset::acceleration::RefreshMode;
@@ -97,10 +97,11 @@ use snafu::{OptionExt, ResultExt};
 use spice_table::{LayerWalk, SpiceTable};
 use spicepod::metric::Metrics;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
-use std::{cmp::Ordering, sync::Arc, time::SystemTime};
+use std::{sync::Arc, time::SystemTime};
 use telemetry::timing::MultiTimeMeasurement;
 use tokio::{
     runtime::Handle,
@@ -118,7 +119,11 @@ pub mod changes;
 #[cfg(test)]
 mod deletion;
 mod latest_by_time;
+mod published_append;
 mod slow_refresh;
+mod source_schema;
+
+pub use source_schema::SourceSchemaEvolution;
 
 /// The largest UTC offset a time may carry (+14:00), in nanoseconds.
 const MAX_UTC_OFFSET_NANOS: u128 = 14 * 3_600 * 1_000_000_000;
@@ -261,7 +266,7 @@ pub struct RefreshTaskBuilder {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag that `AcceleratedTable::scan` checks to decide whether the
@@ -290,6 +295,12 @@ pub struct RefreshTaskBuilder {
     /// Where an append refresh keeps the source snapshot it last loaded; `None` for a
     /// refresh that never follows snapshots.
     append_cursor_store: Option<AppendCursorStore>,
+    /// Forwards committed append refreshes to the dataset's `DoExchange`
+    /// subscribers.
+    data_update_publisher: Option<DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
 }
 
 impl RefreshTaskBuilder {
@@ -301,7 +312,7 @@ impl RefreshTaskBuilder {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -331,7 +342,31 @@ impl RefreshTaskBuilder {
                 std::collections::HashMap::new(),
             )),
             append_cursor_store: None,
+            data_update_publisher: None,
+            source_schema_evolution: None,
         }
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
+        self
+    }
+
+    /// Forward each committed append refresh to the dataset's `DoExchange`
+    /// subscribers, so an append stream sees refresh-driven appends.
+    #[must_use]
+    pub fn with_data_update_publisher(
+        mut self,
+        publisher: Option<DataUpdatePublisher>,
+    ) -> RefreshTaskBuilder {
+        self.data_update_publisher = publisher;
+        self
     }
 
     #[must_use]
@@ -492,6 +527,10 @@ impl RefreshTaskBuilder {
 
     #[must_use]
     pub fn build(self) -> RefreshTask {
+        self.build_with_refresh_write(Arc::default())
+    }
+
+    pub(super) fn build_with_refresh_write(self, refresh_write: Arc<Mutex<()>>) -> RefreshTask {
         let semaphore = self
             .semaphore
             .unwrap_or_else(|| Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)));
@@ -561,8 +600,11 @@ impl RefreshTaskBuilder {
             reload_requests: parking_lot::Mutex::new(self.reload_requests),
             in_flight_revalidations: self.in_flight_revalidations,
             append_cursor_store: self.append_cursor_store,
+            data_update_publisher: self.data_update_publisher,
+            source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
+            refresh_write,
         }
     }
 }
@@ -632,7 +674,7 @@ pub struct RefreshTask {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag set to `true` just before status transitions to `Ready`.
@@ -658,11 +700,20 @@ pub struct RefreshTask {
     in_flight_revalidations: super::caching::InFlightRevalidations,
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<AppendCursorStore>,
+    /// Forwards committed append refreshes to the dataset's `DoExchange`
+    /// subscribers.
+    data_update_publisher: Option<DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
+    /// A replacement must see the previous save before choosing its append window.
+    /// Lock order is subscriber fence, `refresh_write`, sink, accelerator write lock.
+    refresh_write: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for RefreshTask {
@@ -691,8 +742,8 @@ enum StoredRowsFrom {
     /// Nothing: a full load overwrites the stored rows, and an append into an empty
     /// acceleration has none.
     None,
-    /// The stored rows after the high-water mark the source filter used, matching its
-    /// strict `>`.
+    /// The stored rows from the high-water mark the source filter used, compared the
+    /// way that filter compares (`convert_high_water_mark`).
     AfterMark(u128),
     /// The stored rows at or after the lowest time the incoming rows can hold.
     AtOrAfter(u128),
@@ -756,8 +807,6 @@ impl RefreshTask {
                     Arc::clone(&self.accelerator),
                 );
                 context.write_lock = Arc::clone(&self.accelerator_write_mutex);
-                let federated = Arc::clone(&self.federated);
-                context.external_indexes = Arc::new(move || indexes_from_federated(&federated));
                 ChangeSink::new(
                     Arc::new(ProviderChangeSinkBackend::new(context)),
                     util::session_state::session_context(),
@@ -777,7 +826,7 @@ impl RefreshTask {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> RefreshTaskBuilder {
         RefreshTaskBuilder::new(
             runtime_status,
@@ -913,6 +962,13 @@ impl RefreshTask {
 
         let dataset_metrics_label_sets = self.get_dataset_label_sets(&refresh.mode).await;
 
+        let started = Instant::now();
+        let _slow_refresh_watch = self.watch_for_slow_refresh(refresh.mode);
+        // Even the lag query must see the previous save. That save needs no refresh slot.
+        if matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append) {
+            drop(self.refresh_write.lock().await);
+        }
+
         // max_timestamp_before_refresh is needed if at least one of the following metrics is enabled:
         //  * METRIC_MAX_TIMESTAMP_BEFORE_REFRESH_MS
         //  * METRIC_REFRESH_LAG_MS
@@ -1002,10 +1058,6 @@ impl RefreshTask {
         );
 
         let start_time = SystemTime::now();
-        let started = Instant::now();
-        // Warns if this refresh runs far longer than the dataset's recent ones did. Dropped,
-        // and so cancelled, when the refresh returns.
-        let _slow_refresh_watch = self.watch_for_slow_refresh(refresh.mode);
 
         // The source commit an append refresh loads, saved only once its rows are
         // written: a refresh that fails or is cancelled must be read again.
@@ -1016,24 +1068,30 @@ impl RefreshTask {
             }
             // A full refresh of a dataset whose append refresh follows its source's
             // commits reads the source pinned to its current commit and saves it, so the
-            // next append refresh reads only what lands after it.
-            RefreshMode::Full => match self.pin_full_refresh(refresh).await {
-                Ok(pinned) => {
-                    let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
-                    append_cursor_to_save = pinned.map(|read| read.cursor);
-                    match self
-                        .get_full_or_incremental_append_update_from(refresh, None, source)
-                        .await
-                    {
-                        Ok(update) if refresh.versions_by_time.is_some() => {
-                            self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
-                                .await
+            // next append refresh reads only what lands after it. Before reading, a full
+            // refresh takes a source schema change the dataset's `on_schema_change`
+            // evolves, as a restart would.
+            RefreshMode::Full => {
+                self.take_source_schema_change_unless_overridden(refresh)
+                    .await;
+                match self.pin_full_refresh(refresh).await {
+                    Ok(pinned) => {
+                        let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
+                        append_cursor_to_save = pinned.map(|read| read.cursor);
+                        match self
+                            .get_full_or_incremental_append_update_from(refresh, None, source)
+                            .await
+                        {
+                            Ok(update) if refresh.versions_by_time.is_some() => {
+                                self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
+                                    .await
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             RefreshMode::Append => match self.get_incremental_append_update(refresh).await {
                 // The source holds nothing the acceleration lacks, decided from its
                 // metadata alone: no data was scanned.
@@ -1091,7 +1149,7 @@ impl RefreshTask {
                 );
                 with_find_max_timestamp_in_stream(
                     streaming_data_update,
-                    self.federated.schema(),
+                    self.source_schema(),
                     refresh.time_column.clone(),
                     refresh.time_format,
                     source_name,
@@ -1106,7 +1164,6 @@ impl RefreshTask {
                 Some(start_time),
                 streaming_data_update,
                 refresh.display_sql().as_deref(),
-                refresh.write_retention_sql_delete_expr.clone(),
             )
             .await
         {
@@ -1271,7 +1328,6 @@ impl RefreshTask {
         start_time: Option<SystemTime>,
         data_update: StreamingDataUpdate,
         sql: Option<&str>,
-        retention_sql_delete_expr: Option<Expr>,
     ) -> Result<(), RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
 
@@ -1293,6 +1349,39 @@ impl RefreshTask {
         // holding it, and every refresh queued behind it, for ever.
         let source =
             super::source_stall::with_stall_timeout(data_update.data, dataset_name.to_string());
+        // Fence the commit before deciding whether to keep its rows, so no
+        // subscriber can arrive between that decision and the publish.
+        let publisher = self
+            .data_update_publisher
+            .as_ref()
+            .filter(|_| self.forwards_appends(&data_update.update_type));
+        let (source, forward) = if let Some(publisher) = publisher {
+            let guard = publisher.begin_commit().await;
+            let kept = publisher
+                .has_subscribers()
+                .await
+                .then(published_append::PublishedAppend::new);
+            let source = match &kept {
+                Some(rows) => rows.keep(source),
+                None => source,
+            };
+            (source, Some((publisher.clone(), guard, kept)))
+        } else {
+            (source, None)
+        };
+        let state = Arc::new(AtomicU8::new(READING));
+        // Only the state itself is shared. An abort cannot stop a poll already in progress.
+        let on_end = Arc::clone(&state);
+        let end = stream::once(async move {
+            on_end
+                .compare_exchange(READING, ENDING, Ordering::Relaxed, Ordering::Relaxed)
+                .err()
+                .map(|_| {
+                    Err(DataFusionError::Execution(
+                        "refresh cancelled before the end of its input".into(),
+                    ))
+                })
+        });
         let observed_record_batch_stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             stream::unfold(
@@ -1366,21 +1455,22 @@ impl RefreshTask {
                             )),
                         }
                     } else {
+                        // The save reads these stats after the insert succeeds.
                         if notify_refresh_stat_available.send(stat).is_err() {
-                            tracing::error!(
-                                "Failed to provide stats on the amount of data written into {ds_name}"
+                            tracing::debug!(
+                                "Dataset {ds_name}: the refresh ended before it read the amount of data it wrote"
                             );
                         }
                         None
                     }
                 },
-            ),
+            ).chain(end.filter_map(std::future::ready)),
         );
-
         let record_batch_stream = Box::pin(observed_record_batch_stream);
+        // Take the lock before spawning so even a task waiting for its first poll is covered.
+        let refresh_write = Arc::clone(&self.refresh_write).lock_owned().await;
         let sink_lock = Arc::clone(&self.sink).read_owned().await;
-
-        let _lock_guard = self.accelerator_write_mutex.lock().await;
+        let lock_guard = Arc::clone(&self.accelerator_write_mutex).lock_owned().await;
         // Ordering versions by time, the refresh may have counted the rows it did not
         // keep before the write; then the table counts none of its own.
         let (superseded, table_counts) = match counted_before_write {
@@ -1393,28 +1483,51 @@ impl RefreshTask {
         let write = super::sink::RefreshWrite {
             superseded: table_counts.then(|| Arc::clone(&superseded)),
             row_versions,
+            as_one_write: true,
         };
+        let last_updated_at = Arc::clone(&self.last_updated_at);
+        let append = data_update.update_type == UpdateType::Append;
         let insert = async move {
-            sink_lock
+            let _refresh_write = refresh_write;
+            let result = sink_lock
                 .insert_into(record_batch_stream, overwrite, &write)
-                .await
-        };
-        // The write is CPU-heavy (sort, encode): run it on the dedicated refresh runtime, when
-        // provided, to keep it off the main runtime, which serves queries.
-        let result = match self.cpu_runtime.clone() {
-            Some(refresh_runtime) => {
-                let request_context = RequestContext::current(AsyncMarker::new().await);
-                let task = refresh_runtime
-                    .spawn(request_context.scope(insert).instrument(Span::current()));
-                tokio_util::task::AbortOnDropHandle::new(task)
-                    .await
-                    .unwrap_or_else(|join_error| {
-                        Err(RetryError::transient(super::Error::FailedToWriteData {
-                            source: DataFusionError::External(Box::new(join_error)),
-                        }))
-                    })
+                .await;
+            let refresh_stat = on_written_data_stat_available.try_recv().ok();
+            let has_rows = refresh_stat.as_ref().is_some_and(|stat| stat.num_rows > 0);
+            // A snapshot must see the change even if the refresh was dropped during commit.
+            if result.is_ok() && (!append || has_rows) {
+                super::AcceleratedTable::set_timestamp_to_now(&last_updated_at);
             }
-            None => insert.await,
+            // Keep the fence even without retained rows, until the write has finished.
+            if result.is_ok()
+                && let Some((publisher, guard, Some(rows))) = forward
+            {
+                published_append::publish_committed_append(
+                    &publisher,
+                    guard,
+                    publisher.table_reference(),
+                    schema,
+                    rows.take(),
+                )
+                .await;
+            }
+            (result, lock_guard, refresh_stat)
+        };
+        let runtime = self.cpu_runtime.clone().unwrap_or_else(Handle::current);
+        let context = RequestContext::current(AsyncMarker::new().await);
+        let mut save = RefreshSave {
+            state,
+            task: runtime.spawn(context.scope(insert).instrument(Span::current())),
+        };
+        let (result, _lock_guard, refresh_stat) = match (&mut save.task).await {
+            Ok((result, guard, stat)) => (result, Some(guard), stat),
+            Err(error) => (
+                Err(RetryError::transient(super::Error::FailedToWriteData {
+                    source: DataFusionError::External(Box::new(error)),
+                })),
+                None,
+                None,
+            ),
         };
         if let Err(e) = result {
             let error_message = format_datafusion_error(&e);
@@ -1426,25 +1539,9 @@ impl RefreshTask {
             return Err(e);
         }
 
-        let retention_error = if let Some(retention_sql_delete_expr) = retention_sql_delete_expr {
-            retention::apply_retention_filters_once(
-                &self.dataset_name,
-                &self.accelerator,
-                &self.federated,
-                retention_sql_delete_expr,
-                &self.io_runtime,
-            )
-            .await
-            .err()
-        } else {
-            None
-        };
-
         // Rows the table did not keep, counted only once the write succeeded:
         // a failed refresh changes nothing.
         super::superseded::record(&self.dataset_metric_labels, &superseded);
-
-        let refresh_stat = on_written_data_stat_available.try_recv().ok();
 
         if let (Some(start_time), Some(stat)) = (start_time, &refresh_stat) {
             self.trace_load_completed(start_time, stat.num_rows, stat.memory_size)
@@ -1459,36 +1556,29 @@ impl RefreshTask {
             }
         }
 
-        let num_rows = refresh_stat.as_ref().map_or(0, |s| s.num_rows);
-
-        if let Some(error) = retention_error {
-            self.maybe_update_last_updated_at(&data_update.update_type, num_rows);
-
-            let error_message = format!(
-                "Failed to apply retention_sql after writing data for dataset {}: {}",
-                self.dataset_name,
-                format_datafusion_error(&error)
-            );
-            self.set_refresh_status(
-                sql,
-                status::ComponentStatus::error_with_message(error_message),
-            )
-            .await;
-
-            return Err(RetryError::permanent(
-                super::Error::FailedToApplyRetentionSql {
-                    dataset_name: self.dataset_name.to_string(),
-                    source: error,
-                },
-            ));
+        if data_update.update_type == UpdateType::Overwrite {
+            self.runtime_status
+                .clear_changes_decode_degraded(&self.dataset_name);
         }
 
         self.set_refresh_status(sql, status::ComponentStatus::Ready)
             .await;
 
-        self.maybe_update_last_updated_at(&data_update.update_type, num_rows);
-
         Ok(())
+    }
+
+    /// Whether a write of `update_type` is forwarded to append-stream
+    /// subscribers: an append to an acceleration without a primary key or
+    /// unique constraint. With one, the accelerator's conflict handling can
+    /// drop or replace input rows, so the rows the refresh read are not
+    /// necessarily the rows it committed, and forwarding them could tell a
+    /// subscriber about values the dataset never held.
+    fn forwards_appends(&self, update_type: &UpdateType) -> bool {
+        *update_type == UpdateType::Append
+            && self
+                .accelerator
+                .constraints()
+                .is_none_or(|constraints| constraints.is_empty())
     }
 
     /// Builds the data update for this refresh — a full snapshot, or the
@@ -1541,16 +1631,18 @@ impl RefreshTask {
                 // already-loaded rows it brings back (#12492).
                 filters.push(converter.convert_high_water_mark(timestamp));
             } else if let Some(period) = refresh.period {
-                filters.push(
-                    converter.convert(get_timestamp(SystemTime::now() - period), Operator::Gt),
-                );
+                filters.push(window_filter(
+                    converter,
+                    get_timestamp(SystemTime::now() - period),
+                    &refresh,
+                ));
             }
         }
 
         let update_type = Self::update_type_for(refresh.mode);
         let source = match source {
             Some(source) => source,
-            None => self.federated.table_provider().await,
+            None => self.source_provider().await,
         };
         self.get_data_update(filters, &refresh, update_type, source)
             .await
@@ -1575,7 +1667,7 @@ impl RefreshTask {
         // A source that records which rows each commit added has its append refresh
         // follow its commits instead of a time window.
         if let Some(store) = self.commit_cursor_store(refresh) {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             if let Some(source) = incremental_append_source(federated_provider.as_ref()) {
                 if refresh.override_sql_raw.is_none() {
                     return self.incremental_append(refresh, source, store).await;
@@ -1773,7 +1865,7 @@ impl RefreshTask {
         let Some(store) = self.commit_cursor_store(refresh) else {
             return Ok(None);
         };
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let Some(source) = incremental_append_source(federated_provider.as_ref()) else {
             return Ok(None);
         };
@@ -1988,7 +2080,7 @@ impl RefreshTask {
         if stored_from != StoredRowsFrom::None
             && let Some(filter_converter) = self.get_accelerator_filter_converter(refresh)
         {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             let ctx = Self::create_refresh_df_context(
                 federated_provider,
                 &self.dataset_name,
@@ -2380,6 +2472,19 @@ impl RefreshTask {
         {
             Ok(p) => p,
             Err(e) => {
+                // The provider of the loaded snapshot is still swapped in, so it keeps
+                // serving, and the failure counts as a snapshot that could not be
+                // loaded, as a failed download does.
+                if let Some(loaded_id) = current_local_id {
+                    let error = super::Error::SnapshotDownloadFailed {
+                        location: state.manager.snapshot_location().to_string(),
+                        published_id: info.snapshot_id,
+                        cause: format!("the accelerator could not reload from it: {e}"),
+                    };
+                    return Ok(self
+                        .keep_serving_loaded_snapshot(&error, loaded_id, dataset_metrics_label_sets)
+                        .await);
+                }
                 tracing::error!(
                     dataset = %self.dataset_name,
                     snapshot_id = info.snapshot_id,
@@ -2479,6 +2584,8 @@ impl RefreshTask {
             );
         }
 
+        self.runtime_status
+            .clear_changes_decode_degraded(&self.dataset_name);
         self.set_refresh_status(None, status::ComponentStatus::Ready)
             .await;
         Ok(RefreshOutcome::Refreshed)
@@ -2646,6 +2753,7 @@ impl RefreshTask {
                         io_runtime,
                     )
                     .await;
+                    mark_refresh_update_type(&ctx, &update_type_for_runtime);
 
                     let data = get_data(
                         &mut ctx,
@@ -2682,6 +2790,7 @@ impl RefreshTask {
             self.io_runtime.clone(),
         )
         .await;
+        mark_refresh_update_type(&ctx, &update_type);
 
         let get_data_result = get_data(
             &mut ctx,
@@ -2700,7 +2809,7 @@ impl RefreshTask {
     }
 
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
-        let schema = self.federated.schema();
+        let schema = self.source_schema();
         self.build_high_water_converter(&schema, refresh)
     }
 
@@ -2741,7 +2850,7 @@ impl RefreshTask {
     /// Either side being day-granular is enough. Widening the dedupe side only ever adds
     /// rows to the comparison set, so it cannot cause duplication; leaving it narrow can.
     fn day_granular_high_water_columns(&self, refresh: &Refresh) -> (bool, bool) {
-        let schemas = [self.federated.schema(), self.accelerator.schema()];
+        let schemas = [self.source_schema(), self.accelerator.schema()];
         let any_day_granular = |column: Option<&str>| {
             let Some(column) = column else { return false };
             schemas.iter().any(|schema| {
@@ -2901,8 +3010,8 @@ impl RefreshTask {
 
         // Computed columns, such as embeddings, are not compared: a model can return
         // different vectors for the same text, so a re-read row would not match its stored copy.
-        let computed_columns = computed_columns(&self.federated.table_provider().await.schema());
-        let existing_records = self
+        let computed_columns = computed_columns(&self.source_provider().await.schema());
+        let mut existing_records = self
             .stored_rows_to_compare(refresh, &filter_converter, stored_from, &computed_columns)
             .await?;
 
@@ -2966,18 +3075,26 @@ impl RefreshTask {
         // and account for it. The normalized batches exist only for comparison: use their
         // de-duplication predicate to filter the original batch, then let the ordinary write
         // path perform its normal source-to-engine cast.
+        //
+        // The index is built with the first incoming batch, so an append that brings no
+        // rows does not encode the stored ones, and a stored column of the wrong type
+        // fails the refresh where the comparison would have. The stored batches are
+        // released once encoded: only the index reads them after that.
+        let mut index: Option<OverlapIndex> = None;
         let filtered_data = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&output_schema), {
             stream! {
                 while let Some(batch) = update.data.next().await {
                     let source_batch = batch?;
                     let normalized_batch = try_cast_to(source_batch.clone(), Arc::clone(&filter_schema))
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let predicates = dedup_predicates(
-                        &normalized_batch,
-                        &existing_records,
-                        &filter_schema,
-                        &mut used,
-                    )
+                    let built = match index.take() {
+                        Some(built) => built,
+                        None => OverlapIndex::try_new(&std::mem::take(&mut existing_records), &filter_schema)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    };
+                    let predicates = index
+                        .insert(built)
+                        .predicates(&normalized_batch, &filter_schema, &mut used)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let batch = filter_record_batch(&source_batch, &predicates.into())
                         .context(super::FailedToFilterUpdatesSnafu)
@@ -2999,7 +3116,7 @@ impl RefreshTask {
         stored_from: StoredRowsFrom,
         skipped: &[String],
     ) -> Result<Vec<RecordBatch>, RetryError<super::Error>> {
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let skipped: Vec<Column> = skipped.iter().map(Column::new_unqualified).collect();
 
         // The high-water filter below must widen in step with the source-side filter in
@@ -3038,10 +3155,9 @@ impl RefreshTask {
         // appends of rows that have NULL in the time_column (a real consistency
         // bug on retry / repeated refresh / source re-emit), we additionally
         // collect *all* rows where the time column IS NULL. These "timeless"
-        // rows are then available to the exact-row StructArray comparator in
-        // filter_records, which treats two nulls in the same position as Equal
-        // (via make_comparator + Ordering::Equal). Exact duplicate NULL-time
-        // rows are now correctly filtered.
+        // rows are then available to the exact-row comparison in `OverlapIndex`,
+        // whose row encoding treats two nulls in the same position as equal.
+        // Exact duplicate NULL-time rows are now correctly filtered.
         //
         // Devil's advocate / remaining edge case (being really sure):
         // This loads the *entire historical set* of NULL-time rows on every
@@ -3104,7 +3220,7 @@ impl RefreshTask {
         &self,
         refresh: &Refresh,
     ) -> super::Result<Option<u128>> {
-        let federated = self.federated.table_provider().await;
+        let federated = self.source_provider().await;
         let ctx = Self::create_refresh_df_context(
             federated,
             &self.dataset_name,
@@ -3327,10 +3443,7 @@ impl RefreshTask {
             }
         }
 
-        let refresh_append_value = refresh
-            .append_overlap
-            .map(|f| f.as_nanos())
-            .unwrap_or_default();
+        let refresh_append_value = refresh.append_overlap.map_or_default(|f| f.as_nanos());
 
         if refresh_append_value > value {
             Ok(Some(0))
@@ -3484,8 +3597,7 @@ impl RefreshTask {
             | super::Error::UnableToScanTableProvider { source }
             | super::Error::UnableToCreateMemTableFromUpdate { source }
             | super::Error::FailedToQueryLatestTimestamp { source }
-            | super::Error::FailedToWriteData { source }
-            | super::Error::FailedToApplyRetentionSql { source, .. } => {
+            | super::Error::FailedToWriteData { source } => {
                 // Match against an Internal error with the message "Non Panic Task error":
                 // <https://github.com/apache/datafusion/blob/f6c92fecb23c927bdc6a9feb058f03a2fb61d63f/datafusion/physical-plan/src/stream.rs#L132>
                 if let DataFusionError::Internal(msg) = &source
@@ -3535,23 +3647,20 @@ impl RefreshTask {
         .await;
     }
 
-    /// Updates `last_updated_at` timestamp based on refresh type and row count.
-    ///
-    /// - For `Overwrite` and `Changes`: Always updates (data is replaced/modified)
-    /// - For `Append`: Only updates if rows were actually written (`num_rows > 0`)
-    fn maybe_update_last_updated_at(&self, update_type: &UpdateType, num_rows: usize) {
-        let should_update = match update_type {
-            UpdateType::Overwrite | UpdateType::Changes => true,
-            UpdateType::Append => num_rows > 0,
-        };
-
-        if should_update {
-            self.update_last_updated_at();
-        }
-    }
-
     fn update_last_updated_at(&self) {
         super::AcceleratedTable::set_timestamp_to_now(&self.last_updated_at);
+    }
+}
+
+/// Marks a refresh session whose scan results are appended, so a file source with no data
+/// files yet is an empty append rather than an error. A full refresh keeps the default
+/// marking, under which an empty listing fails the scan instead of replacing the
+/// accelerated data with nothing.
+fn mark_refresh_update_type(ctx: &SessionContext, update_type: &UpdateType) {
+    if *update_type == UpdateType::Append {
+        data_components::file_schema_drift::mark_appending_acceleration_refresh(
+            ctx.state_ref().write().config_mut(),
+        );
     }
 }
 
@@ -3594,6 +3703,54 @@ pub async fn read_first_refresh_batch(
         batch?;
     }
     Ok(())
+}
+
+/// The `refresh_data_window` load filter: rows newer than `start_in_nanos`.
+///
+/// A day-granular partition column is bounded by `start`'s day (see
+/// [`TimestampFilterConvert::convert_window_start`]). When the window stands in for
+/// `retention_period`, rows with a NULL `time_column` are kept as well, matching
+/// retention, which never deletes them.
+fn window_filter(
+    converter: &TimestampFilterConvert,
+    start_in_nanos: u128,
+    refresh: &Refresh,
+) -> Expr {
+    let window = converter.convert_window_start(start_in_nanos);
+    match (&refresh.time_column, refresh.period_keeps_null_time) {
+        (Some(time_column), true) => window.or(ident(time_column).is_null()),
+        _ => window,
+    }
+}
+
+#[cfg(test)]
+mod window_filter_tests {
+    use super::{Refresh, RefreshMode, window_filter};
+    use util::timestamp_filter::{TimestampFilterConvert, TimestampFormat};
+
+    fn converter() -> TimestampFilterConvert {
+        TimestampFilterConvert::new("ts".to_string(), TimestampFormat::Timestamp, None, None)
+    }
+
+    #[test]
+    fn a_retention_driven_window_keeps_null_time_rows() {
+        let refresh = Refresh::new(RefreshMode::Full)
+            .time_column("ts".to_string())
+            .period_keeps_null_time(true);
+        assert_eq!(
+            window_filter(&converter(), 1_620_000_000_000_000_000, &refresh).to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None) OR ts IS NULL",
+        );
+    }
+
+    #[test]
+    fn an_explicit_refresh_data_window_still_drops_null_time_rows() {
+        let refresh = Refresh::new(RefreshMode::Full).time_column("ts".to_string());
+        assert_eq!(
+            window_filter(&converter(), 1_620_000_000_000_000_000, &refresh).to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
+        );
+    }
 }
 
 /// Returns true when `candidate` is structurally compatible with `expected`
@@ -3667,6 +3824,29 @@ fn snapshot_schema_mismatch_detail(
                     .to_string(),
             ),
         },
+    }
+}
+
+const READING: u8 = 0;
+const ENDING: u8 = 1;
+const CANCELLED: u8 = 2;
+
+/// Cancellation races the final poll. Once the sink sees EOF it may commit
+/// independently, so the task must keep both write locks until it finishes.
+struct RefreshSave<T> {
+    state: Arc<AtomicU8>,
+    task: tokio::task::JoinHandle<T>,
+}
+
+impl<T> Drop for RefreshSave<T> {
+    fn drop(&mut self) {
+        if self
+            .state
+            .compare_exchange(READING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.task.abort();
+        }
     }
 }
 
@@ -3936,9 +4116,9 @@ fn include_source_to_table_name(name: &TableReference, source: Option<&str>) -> 
     }
 }
 
-/// `StructArray::from` panics when a column's data type does not match the filter
-/// schema field (e.g. a source type widening between the accelerated rows and the
-/// incoming update); surface it as a proper refresh error instead.
+/// Encoding a column whose data type does not match the filter schema field panics
+/// (e.g. a source type widening between the accelerated rows and the incoming update);
+/// surface it as a proper refresh error instead.
 fn ensure_dedup_column_type(
     name: &str,
     expected: &DataType,
@@ -3980,7 +4160,11 @@ fn filter_records(
     filter_schema: &SchemaRef,
     used: &mut [Vec<bool>],
 ) -> super::Result<RecordBatch> {
-    let predicates = dedup_predicates(update_data, existing_records, filter_schema, used)?;
+    let predicates = OverlapIndex::try_new(existing_records, filter_schema)?.predicates(
+        update_data,
+        filter_schema,
+        used,
+    )?;
 
     filter_record_batch(update_data, &predicates.into()).context(super::FailedToFilterUpdatesSnafu)
 }
@@ -3997,13 +4181,19 @@ fn computed_columns(schema: &Schema) -> Vec<String> {
 }
 
 /// Produces the rows in `update_data` that are absent from `existing_records`, while consuming
-/// each matching existing row at most once across the append overlap stream.
+/// each matching existing row at most once across the append overlap stream, by comparing
+/// every incoming row with every existing row. [`OverlapIndex`] computes the same result;
+/// this is the oracle its differential test compares it with.
+#[cfg(test)]
 fn dedup_predicates(
     update_data: &RecordBatch,
     existing_records: &[RecordBatch],
     filter_schema: &SchemaRef,
     used: &mut [Vec<bool>],
 ) -> super::Result<Vec<bool>> {
+    use arrow::array::{StructArray, make_comparator};
+    use std::cmp::Ordering;
+
     let mut predicates = vec![];
     let mut comparators = vec![];
 
@@ -4045,32 +4235,13 @@ fn dedup_predicates(
             make_comparator(
                 &update_struct_array,
                 &existing_struct_array,
-                SortOptions::default(),
+                arrow::compute::SortOptions::default(),
             )
             .context(super::FailedToFilterUpdatesSnafu)?,
         ));
     }
 
-    // The caller builds `used` from these same batches, so a mismatch is a bug here rather
-    // than bad input - but it must not be a silent one. Too few sets and the `zip` below
-    // would skip existing batches, under-subtracting; a set longer than its batch would
-    // hand the comparator a row index that batch does not have.
-    if used.len() != comparators.len()
-        || comparators
-            .iter()
-            .zip(used.iter())
-            .any(|((rows, _), used_rows)| *rows != used_rows.len())
-    {
-        return Err(ArrowError::ComputeError(format!(
-            "append de-duplication state does not describe the rows being compared: \
-             {} existing batches holding {} rows, against {} sets of {} claim flags",
-            comparators.len(),
-            comparators.iter().map(|(rows, _)| rows).sum::<usize>(),
-            used.len(),
-            used.iter().map(Vec::len).sum::<usize>(),
-        )))
-        .context(super::FailedToFilterUpdatesSnafu);
-    }
+    ensure_claim_flags(comparators.iter().map(|(rows, _)| *rows), used)?;
 
     for i in 0..update_data.num_rows() {
         let mut not_matched = true;
@@ -4093,11 +4264,191 @@ fn dedup_predicates(
     Ok(predicates)
 }
 
+/// The columns of `batch` that the de-duplication compares, in `filter_schema` order,
+/// each checked to hold the type the update stream was normalized to.
+fn dedup_columns(batch: &RecordBatch, filter_schema: &SchemaRef) -> super::Result<Vec<ArrayRef>> {
+    filter_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let column_idx = batch
+                .schema()
+                .index_of(field.name())
+                .context(super::FailedToFilterUpdatesSnafu)?;
+            let column = batch.column(column_idx);
+            ensure_dedup_column_type(field.name(), field.data_type(), column.data_type())?;
+            Ok(Arc::clone(column))
+        })
+        .collect()
+}
+
+/// Checks that `used` holds one claim flag per stored row, batch by batch. The caller
+/// builds it from the same batches, so a mismatch is a bug here rather than bad input -
+/// but it must not be a silent one: too few sets would skip stored batches and
+/// under-subtract, and a set longer than its batch would index a row it does not have.
+fn ensure_claim_flags(
+    stored_rows: impl Iterator<Item = usize> + Clone,
+    used: &[Vec<bool>],
+) -> super::Result<()> {
+    if stored_rows.clone().count() == used.len()
+        && stored_rows
+            .clone()
+            .zip(used)
+            .all(|(rows, flags)| rows == flags.len())
+    {
+        return Ok(());
+    }
+    Err(ArrowError::ComputeError(format!(
+        "append de-duplication state does not describe the rows being compared: \
+         {} existing batches holding {} rows, against {} sets of {} claim flags",
+        stored_rows.clone().count(),
+        stored_rows.sum::<usize>(),
+        used.len(),
+        used.iter().map(Vec::len).sum::<usize>(),
+    )))
+    .context(super::FailedToFilterUpdatesSnafu)
+}
+
+/// The stored rows of an append's overlap window, indexed so that an incoming row is
+/// compared only with the stored rows that encode the same, rather than with every one.
+///
+/// Each row is encoded with one [`RowConverter`]: two rows encode to equal bytes exactly
+/// when they are equal as whole rows, with nulls equal to nulls and floats compared by
+/// their total order. The stored rows are grouped by the hash of their encoding, which
+/// turns the subtraction from one comparison per (incoming, stored) pair - it never
+/// finished for a 600k-row load against 600k stored rows (#15329) - into one hash lookup
+/// per incoming row.
+///
+/// The subtraction is a **multiset** (bag) subtraction: each stored row cancels at most
+/// one incoming row, across every batch of the update stream, recorded in the caller's
+/// `used` flags. Within a group the stored rows stay in stored order, and an incoming
+/// row claims the first unclaimed one that encodes equal.
+struct OverlapIndex {
+    converter: RowConverter,
+    hasher: RandomState,
+    /// The encoded rows of each stored batch, in `existing_records` order.
+    rows: Vec<Rows>,
+    /// Every stored row as (batch, row), grouped by encoding hash, in stored order
+    /// within each group.
+    positions: Vec<(usize, usize)>,
+    groups: HashMap<u64, OverlapGroup>,
+}
+
+/// One hash's run of `OverlapIndex::positions`.
+struct OverlapGroup {
+    /// Every position of the group before this one has been claimed, so a run of
+    /// identical rows is not rescanned from the start for each incoming copy.
+    first_unclaimed: usize,
+    end: usize,
+}
+
+impl OverlapIndex {
+    fn try_new(existing_records: &[RecordBatch], filter_schema: &SchemaRef) -> super::Result<Self> {
+        let fields: Vec<SortField> = filter_schema
+            .fields()
+            .iter()
+            .map(|field| SortField::new(field.data_type().clone()))
+            .collect();
+        let converter = RowConverter::new(fields).context(super::FailedToFilterUpdatesSnafu)?;
+        let hasher = RandomState::new();
+        let total_rows = existing_records.iter().map(RecordBatch::num_rows).sum();
+        let mut rows = Vec::with_capacity(existing_records.len());
+        let mut by_hash: Vec<(u64, usize, usize)> = Vec::with_capacity(total_rows);
+        for (batch_idx, existing) in existing_records.iter().enumerate() {
+            let encoded = converter
+                .convert_columns(&dedup_columns(existing, filter_schema)?)
+                .context(super::FailedToFilterUpdatesSnafu)?;
+            by_hash.extend(
+                (0..encoded.num_rows())
+                    .map(|row_idx| (hasher.hash_one(encoded.row(row_idx)), batch_idx, row_idx)),
+            );
+            rows.push(encoded);
+        }
+        // A stable sort, so each group keeps its rows in stored order.
+        by_hash.sort_by_key(|&(hash, _, _)| hash);
+
+        let mut groups: HashMap<u64, OverlapGroup> = HashMap::new();
+        for (idx, &(hash, _, _)) in by_hash.iter().enumerate() {
+            groups
+                .entry(hash)
+                .and_modify(|group| group.end = idx + 1)
+                .or_insert(OverlapGroup {
+                    first_unclaimed: idx,
+                    end: idx + 1,
+                });
+        }
+        let positions = by_hash
+            .into_iter()
+            .map(|(_, batch_idx, row_idx)| (batch_idx, row_idx))
+            .collect();
+        Ok(Self {
+            converter,
+            hasher,
+            rows,
+            positions,
+            groups,
+        })
+    }
+
+    /// The incoming rows of `update_data` to keep: `false` for each one a still-unclaimed
+    /// stored row cancels, which that row's flag in `used` then records as claimed.
+    fn predicates(
+        &mut self,
+        update_data: &RecordBatch,
+        filter_schema: &SchemaRef,
+        used: &mut [Vec<bool>],
+    ) -> super::Result<Vec<bool>> {
+        ensure_claim_flags(self.rows.iter().map(Rows::num_rows), used)?;
+        let incoming = self
+            .converter
+            .convert_columns(&dedup_columns(update_data, filter_schema)?)
+            .context(super::FailedToFilterUpdatesSnafu)?;
+        let mut predicates = Vec::with_capacity(incoming.num_rows());
+        for row in &incoming {
+            let claimed = self
+                .groups
+                .get_mut(&self.hasher.hash_one(row))
+                .and_then(|group| {
+                    while group.first_unclaimed < group.end {
+                        let (batch_idx, row_idx) = self.positions[group.first_unclaimed];
+                        if !used[batch_idx][row_idx] {
+                            break;
+                        }
+                        group.first_unclaimed += 1;
+                    }
+                    self.positions[group.first_unclaimed..group.end]
+                        .iter()
+                        .copied()
+                        .find(|&(batch_idx, row_idx)| {
+                            !used[batch_idx][row_idx] && self.rows[batch_idx].row(row_idx) == row
+                        })
+                });
+            if let Some((batch_idx, row_idx)) = claimed {
+                used[batch_idx][row_idx] = true;
+            }
+            predicates.push(claimed.is_none());
+        }
+        Ok(predicates)
+    }
+}
+
 pub(crate) fn retry_from_df_error(error: DataFusionError) -> RetryError<super::Error> {
     // A refresh the dataset's configuration refused (e.g. a `time_column` value that
     // cannot be read while ordering versions by time) carries its own complete cause.
     if let Some(message) = latest_by_time::not_applied_message(&error) {
         return RetryError::permanent(super::Error::RefreshNotApplied { message });
+    }
+    // Data a connector refused as a compression bomb would expand as far again, and a
+    // query over the request bound would be refused again, so neither is asked for again,
+    // however the scan marked the failure. Nor is an embedding model that returned
+    // vectors of the wrong size, which it would return again.
+    if data_components::refusal::is_compression_refusal(&error)
+        || data_components::refusal::is_request_bound_refusal(&error)
+        || runtime_search::embeddings::is_wrong_dimensions(&error)
+    {
+        return RetryError::permanent(super::Error::FailedToRefreshDataset {
+            source: find_datafusion_root(error),
+        });
     }
     if is_retriable_error(&error) || is_object_generation_changed_error(&error) {
         return RetryError::transient(super::Error::UnableToGetDataFromConnector {
@@ -4362,12 +4713,11 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use opentelemetry::KeyValue;
     use prometheus::proto::MetricType;
-    use runtime_acceleration::dataupdate::{StreamingDataUpdate, UpdateType};
+    use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
     use runtime_metrics::acceleration as metrics;
     use spice_table::IndexLayer;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::Mutex;
     use util::fibonacci_backoff::FibonacciBackoffBuilder;
     use util::{RetryError, retry};
 
@@ -4585,6 +4935,42 @@ mod tests {
         // Should not match partial error names
         assert!(!is_s3_express_upload_speed_error("ClientUpload"));
         assert!(!is_s3_express_upload_speed_error("SpeedTooSlow"));
+    }
+
+    /// A refresh does not ask again for data a connector refused as a compression bomb,
+    /// even when the scan marked the failure retriable.
+    #[test]
+    fn a_compression_refusal_is_a_permanent_refresh_error() {
+        let refusal = http_body_limit::Error::CompressionRatio {
+            codec: http_body_limit::Codec::Gzip,
+            input: http_body_limit::Input::Response,
+            decoded: 67_200_000,
+            received: 33_600,
+        };
+        let typed = http_body_limit::CompressionRefusal::new("refused".to_string(), &refusal)
+            .expect("a compression refusal");
+        let marked =
+            datafusion_table_providers::util::retriable_error::check_and_mark_retriable_error(
+                DataFusionError::External(Box::new(typed)),
+            );
+        assert!(is_retriable_error(&marked), "the scan marks it retriable");
+        assert!(
+            matches!(retry_from_df_error(marked), RetryError::Permanent(_)),
+            "a compression refusal is not asked for again"
+        );
+
+        let bound =
+            datafusion_table_providers::util::retriable_error::check_and_mark_retriable_error(
+                DataFusionError::External(Box::new(
+                    data_components::http::provider::Error::TooManyRequests {
+                        message: "too many requests".to_string(),
+                    },
+                )),
+            );
+        assert!(
+            matches!(retry_from_df_error(bound), RetryError::Permanent(_)),
+            "a query over the request bound is not asked for again"
+        );
     }
 
     #[test]
@@ -5008,7 +5394,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5107,7 +5493,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5148,7 +5534,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5220,6 +5606,47 @@ mod tests {
             ),
             "an ordinary query session must not be treated as a refresh"
         );
+    }
+
+    /// Only an append marks its session as appending: a file source with no data files is
+    /// then an empty append, while a full refresh still fails rather than replacing the
+    /// accelerated data with nothing.
+    #[tokio::test]
+    async fn only_an_append_refresh_session_is_marked_as_appending() {
+        use data_components::file_schema_drift::{
+            is_acceleration_refresh, is_appending_acceleration_refresh,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for (update_type, appends) in [
+            (UpdateType::Append, true),
+            (UpdateType::Overwrite, false),
+            (UpdateType::Changes, false),
+        ] {
+            let source = Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("source mem table should be created"),
+            ) as Arc<dyn TableProvider>;
+            let accelerator = Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("accelerator mem table should be created"),
+            ) as Arc<dyn TableProvider>;
+            let ctx = RefreshTask::create_refresh_df_context(
+                source,
+                &TableReference::bare("append_marked_refresh"),
+                &accelerator,
+                false,
+                Handle::current(),
+            )
+            .await;
+            mark_refresh_update_type(&ctx, &update_type);
+            let state = ctx.state();
+            assert!(is_acceleration_refresh(&state), "{update_type:?}");
+            assert_eq!(
+                is_appending_acceleration_refresh(&state),
+                appends,
+                "{update_type:?}"
+            );
+        }
     }
 
     /// The missing-column refresh error is permanent: retrying cannot bring the column back,
@@ -5466,7 +5893,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5484,7 +5911,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let Err(error) = tokio::time::timeout(
             timeout * 2,
-            task.write_streaming_data_update(None, update, None, None),
+            task.write_streaming_data_update(None, update, None),
         )
         .await
         .expect("a refresh whose source went silent must not wait for ever") else {
@@ -5508,76 +5935,257 @@ mod tests {
         assert_eq!(started.elapsed(), timeout, "fails at the stall timeout");
     }
 
-    #[tokio::test]
-    async fn test_retention_failure_after_insert_is_permanent_and_advances_watermark() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    /// A task over an empty `MemTable` accelerator that forwards its appends to
+    /// `broadcaster`'s subscribers of `table`.
+    fn publishing_task(
+        schema: &SchemaRef,
+        table: &TableReference,
+        broadcaster: &runtime_acceleration::dataupdate::DataUpdateBroadcaster,
+    ) -> RefreshTask {
+        let accelerator = Arc::new(
+            MemTable::try_new(Arc::clone(schema), vec![vec![]])
+                .expect("accelerator mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        let federated_table = Arc::new(
+            MemTable::try_new(Arc::clone(schema), vec![vec![]])
+                .expect("federated mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        RefreshTaskBuilder::new(
+            runtime_status::RuntimeStatus::new(),
+            table.clone(),
+            Arc::new(FederatedTable::new_unchecked(federated_table)),
+            None,
+            accelerator,
+            Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        )
+        .with_data_update_publisher(Some(DataUpdatePublisher::new(
+            broadcaster.clone(),
+            table.clone(),
+        )))
+        .build()
+    }
 
+    fn id_update(
+        schema: &SchemaRef,
+        ids: Vec<i32>,
+        update_type: UpdateType,
+    ) -> StreamingDataUpdate {
+        let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int32Array::from(ids))])
+            .expect("update batch should be created");
+        let stream: SendableRecordBatchStream = Box::pin(
+            MemoryStream::try_new(vec![batch], Arc::clone(schema), None)
+                .expect("update stream should be created"),
+        );
+        StreamingDataUpdate::new(stream, update_type)
+    }
+
+    /// An append refresh forwards the rows it committed to the dataset's
+    /// `DoExchange` subscribers. Without it an append stream from an
+    /// accelerated `refresh_mode: append` dataset delivers its initial snapshot
+    /// and then nothing.
+    #[tokio::test]
+    async fn an_append_refresh_reaches_append_stream_subscribers() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let mut subscriber = broadcaster.subscribe(&table).await;
+        let task = publishing_task(&schema, &table, &broadcaster);
+
+        task.write_streaming_data_update(
+            None,
+            id_update(&schema, vec![1001, 1002, 1003], UpdateType::Append),
+            None,
+        )
+        .await
+        .expect("append refresh should write");
+
+        let update = tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+            .await
+            .expect("the subscriber should receive the append")
+            .expect("an update");
+        assert_eq!(update.update_type, UpdateType::Append);
+        let ids: Vec<i32> = update
+            .data
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("ids")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1001, 1002, 1003]);
+    }
+
+    /// A subscriber that joins while an append refresh writes read its snapshot
+    /// before the rows committed and was not there to have them kept, so it
+    /// would miss them for good. Its subscription is ended instead, for it to
+    /// resubscribe from a snapshot that has them.
+    #[tokio::test]
+    async fn a_subscriber_arriving_mid_commit_reads_the_rows_once() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let task = publishing_task(&schema, &table, &broadcaster);
+        let accelerator = Arc::clone(&task.accelerator);
+        // An earlier subscriber, so the refresh keeps and publishes its rows.
+        let (mut earlier, _) = broadcaster.subscribe_at_snapshot(&table).await;
+
+        let (send_later, take_later) = tokio::sync::oneshot::channel();
+        let join_broadcaster = broadcaster.clone();
+        let join_table = table.clone();
+        let join_accelerator = Arc::clone(&accelerator);
+        let batch_schema = Arc::clone(&schema);
+        let source = futures::stream::once(async move {
+            // A later subscriber arrives once the write has started reading
+            // rows, and opens its snapshot as `DoExchange` does.
+            tokio::spawn(async move {
+                let (receiver, fence) = join_broadcaster.subscribe_at_snapshot(&join_table).await;
+                let ctx = datafusion::prelude::SessionContext::new();
+                let snapshot = ctx
+                    .read_table(join_accelerator)
+                    .expect("read the snapshot")
+                    .collect()
+                    .await
+                    .expect("collect the snapshot");
+                let rows: usize = snapshot.iter().map(RecordBatch::num_rows).sum();
+                let sequence = fence.sequence;
+                drop(fence);
+                let _ = send_later.send((receiver, sequence, rows));
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            RecordBatch::try_new(batch_schema, vec![Arc::new(Int32Array::from(vec![5, 6]))])
+                .map_err(DataFusionError::from)
+        });
+        let source: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), source));
+
+        task.write_streaming_data_update(
+            None,
+            StreamingDataUpdate::new(source, UpdateType::Append),
+            None,
+        )
+        .await
+        .expect("append refresh should write");
+
+        let published = tokio::time::timeout(Duration::from_secs(5), earlier.recv_sequenced())
+            .await
+            .expect("the earlier subscriber gets the append")
+            .expect("an update");
+        let (mut later, later_snapshot_sequence, later_snapshot_rows) =
+            tokio::time::timeout(Duration::from_secs(5), take_later)
+                .await
+                .expect("the later subscriber subscribes once the commit is published")
+                .expect("the later subscriber reports");
+        assert_eq!(later_snapshot_rows, 2, "its snapshot holds the commit");
+        assert_eq!(later_snapshot_sequence, published.sequence);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), later.recv())
+                .await
+                .is_err(),
+            "the later subscriber is not sent the rows again"
+        );
+    }
+
+    /// An acceleration with a primary key resolves conflicts as it writes, so
+    /// the rows a refresh read may not be the rows it committed. They are not
+    /// forwarded.
+    #[tokio::test]
+    async fn appends_to_a_keyed_acceleration_are_not_forwarded() {
+        use datafusion::common::{Constraint, Constraints};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let mut subscriber = broadcaster.subscribe(&table).await;
         let accelerator = Arc::new(
             MemTable::try_new(Arc::clone(&schema), vec![vec![]])
-                .expect("accelerator mem table should be created"),
+                .expect("accelerator mem table should be created")
+                .try_with_constraints(Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                    vec![0],
+                )]))
+                .await
+                .expect("primary key should apply"),
         ) as Arc<dyn TableProvider>;
         let federated_table = Arc::new(
             MemTable::try_new(Arc::clone(&schema), vec![vec![]])
                 .expect("federated mem table should be created"),
         ) as Arc<dyn TableProvider>;
-        let federated = Arc::new(FederatedTable::new_unchecked(federated_table));
-
         let task = RefreshTaskBuilder::new(
             runtime_status::RuntimeStatus::new(),
-            TableReference::bare("retention_failure_after_insert"),
-            federated,
+            table.clone(),
+            Arc::new(FederatedTable::new_unchecked(federated_table)),
             None,
-            Arc::clone(&accelerator),
+            accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
+        .with_data_update_publisher(Some(DataUpdatePublisher::new(
+            broadcaster.clone(),
+            table.clone(),
+        )))
         .build();
 
-        let update_batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1]))],
+        task.write_streaming_data_update(
+            None,
+            id_update(&schema, vec![1, 2], UpdateType::Append),
+            None,
         )
-        .expect("update batch should be created");
-        let update_stream: SendableRecordBatchStream = Box::pin(
-            MemoryStream::try_new(vec![update_batch], Arc::clone(&schema), None)
-                .expect("update stream should be created"),
-        );
-        let update = StreamingDataUpdate::new(update_stream, UpdateType::Append);
+        .await
+        .expect("append refresh should write");
 
-        let result = task
-            .write_streaming_data_update(
-                None,
-                update,
-                None,
-                Some(col("missing_retention_column").eq(datafusion::prelude::lit(1_i32))),
-            )
-            .await;
-
-        let Err(RetryError::Permanent(super::super::Error::FailedToApplyRetentionSql {
-            dataset_name,
-            ..
-        })) = result
-        else {
-            panic!("retention failure after insert should return a permanent retention error");
-        };
-        assert_eq!(dataset_name, "retention_failure_after_insert");
         assert!(
-            task.last_updated_at
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0,
-            "append watermark should advance after the insert commits"
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv())
+                .await
+                .is_err(),
+            "nothing was forwarded and the subscription stays open"
+        );
+    }
+
+    /// A full refresh is not forwarded as an append, and a failed write
+    /// forwards nothing.
+    #[tokio::test]
+    async fn only_committed_appends_reach_append_stream_subscribers() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let mut subscriber = broadcaster.subscribe(&table).await;
+        let task = publishing_task(&schema, &table, &broadcaster);
+
+        task.write_streaming_data_update(
+            None,
+            id_update(&schema, vec![1], UpdateType::Overwrite),
+            None,
+        )
+        .await
+        .expect("full refresh should write");
+
+        let failing = futures::stream::iter(vec![Err(DataFusionError::Execution(
+            "source failed".to_string(),
+        ))]);
+        let failing: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), failing));
+        assert!(
+            task.write_streaming_data_update(
+                None,
+                StreamingDataUpdate::new(failing, UpdateType::Append),
+                None,
+            )
+            .await
+            .is_err(),
+            "a failing source fails the append"
         );
 
-        let ctx = SessionContext::new();
-        let plan = accelerator
-            .scan(&ctx.state(), None, &[], None)
-            .await
-            .expect("accelerator scan should succeed");
-        let batches = collect(plan, ctx.task_ctx())
-            .await
-            .expect("accelerator rows should be collected");
-        let row_count = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-        assert_eq!(row_count, 1, "insert should remain committed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv())
+                .await
+                .is_err(),
+            "nothing was forwarded"
+        );
     }
 
     /// The ids an acceleration holds after `refresh`, when it held ids 7 to 12 (ts 107 to 112)
@@ -5616,7 +6224,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         task.run(refresh).await.expect("the refresh runs");
@@ -5641,6 +6249,502 @@ mod tests {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    fn event_rows(ids: std::ops::RangeInclusive<i64>) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            (
+                "EventId",
+                Arc::new(Int64Array::from_iter_values(ids.clone())) as ArrayRef,
+            ),
+            (
+                "EventTime",
+                Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef,
+            ),
+        ])
+        .expect("source rows")
+    }
+
+    fn event_memory(batch: RecordBatch) -> Arc<dyn TableProvider> {
+        Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("memory table"))
+    }
+
+    fn event_task(source: &Arc<dyn TableProvider>, stored: &Arc<dyn TableProvider>) -> RefreshTask {
+        RefreshTaskBuilder::new(
+            runtime_status::RuntimeStatus::new(),
+            TableReference::bare("events"),
+            Arc::new(FederatedTable::new_unchecked(Arc::clone(source))),
+            None,
+            Arc::clone(stored),
+            Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        )
+        .build()
+    }
+
+    fn event_append() -> Refresh {
+        Refresh::new(RefreshMode::Append)
+            .time_column("EventTime".to_string())
+            .time_format(TimeFormat::UnixSeconds)
+    }
+
+    async fn event_values(table: &Arc<dyn TableProvider>) -> Vec<(i64, i64)> {
+        let ctx = SessionContext::new();
+        let plan = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan");
+        let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+        let mut values = Vec::new();
+        for batch in batches {
+            let col = |i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64")
+            };
+            values.extend(
+                col(0)
+                    .iter()
+                    .zip(col(1).iter())
+                    .map(|(id, ts)| (id.expect("id"), ts.expect("time"))),
+            );
+        }
+        values.sort_unstable();
+        values
+    }
+
+    async fn event_cayenne() -> (
+        tempfile::TempDir,
+        Arc<cayenne::CayenneCatalog>,
+        Arc<cayenne::CayenneTableProvider>,
+    ) {
+        use cayenne::{
+            CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog,
+            metadata::CreateTableOptions,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                dir.path().join("catalog.db").display()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("init");
+        let table = Arc::new(
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                util::session_state::session_context().runtime_env(),
+            )
+            .create(CreateTableOptions {
+                table_name: "events".into(),
+                schema: event_rows(1..=1).schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: dir.path().join("events").to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create"),
+        );
+        append_rows(
+            &(Arc::clone(&table) as Arc<dyn TableProvider>),
+            event_rows(1..=1),
+        )
+        .await;
+        (dir, catalog, table)
+    }
+
+    enum PauseWrite {
+        Reading(oneshot::Sender<SendableRecordBatchStream>),
+        Committing(oneshot::Receiver<()>),
+        ObserveEnd,
+    }
+
+    /// Intercepts one write. Later writes go straight to the accelerator.
+    struct PausedWrite {
+        table: Arc<dyn TableProvider>,
+        pause: parking_lot::Mutex<Option<(PauseWrite, oneshot::Sender<()>)>>,
+        next: tokio::sync::Notify,
+        committed: Arc<tokio::sync::Notify>,
+    }
+
+    impl std::fmt::Debug for PausedWrite {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PausedWrite")
+                .field("table", &self.table)
+                .finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for PausedWrite {
+        fn schema(&self) -> SchemaRef {
+            self.table.schema()
+        }
+
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            self.table.table_type()
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            self.table.scan(state, projection, filters, limit).await
+        }
+
+        async fn insert_into(
+            &self,
+            state: &dyn Session,
+            input: Arc<dyn ExecutionPlan>,
+            op: InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            use runtime_acceleration::dataupdate::StreamingDataUpdateExecutionPlan;
+
+            let pause = self.pause.lock().take();
+            let Some((pause, reached)) = pause else {
+                self.next.notify_one();
+                return self.table.insert_into(state, input, op).await;
+            };
+            let mut data = input.execute(0, state.task_ctx())?;
+            match pause {
+                PauseWrite::Reading(send) => {
+                    assert_eq!(data.next().await.expect("first batch")?, event_rows(2..=2));
+                    assert!(send.send(data).is_ok());
+                    reached.send(()).expect("waiting for first row");
+                    std::future::pending().await
+                }
+                PauseWrite::Committing(gate) => {
+                    let batch = data.next().await.expect("first batch")?;
+                    assert!(data.next().await.is_none());
+                    // Like a queued SQLite commit, this survives its caller.
+                    let table = Arc::clone(&self.table);
+                    let committed = Arc::clone(&self.committed);
+                    let commit = tokio::spawn(async move {
+                        gate.await.expect("release");
+                        append_rows(&table, batch).await;
+                        committed.notify_one();
+                    });
+                    reached.send(()).expect("waiting for commit");
+                    commit.await.expect("commit");
+                    Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                        input.schema(),
+                    )))
+                }
+                PauseWrite::ObserveEnd => {
+                    let mut reached = Some(reached);
+                    let stream = stream::poll_fn(move |cx| {
+                        let item = data.as_mut().poll_next(cx);
+                        if matches!(item, std::task::Poll::Ready(None))
+                            && let Some(tx) = reached.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        item
+                    });
+                    let plan = StreamingDataUpdateExecutionPlan::new(Box::pin(
+                        RecordBatchStreamAdapter::new(input.schema(), stream),
+                    ));
+                    self.table.insert_into(state, Arc::new(plan), op).await
+                }
+            }
+        }
+    }
+
+    async fn pause_writes(task: &RefreshTask) -> Arc<PausedWrite> {
+        let sink = Arc::new(PausedWrite {
+            table: Arc::clone(&task.accelerator),
+            pause: parking_lot::Mutex::new(None),
+            next: tokio::sync::Notify::new(),
+            committed: Arc::default(),
+        });
+        *task.sink.write().await =
+            AccelerationSink::new(Arc::clone(&sink) as Arc<dyn TableProvider>, "events".into());
+        sink
+    }
+
+    async fn drop_refresh(
+        task: &RefreshTask,
+        sink: &PausedWrite,
+        refresh: Refresh,
+        pause: PauseWrite,
+        yields: usize,
+    ) -> bool {
+        let (reached, waiting) = oneshot::channel();
+        *sink.pause.lock() = Some((pause, reached));
+        let mut run = Box::pin(task.run(refresh));
+        tokio::select! {
+            biased;
+            result = waiting => result.expect("write reached the requested point"),
+            result = &mut run => { result.expect("first refresh"); return false; },
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("write did not reach the requested point"),
+        }
+        for _ in 0..yields {
+            tokio::select! {
+                result = &mut run => { result.expect("first refresh"); return false; },
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        true
+    }
+
+    async fn drop_while_reading(task: &RefreshTask) -> SendableRecordBatchStream {
+        let sink = pause_writes(task).await;
+        let (send, receive) = oneshot::channel();
+        assert!(drop_refresh(task, &sink, event_append(), PauseWrite::Reading(send), 0).await);
+        receive.await.expect("the sink has read one row")
+    }
+
+    #[tokio::test]
+    async fn dropping_a_refresh_while_reading_aborts_the_write() {
+        let source = event_memory(event_rows(1..=2));
+        let stored = event_memory(event_rows(1..=1));
+        let task = event_task(&source, &stored);
+        let _unfinished = drop_while_reading(&task).await;
+        assert_eq!(event_values(&stored).await, vec![(1, 1)]);
+        tokio::time::timeout(Duration::from_secs(5), task.run(event_append()))
+            .await
+            .expect("stuck waiting on source")
+            .expect("replacement");
+        assert_eq!(event_values(&stored).await, event_values(&source).await);
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_the_last_poll_gives_the_sink_an_error() {
+        let source = event_memory(event_rows(1..=2));
+        let stored = event_memory(event_rows(1..=1));
+        let task = event_task(&source, &stored);
+        // A reader already polling when the abort was requested can still reach EOF.
+        let mut input = drop_while_reading(&task).await;
+        assert!(
+            matches!(input.next().await, Some(Err(DataFusionError::Execution(message))) if message == "refresh cancelled before the end of its input")
+        );
+        assert_eq!(event_values(&stored).await, vec![(1, 1)]);
+    }
+
+    async fn replace_during_commit(
+        task: &RefreshTask,
+        sink: &PausedWrite,
+        release: impl Future<Output = ()>,
+    ) {
+        let mut replacement = Box::pin(task.run(event_append()));
+        // Give an unfenced append time to select its rows. A fenced one waits for release.
+        let early = tokio::select! {
+            () = sink.next.notified() => None,
+            result = &mut replacement => Some(result),
+            () = tokio::time::sleep(Duration::from_millis(250)) => None,
+        };
+        tokio::time::timeout(Duration::from_secs(5), release)
+            .await
+            .expect("first commit");
+        match early {
+            Some(result) => result,
+            None => tokio::time::timeout(Duration::from_secs(5), replacement)
+                .await
+                .expect("stuck behind commit"),
+        }
+        .expect("replacement");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_append_marks_the_save_for_on_change_snapshots() {
+        let (_dir, catalog, table) = event_cayenne().await;
+        let stored = table as Arc<dyn TableProvider>;
+        let source = event_memory(event_rows(1..=2));
+        let task = event_task(&source, &stored);
+        let sink = pause_writes(&task).await;
+        let writer = catalog
+            .begin_transaction()
+            .await
+            .expect("hold the SQLite writer");
+        assert!(drop_refresh(&task, &sink, event_append(), PauseWrite::ObserveEnd, 0).await);
+        assert_eq!(task.last_updated_at.load(Ordering::Acquire), 0);
+        writer.rollback().await.expect("release writer");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            drop(task.refresh_write.lock().await);
+            let saved = task.last_updated_at.load(Ordering::Acquire);
+            assert_eq!(event_values(&stored).await, event_values(&source).await);
+            assert!(saved > 0, "committed append left the marker at {saved}");
+            // A second stamp in the same millisecond would look unchanged.
+            let saved_ms = u128::try_from(saved).expect("positive timestamp");
+            while UNIX_EPOCH.elapsed().expect("clock").as_millis() <= saved_ms {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                task.run(event_append()).await.expect("empty append"),
+                RefreshOutcome::Refreshed
+            );
+            assert_eq!(task.last_updated_at.load(Ordering::Acquire), saved);
+            assert_eq!(event_values(&stored).await, event_values(&source).await);
+        })
+        .await
+        .expect("save and empty append finish");
+    }
+
+    #[tokio::test]
+    async fn an_append_waits_for_a_dropped_refresh_to_commit() {
+        let source = event_memory(event_rows(1..=2));
+        let stored = event_memory(event_rows(1..=1));
+        let mut task = event_task(&source, &stored);
+        task.semaphore = Arc::new(Semaphore::new(1));
+        let sink = pause_writes(&task).await;
+        let (release, gate) = oneshot::channel();
+        assert!(
+            drop_refresh(
+                &task,
+                &sink,
+                event_append(),
+                PauseWrite::Committing(gate),
+                0
+            )
+            .await
+        );
+        replace_during_commit(&task, &sink, async {
+            let slots = task.semaphore.available_permits();
+            release.send(()).expect("release");
+            sink.committed.notified().await;
+            assert_eq!(slots, 0, "the waiting refresh holds the only slot");
+        })
+        .await;
+        assert_eq!(event_values(&stored).await, event_values(&source).await);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_append_forwards_its_commit_once() {
+        let source = event_memory(event_rows(1..=2));
+        let stored = event_memory(event_rows(1..=1));
+        let mut task = event_task(&source, &stored);
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let table = task.dataset_name.clone();
+        task.data_update_publisher =
+            Some(DataUpdatePublisher::new(broadcaster.clone(), table.clone()));
+        let mut subscriber = broadcaster.subscribe(&table).await;
+        let sink = pause_writes(&task).await;
+        let (release, gate) = oneshot::channel();
+        assert!(
+            drop_refresh(
+                &task,
+                &sink,
+                event_append(),
+                PauseWrite::Committing(gate),
+                0
+            )
+            .await
+        );
+        let mut later = Box::pin(broadcaster.subscribe_at_snapshot(&table));
+        let waiting = futures::poll!(&mut later).is_pending();
+        release.send(()).expect("release");
+        let update = tokio::time::timeout(Duration::from_secs(5), subscriber.recv_sequenced())
+            .await
+            .expect("the commit reaches the subscriber")
+            .expect("append");
+        assert!(waiting, "the commit excludes a new snapshot");
+        let (_, fence) = tokio::time::timeout(Duration::from_secs(5), later)
+            .await
+            .expect("new snapshot");
+        assert_eq!(fence.sequence, 1);
+        assert_eq!(update.sequence, 1);
+        assert_eq!(update.update.update_type, UpdateType::Append);
+        assert_eq!(update.update.data, vec![event_rows(2..=2)]);
+        assert!(futures::poll!(Box::pin(subscriber.recv())).is_pending());
+        assert_eq!(event_values(&stored).await, event_values(&source).await);
+    }
+
+    #[tokio::test]
+    async fn an_append_waits_for_a_dropped_full_refresh_to_commit() {
+        let (_dir, catalog, table) = event_cayenne().await;
+        let stored = table as Arc<dyn TableProvider>;
+        let source = event_memory(event_rows(1..=2));
+        let task = event_task(&source, &stored);
+        let sink = pause_writes(&task).await;
+        // Only the overwrite can remove this row.
+        append_rows(&stored, event_rows(0..=0)).await;
+        let full = event_append()
+            .with_overrides(&super::super::refresh::RefreshOverrides {
+                sql: None,
+                mode: Some(RefreshMode::Full),
+                max_jitter: None,
+            })
+            .for_run();
+        let writer = catalog
+            .begin_transaction()
+            .await
+            .expect("hold the SQLite writer");
+        assert!(drop_refresh(&task, &sink, full, PauseWrite::ObserveEnd, 0).await);
+        replace_during_commit(&task, &sink, async {
+            writer.rollback().await.expect("release writer");
+        })
+        .await;
+        assert_eq!(event_values(&stored).await, event_values(&source).await);
+    }
+
+    #[tokio::test]
+    async fn repeatedly_replacing_inline_appends_preserves_live_and_reopened_rows() {
+        use cayenne::{CayenneTableProviderBuilder, MetadataCatalog};
+        let (_dir, catalog, table) = event_cayenne().await;
+        let source = event_memory(event_rows(1..=1));
+        let stored = Arc::clone(&table) as Arc<dyn TableProvider>;
+        let task = event_task(&source, &stored);
+        let probe = pause_writes(&task).await;
+        let mut cancelled = 0;
+        for id in 2..=33 {
+            append_rows(&source, event_rows(id..=id)).await;
+            let yields =
+                [0, 1, 2, 4, 8, 16, 32, 64][usize::try_from((id - 2) % 8).expect("yield index")];
+            cancelled += usize::from(
+                drop_refresh(
+                    &task,
+                    &probe,
+                    event_append(),
+                    PauseWrite::ObserveEnd,
+                    yields,
+                )
+                .await,
+            );
+            tokio::time::timeout(Duration::from_secs(5), task.run(event_append()))
+                .await
+                .expect("replacement did not finish")
+                .expect("replacement");
+        }
+        let expected = event_values(&source).await;
+        assert_eq!(expected.len(), 33);
+        let live = event_values(&stored).await;
+        let inline = catalog
+            .get_inlined_data_count(table.table_id())
+            .await
+            .expect("inline rows");
+        drop((probe, task, stored, table));
+        let reopened: Arc<dyn TableProvider> = Arc::new(
+            CayenneTableProviderBuilder::new(
+                catalog,
+                util::session_state::session_context().runtime_env(),
+            )
+            .open("events")
+            .await
+            .expect("reopen"),
+        );
+        let durable = event_values(&reopened).await;
+        assert!(cancelled > 0);
+        assert_eq!((&live, &durable), (&expected, &expected));
+        assert_eq!(inline, 33);
+    }
+
+    async fn append_rows(table: &Arc<dyn TableProvider>, batch: RecordBatch) {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::clone(table))
+            .expect("the table registers");
+        ctx.read_batch(batch)
+            .expect("the batch reads")
+            .write_table("t", datafusion::dataframe::DataFrameWriteOptions::new())
+            .await
+            .expect("the rows are appended");
     }
 
     #[tokio::test]
@@ -6252,7 +7356,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6371,7 +7475,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6410,9 +7514,9 @@ mod tests {
             .expect("collecting filtered data should succeed for NULL-time edge case test");
 
         // After the ACID fix (collecting time IS NULL rows into existing_records for the
-        // StructArray comparator): the exact duplicate (ts=NULL, id=99) is now correctly
-        // filtered out because make_comparator returns Equal for two nulls in the time
-        // position + matching id. Only the genuinely new higher-time row remains.
+        // exact-row comparison): the exact duplicate (ts=NULL, id=99) is now correctly
+        // filtered out because the row encoding makes two nulls in the time position
+        // equal and the ids match. Only the genuinely new higher-time row remains.
         // This is the comprehensive regression test for the nullable time_column edge
         // case in append refresh dedup. Devil's advocate: we also need to consider
         // whether large numbers of NULL-time rows could cause memory pressure — in
@@ -6581,7 +7685,7 @@ mod tests {
         );
     }
 
-    /// `make_comparator` reports two NULLs in the same position as equal, so a NULL-bearing
+    /// The row encoding makes two NULLs in the same position equal, so a NULL-bearing
     /// row takes part in the subtraction like any other - cancelled once, not once per copy.
     #[test]
     fn filter_records_subtracts_a_null_bearing_row_once() {
@@ -6622,6 +7726,110 @@ mod tests {
         assert_eq!(split, one_batch, "batching must not change the result");
     }
 
+    /// Differential test for #15329: the indexed subtraction keeps exactly the incoming
+    /// rows the pairwise comparison keeps, and claims exactly the same stored rows, over
+    /// seeded streams that repeat rows and mix nulls, `-0.0` and `0.0`, `NaN`, dictionary
+    /// values whose keys differ from batch to batch, and empty, null and null-holding lists.
+    #[test]
+    fn overlap_index_matches_the_pairwise_comparison() {
+        use arrow::array::{DictionaryArray, ListArray};
+        use arrow::datatypes::Int32Type;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new(
+                "tag",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "items",
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                true,
+            ),
+        ]));
+        let names = [Some("a"), Some("b"), Some(""), None];
+        let scores = [Some(0.0), Some(-0.0), Some(f64::NAN), Some(1.5), None];
+
+        let (mut kept_total, mut cancelled_total) = (0_usize, 0_usize);
+        for seed in 1..=200_u64 {
+            let mut state = seed;
+            let mut next = move |bound: usize| {
+                // xorshift64
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                usize::try_from(state % u64::try_from(bound).expect("bound fits u64"))
+                    .expect("the remainder fits usize")
+            };
+            let batch = |next: &mut dyn FnMut(usize) -> usize| {
+                let rows = next(12);
+                let ids: Vec<Option<i32>> = (0..rows)
+                    .map(|_| match next(4) {
+                        0 => None,
+                        n => Some(i32::try_from(n).expect("small id")),
+                    })
+                    .collect();
+                let row_names: Vec<Option<&str>> =
+                    (0..rows).map(|_| names[next(names.len())]).collect();
+                let row_scores: Vec<Option<f64>> =
+                    (0..rows).map(|_| scores[next(scores.len())]).collect();
+                // Each batch builds its own dictionary, so equal values carry different
+                // keys in different batches.
+                let tags: DictionaryArray<Int32Type> =
+                    (0..rows).map(|_| names[next(names.len())]).collect();
+                let items = ListArray::from_iter_primitive::<Int32Type, _, _>((0..rows).map(
+                    |_| match next(4) {
+                        0 => None,
+                        1 => Some(vec![]),
+                        2 => Some(vec![Some(1), None]),
+                        _ => Some(vec![Some(1)]),
+                    },
+                ));
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(ids)),
+                        Arc::new(StringArray::from(row_names)),
+                        Arc::new(Float64Array::from(row_scores)),
+                        Arc::new(tags),
+                        Arc::new(items),
+                    ],
+                )
+                .expect("batch")
+            };
+            let existing: Vec<RecordBatch> = (0..3).map(|_| batch(&mut next)).collect();
+            let incoming: Vec<RecordBatch> = (0..4).map(|_| batch(&mut next)).collect();
+
+            let fresh = || -> Vec<Vec<bool>> {
+                existing.iter().map(|b| vec![false; b.num_rows()]).collect()
+            };
+            let (mut used_pairwise, mut used_indexed) = (fresh(), fresh());
+            let mut index = OverlapIndex::try_new(&existing, &schema).expect("index builds");
+            for update in &incoming {
+                let pairwise = dedup_predicates(update, &existing, &schema, &mut used_pairwise)
+                    .expect("pairwise");
+                let indexed = index
+                    .predicates(update, &schema, &mut used_indexed)
+                    .expect("indexed");
+                assert_eq!(indexed, pairwise, "kept rows differ for seed {seed}");
+                kept_total += pairwise.iter().filter(|keep| **keep).count();
+                cancelled_total += pairwise.iter().filter(|keep| !**keep).count();
+            }
+            assert_eq!(
+                used_indexed, used_pairwise,
+                "claimed stored rows differ for seed {seed}"
+            );
+        }
+        assert!(
+            kept_total > 0 && cancelled_total > 0,
+            "the streams must both keep and cancel rows to compare anything: \
+             kept {kept_total}, cancelled {cancelled_total}"
+        );
+    }
+
     /// End-to-end regression test for #12499 through the append dedup path: the accelerator
     /// holds one copy of a row inside the overlap window while the source now holds two, so
     /// exactly one copy must be appended.
@@ -6657,7 +7865,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6738,7 +7946,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -6812,7 +8020,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         let refresh = Refresh::new(RefreshMode::Append)
@@ -6894,7 +8102,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7002,7 +8210,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7088,7 +8296,7 @@ mod tests {
             None,
             Arc::new(accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7165,7 +8373,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 

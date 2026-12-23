@@ -51,7 +51,8 @@ async fn xai_answering(route: &str, status: u16, body: &str) -> (MockServer, Xai
         )
         .mount(&server)
         .await;
-    let xai = Xai::with_endpoint(Some("grok-3-mini"), "test-key", &server.uri());
+    let xai = Xai::with_endpoint(Some("grok-3-mini"), "test-key", &server.uri())
+        .expect("the client builds");
     (server, xai)
 }
 
@@ -172,6 +173,10 @@ async fn error_kind_keeps_xai_status() {
             "Too many requests.",
             Some(ApiErrorKind::RateLimited),
         ),
+        // Clients retry these, so they must not become an invalid request.
+        (408, "deadline-exceeded", "Request timed out.", None),
+        (409, "aborted", "Conflict.", None),
+        (425, "unavailable", "Too early.", None),
         (500, "internal", "Internal error.", None),
         (503, "unavailable", "Service unavailable.", None),
     ] {
@@ -198,7 +203,8 @@ async fn xai_looking_up_model(status: u16, body: &str) -> (MockServer, Xai) {
         .expect(1)
         .mount(&server)
         .await;
-    let xai = Xai::with_endpoint(Some("grok-3-mini"), "test-key", &server.uri());
+    let xai = Xai::with_endpoint(Some("grok-3-mini"), "test-key", &server.uri())
+        .expect("the client builds");
     (server, xai)
 }
 
@@ -269,7 +275,8 @@ async fn successful_responses_are_unchanged() {
         ))
         .mount(&server)
         .await;
-    let xai = Xai::with_endpoint(Some("grok-3-mini"), "test-key", &server.uri());
+    let xai = Xai::with_endpoint(Some("grok-3-mini"), "test-key", &server.uri())
+        .expect("the client builds");
     let chunks: Vec<_> = xai
         .chat_stream(chat_request(true))
         .await

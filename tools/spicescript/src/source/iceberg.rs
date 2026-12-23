@@ -100,6 +100,7 @@ impl Iceberg {
             ports: vec![9000],
             healthcheck: Some(healthcheck("curl -fs http://127.0.0.1:9000/health")),
             network: Some(network.clone()),
+            alias: None,
         })
         .await?;
         create_bucket(&format!("http://127.0.0.1:{}", store.host_port(9000)?)).await?;
@@ -125,6 +126,7 @@ impl Iceberg {
             ports: vec![8181],
             healthcheck: None,
             network: Some(network),
+            alias: None,
         })
         .await?;
         let this = Self {
@@ -189,6 +191,23 @@ impl Source for Iceberg {
         Some(&self.catalog)
     }
 
+    async fn stop_server(&self) -> Result<()> {
+        // Keep the REST catalog and its table state available during an S3 outage.
+        self.store.stop().await
+    }
+
+    async fn start_server(&self) -> Result<()> {
+        self.store.start_stopped().await
+    }
+
+    async fn pause_server(&self) -> Result<()> {
+        self.store.pause().await
+    }
+
+    async fn unpause_server(&self) -> Result<()> {
+        self.store.unpause().await
+    }
+
     fn containers(&self) -> Vec<&Container> {
         vec![&self.catalog, &self.store]
     }
@@ -228,10 +247,9 @@ impl Source for Iceberg {
     }
 
     async fn query(&self, namespace: &str, sql: &str) -> Result<TextResult> {
-        let text = self
-            .duckdb(Some(namespace), &duckdb_cli::copy_to_stdout(sql), "")
-            .await?;
-        duckdb_cli::parse(&text)
+        let answer = duckdb_cli::Answer::new()?;
+        self.duckdb(Some(namespace), &answer.copy(sql), "").await?;
+        answer.read().await
     }
 
     fn dialect(&self) -> Dialect {

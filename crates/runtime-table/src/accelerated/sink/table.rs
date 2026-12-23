@@ -276,12 +276,23 @@ impl TableSink {
             }
             Err(e) => {
                 tracing::error!("TableSink: insert_into failed to create plan: {e}");
-                // Should not retry if we are unable to create execution plan to insert data
-                return Err(RetryError::permanent(
-                    crate::accelerated::Error::FailedToWriteData {
-                        source: find_datafusion_root(e),
-                    },
-                ));
+                // A write refused while the writer lease renewal is late changed
+                // nothing and is taken once the renewal lands. Any other plan the
+                // table refuses is refused again.
+                let refused_until_renewal =
+                    crate::accelerated::write::dual_write::cayenne_refused_until_renewal(
+                        &self.table_provider,
+                        &e,
+                    )
+                    .await;
+                let error = crate::accelerated::Error::FailedToWriteData {
+                    source: find_datafusion_root(e),
+                };
+                return Err(if refused_until_renewal {
+                    RetryError::transient(error)
+                } else {
+                    RetryError::permanent(error)
+                });
             }
         };
 
@@ -677,6 +688,132 @@ mod tests {
         }
     }
 
+    /// A refresh resumes after the newest row stored, so rows it stored before it
+    /// failed would hide the older ones it had not read (#17495): while it reads,
+    /// and once its source fails, neither the dataset's own Cayenne table nor a
+    /// synchronized one holds any of its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_that_fails_part_way_stores_no_row_in_any_table() {
+        use crate::accelerated::synchronized_table::SynchronizedTable;
+        use arrow::array::{Int64Array, RecordBatch};
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+        use datafusion::error::DataFusionError;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        const PUBLISH_INTERVAL_MS: u64 = 100;
+
+        async fn rows(table: &Arc<dyn TableProvider>) -> usize {
+            util::session_state::session_context()
+                .read_table(Arc::clone(table))
+                .expect("read table")
+                .count()
+                .await
+                .expect("count")
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                dir.path().join("catalog.db").display()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("catalog init");
+        let schema = schema(vec![Field::new("id", DataType::Int64, false)]);
+        let batch = |ids: Vec<i64>| {
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                .expect("batch")
+        };
+
+        let mut tables: Vec<Arc<dyn TableProvider>> = Vec::new();
+        for name in ["events", "events_copy"] {
+            let table: Arc<dyn TableProvider> = Arc::new(
+                CayenneTableProviderBuilder::new(
+                    Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                    util::session_state::session_context().runtime_env(),
+                )
+                .create(CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: dir.path().join(name).to_string_lossy().to_string(),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        stream_publish_interval_ms: PUBLISH_INTERVAL_MS,
+                        ..VortexConfig::default()
+                    },
+                })
+                .await
+                .expect("create table"),
+            );
+            // A stored row: a first load is written whole whoever writes it.
+            TableSink::new(Arc::clone(&table), name.to_string())
+                .insert_into(
+                    Box::pin(RecordBatchStreamAdapter::new(
+                        Arc::clone(&schema),
+                        futures::stream::iter([Ok(batch(vec![100]))]),
+                    )),
+                    InsertOp::Append,
+                    &super::super::RefreshWrite::default(),
+                )
+                .await
+                .expect("seed");
+            tables.push(table);
+        }
+        let (parent, _, _) = crate::accelerated::drain_tests::table().await;
+        let sink = super::super::multi::MultiSink::new(
+            Arc::clone(&tables[0]),
+            vec![SynchronizedTable::from(
+                &parent,
+                Arc::clone(&tables[1]),
+                datafusion::common::TableReference::bare("events_copy"),
+            )],
+        );
+
+        let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
+        source.send(Ok(batch(vec![1, 2]))).expect("source open");
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+        ));
+        let write = tokio::spawn(async move {
+            sink.insert_into(
+                input,
+                InsertOp::Append,
+                &super::super::RefreshWrite {
+                    as_one_write: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(PUBLISH_INTERVAL_MS * 10)).await;
+        for table in &tables {
+            assert_eq!(rows(table).await, 1, "no new row while the refresh reads");
+        }
+        source
+            .send(Err(DataFusionError::Execution(
+                "source connection closed".to_string(),
+            )))
+            .expect("source open");
+        let error = write.await.expect("join").expect_err("the source failed");
+        assert!(
+            matches!(
+                &error,
+                RetryError::Permanent(crate::accelerated::Error::FailedToRefreshDataset {
+                    source: DataFusionError::Execution(message),
+                }) if message == "source connection closed"
+            ),
+            "unexpected refresh error: {error:?}"
+        );
+        for table in &tables {
+            assert_eq!(rows(table).await, 1, "no new row after the refresh failed");
+        }
+    }
+
     /// `DuckDB`'s normalization of a timezone-aware timestamp to microseconds — the
     /// engine rewrite these tests exercise. Spelled out rather than imported because
     /// the `DuckDB` accelerator sits above this crate.
@@ -702,7 +839,7 @@ mod tests {
         let changes = narrowing_schema_cast_changes(&input, &target, &[]);
         assert_eq!(changes.dropped, ["c".to_string()]);
         assert_eq!(changes.narrowed, ["a: Int64 -> Int32".to_string()]);
-        assert!(changes.engine_normalized.is_empty());
+        assert_eq!(changes.engine_normalized, [] as [String; 0]);
     }
 
     #[test]
@@ -791,7 +928,7 @@ mod tests {
             without_rules.narrowed,
             [r#"created_at: Timestamp(ns, "UTC") -> Timestamp(µs, "UTC")"#.to_string()]
         );
-        assert!(without_rules.engine_normalized.is_empty());
+        assert_eq!(without_rules.engine_normalized, [] as [String; 0]);
     }
 
     /// The rewrite rules must not swallow a real narrowing that happens to sit beside
@@ -878,7 +1015,7 @@ mod tests {
             changes.narrowed,
             ["naive: Timestamp(ns) -> Timestamp(µs)".to_string()]
         );
-        assert!(changes.engine_normalized.is_empty());
+        assert_eq!(changes.engine_normalized, [] as [String; 0]);
     }
 
     /// A Cayenne table created before the engine preserved timestamp units still

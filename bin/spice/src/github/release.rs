@@ -16,6 +16,7 @@ limitations under the License.
 
 //! GitHub release types and operations.
 
+use super::verify::{VerifyOptions, verify_release_asset};
 use super::{GitHubClient, GitHubError};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -61,6 +62,10 @@ pub struct ReleaseAsset {
     pub size: u64,
     pub download_count: u64,
     pub browser_download_url: String,
+    /// `sha256:<hex>` of the asset, which GitHub records at upload. Releases published before
+    /// GitHub recorded digests have none.
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// Get the latest release from GitHub.
@@ -70,19 +75,21 @@ pub async fn get_latest_release(client: &GitHubClient) -> Result<RepoRelease, Gi
 }
 
 /// Get a specific release by version tag.
+///
+/// The release is fetched by its tag rather than searched for in the release list, which
+/// GitHub pages 30 at a time: a search of the first page cannot find any older release.
 pub async fn get_release(client: &GitHubClient, version: &str) -> Result<RepoRelease, GitHubError> {
-    let url = client.releases_url();
-    let releases: Vec<RepoRelease> = client.get(&url).await?;
-
-    releases
-        .into_iter()
-        .find(|r| r.tag_name == version)
-        .ok_or(GitHubError::ReleaseNotFound {
+    let url = client.release_by_tag_url(version);
+    match client.get(&url).await {
+        Err(GitHubError::Api { status: 404, .. }) => Err(GitHubError::ReleaseNotFound {
             version: version.to_string(),
-        })
+        }),
+        result => result,
+    }
 }
 
-/// Download a release asset and extract it to a directory.
+/// Download a release asset, check it against the sha256 its release records, and extract it
+/// to a directory.
 pub async fn download_release_asset(
     client: &GitHubClient,
     release: &RepoRelease,
@@ -102,6 +109,8 @@ pub async fn download_release_asset(
     );
 
     let data = download_reporting_progress(client, asset, "Downloading").await?;
+    let data =
+        verify_release_asset(client, release, asset, data, &VerifyOptions::from_env()).await?;
 
     // Extract tar.gz
     extract_tar_gz(&data, download_dir)?;
@@ -153,8 +162,20 @@ pub async fn download_release_asset_with_fallback(
     asset_names: &[String],
     download_dir: &Path,
 ) -> Result<String, GitHubError> {
-    for asset_name in asset_names {
+    for (index, asset_name) in asset_names.iter().enumerate() {
         if release.has_asset(asset_name) {
+            // The last name is the build without an accelerator. Taking it when an
+            // accelerated build was asked for first (for example CUDA, which open
+            // source releases no longer publish) must not go unnoticed.
+            if index > 0
+                && index == asset_names.len() - 1
+                && let Some(preferred) = asset_names.first()
+            {
+                tracing::warn!(
+                    "Release {} has no {preferred}, so {asset_name} (without GPU acceleration) is installed instead.",
+                    release.tag_name
+                );
+            }
             download_release_asset(client, release, asset_name, download_dir).await?;
             return Ok(asset_name.clone());
         }
@@ -169,13 +190,15 @@ pub async fn download_release_asset_with_fallback(
 /// Upgrade the CLI binary in-place by downloading and replacing the current executable.
 ///
 /// This function:
-/// 1. Downloads the CLI asset from the release
+/// 1. Downloads the CLI asset from the release and checks it against the sha256 the release
+///    records for it
 /// 2. Extracts the binary to a temporary file
 /// 3. Atomically replaces the current executable with the new one
 ///
 /// # Errors
 ///
-/// Returns an error if the download fails, extraction fails, or the file replacement fails.
+/// Returns an error if the download fails or does not verify, extraction fails, or the file
+/// replacement fails.
 pub async fn upgrade_cli_in_place(
     client: &GitHubClient,
     release: &RepoRelease,
@@ -194,6 +217,8 @@ pub async fn upgrade_cli_in_place(
     );
 
     let data = download_reporting_progress(client, asset, "Downloading CLI").await?;
+    let data =
+        verify_release_asset(client, release, asset, data, &VerifyOptions::from_env()).await?;
 
     // Get the current executable path
     let current_exe = std::env::current_exe().map_err(|e| GitHubError::Io {
@@ -225,6 +250,50 @@ pub async fn upgrade_cli_in_place(
         });
     }
 
+    swap_into_current_exe(&extracted_binary, &current_exe)
+}
+
+/// Replace the running CLI with `binary`, returning the path it now has.
+///
+/// # Errors
+///
+/// Returns an error if the executable's path cannot be read or the file cannot be written or
+/// moved into place.
+pub fn replace_current_exe(binary: &[u8]) -> Result<std::path::PathBuf, GitHubError> {
+    let current_exe = std::env::current_exe().map_err(|e| GitHubError::Io {
+        message: format!("Failed to get current executable path: {e}"),
+    })?;
+    let exe_dir = current_exe.parent().ok_or_else(|| GitHubError::Io {
+        message: "Failed to get executable parent directory".to_string(),
+    })?;
+    // Next to the executable, so the rename stays on one filesystem.
+    let temp_dir = tempfile::tempdir_in(exe_dir).map_err(|e| GitHubError::Io {
+        message: format!("Failed to create temporary directory: {e}"),
+    })?;
+    let new_binary = temp_dir
+        .path()
+        .join(if cfg!(windows) { "spice.exe" } else { "spice" });
+    std::fs::write(&new_binary, binary).map_err(|e| GitHubError::Io {
+        message: format!("Failed to write {}: {e}", new_binary.display()),
+    })?;
+    swap_into_current_exe(&new_binary, &current_exe)?;
+    Ok(current_exe)
+}
+
+/// Make `new_binary`, a file in `current_exe`'s directory, executable, then move it to
+/// `current_exe`.
+fn swap_into_current_exe(new_binary: &Path, current_exe: &Path) -> Result<(), GitHubError> {
+    // Executable before it takes the path, so that a `spice` started right after the rename
+    // can run it, and an interrupted upgrade cannot leave the CLI without its execute bit.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(new_binary, permissions).map_err(|e| GitHubError::Io {
+            message: format!("Failed to set executable permissions: {e}"),
+        })?;
+    }
+
     // We cannot overwrite a running executable directly — Linux returns ETXTBSY and
     // Windows locks the file. Use rename to atomically swap the directory entry: the
     // old inode stays alive (referenced by the running process) while the new binary
@@ -236,25 +305,15 @@ pub async fn upgrade_cli_in_place(
         // Try to remove old backup if it exists
         let _ = std::fs::remove_file(&backup_path);
         // Rename current executable to backup
-        std::fs::rename(&current_exe, &backup_path).map_err(|e| GitHubError::Io {
+        std::fs::rename(current_exe, &backup_path).map_err(|e| GitHubError::Io {
             message: format!("Failed to backup current executable: {e}"),
         })?;
     }
 
     // Atomically move the new binary into place.
-    std::fs::rename(&extracted_binary, &current_exe).map_err(|e| GitHubError::Io {
+    std::fs::rename(new_binary, current_exe).map_err(|e| GitHubError::Io {
         message: format!("Failed to replace CLI binary: {e}"),
     })?;
-
-    // Make the binary executable on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(&current_exe, permissions).map_err(|e| GitHubError::Io {
-            message: format!("Failed to set executable permissions: {e}"),
-        })?;
-    }
 
     Ok(())
 }
@@ -353,18 +412,16 @@ impl SystemType {
     /// Empty on Windows: no release publishes a native Windows runtime, which runs
     /// under WSL or in Docker instead.
     pub fn runtime_asset_names(&self, flavor: &str, target_version: &str) -> Vec<String> {
-        let mut names = Vec::new();
         if matches!(self, SystemType::Windows(_)) {
-            return names;
+            return Vec::new();
         }
 
-        // Determine the accelerator based on flavor
         let accelerator = match flavor {
             "cuda" => {
                 // Explicit CUDA request - try to detect CUDA version
                 #[cfg(target_os = "linux")]
                 {
-                    get_cuda_version()
+                    detect_cuda_accelerator()
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -377,6 +434,16 @@ impl SystemType {
                 detect_accelerator()
             }
         };
+
+        self.runtime_asset_names_for_accelerator(accelerator.as_deref(), target_version)
+    }
+
+    fn runtime_asset_names_for_accelerator(
+        &self,
+        accelerator: Option<&str>,
+        target_version: &str,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
 
         if let Some(accel) = accelerator {
             // New naming (v1.11+/trunk): accelerator without "models_" prefix
@@ -450,19 +517,34 @@ fn detect_accelerator() -> Option<String> {
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(cuda_version) = get_cuda_version() {
-            // Supported CUDA compute capabilities
-            let supported = ["80", "86", "87", "89", "90"];
-            if supported.contains(&cuda_version.as_str()) {
-                return Some(format!("cuda_{cuda_version}"));
-            }
-            tracing::warn!(
-                "Detected GPU with compute capability {cuda_version}, but this version is not supported for model acceleration. Falling back to CPU."
-            );
-        }
+        detect_cuda_accelerator()
     }
 
-    None
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_cuda_accelerator() -> Option<String> {
+    let cuda_version = get_cuda_version()?;
+    let Some(accelerator) = cuda_accelerator(&cuda_version) else {
+        tracing::warn!(
+            "Detected GPU with compute capability {cuda_version}, but this version is not supported for model acceleration. Falling back to CPU."
+        );
+        return None;
+    };
+
+    Some(accelerator)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cuda_accelerator(cuda_version: &str) -> Option<String> {
+    // Supported CUDA compute capabilities
+    ["80", "86", "87", "89", "90"]
+        .contains(&cuda_version)
+        .then(|| format!("cuda_{cuda_version}"))
 }
 
 /// Check if the system has a Metal-capable GPU (macOS only).
@@ -500,15 +582,36 @@ fn get_cuda_version() -> Option<String> {
         return None;
     }
 
-    let version = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .replace('.', "");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_cuda_version(&stdout)
+}
 
-    if version.is_empty() {
-        None
-    } else {
-        Some(version)
+/// Parse the compute capability reported by `nvidia-smi`.
+///
+/// `nvidia-smi` emits one compute capability per line, one line per GPU. A
+/// runtime built for one capability cannot run kernels on a GPU of another, so
+/// a host whose GPUs report different capabilities gets `None`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cuda_version(output: &str) -> Option<String> {
+    let mut values = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "compute_cap");
+    let value = values.next()?;
+    if values.any(|other| other != value) {
+        return None;
     }
+    let (major, minor) = value.split_once('.')?;
+
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.chars().all(|character| character.is_ascii_digit())
+        || !minor.chars().all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+
+    Some(format!("{major}{minor}"))
 }
 
 #[cfg(test)]
@@ -539,8 +642,9 @@ mod tests {
             .expect("gzip stream is finished")
     }
 
-    /// A release advertising one asset of `size` bytes, served by `server_uri`.
-    fn release_advertising(server_uri: &str, size: u64) -> RepoRelease {
+    /// A release advertising one asset of `size` bytes with GitHub digest `digest`, served by
+    /// `server_uri`.
+    fn release_advertising(server_uri: &str, size: u64, digest: Option<String>) -> RepoRelease {
         RepoRelease {
             url: String::new(),
             html_url: String::new(),
@@ -559,14 +663,27 @@ mod tests {
                 size,
                 download_count: 0,
                 browser_download_url: format!("{server_uri}/{ASSET_NAME}"),
+                digest,
             }],
         }
     }
 
-    /// Serve `body` for the asset, and download it into a fresh directory.
+    /// Serve `body` for the asset, and download it into a fresh directory. The release records
+    /// the sha256 of `body`, so only the size check and the archive decide.
     async fn download_body(
         body: Vec<u8>,
         advertised_size: u64,
+    ) -> (Result<(), GitHubError>, tempfile::TempDir) {
+        let digest = format!("sha256:{:x}", <sha2::Sha256 as sha2::Digest>::digest(&body));
+        download_body_recorded_as(body, advertised_size, Some(digest)).await
+    }
+
+    /// Serve `body` for the asset, recorded with GitHub digest `digest`, and download it into a
+    /// fresh directory.
+    async fn download_body_recorded_as(
+        body: Vec<u8>,
+        advertised_size: u64,
+        digest: Option<String>,
     ) -> (Result<(), GitHubError>, tempfile::TempDir) {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -575,7 +692,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let release = release_advertising(&server.uri(), advertised_size);
+        let release = release_advertising(&server.uri(), advertised_size, digest);
         let dest = tempfile::tempdir().expect("temp dir is created");
         let client = GitHubClient::new("spiceai", "spiceai");
 
@@ -659,6 +776,30 @@ mod tests {
         result.expect("a complete download extracts");
         let extracted = std::fs::read(dest.path().join("spiced")).expect("spiced is extracted");
         assert_eq!(extracted, b"runtime binary");
+    }
+
+    /// A complete archive whose sha256 is not the one its release records is refused before
+    /// anything is extracted from it.
+    #[tokio::test]
+    async fn an_archive_not_matching_its_recorded_sha256_is_not_extracted() {
+        let archive = tar_gz_containing("spiced", b"altered runtime binary");
+        let advertised_size = archive.len() as u64;
+        let recorded = format!("sha256:{}", "ab".repeat(32));
+
+        let (result, dest) =
+            download_body_recorded_as(archive, advertised_size, Some(recorded)).await;
+
+        assert!(
+            matches!(&result, Err(GitHubError::ChecksumMismatch { asset, .. }) if asset == ASSET_NAME),
+            "expected a checksum mismatch, got: {result:?}"
+        );
+        assert!(
+            std::fs::read_dir(dest.path())
+                .expect("destination is readable")
+                .next()
+                .is_none(),
+            "a refused download must not leave anything extracted"
+        );
     }
 
     /// The length check is not a stand-in for decoding: a body of the right length that is
@@ -749,6 +890,39 @@ mod tests {
     }
 
     #[rstest]
+    #[case("8.6\n", Some("86"))]
+    #[case("8.6\n8.6\n", Some("86"))]
+    #[case("8.6\r\n8.6\r\n", Some("86"))]
+    #[case("compute_cap\n8.6\n8.6\n", Some("86"))]
+    #[case("\n", None)]
+    #[case("compute_cap\n", None)]
+    #[case("8.\n", None)]
+    #[case("8.6, other\n", None)]
+    #[case("9.0\n8.0\n", None)]
+    #[case("8.6\n8.9\n", None)]
+    fn test_parse_cuda_version(#[case] output: &str, #[case] expected: Option<&str>) {
+        assert_eq!(parse_cuda_version(output).as_deref(), expected);
+    }
+
+    #[test]
+    fn a_dual_gpu_report_selects_the_matching_cuda_asset() {
+        let capability = parse_cuda_version("8.6\n8.6\n").expect("GPU capability is present");
+        let accelerator = cuda_accelerator(&capability).expect("capability 86 is supported");
+        let names = SystemType::linux_x86()
+            .runtime_asset_names_for_accelerator(Some(&accelerator), "v1.0.0");
+
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("spiced_cuda_86_linux_x86_64.tar.gz")
+        );
+    }
+
+    #[test]
+    fn unsupported_cuda_capability_has_no_accelerator_asset() {
+        assert_eq!(cuda_accelerator("999"), None);
+    }
+
+    #[rstest]
     #[case(SystemType::windows_x86(), "default")]
     #[case(SystemType::windows_arm(), "default")]
     #[case(SystemType::windows_x86(), "cuda")]
@@ -769,5 +943,98 @@ mod tests {
         assert!(is_v2_or_later("v2.1.0"));
         assert!(is_v2_or_later("v10.0.0"));
         assert!(!is_v2_or_later("invalid"));
+    }
+
+    /// A release tagged `tag`, in the shape the releases API serves.
+    fn release_json(tag: &str) -> serde_json::Value {
+        serde_json::json!({
+            "url": "",
+            "html_url": "",
+            "assets_url": "",
+            "tag_name": tag,
+            "name": tag,
+            "draft": false,
+            "prerelease": false,
+            "created_at": "",
+            "published_at": null,
+            "assets": [],
+        })
+    }
+
+    /// A mock API serving `GET /repos/spiceai/spiceai/releases` as GitHub does without
+    /// `per_page`: only the 30 newest releases, none of them `v1.11.4`.
+    async fn api_listing_only_the_newest_releases() -> MockServer {
+        let server = MockServer::start().await;
+        let newest: Vec<_> = (0..30)
+            .map(|patch| release_json(&format!("v2.0.{patch}")))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path_matcher("/repos/spiceai/spiceai/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(newest))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `spice install v1.11.4` failed with `Release not found: v1.11.4` once 30 newer releases
+    /// were published, because the lookup searched only the first page of the release list.
+    #[tokio::test]
+    async fn a_release_older_than_the_first_page_of_the_list_is_found_by_its_tag() {
+        let server = api_listing_only_the_newest_releases().await;
+        Mock::given(method("GET"))
+            .and(path_matcher("/repos/spiceai/spiceai/releases/tags/v1.11.4"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_json("v1.11.4")))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("spiceai", "spiceai").with_api_base(&server.uri());
+
+        let release = match get_release(&client, "v1.11.4").await {
+            Ok(release) => release,
+            Err(error) => panic!("v1.11.4 is published, so it must be found: {error}"),
+        };
+
+        assert_eq!(release.tag_name, "v1.11.4");
+    }
+
+    #[tokio::test]
+    async fn a_tag_with_no_release_is_reported_as_release_not_found() {
+        let server = api_listing_only_the_newest_releases().await;
+        Mock::given(method("GET"))
+            .and(path_matcher("/repos/spiceai/spiceai/releases/tags/v9.9.9"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(r#"{"message":"Not Found"}"#))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("spiceai", "spiceai").with_api_base(&server.uri());
+
+        let Err(error) = get_release(&client, "v9.9.9").await else {
+            panic!("an unpublished tag must not resolve to a release");
+        };
+
+        assert!(
+            matches!(&error, GitHubError::ReleaseNotFound { version } if version == "v9.9.9"),
+            "expected ReleaseNotFound for v9.9.9, got: {error}"
+        );
+    }
+
+    /// Only a 404 means the release does not exist. A server error must still read as one,
+    /// rather than telling the user that a published release is missing.
+    #[tokio::test]
+    async fn a_server_error_is_not_reported_as_a_missing_release() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_matcher("/repos/spiceai/spiceai/releases/tags/v1.11.4"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("spiceai", "spiceai").with_api_base(&server.uri());
+
+        let Err(error) = get_release(&client, "v1.11.4").await else {
+            panic!("a 502 must not resolve to a release");
+        };
+
+        assert!(
+            matches!(error, GitHubError::Api { status: 502, .. }),
+            "expected the 502 to surface as an API error, got: {error}"
+        );
     }
 }

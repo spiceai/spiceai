@@ -265,6 +265,7 @@ impl ListingTableConnector for GoogleCloudStorage {
                     };
                 }
 
+                let source = self.params.redact_error_source(source);
                 let has_service_account_path = self
                     .params
                     .get("service_account_path")
@@ -311,7 +312,7 @@ impl ListingTableConnector for GoogleCloudStorage {
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector: format!("{self}"),
                 connector_component: ConnectorComponent::from(dataset),
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }
@@ -484,6 +485,48 @@ mod tests {
         assert!(
             message.contains("120s"),
             "the configured client_timeout should be surfaced, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_object_store_error_redacts_gcs_401_service_account_key() {
+        const KEY: &str = concat!(
+            r#"{"type":"service_account","private_key_id":"gcs-repro-key-id-0001","#,
+            r#""private_key":"-----BEGIN PRIVATE KEY-----\nGCSREPROCANARY0001\n-----END PRIVATE KEY-----\n"}"#
+        );
+        let params = create_test_parameters(vec![(
+            "gcs_service_account_key".to_string(),
+            KEY.to_string().into(),
+        )])
+        .await;
+        let connector = create_test_connector(params);
+        let dataset = create_test_dataset().await;
+        let body = format!(
+            "Error performing GET https://storage.googleapis.com/bucket/path: \
+             Client error with status 401 Unauthorized: \
+             {{\"error\":{{\"code\":401,\"message\":\"Invalid Credentials\",\"status\":\"UNAUTHENTICATED\"}}}} \
+             invalid jwt {KEY}"
+        );
+        let error = object_store::Error::Generic {
+            store: "GCS",
+            source: body.into(),
+        };
+        let message = connector
+            .handle_object_store_error(&dataset, error)
+            .to_string();
+        assert!(
+            !message.contains(KEY),
+            "resolved GCS service account key leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains("GCSREPROCANARY0001"),
+            "GCS private key canary leaked in dataset error: {message}"
+        );
+        assert!(
+            message.contains("401")
+                || message.contains("Unauthorized")
+                || message.contains("authentication failed"),
+            "redacted error should still name the GCS failure: {message}"
         );
     }
 }

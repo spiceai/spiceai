@@ -31,4 +31,4 @@ all:
 ifneq ($(findstring metal,$(SPICED_NON_DEFAULT_FEATURES)$(SPICED_CUSTOM_FEATURES)),)
 	$(eval export MISTRALRS_METAL_PRECOMPILE ?= 0)
 endif
-	cargo build ${OPT_LEVEL} $(SPICED_FEATURES) --target-dir $(TARGET_DIR) $(CUSTOM_FEATURES)
+	cargo build --locked ${OPT_LEVEL} $(SPICED_FEATURES) --target-dir $(TARGET_DIR) $(CUSTOM_FEATURES)

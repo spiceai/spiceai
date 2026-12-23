@@ -693,6 +693,9 @@ pub struct QueryResult {
     /// so `.data` and [`Self::into_source`] observe the same lifetime.
     pub data: QueryResultData,
     pub cache_status: CacheStatus,
+    /// For a result served from the cache, how long before the serve its query
+    /// started. See [`super::CacheOutcome`].
+    cache_age: Option<Duration>,
     /// The physical plan this result was executed from, when one exists
     /// (absent for a cache hit served straight from `CachedRaw`). Carried
     /// alongside the stream so a caller that re-admits already-collected
@@ -724,7 +727,24 @@ impl QueryResult {
         Self {
             data: QueryResultData::Stream(data),
             cache_status,
+            cache_age: None,
             physical_plan: None,
+        }
+    }
+
+    /// Records how long before this serve the cached result's query started.
+    #[must_use]
+    pub fn with_cache_age(mut self, cache_age: Option<Duration>) -> Self {
+        self.cache_age = cache_age;
+        self
+    }
+
+    /// The cache status and, for a cached result, its age, for the response headers.
+    #[must_use]
+    pub fn cache_outcome(&self) -> super::CacheOutcome {
+        super::CacheOutcome {
+            status: self.cache_status,
+            age: self.cache_age,
         }
     }
 
@@ -759,6 +779,7 @@ impl QueryResult {
                 schema,
             },
             cache_status,
+            cache_age: None,
             physical_plan: None,
         }
     }
@@ -1549,7 +1570,7 @@ mod tests {
         let stream = CachedRawStream::from_raw(wrap_raw_batches(Vec::new()), Arc::clone(&schema));
         assert_eq!(stream.schema(), schema);
         assert_eq!(stream.size_hint(), (0, Some(0)));
-        assert!(drain_raw_stream(stream).is_empty());
+        assert_eq!(drain_raw_stream(stream), [] as [Arc<RecordBatch>; 0]);
     }
 
     /// Single-batch Raw serve: the yielded handle is the stored `Arc`, so a
@@ -1733,7 +1754,7 @@ mod tests {
         .collect_batches()
         .await
         .expect("empty collect");
-        assert!(empty.is_empty());
+        assert_eq!(empty, [] as [RecordBatch; 0]);
 
         QueryResult::from_cached_raw(
             wrap_raw_batches(Vec::new()),

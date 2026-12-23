@@ -27,21 +27,15 @@ use super::{
 use crate::accelerated::AcceleratedTable;
 use crate::cluster::ExecutorRegistry;
 use crate::cluster::ResolvedClusterConfig;
-use crate::{config::ClusterRole, status};
+use crate::{
+    config::{ClusterRole, Role},
+    status,
+};
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
-use cayenne::optimizer_rules::{
-    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
-    CayenneMaintainedAggregateRewriter, CayenneOptimizerConfig, CayenneStatsAggregateRewriter,
-};
-use cayenne::{
-    CayenneCteMaterialization, CayenneCteMaterializationPlanner, CayenneTableProvider,
-    logical_optimizer::{
-        CayenneInListToRangeRewrite, CayennePropagateFilterAcrossEquiJoinKeys,
-        CayennePushDownSemiJoin, CayenneReassociateCrossJoin,
-    },
-};
+pub(crate) use data_accelerator_api::CayenneOptimizerRules;
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
+use data_accelerator_api::{AccelerationRead, DataAccelerator};
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;
@@ -50,8 +44,7 @@ use datafusion::{
     catalog::{CatalogProvider, MemoryCatalogProvider},
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
-        disk_manager::DiskManagerMode,
-        memory_pool::{GreedyMemoryPool, TrackConsumersPool},
+        disk_manager::{DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerMode},
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -63,17 +56,7 @@ use datafusion::{config::SpillCompression, physical_planner::ExtensionPlanner};
 use datafusion_federation::FederatedPlanner;
 use runtime_datafusion::analyzer_rule::{PartitionedTableScanRewrite, TablePartitionProvider};
 
-#[cfg(feature = "duckdb")]
-use {
-    datafusion_optimizer_rules::logical_plan::duckdb::aggregate_pushdown::DuckDBAggregateLogicalPushdown,
-    datafusion_optimizer_rules::logical_plan::duckdb::planner::DuckDBLogicalExtensionPlanner,
-    datafusion_optimizer_rules::physical_plan::duckdb::aggregate_pushdown::DuckDBAggregatePushdownRewriter,
-    datafusion_optimizer_rules::physical_plan::duckdb::intermediate_index_cte::DuckDBIntermediateIndexMaterializationOptimizer,
-};
-
 use crate::cluster::partition::service::PartitionService;
-#[cfg(feature = "duckdb")]
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_optimizer_rules::{
     logical_plan::{
@@ -86,7 +69,6 @@ use datafusion_optimizer_rules::{
         flightsql::broadcast_join::{ExecutorAddressProvider, FlightSQLBroadcastJoinPushdown},
     },
 };
-use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
 use runtime_datafusion::optimizer_rule::RegexpMatchNullCheckRewrite;
 use runtime_datafusion::{
     extension::{ExtensionPlanQueryPlanner, bytes_processed::BytesProcessedPhysicalOptimizer},
@@ -96,232 +78,15 @@ use runtime_datafusion::{
 use runtime_datafusion_index::analyzer::IndexTableScanExtensionPlanner;
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_object_store::registry::SpiceObjectStoreRegistry;
+use runtime_search::text_match::{TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME, TextMatchToIndexScan};
 use spicepod::component::runtime::{
-    CteMaterialization, QueryErrorLogging, RuntimeMode, SpillCompression as SpiceSpillCompression,
+    CteMaterialization, QueryErrorLogging, SpillCompression as SpiceSpillCompression,
 };
 use spicepod::metric::Metrics;
 use tokio::{
     runtime::Handle,
     sync::{RwLock as TokioRwLock, Semaphore},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CayenneOptimizerRules {
-    logical: CayenneLogicalOptimizerRules,
-    physical: CayennePhysicalOptimizerRules,
-}
-
-// Each field toggles one Cayenne logical optimizer rule; a flag bag is the
-// natural shape here, so the >3-bools pedantic lint does not apply.
-#[expect(clippy::struct_excessive_bools)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CayenneLogicalOptimizerRules {
-    filter_propagation: bool,
-    cross_join_reassociation: bool,
-    inlist_to_range: bool,
-    semi_join_pushdown: bool,
-    join_reorder: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CayennePhysicalOptimizerRules {
-    enabled_rules: u8,
-}
-
-impl CayennePhysicalOptimizerRules {
-    const DYNAMIC_FILTER_SHARING: u8 = 1 << 0;
-    const MAINTAINED_AGGREGATE: u8 = 1 << 1;
-    const ANTI_JOIN_SORT_MERGE: u8 = 1 << 2;
-    const EXACT_JOIN_FILTER: u8 = 1 << 3;
-    const STATS_AGGREGATE: u8 = 1 << 4;
-
-    const fn auto_enabled() -> Self {
-        Self {
-            enabled_rules: Self::DYNAMIC_FILTER_SHARING
-                | Self::MAINTAINED_AGGREGATE
-                | Self::ANTI_JOIN_SORT_MERGE
-                | Self::STATS_AGGREGATE,
-        }
-    }
-
-    const fn all_enabled() -> Self {
-        Self {
-            enabled_rules: Self::DYNAMIC_FILTER_SHARING
-                | Self::MAINTAINED_AGGREGATE
-                | Self::ANTI_JOIN_SORT_MERGE
-                | Self::EXACT_JOIN_FILTER
-                | Self::STATS_AGGREGATE,
-        }
-    }
-
-    const fn none() -> Self {
-        Self { enabled_rules: 0 }
-    }
-
-    const fn is_enabled(self, rule: u8) -> bool {
-        self.enabled_rules & rule != 0
-    }
-
-    fn set(&mut self, rule: u8, enabled: bool) {
-        if enabled {
-            self.enabled_rules |= rule;
-        } else {
-            self.enabled_rules &= !rule;
-        }
-    }
-}
-
-impl CayenneOptimizerRules {
-    #[must_use]
-    pub const fn auto_enabled() -> Self {
-        Self {
-            logical: CayenneLogicalOptimizerRules {
-                filter_propagation: false,
-                cross_join_reassociation: true,
-                inlist_to_range: false,
-                semi_join_pushdown: true,
-                join_reorder: true,
-            },
-            physical: CayennePhysicalOptimizerRules::auto_enabled(),
-        }
-    }
-
-    #[must_use]
-    pub const fn all_enabled() -> Self {
-        Self {
-            logical: CayenneLogicalOptimizerRules {
-                filter_propagation: true,
-                cross_join_reassociation: true,
-                inlist_to_range: true,
-                semi_join_pushdown: true,
-                join_reorder: true,
-            },
-            physical: CayennePhysicalOptimizerRules::all_enabled(),
-        }
-    }
-
-    #[must_use]
-    pub const fn none() -> Self {
-        Self {
-            logical: CayenneLogicalOptimizerRules {
-                filter_propagation: false,
-                cross_join_reassociation: false,
-                inlist_to_range: false,
-                semi_join_pushdown: false,
-                join_reorder: false,
-            },
-            physical: CayennePhysicalOptimizerRules::none(),
-        }
-    }
-
-    #[must_use]
-    pub const fn filter_propagation(self) -> bool {
-        self.logical.filter_propagation
-    }
-
-    pub fn set_filter_propagation(&mut self, enabled: bool) {
-        self.logical.filter_propagation = enabled;
-    }
-
-    #[must_use]
-    pub const fn cross_join_reassociation(self) -> bool {
-        self.logical.cross_join_reassociation
-    }
-
-    pub fn set_cross_join_reassociation(&mut self, enabled: bool) {
-        self.logical.cross_join_reassociation = enabled;
-    }
-
-    #[must_use]
-    pub const fn inlist_to_range(self) -> bool {
-        self.logical.inlist_to_range
-    }
-
-    pub fn set_inlist_to_range(&mut self, enabled: bool) {
-        self.logical.inlist_to_range = enabled;
-    }
-
-    #[must_use]
-    pub const fn semi_join_pushdown(self) -> bool {
-        self.logical.semi_join_pushdown
-    }
-
-    pub fn set_semi_join_pushdown(&mut self, enabled: bool) {
-        self.logical.semi_join_pushdown = enabled;
-    }
-
-    #[must_use]
-    pub const fn join_reorder(self) -> bool {
-        self.logical.join_reorder
-    }
-
-    pub fn set_join_reorder(&mut self, enabled: bool) {
-        self.logical.join_reorder = enabled;
-    }
-
-    #[must_use]
-    pub const fn dynamic_filter_sharing(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::DYNAMIC_FILTER_SHARING)
-    }
-
-    pub fn set_dynamic_filter_sharing(&mut self, enabled: bool) {
-        self.physical.set(
-            CayennePhysicalOptimizerRules::DYNAMIC_FILTER_SHARING,
-            enabled,
-        );
-    }
-
-    #[must_use]
-    pub const fn maintained_aggregate(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::MAINTAINED_AGGREGATE)
-    }
-
-    pub fn set_maintained_aggregate(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::MAINTAINED_AGGREGATE, enabled);
-    }
-
-    #[must_use]
-    pub const fn stats_aggregate(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::STATS_AGGREGATE)
-    }
-
-    pub fn set_stats_aggregate(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::STATS_AGGREGATE, enabled);
-    }
-
-    #[must_use]
-    pub const fn anti_join_sort_merge(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::ANTI_JOIN_SORT_MERGE)
-    }
-
-    pub fn set_anti_join_sort_merge(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::ANTI_JOIN_SORT_MERGE, enabled);
-    }
-
-    #[must_use]
-    pub const fn exact_join_filter(self) -> bool {
-        self.physical
-            .is_enabled(CayennePhysicalOptimizerRules::EXACT_JOIN_FILTER)
-    }
-
-    pub fn set_exact_join_filter(&mut self, enabled: bool) {
-        self.physical
-            .set(CayennePhysicalOptimizerRules::EXACT_JOIN_FILTER, enabled);
-    }
-}
-
-impl Default for CayenneOptimizerRules {
-    fn default() -> Self {
-        Self::auto_enabled()
-    }
-}
 
 /// Whether queries build the output preview that `runtime.task_history` records in its
 /// `captured_output` column.
@@ -340,9 +105,10 @@ pub struct DataFusionBuilder {
     config: SessionConfig,
     status: Arc<status::RuntimeStatus>,
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     memory_limit: Option<u64>,
     target_partitions: Option<usize>,
-    runtime_mode: RuntimeMode,
+    role: Role,
     prefer_hash_join: Option<bool>,
     eager_aggregation: Option<bool>,
     eager_aggregation_min_reduction_factor: Option<usize>,
@@ -394,13 +160,6 @@ pub struct DataFusionBuilder {
     /// without them — it would shrink the query pool for a tier cap that never
     /// installs.
     dedicated_thread_pools_enabled: bool,
-    /// Coordinated query-pool ceiling (bytes) when `DuckDB` file accelerators are
-    /// present, computed by the Runtime builder's cgroup-aware budget so the query
-    /// pool + each `DuckDB` instance's own `memory_limit` can't over-commit the
-    /// memory available to this process (the cgroup limit in a container).
-    /// Applied as a `min`-cap on the DEFAULT query pool only (an explicit
-    /// `runtime.query.memory_limit` still wins). `None` = no `DuckDB` coordination.
-    duckdb_query_pool_cap: Option<u64>,
     cayenne_optimizer_rules: CayenneOptimizerRules,
     /// Arbitrary additional analyzer rules.
     additional_analyzer_rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>>,
@@ -453,6 +212,16 @@ pub(crate) fn registered_spark_scalar_functions()
 }
 
 impl DataFusionBuilder {
+    /// Supplies the engine resolved from the registry for lifecycle and budget calls.
+    #[must_use]
+    pub fn accelerator_engine(
+        mut self,
+        engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+    ) -> Self {
+        self.accelerator_engine = engine;
+        self
+    }
+
     /// Creates a new `DataFusionBuilder` with the runtime defaults.
     ///
     /// # Panics
@@ -475,9 +244,10 @@ impl DataFusionBuilder {
             config: df_config,
             status,
             accelerator_engine_registry,
+            accelerator_engine: None,
             memory_limit: None,
             target_partitions: None,
-            runtime_mode: RuntimeMode::default(),
+            role: Role::default(),
             prefer_hash_join: None,
             eager_aggregation: None,
             eager_aggregation_min_reduction_factor: None,
@@ -508,7 +278,6 @@ impl DataFusionBuilder {
             cayenne_reservation_bytes: 0,
             cayenne_workload: runtime_acceleration::CayenneWorkload::default(),
             dedicated_thread_pools_enabled: true,
-            duckdb_query_pool_cap: None,
             cayenne_optimizer_rules: CayenneOptimizerRules::default(),
             additional_analyzer_rules: vec![],
             executor_registry: None,
@@ -591,10 +360,11 @@ impl DataFusionBuilder {
         self
     }
 
-    /// Selects the defaults for settings the Spicepod leaves unset.
+    /// The `--role` this runtime started with, which selects the defaults for
+    /// settings the Spicepod leaves unset.
     #[must_use]
-    pub fn runtime_mode(mut self, runtime_mode: RuntimeMode) -> Self {
-        self.runtime_mode = runtime_mode;
+    pub fn role(mut self, role: Role) -> Self {
+        self.role = role;
         self
     }
 
@@ -634,12 +404,7 @@ impl DataFusionBuilder {
 
     #[must_use]
     pub fn spill_compression(mut self, spill_compression: Option<SpiceSpillCompression>) -> Self {
-        self.spill_compression = match spill_compression {
-            Some(SpiceSpillCompression::Zstd) => Some(SpillCompression::Zstd),
-            Some(SpiceSpillCompression::Lz4Frame) => Some(SpillCompression::Lz4Frame),
-            Some(SpiceSpillCompression::Uncompressed) => Some(SpillCompression::Uncompressed),
-            None => None,
-        };
+        self.spill_compression = spill_compression.map(spill_codec);
         self
     }
 
@@ -767,19 +532,6 @@ impl DataFusionBuilder {
         self
     }
 
-    /// Coordinated query-pool ceiling (bytes) when `DuckDB` file accelerators are
-    /// present. Reduces ONLY the default query pool (via a `min`-cap in
-    /// [`effective_query_memory_limit`]) so the query pool + each `DuckDB` instance's
-    /// own `memory_limit` can't over-commit the memory available to this process
-    /// (the cgroup limit in a container). Set by the Runtime builder;
-    /// `None` disables the reduction and an explicit `runtime.query.memory_limit`
-    /// always wins.
-    #[must_use]
-    pub fn duckdb_query_pool_cap(mut self, cap: Option<u64>) -> Self {
-        self.duckdb_query_pool_cap = cap;
-        self
-    }
-
     /// Sets the fraction of the query memory limit carved into a dedicated Cayenne
     /// compaction pool. The Runtime builder passes `Some` only when dedicated thread
     /// pools are enabled and at least one enabled acceleration can compact into the
@@ -843,13 +595,37 @@ impl DataFusionBuilder {
         self
     }
 
+    /// Resolve the spill filesystem and create the working directory off the async executor.
+    pub(crate) async fn build_async(self) -> Result<DataFusion, Box<super::Error>> {
+        let directory = self.temp_directory.clone();
+        // Carry the startup subscriber to the blocking thread for the capacity warning.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let manager = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                spill_disk_manager(directory.as_deref())
+            })
+        })
+        .await
+        .map_err(|error| super::Error::SpillDirectory {
+            path: spill_path(self.temp_directory.as_deref()),
+            source: datafusion::error::DataFusionError::from_join_error(error),
+        })??;
+        Ok(self.build_with_disk_manager(manager))
+    }
+
     /// Builds the `DataFusion` instance.
     ///
     /// # Panics
     ///
-    /// Panics if the `DataFusion` instance cannot be built due to errors in registering functions or schemas.
+    /// Panics if spill storage, functions or schemas cannot be initialized.
     #[must_use]
     pub fn build(self) -> DataFusion {
+        let manager = spill_disk_manager(self.temp_directory.as_deref())
+            .unwrap_or_else(|error| panic!("{error}"));
+        self.build_with_disk_manager(manager)
+    }
+
+    fn build_with_disk_manager(self, disk_manager: Arc<DiskManager>) -> DataFusion {
         let mut config = self.config;
         // Request a dedicated compaction memory budget when a fraction is
         // configured. The Runtime builder sets it only when dedicated thread pools
@@ -883,7 +659,6 @@ impl DataFusionBuilder {
             self.memory_limit,
             cayenne_cdc_active,
             self.cayenne_reservation_bytes,
-            self.duckdb_query_pool_cap,
         );
         let compaction_memory_bytes = compaction_memory_fraction.map(|fraction| {
             #[expect(
@@ -899,17 +674,15 @@ impl DataFusionBuilder {
             Arc::new(SpiceObjectStoreRegistry::new(self.io_runtime.clone()));
         let object_store_registry: Arc<dyn ObjectStoreRegistry> =
             Arc::clone(&spice_object_store_registry) as Arc<dyn ObjectStoreRegistry>;
-        // Build the dedicated compaction environment from the requested carved
-        // budget, sharing the query environment's object-store registry so
-        // compaction reads/writes the same stores while accounting memory
-        // against its own bounded pool.
+        // Both pools draw from the same spill budget, even during concurrent sorts.
+        let runtime_builder = RuntimeEnvBuilder {
+            disk_manager: Some(disk_manager),
+            object_store_registry,
+            ..RuntimeEnvBuilder::default()
+        };
         let (effective_memory_limit, compaction_runtime_env, compaction_memory_bytes) =
             match compaction_memory_bytes {
-                Some(bytes) => match build_compaction_runtime_env(
-                    bytes,
-                    Arc::clone(&object_store_registry),
-                    self.temp_directory.clone(),
-                ) {
+                Some(bytes) => match build_compaction_runtime_env(bytes, runtime_builder.clone()) {
                     Some(runtime_env) => (
                         effective_memory_limit.saturating_sub(bytes),
                         Some(runtime_env),
@@ -931,31 +704,22 @@ impl DataFusionBuilder {
         let query_memory_pool_bytes = effective_memory_limit;
         let mem_tier_budget_bytes = cayenne_cdc_active.then(|| {
             let total_memory = crate::resource_monitor::get_total_memory();
-            let external_reservation_bytes =
-                runtime_acceleration::memory_budget::duckdb_total_reservation_bytes();
             let budget = coordinated_mem_tier_budget(
                 total_memory,
                 query_memory_pool_bytes,
                 compaction_memory_bytes.unwrap_or(0),
-                external_reservation_bytes,
             );
             // The tier floor (available/32) can exceed the coordinated remainder when the
-            // query pool + compaction + external (DuckDB) reservations leave too
-            // little room; the clamp then installs `floor > remainder`, a deliberate
-            // small over-commit so a nonzero global cap always exists (memory mode
-            // then leans on per-table caps + spill). Warn whenever that binds —
-            // whether from an explicit runtime.query.memory_limit OR from a large
-            // co-resident DuckDB accelerator reservation (which can now trigger it
-            // even when runtime.query.memory_limit is unset).
-            if budget <= total_memory / MEM_TIER_FLOOR_FRACTION
-                && (self.memory_limit.is_some() || external_reservation_bytes > 0)
-            {
+            // query pool + compaction pool leave too little room; the clamp then installs
+            // `floor > remainder`, a deliberate small over-commit so a nonzero global cap
+            // always exists (memory mode then leans on per-table caps + spill). Only an
+            // explicit runtime.query.memory_limit can squeeze it that far.
+            if budget <= total_memory / MEM_TIER_FLOOR_FRACTION && self.memory_limit.is_some() {
                 tracing::warn!(
                     query_memory_pool_bytes,
                     total_memory,
-                    external_reservation_bytes,
                     mem_tier_budget_bytes = budget,
-                    "Cayenne in-memory CDC ingestion has limited memory available: the query pool, compaction pool, and co-resident DuckDB accelerator reservations leave little room for in-memory CDC, so ingestion spills to disk more often and combined memory ceilings may slightly exceed the memory available to this process (the cgroup limit when running in a container). Consider lowering runtime.query.memory_limit or per-dataset duckdb_memory_limit to give in-memory CDC more room."
+                    "Cayenne in-memory CDC ingestion has limited memory available: the query pool and compaction pool leave little room for in-memory CDC, so ingestion spills to disk more often and combined memory ceilings may slightly exceed the memory available to this process (the cgroup limit when running in a container). Consider lowering runtime.query.memory_limit to give in-memory CDC more room."
                 );
             }
             budget
@@ -994,9 +758,9 @@ impl DataFusionBuilder {
             // across the whole node. Size from the CPU budget instead, which is
             // the same number wherever detection was already correct.
             let budget = cpu_budget::cpu_budget();
-            let target_partitions = match self.runtime_mode {
-                RuntimeMode::Server => budget.target_partitions(),
-                RuntimeMode::Sidecar => budget.sidecar_target_partitions(),
+            let target_partitions = match self.role {
+                Role::Sidecar => budget.sidecar_target_partitions(),
+                Role::Server | Role::Scheduler | Role::Executor => budget.target_partitions(),
             };
             config = config.with_target_partitions(target_partitions);
             tracing::info!(
@@ -1067,19 +831,23 @@ impl DataFusionBuilder {
         // the `exact_join_filter` rule is registered below.
         let exact_join_filter_memory_limit = exact_join_filter_memory_limit(effective_memory_limit);
 
-        config = config.with_option_extension(cayenne_optimizer_config(
-            self.cayenne_sort_merge_min_rows,
-            self.cayenne_sort_merge_memory_pool_fraction,
-            effective_memory_limit,
-            exact_join_filter_memory_limit,
-        ));
+        if let Some(engine) = &self.accelerator_engine {
+            config = engine.with_optimizer_config(
+                config,
+                data_accelerator_api::OptimizerConfigSettings {
+                    sort_merge_min_rows: self.cayenne_sort_merge_min_rows,
+                    sort_merge_memory_pool_fraction: self.cayenne_sort_merge_memory_pool_fraction,
+                    effective_memory_limit,
+                    exact_join_filter_memory_limit,
+                },
+            );
+        }
 
         let datafusion_ref = super::iceberg_ddl::new_shared_datafusion_ref();
 
-        let query_runtime_env = runtime_env_with_effective_memory_limit_and_object_store_registry(
+        let query_runtime_env = build_query_runtime_env(
             effective_memory_limit,
-            self.temp_directory.clone(),
-            object_store_registry,
+            runtime_builder,
             self.cayenne_footer_cache_mb
                 .map(|size_mb| size_mb.saturating_mul(1024 * 1024)),
         );
@@ -1093,30 +861,10 @@ impl DataFusionBuilder {
                 ExtensionPlanQueryPlanner::from_extension_planners(default_extension_planners(
                     self.executor_registry.clone(),
                     self.io_runtime.clone(),
+                    self.accelerator_engine.as_ref(),
                 )),
             ))
             .with_runtime_env(Arc::clone(&query_runtime_env));
-
-        #[cfg(feature = "duckdb")]
-        {
-            let mut physical_optimizers_with_duckdb: Vec<
-                Arc<dyn PhysicalOptimizerRule + Send + Sync>,
-            > = vec![
-                DuckDBAggregatePushdownRewriter::new(),
-                DuckDBIntermediateIndexMaterializationOptimizer::new(),
-            ];
-
-            physical_optimizers_with_duckdb.extend(
-                state
-                    .physical_optimizer_rules()
-                    .clone()
-                    .unwrap_or_else(|| PhysicalOptimizer::new().rules),
-            );
-
-            state = state
-                .with_optimizer_rule(DuckDBAggregateLogicalPushdown::new())
-                .with_physical_optimizer_rules(physical_optimizers_with_duckdb);
-        }
 
         state = state
             .with_physical_optimizer_rule(Arc::new(HttpParamsPushdown))
@@ -1134,6 +882,7 @@ impl DataFusionBuilder {
             state,
             self.cayenne_optimizer_rules,
             self.cte_materialization,
+            self.accelerator_engine.as_ref(),
         );
 
         // By default the ordinary inner-join probe filter is handled by
@@ -1142,34 +891,12 @@ impl DataFusionBuilder {
         // in `configure_hash_join_memory_limits` above. The opt-in
         // `CayenneJoinRewriter` below (gated on `exact_join_filter`) restores
         // the forked exact in-list accumulator path on top of that default.
-        if self.cayenne_optimizer_rules.dynamic_filter_sharing() {
-            state =
-                state.with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()));
-        }
-        if self.cayenne_optimizer_rules.maintained_aggregate() {
-            state = state
-                .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()));
-        }
-        if self.cayenne_optimizer_rules.stats_aggregate() {
-            state =
-                state.with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()));
-        }
-        if self.cayenne_optimizer_rules.anti_join_sort_merge() {
-            state = state
-                .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()));
-        }
-        // Opt-in: restores the forked exact in-list join accumulator seam
-        // (`ExactLeftAccumulator`). Off by default — the default path uses
-        // DataFusion 53's native hash-join dynamic-filter pushdown sized by
-        // `configure_hash_join_memory_limits` above. When enabled, clamp the
-        // process-wide shared in-list reservation and register the rewriter
-        // after the sort-merge rewrite so it only touches remaining
-        // `HashJoinExec` nodes.
-        if self.cayenne_optimizer_rules.exact_join_filter() {
-            clamp_maximum_shared_inlist_memory_bytes(exact_join_filter_memory_limit);
-            state = state.with_physical_optimizer_rule(Arc::new(CayenneJoinRewriter::new()));
-        } else {
-            let _ = exact_join_filter_memory_limit;
+        if let Some(engine) = &self.accelerator_engine {
+            state = engine.install_physical_rules(
+                state,
+                self.cayenne_optimizer_rules,
+                exact_join_filter_memory_limit,
+            );
         }
 
         state = state.with_physical_optimizer_rule(Arc::new(BytesProcessedPhysicalOptimizer::new(
@@ -1177,7 +904,9 @@ impl DataFusionBuilder {
         )));
 
         if matches!(
-            self.cluster_config.as_ref().and_then(|cfg| cfg.role()),
+            self.cluster_config
+                .as_ref()
+                .and_then(|cfg| cfg.effective_role()),
             Some(ClusterRole::Scheduler)
         ) {
             // Pushes partial aggregates into per-executor Flight SQL. Checked
@@ -1361,6 +1090,7 @@ impl DataFusionBuilder {
 
         // Enable URL-based table resolution (e.g., SELECT * FROM 's3://bucket/data.parquet')
         // This is opt-in via `runtime.params.url_tables=enabled`
+        let mut url_tables = None;
         if self.url_tables_enabled {
             let url_table_factory = Arc::new(SpiceUrlTableFactory::new());
             url_table_factory.with_registry(Arc::clone(&spice_object_store_registry));
@@ -1373,6 +1103,7 @@ impl DataFusionBuilder {
 
             // Register the session state with the factory so it can infer schemas
             url_table_factory.with_state(ctx.state_weak_ref());
+            url_tables = Some(url_table_factory);
         }
 
         let caching = self.caching.unwrap_or(Arc::new(Caching::default()));
@@ -1407,14 +1138,16 @@ impl DataFusionBuilder {
 
                 // Distributed Cayenne DDL analyzer rule.
                 Some(
-                    Arc::new(super::cayenne_ddl::DistributedCayenneDdlHandler::new(
-                        Arc::clone(executor_registry),
-                    )) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                    self.accelerator_engine.as_ref().map_or_else(
+                        || Arc::new(MissingEngineDdlHandler) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                        |engine| engine.distributed_ddl_handler(Arc::clone(executor_registry)),
+                    ),
                 )
             } else {
-                // Single node spice uses default [`cayenne::CayenneDdlHandler`].
-                Some(Arc::new(cayenne::CayenneDdlHandler {})
-                    as Arc<dyn datafusion_ddl::CatalogDdlHandler>)
+                Some(self.accelerator_engine.as_ref().map_or_else(
+                    || Arc::new(MissingEngineDdlHandler) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                    |engine| engine.ddl_handler(),
+                ))
             };
 
         if let Some(ref cayenne_ddl_handler) = cayenne_ddl_handler {
@@ -1458,17 +1191,21 @@ impl DataFusionBuilder {
             .config_mut()
             .set_extension(Arc::new(super::PlansGeneration(0)));
 
+        let (writer_role_changes, writer_role_changes_rx) = tokio::sync::mpsc::unbounded_channel();
         DataFusion {
             runtime_status: self.status,
             ctx: Arc::new(ctx),
+            url_table_factory: url_tables,
             data_writers: RwLock::new(HashSet::new()),
             data_update_broadcaster: crate::dataupdate::DataUpdateBroadcaster::new(),
             writable_catalogs: RwLock::new(HashSet::new()),
             ddl_enabled_catalogs,
             ddl_extension_store,
             datafusion_ref,
+            state_location_check: None,
             caching,
             plans_generation: TokioRwLock::new(0),
+            federated_templates: super::federated_template::FederatedTemplates::default(),
             results_cache_warmer: self.results_cache_warmer.unwrap_or_else(|| {
                 super::query::ResultsCacheWarmer::new_unloaded(
                     self.results_cache_warmup_store
@@ -1477,6 +1214,7 @@ impl DataFusionBuilder {
                 )
             }),
             schema_evolve_locks: TokioRwLock::new(HashMap::new()),
+            append_queues: parking_lot::Mutex::new(HashMap::new()),
             change_generations: super::change_generations::ChangeGenerations::default(),
             bootstrap_owners: parking_lot::Mutex::new(HashMap::new()),
             snapshot_writers: parking_lot::Mutex::new(HashMap::new()),
@@ -1488,6 +1226,9 @@ impl DataFusionBuilder {
             query_cancel_registry: Arc::new(super::query::registry::QueryCancelRegistry::new()),
             plan_capture: OnceLock::new(),
             drasi_forwarders: OnceLock::new(),
+            staged_commit_admission: Arc::new(tokio::sync::Semaphore::new(
+                crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS,
+            )),
             write_stats_notify: tokio::sync::Notify::new(),
             accelerated_tables: TokioRwLock::new(HashSet::new()),
             snapshot_notifications: Arc::new(
@@ -1497,6 +1238,9 @@ impl DataFusionBuilder {
             ),
             dataset_placements: dashmap::DashMap::new(),
             accelerator_engine_registry: self.accelerator_engine_registry,
+            accelerator_engine: self.accelerator_engine,
+            writer_role_changes,
+            writer_role_changes_rx: parking_lot::Mutex::new(Some(writer_role_changes_rx)),
             acceleration_refresh_semaphore: self.accelerated_refresh_semaphore,
             query_admission_semaphore: self.query_admission_semaphore,
             query_admission_limit: self.query_admission_limit,
@@ -1505,6 +1249,7 @@ impl DataFusionBuilder {
             task_history_captured_output: self.output_preview == OutputPreview::Build,
             temp_directory: self.temp_directory.clone(),
             cpu_runtime: OnceLock::new(),
+            ingest_runtime: OnceLock::new(),
             interactive_runtime: OnceLock::new(),
             refresh_runtime: OnceLock::new(),
             cdc_apply_runtime: OnceLock::new(),
@@ -1520,6 +1265,7 @@ impl DataFusionBuilder {
             metrics: self.metrics,
             resource_monitor: self.resource_monitor,
             cluster_config: self.cluster_config.unwrap_or_default(),
+            role: self.role,
             scheduler_server: RwLock::new(None),
             executor: RwLock::new(None),
             executor_stream_registry: RwLock::new(None),
@@ -1534,6 +1280,7 @@ fn with_spice_logical_optimizers(
     mut state: SessionStateBuilder,
     cayenne_optimizer_rules: CayenneOptimizerRules,
     cte_materialization: CteMaterialization,
+    accelerator_engine: Option<&Arc<dyn DataAccelerator>>,
 ) -> SessionStateBuilder {
     let trailing_rules = state.optimizer_rules().take().unwrap_or_default();
     let mut optimizer_rules = state
@@ -1542,22 +1289,17 @@ fn with_spice_logical_optimizers(
         .map_or_else(|| Optimizer::new().rules, |optimizer| optimizer.rules);
 
     insert_regexp_match_null_check_rewrite(&mut optimizer_rules);
-    if cte_materialization.is_auto() {
-        insert_cayenne_cte_materialization(&mut optimizer_rules);
+    if let Some(engine) = accelerator_engine {
+        engine.install_logical_rules(
+            &mut optimizer_rules,
+            cayenne_optimizer_rules,
+            cte_materialization,
+            Arc::new(is_cayenne_accelerated_table_provider),
+            Arc::new(acceleration_read),
+        );
     }
-    if cayenne_optimizer_rules.filter_propagation() {
-        insert_cayenne_filter_propagation_rule(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.cross_join_reassociation() {
-        insert_cayenne_cross_join_reassociation_rule(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.inlist_to_range() {
-        insert_cayenne_inlist_to_range_rewrite(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.semi_join_pushdown() {
-        insert_cayenne_push_down_semi_join(&mut optimizer_rules);
-    }
-    if cayenne_optimizer_rules.join_reorder() {
+    insert_text_match_to_index_scan(&mut optimizer_rules);
+    if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
         insert_cayenne_join_reorder_rule(&mut optimizer_rules);
     }
     runtime_datafusion::checked_arithmetic::install_checked_single_distinct(&mut optimizer_rules);
@@ -1565,24 +1307,6 @@ fn with_spice_logical_optimizers(
     // Leaf-expression pushdown would move a model call below the filters that decide
     // which rows it runs on; the decision functions' own rule runs last and places it.
     state.with_optimizer_rules(runtime_decide::guard_async_calls(optimizer_rules))
-}
-
-fn insert_cayenne_cte_materialization(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    // Run first so the two inlined CTE copies are still identical, before
-    // projection/filter pushdown specializes each reference.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_cte_materialization")
-    {
-        rules.insert(
-            0,
-            Arc::new(
-                CayenneCteMaterialization::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
 }
 
 fn insert_regexp_match_null_check_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
@@ -1602,114 +1326,27 @@ fn insert_regexp_match_null_check_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule 
     }
 }
 
-fn insert_cayenne_filter_propagation_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    if !rules
+fn insert_text_match_to_index_scan(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
+    if rules
         .iter()
-        .any(|rule| rule.name() == "cayenne_propagate_filter_across_equi_join_keys")
+        .any(|rule| rule.name() == TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME)
     {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "decorrelate_predicate_subquery")
-            .unwrap_or_else(|| {
-                rules
-                    .iter()
-                    .position(|rule| rule.name() == "push_down_filter")
-                    .unwrap_or(rules.len())
-            });
-        rules.insert(
-            insert_at,
-            Arc::new(
-                CayennePropagateFilterAcrossEquiJoinKeys::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
+        return;
     }
-}
-
-fn insert_cayenne_cross_join_reassociation_rule(
-    rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-) {
-    // Run after DataFusion has extracted join predicates from SQL `FROM`-order
-    // cross joins, but before filter pushdown/physical planning consume the
-    // left-deep tree shape.
-    if !rules
+    // Immediately before `push_down_filter`: the rule removes `text_match` from a filter and
+    // swaps the table scan for an index-backed one, and `push_down_filter` then pushes the
+    // remaining predicates into that new scan. Installed after the accelerator's rules so none
+    // of them sits between the two.
+    let insert_at = rules
         .iter()
-        .any(|rule| rule.name() == "cayenne_reassociate_cross_join")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "eliminate_cross_join")
-            .map_or_else(
-                || {
-                    rules
-                        .iter()
-                        .position(|rule| rule.name() == "push_down_filter")
-                        .unwrap_or(rules.len())
-                },
-                |position| position + 1,
-            );
-        rules.insert(
-            insert_at,
-            Arc::new(
-                CayenneReassociateCrossJoin::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
-}
-
-fn insert_cayenne_inlist_to_range_rewrite(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    // Run the IN-list → BETWEEN rewrite ahead of `simplify_expressions` so the
-    // downstream simplifier can fold the resulting `Expr::Between` the same way
-    // it folds a SQL-parsed BETWEEN.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_inlist_to_range_rewrite")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "simplify_expressions")
-            .unwrap_or(rules.len());
-        rules.insert(
-            insert_at,
-            Arc::new(
-                CayenneInListToRangeRewrite::new_with_table_provider_predicate(
-                    is_cayenne_accelerated_table_provider,
-                ),
-            ),
-        );
-    }
-}
-
-fn insert_cayenne_push_down_semi_join(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
-    // Run after `decorrelate_predicate_subquery` has turned `col IN (subquery)`
-    // into the `LeftSemi` join this rule pushes down, and before `push_down_filter`
-    // consumes the rewritten tree.
-    if !rules
-        .iter()
-        .any(|rule| rule.name() == "cayenne_push_down_semi_join")
-    {
-        let insert_at = rules
-            .iter()
-            .position(|rule| rule.name() == "decorrelate_predicate_subquery")
-            .map_or_else(
-                || {
-                    rules
-                        .iter()
-                        .position(|rule| rule.name() == "push_down_filter")
-                        .unwrap_or(rules.len())
-                },
-                |position| position + 1,
-            );
-        rules.insert(
-            insert_at,
-            Arc::new(CayennePushDownSemiJoin::new_with_table_provider_predicate(
-                is_cayenne_accelerated_table_provider,
-            )),
-        );
-    }
+        .position(|rule| rule.name() == "push_down_filter")
+        .unwrap_or(rules.len());
+    rules.insert(
+        insert_at,
+        Arc::new(TextMatchToIndexScan::new(
+            crate::search::util::RuntimeTableProviderExplorer,
+        )),
+    );
 }
 
 fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>) {
@@ -1734,6 +1371,13 @@ fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send
     }
 }
 
+/// The accelerated table a scan of `provider` reads through, past layers that
+/// change no row, column or type.
+fn acceleration_read(provider: &dyn TableProvider) -> Option<&dyn AccelerationRead> {
+    spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Passthrough)
+        .map(|table| table as &dyn AccelerationRead)
+}
+
 fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
     if is_cayenne_table_provider(provider) {
         return true;
@@ -1744,7 +1388,8 @@ fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
 }
 
 fn is_cayenne_table_provider(provider: &dyn TableProvider) -> bool {
-    if provider.is::<CayenneTableProvider>() || has_cayenne_accelerator_metadata(provider) {
+    if data_accelerator_api::is_engine_table(provider) || has_cayenne_accelerator_metadata(provider)
+    {
         return true;
     }
 
@@ -1799,7 +1444,6 @@ pub(crate) fn effective_query_memory_limit(
     memory_limit: Option<u64>,
     cayenne_cdc_active: bool,
     cayenne_reservation_bytes: u64,
-    duckdb_query_pool_cap: Option<u64>,
 ) -> u64 {
     if let Some(limit) = memory_limit {
         // An explicit limit bypasses the reservation-aware derivation below, and
@@ -1818,7 +1462,7 @@ pub(crate) fn effective_query_memory_limit(
     } else {
         let total_memory = crate::resource_monitor::get_total_memory();
         let floor = total_memory.saturating_mul(CAYENNE_QUERY_MEMORY_FLOOR_PERCENT) / 100;
-        let default_limit = if cayenne_cdc_active {
+        if cayenne_cdc_active {
             // Cayenne CDC active. Base is CAYENNE_QUERY_MEMORY_PERCENT of host, leaving
             // room for the off-pool in-memory tier (clamped to <= host/5 by
             // `coordinated_mem_tier_budget`) plus a host/10 headroom for the off-pool
@@ -1887,27 +1531,6 @@ pub(crate) fn effective_query_memory_limit(
                 util::human_readable_bytes(default_limit as usize)
             );
             default_limit
-        };
-
-        // Coordinated DuckDB cap: when DuckDB file accelerators are present the
-        // Runtime builder computes a reduced query-pool ceiling (see
-        // `runtime_acceleration::memory_budget`) that leaves room for each DuckDB instance's
-        // own `memory_limit`, so the query pool + DuckDB ceilings can't over-commit
-        // host RAM. It only ever LOWERS the default (an explicit
-        // `runtime.query.memory_limit` short-circuits above and is never reduced).
-        match duckdb_query_pool_cap {
-            Some(cap) => {
-                let capped = default_limit.min(cap);
-                if capped < default_limit {
-                    tracing::debug!(
-                        default_query_memory_bytes = default_limit,
-                        coordinated_query_memory_bytes = capped,
-                        "Query memory pool reduced below its default by the coordinated DuckDB accelerator budget, leaving room for each DuckDB instance's own memory_limit."
-                    );
-                }
-                capped
-            }
-            None => default_limit,
         }
     }
 }
@@ -1943,17 +1566,15 @@ pub(crate) const MEM_TIER_FLOOR_FRACTION: u64 = 32;
 /// The query pool, carved compaction pool, and this tier are otherwise each
 /// derived from total RAM IN ISOLATION (`builder.rs` query pool, compaction carve,
 /// and `mod.rs` `get_total_memory()/4`) and sum to >100% of host. Sizing the tier
-/// as the host RAM left AFTER the query pool, the compaction pool, any memory
-/// reserved outside both by another subsystem (`external_reservation_bytes` — today
-/// a co-resident `DuckDB` accelerator's ceiling), and a headroom reserve is the missing
-/// cross-subsystem coordination. For the coordinated default inputs — a query pool
+/// as the host RAM left AFTER the query pool, the compaction pool, and a headroom
+/// reserve is the missing cross-subsystem coordination. For the coordinated default inputs — a query pool
 /// sized to leave room (see [`effective_query_memory_limit`]) — it yields
-/// `query_pool + compaction + external + tier + headroom ≤ host`. While that
+/// `query_pool + compaction + tier + headroom ≤ host`. While that
 /// remainder reaches the `host/32` floor the result is clamped to `[host/32, host/5]`:
 /// the `host/5` ceiling keeps the tier ≤ 1/5 of host when the pools are small.
 ///
-/// A greedy explicit `runtime.query.memory_limit`, or a large external reservation,
-/// can leave a remainder BELOW the floor. The tier then yields to the remainder rather
+/// A greedy explicit `runtime.query.memory_limit` can leave a remainder BELOW the
+/// floor. The tier then yields to the remainder rather
 /// than clamping up to a floor that would overcommit the host — down to a 1-byte
 /// refuse-all gate, since a 0 budget would uninstall the global aggregate cap entirely
 /// (see [`MEM_TIER_FLOOR_FRACTION`]). So the inequality above holds exactly, except for
@@ -1964,34 +1585,24 @@ pub(crate) fn coordinated_mem_tier_budget(
     total_memory: u64,
     query_pool_bytes: u64,
     compaction_pool_bytes: u64,
-    external_reservation_bytes: u64,
 ) -> u64 {
     let headroom = total_memory / MEM_TIER_HEADROOM_FRACTION;
     let base_ceiling = total_memory / MEM_TIER_CEILING_FRACTION;
     let floor = (total_memory / MEM_TIER_FLOOR_FRACTION).min(base_ceiling);
-    // Memory reserved OUTSIDE the query and compaction pools by other subsystems —
-    // today a co-resident DuckDB accelerator's aggregate ceiling (see
-    // `runtime_acceleration::memory_budget`), and any future external consumer — carved from
-    // the same host RAM by the coordinated budget. Subtract it here so the tier,
-    // and especially its query-light float below, can't reclaim room already
-    // reserved elsewhere. `0` when nothing external is reserved.
     let remainder = total_memory
         .saturating_sub(query_pool_bytes)
         .saturating_sub(compaction_pool_bytes)
-        .saturating_sub(external_reservation_bytes)
         .saturating_sub(headroom);
-    // Floating ceiling for query-light deployments: when the query + compaction
-    // pools are sized well below the default partition (an operator who set a low
-    // `runtime.query.memory_limit`), let the tier reclaim part of the freed RAM
-    // above the base host/5 cap — up to `host / MEM_TIER_FLOAT_CEILING_FRACTION` —
-    // but only the room left beyond a DOUBLED headroom reserve, so the off-pool
-    // caches/memtables the single headroom covers keep their slack. `float_room`
-    // subtracts the external reservation just like `remainder`, so the float can
-    // never reclaim externally-reserved RAM. Raising only the ceiling never lifts
+    // Floating ceiling for query-light deployments: when the query + compaction pools
+    // are sized well below the default partition (an operator who set a low
+    // `runtime.query.memory_limit`), let the tier reclaim part of the freed RAM above
+    // the base host/5 cap — up to `host / MEM_TIER_FLOAT_CEILING_FRACTION` — but only
+    // the room left beyond a DOUBLED headroom reserve, so the off-pool caches/memtables
+    // the single headroom covers keep their slack. Raising only the ceiling never lifts
     // the result above `remainder` (the ceiling caps from above, and `remainder` is
-    // computed with the single headroom), so the floating ceiling preserves the
-    // #11449 no-overcommit invariant `query_pool + compaction + external + tier +
-    // headroom <= host` for ANY ceiling.
+    // computed with the single headroom), so the floating ceiling preserves the #11449
+    // no-overcommit invariant `query_pool + compaction + tier + headroom <= host` for
+    // ANY ceiling.
     //
     // Honesty under a tight explicit `runtime.query.memory_limit`: when the remainder
     // is below the floor, yield to the remainder instead of clamping up to a floor
@@ -2008,31 +1619,9 @@ pub(crate) fn coordinated_mem_tier_budget(
     let float_room = total_memory
         .saturating_sub(query_pool_bytes)
         .saturating_sub(compaction_pool_bytes)
-        .saturating_sub(external_reservation_bytes)
         .saturating_sub(2 * headroom);
     let ceiling = base_ceiling.max(float_room.min(total_memory / MEM_TIER_FLOAT_CEILING_FRACTION));
     remainder.clamp(floor, ceiling)
-}
-
-fn cayenne_optimizer_config(
-    sort_merge_min_rows: Option<usize>,
-    sort_merge_memory_pool_fraction: Option<f64>,
-    effective_memory_limit: u64,
-    exact_join_filter_memory_limit: usize,
-) -> CayenneOptimizerConfig {
-    let mut config = CayenneOptimizerConfig::default();
-    if let Some(sort_merge_min_rows) = sort_merge_min_rows {
-        config.sort_merge_min_rows = sort_merge_min_rows;
-    }
-    if let Some(sort_merge_memory_pool_fraction) = sort_merge_memory_pool_fraction {
-        config.sort_merge_memory_pool_fraction = sort_merge_memory_pool_fraction;
-    }
-    config.sort_merge_memory_pool_bytes = Some(match usize::try_from(effective_memory_limit) {
-        Ok(limit) => limit,
-        Err(_) => usize::MAX,
-    });
-    config.exact_join_filter_max_bytes = exact_join_filter_memory_limit;
-    config
 }
 
 /// Fraction (1/N) of the runtime memory limit budgeted for the opt-in
@@ -2083,19 +1672,53 @@ fn configure_hash_join_memory_limits(config: &mut SessionConfig, effective_memor
         .min(runtime_memory_limit_per_partition);
 }
 
-fn runtime_env_with_effective_memory_limit_and_object_store_registry(
+pub(crate) fn spill_codec(compression: SpiceSpillCompression) -> SpillCompression {
+    match compression {
+        SpiceSpillCompression::Zstd => SpillCompression::Zstd,
+        SpiceSpillCompression::Lz4Frame => SpillCompression::Lz4Frame,
+        SpiceSpillCompression::Uncompressed => SpillCompression::Uncompressed,
+    }
+}
+
+// Leave a fifth of the space available at startup for other writers, including
+// the dataset itself when it shares the volume. Never raise DataFusion's limit.
+fn spill_limit(available: u64) -> u64 {
+    DEFAULT_MAX_TEMP_DIRECTORY_SIZE.min(available - available.div_ceil(5))
+}
+
+fn spill_path(directory: Option<&str>) -> std::path::PathBuf {
+    directory.map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
+fn spill_disk_manager(directory: Option<&str>) -> Result<Arc<DiskManager>, Box<super::Error>> {
+    let path = spill_path(directory);
+    let mut builder = DiskManager::builder();
+    let space = path
+        .to_str()
+        .and_then(data_accelerator_api::storage::disk_space_bytes);
+    if let Some((available, _)) = space {
+        builder.set_max_temp_directory_size(spill_limit(available));
+    }
+    if directory.is_some() {
+        builder.set_mode(DiskManagerMode::Directories(vec![path.clone()]));
+    }
+    let manager = builder
+        .build()
+        .map_err(|source| super::Error::SpillDirectory {
+            path: path.clone(),
+            source,
+        })?;
+    if space.is_none() {
+        tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
+    }
+    Ok(Arc::new(manager))
+}
+
+fn build_query_runtime_env(
     effective_memory_limit: u64,
-    temp_directory: Option<String>,
-    object_store_registry: Arc<dyn ObjectStoreRegistry>,
+    mut runtime_env_builder: RuntimeEnvBuilder,
     metadata_cache_limit_bytes: Option<usize>,
 ) -> Arc<RuntimeEnv> {
-    let disk_manager_builder = if let Some(directory) = temp_directory {
-        let mode = DiskManagerMode::Directories(vec![directory.into()]);
-        DiskManager::builder().with_mode(mode)
-    } else {
-        DiskManager::builder()
-    };
-
     let Some(topn) = NonZeroUsize::new(5) else {
         unreachable!("Memory pool TopN must be greater than 0");
     };
@@ -2111,10 +1734,7 @@ fn runtime_env_with_effective_memory_limit_and_object_store_registry(
     let memory_pool =
         super::query_memory_pool::tracked_query_memory_pool(effective_memory_bytes, topn);
 
-    let mut runtime_env_builder = RuntimeEnvBuilder::default()
-        .with_object_store_registry(object_store_registry)
-        .with_memory_pool(memory_pool)
-        .with_disk_manager_builder(disk_manager_builder);
+    runtime_env_builder = runtime_env_builder.with_memory_pool(memory_pool);
 
     if let Some(limit) = metadata_cache_limit_bytes {
         runtime_env_builder = runtime_env_builder.with_metadata_cache_limit(limit);
@@ -2141,23 +1761,21 @@ fn validate_compaction_memory_fraction(fraction: f64) -> Option<f64> {
 
 /// Build a dedicated [`RuntimeEnv`] for background Cayenne compaction.
 ///
-/// Sizes a separate [`GreedyMemoryPool`] to `compaction_memory_bytes` (carved
-/// from the query memory limit) wrapped in a [`TrackConsumersPool`] for
-/// accounting, while sharing the query environment's object-store registry so
+/// Sizes a separate pool to `compaction_memory_bytes` (carved from the query
+/// memory limit), sharing the query environment's object-store registry so
 /// compaction reads and writes the same stores. The query and compaction pools
 /// together never exceed the operator's configured memory limit.
+///
+/// The pool is the query pool's kind (`tracked_query_memory_pool`), not a plain
+/// `GreedyMemoryPool`: a sorted rewrite runs `ExternalSorter`s that spill only
+/// when a grow fails, so on a greedy pool they grow until it is full and the
+/// `cayenne_scan` feeding them cannot reserve its next batch ("Out of query
+/// memory"), failing every pass. Holding back the same slice of the pool from
+/// spillable consumers leaves the scan room and makes the sorters spill.
 fn build_compaction_runtime_env(
     compaction_memory_bytes: u64,
-    object_store_registry: Arc<dyn ObjectStoreRegistry>,
-    temp_directory: Option<String>,
+    runtime_env_builder: RuntimeEnvBuilder,
 ) -> Option<Arc<RuntimeEnv>> {
-    let disk_manager_builder = if let Some(directory) = temp_directory {
-        let mode = DiskManagerMode::Directories(vec![directory.into()]);
-        DiskManager::builder().with_mode(mode)
-    } else {
-        DiskManager::builder()
-    };
-
     let Some(topn) = NonZeroUsize::new(5) else {
         unreachable!("Memory pool TopN must be greater than 0");
     };
@@ -2167,19 +1785,12 @@ fn build_compaction_runtime_env(
     #[expect(clippy::cast_possible_truncation)]
     let compaction_bytes = compaction_memory_bytes as usize;
 
-    let memory_pool = Arc::new(TrackConsumersPool::new(
-        GreedyMemoryPool::new(compaction_bytes),
-        topn,
-    ));
+    let memory_pool = super::query_memory_pool::tracked_query_memory_pool(compaction_bytes, topn);
 
-    let runtime_env_builder = RuntimeEnvBuilder::default()
-        // Share the query environment's object-store registry so the stores
-        // Cayenne registered there are visible to compaction.
-        .with_object_store_registry(object_store_registry)
+    match runtime_env_builder
         .with_memory_pool(memory_pool)
-        .with_disk_manager_builder(disk_manager_builder);
-
-    match runtime_env_builder.build_arc() {
+        .build_arc()
+    {
         Ok(runtime_env) => Some(runtime_env),
         Err(e) => {
             tracing::warn!(
@@ -2193,8 +1804,9 @@ fn build_compaction_runtime_env(
 pub(crate) fn default_extension_planners(
     _executor_registry: Option<Arc<ExecutorRegistry>>,
     _io_runtime: tokio::runtime::Handle,
+    accelerator_engine: Option<&Arc<dyn DataAccelerator>>,
 ) -> Vec<Arc<dyn ExtensionPlanner + Send + Sync>> {
-    let planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
+    let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
         Arc::new(IndexTableScanExtensionPlanner::new()),
         Arc::new(FederatedPlanner::new()),
         Arc::new(CacheInvalidationExtensionPlanner::new()),
@@ -2202,10 +1814,10 @@ pub(crate) fn default_extension_planners(
         Arc::new(datafusion_ddl::DdlExtensionPlanner),
         // One stateless DML planner handles all DmlExtensionNodes from any handler.
         Arc::new(datafusion_dml::DmlExtensionPlanner),
-        #[cfg(feature = "duckdb")]
-        DuckDBLogicalExtensionPlanner::new(),
-        Arc::new(CayenneCteMaterializationPlanner),
     ];
+    if let Some(engine) = accelerator_engine {
+        planners.extend(engine.extension_planners());
+    }
     planners
 }
 
@@ -2465,8 +2077,75 @@ fn decide_spark_collision(
     *keep
 }
 
+#[derive(Debug)]
+struct MissingEngineDdlHandler;
+
+impl datafusion_ddl::CatalogDdlHandler for MissingEngineDdlHandler {
+    fn name(&self) -> &'static str {
+        "cayenne"
+    }
+    fn is_target_catalog(
+        &self,
+        catalog_name: &str,
+        catalog_list: &Arc<dyn datafusion::catalog::CatalogProviderList>,
+    ) -> bool {
+        catalog_list
+            .catalog(catalog_name)
+            .is_some_and(|catalog| super::cayenne_ddl::is_cayenne_catalog(catalog.as_ref()))
+    }
+    fn create_table_exec(
+        &self,
+        _: datafusion_ddl::CreateTableParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        _: &datafusion::execution::SessionState,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "create a table in a Cayenne catalog",
+        ))
+    }
+    fn drop_table_exec(
+        &self,
+        _: datafusion_ddl::DropTableParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "drop a table from a Cayenne catalog",
+        ))
+    }
+    fn create_schema_exec(
+        &self,
+        _: datafusion_ddl::CreateSchemaParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        _: &datafusion::execution::SessionState,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "create a schema in a Cayenne catalog",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn cayenne_datafusion_builder(
+        status: Arc<status::RuntimeStatus>,
+        registry: Arc<AcceleratorEngineRegistry>,
+        handle: tokio::runtime::Handle,
+    ) -> DataFusionBuilder {
+        DataFusionBuilder::new(status, registry, handle).accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::default(),
+        )))
+    }
+
+    /// The logical rule the Cayenne engine installs whatever rules are selected:
+    /// rewriting JSON reads to key columns answers the same rows, so it is not one
+    /// of the rules `CayenneOptimizerRules` selects.
+    const CAYENNE_JSON_KEY_REWRITE: &str = "cayenne_json_key_rewrite";
+
+    /// Whether `name` is a Cayenne logical rule `CayenneOptimizerRules` selects.
+    fn is_selectable_cayenne_logical_rule(name: &str) -> bool {
+        name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
+    }
+
     use arrow::datatypes::{DataType, Field, Schema};
     use cayenne::logical_optimizer::PROPAGATED_FILTER_ALIAS_PREFIX;
     use cayenne::optimizer_rules::CayenneOptimizerConfig;
@@ -2486,9 +2165,8 @@ mod tests {
         CAYENNE_QUERY_MEMORY_FLOOR_PERCENT, CAYENNE_QUERY_MEMORY_PERCENT, CayenneOptimizerRules,
         DEFAULT_QUERY_MEMORY_PERCENT, DataFusionBuilder, Keep, MEM_TIER_CEILING_FRACTION,
         MEM_TIER_FLOAT_CEILING_FRACTION, MEM_TIER_FLOOR_FRACTION, MEM_TIER_HEADROOM_FRACTION,
-        build_compaction_runtime_env, configure_hash_join_memory_limits,
+        build_compaction_runtime_env, build_query_runtime_env, configure_hash_join_memory_limits,
         coordinated_mem_tier_budget, decide_spark_collision, effective_query_memory_limit,
-        runtime_env_with_effective_memory_limit_and_object_store_registry,
         validate_compaction_memory_fraction,
     };
     use super::{
@@ -2643,23 +2321,15 @@ mod tests {
     #[test]
     fn effective_query_memory_limit_honors_explicit_value() {
         assert_eq!(
-            effective_query_memory_limit(Some(123 << 30), true, 0, None),
+            effective_query_memory_limit(Some(123 << 30), true, 0),
             123 << 30
         );
         assert_eq!(
-            effective_query_memory_limit(Some(123 << 30), false, 0, None),
+            effective_query_memory_limit(Some(123 << 30), false, 0),
             123 << 30
         );
         // A nonzero CDC reservation never overrides an explicit limit.
-        assert_eq!(
-            effective_query_memory_limit(Some(7), true, 1 << 30, None),
-            7
-        );
-        // Nor does a DuckDB query-pool cap override an explicit limit.
-        assert_eq!(
-            effective_query_memory_limit(Some(123 << 30), false, 0, Some(1 << 30)),
-            123 << 30
-        );
+        assert_eq!(effective_query_memory_limit(Some(7), true, 1 << 30), 7);
     }
 
     /// Cayenne active, no explicit limit: a per-table CDC reservation at/under the
@@ -2675,28 +2345,25 @@ mod tests {
         let floor = total.saturating_mul(CAYENNE_QUERY_MEMORY_FLOOR_PERCENT) / 100;
 
         // Reservation within the base headroom -> no reduction, stays at base 70%.
-        assert_eq!(effective_query_memory_limit(None, true, 0, None), base);
-        assert_eq!(
-            effective_query_memory_limit(None, true, headroom, None),
-            base
-        );
+        assert_eq!(effective_query_memory_limit(None, true, 0), base);
+        assert_eq!(effective_query_memory_limit(None, true, headroom), base);
 
         // Reservation above the headroom -> reduced by exactly the excess.
         let excess = headroom / 2;
         assert_eq!(
-            effective_query_memory_limit(None, true, headroom + excess, None),
+            effective_query_memory_limit(None, true, headroom + excess),
             base - excess
         );
 
         // A reservation larger than the whole host floors the pool, never 0.
-        let floored = effective_query_memory_limit(None, true, total.saturating_mul(2), None);
+        let floored = effective_query_memory_limit(None, true, total.saturating_mul(2));
         assert_eq!(floored, floor);
         assert!(floored > 0);
 
         // A pod with no Cayenne acceleration reports a zero reservation and keeps
         // the standard default untouched.
         assert_eq!(
-            effective_query_memory_limit(None, false, 0, None),
+            effective_query_memory_limit(None, false, 0),
             total.saturating_mul(DEFAULT_QUERY_MEMORY_PERCENT) / 100
         );
 
@@ -2707,35 +2374,21 @@ mod tests {
         let bulk_base = total.saturating_mul(DEFAULT_QUERY_MEMORY_PERCENT) / 100;
         let bulk_reservation = total / 50;
         assert_eq!(
-            effective_query_memory_limit(None, false, bulk_reservation, None),
+            effective_query_memory_limit(None, false, bulk_reservation),
             bulk_base - bulk_reservation,
             "a bulk-only Cayenne pod subtracts its whole cache reservation"
         );
         assert!(
-            effective_query_memory_limit(None, false, bulk_reservation, None)
-                > effective_query_memory_limit(None, true, bulk_reservation, None),
+            effective_query_memory_limit(None, false, bulk_reservation)
+                > effective_query_memory_limit(None, true, bulk_reservation),
             "bulk-only must leave queries strictly more memory than the CDC partition"
         );
 
         // ...and is floored identically, so a pathological cache config cannot
         // starve queries on either branch.
         assert_eq!(
-            effective_query_memory_limit(None, false, total.saturating_mul(2), None),
+            effective_query_memory_limit(None, false, total.saturating_mul(2)),
             floor
-        );
-
-        // A DuckDB query-pool cap lowers (never raises) the default query pool.
-        let non_cayenne_default = total.saturating_mul(DEFAULT_QUERY_MEMORY_PERCENT) / 100;
-        let half = non_cayenne_default / 2;
-        assert_eq!(
-            effective_query_memory_limit(None, false, 0, Some(half)),
-            half,
-            "a smaller cap reduces the default"
-        );
-        assert_eq!(
-            effective_query_memory_limit(None, false, 0, Some(non_cayenne_default * 2)),
-            non_cayenne_default,
-            "a larger cap never raises the default"
         );
     }
 
@@ -2780,7 +2433,7 @@ mod tests {
                 let pre_carve = total.saturating_mul(CAYENNE_QUERY_MEMORY_PERCENT) / 100;
                 let compaction = pre_carve.saturating_mul(compaction_pct) / 100;
                 let query_pool = pre_carve.saturating_sub(compaction);
-                let tier = coordinated_mem_tier_budget(total, query_pool, compaction, 0);
+                let tier = coordinated_mem_tier_budget(total, query_pool, compaction);
                 let headroom = total / MEM_TIER_HEADROOM_FRACTION;
                 let sum = query_pool + compaction + tier + headroom;
                 assert!(
@@ -2807,7 +2460,7 @@ mod tests {
 
             // A tiny query pool (query-light) → the tier floats up to the raised
             // ceiling to use the spare RAM, never above it.
-            let big = coordinated_mem_tier_budget(total, total / 100, 0, 0);
+            let big = coordinated_mem_tier_budget(total, total / 100, 0);
             assert_eq!(
                 big, float_ceiling,
                 "a query-light deployment floats the tier to the raised ceiling"
@@ -2823,7 +2476,7 @@ mod tests {
             // BASE ceiling (the float only helps when the pool is sized down) and
             // at/above the floor (remainder still allows the lower clamp).
             let pre_carve = total.saturating_mul(CAYENNE_QUERY_MEMORY_PERCENT) / 100;
-            let moderate = coordinated_mem_tier_budget(total, pre_carve, 0, 0);
+            let moderate = coordinated_mem_tier_budget(total, pre_carve, 0);
             assert!(
                 moderate <= base_ceiling,
                 "the default partition does not float above the base ceiling"
@@ -2839,7 +2492,7 @@ mod tests {
             // global cap is never disabled (try_reserve fails → spill). The
             // meaningful claim here is the refuse-all gate, not "no host
             // overcommit" via the floor — the pool already consumes `total`.
-            let small = coordinated_mem_tier_budget(total, total, 0, 0);
+            let small = coordinated_mem_tier_budget(total, total, 0);
             assert_eq!(
                 small, 1,
                 "a greedy pool installs a 1-byte refuse-all gate rather than the host/32 floor"
@@ -2848,33 +2501,6 @@ mod tests {
             assert!(
                 small < floor,
                 "a greedy pool yields BELOW the floor rather than clamping up to it (floor={floor}, small={small})"
-            );
-        }
-    }
-
-    /// A non-zero external (`DuckDB`) reservation is subtracted from BOTH the tier
-    /// remainder and its query-light float, so the tier can only shrink — it can't
-    /// reclaim externally-reserved memory — and `query + external + tier + headroom`
-    /// never exceeds host RAM.
-    #[test]
-    fn coordinated_tier_budget_reserves_external_bytes() {
-        for gib in [16_u64, 64, 256, 1024] {
-            let total = gib << 30;
-            let headroom = total / MEM_TIER_HEADROOM_FRACTION;
-            let query_pool = total / 10; // query-light: the tier would otherwise float up
-            let external = total / 2; // a sizeable co-resident DuckDB reservation
-
-            let with_ext = coordinated_mem_tier_budget(total, query_pool, 0, external);
-            let no_ext = coordinated_mem_tier_budget(total, query_pool, 0, 0);
-
-            assert!(
-                with_ext <= no_ext,
-                "gib={gib}: an external reservation must never grow the tier"
-            );
-            let sum = query_pool + external + with_ext + headroom;
-            assert!(
-                sum <= total,
-                "gib={gib}: overcommit — query={query_pool} external={external} tier={with_ext} headroom={headroom} sum={sum} > total={total}"
             );
         }
     }
@@ -2905,10 +2531,9 @@ mod tests {
         let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
             SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
         );
-        let runtime_env = runtime_env_with_effective_memory_limit_and_object_store_registry(
+        let runtime_env = build_query_runtime_env(
             1024 * 1024,
-            None,
-            object_store_registry,
+            super::RuntimeEnvBuilder::default().with_object_store_registry(object_store_registry),
             Some(8 * 1024 * 1024),
         );
 
@@ -2919,22 +2544,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_runtime_env_separate_pool_shared_object_store() {
-        let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
-            SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
+    async fn invalid_spill_directory_stops_startup_with_path_and_cause() {
+        let file = tempfile::NamedTempFile::new().expect("file in place of a directory");
+        let path = file.path().join("spill");
+        let mut app = app::AppBuilder::new("test").build();
+        app.runtime.query.get_or_insert_default().temp_directory = Some(path.display().to_string());
+        let Err(error) = crate::Runtime::builder().with_app(app).try_build().await else {
+            panic!("startup accepted an invalid spill directory");
+        };
+        let message = error.to_string();
+        let crate::datafusion::Error::SpillDirectory {
+            path: failed,
+            source,
+        } = *error
+        else {
+            panic!("unexpected startup error: {message}");
+        };
+        assert_eq!(failed, path);
+        assert!(matches!(
+            source,
+            datafusion::error::DataFusionError::IoError(_)
+        ));
+        assert!(
+            message.contains(&path.display().to_string()) && message.contains("IO error"),
+            "{message}"
         );
-        let query_env = runtime_env_with_effective_memory_limit_and_object_store_registry(
-            1024 * 1024 * 1024,
-            None,
-            object_store_registry,
-            None,
+    }
+
+    #[test]
+    fn spill_limit_leaves_headroom_and_never_raises_the_default() {
+        assert_eq!(super::spill_limit(0), 0);
+        assert_eq!(super::spill_limit(2 * 1024 * 1024 * 1024), 1_717_986_918);
+        assert_eq!(
+            super::spill_limit(u64::MAX),
+            super::DEFAULT_MAX_TEMP_DIRECTORY_SIZE
         );
-        let compaction_env = build_compaction_runtime_env(
-            256 * 1024 * 1024,
-            Arc::clone(&query_env.object_store_registry),
-            None,
+    }
+
+    #[tokio::test]
+    async fn compaction_runtime_env_separate_pool_shared_spill_and_object_store() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("spill volume");
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            tokio::runtime::Handle::current(),
         )
-        .expect("compaction RuntimeEnv should build");
+        .temp_directory(Some(dir.path().display().to_string()))
+        .compaction_memory_fraction(Some(0.25))
+        .build_async()
+        .await
+        .expect("valid spill directory");
+        let query_env = df.ctx.runtime_env();
+        let compaction_env = df.compaction_runtime_env().expect("compaction environment");
+        assert!(Arc::ptr_eq(
+            &query_env.disk_manager,
+            &compaction_env.disk_manager
+        ));
+        query_env
+            .disk_manager
+            .set_max_temp_directory_size(10)
+            .expect("small spill budget");
+        let query = query_env
+            .disk_manager
+            .create_tmp_file("query")
+            .expect("query spill");
+        assert!(query.path().expect("local file").starts_with(dir.path()));
+        query
+            .open_writer()
+            .expect("query writer")
+            .write_all(b"123456")
+            .expect("fits");
+        let compact = compaction_env
+            .disk_manager
+            .create_tmp_file("compaction")
+            .expect("compaction spill");
+        let mut writer = compact.open_writer().expect("compaction writer");
+        let error = writer
+            .write_all(b"12345")
+            .expect_err("combined spill exceeds budget");
+        assert!(error.to_string().contains("exceeded the allowable limit"));
+        assert_eq!(query_env.disk_manager.used_disk_space(), 6);
+        drop(query);
+        writer
+            .write_all(b"12345")
+            .expect("query released its budget");
 
         // The carved compaction pool is a DISTINCT pool, so compaction memory is
         // accounted and bounded separately and cannot starve queries.
@@ -2951,6 +2646,52 @@ mod tests {
             ),
             "compaction env must share the query object-store registry"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_pool_keeps_scan_headroom_from_sorters() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+
+        let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
+            SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
+        );
+        let pool_size: usize = 64 * 1024 * 1024;
+        let compaction_env = build_compaction_runtime_env(
+            pool_size as u64,
+            super::RuntimeEnvBuilder::default().with_object_store_registry(object_store_registry),
+        )
+        .expect("compaction RuntimeEnv should build");
+        let pool = &compaction_env.memory_pool;
+
+        // A sorted rewrite: two per-partition sorters grow until the pool refuses
+        // them, which is what makes an `ExternalSorter` spill.
+        let mut sorters: Vec<_> = (0..2)
+            .map(|partition| {
+                MemoryConsumer::new(format!("ExternalSorter[{partition}]"))
+                    .with_can_spill(true)
+                    .register(pool)
+            })
+            .collect();
+        loop {
+            let mut grew = false;
+            for sorter in &mut sorters {
+                grew |= sorter.try_grow(1024 * 1024).is_ok();
+            }
+            if !grew {
+                break;
+            }
+        }
+        assert!(
+            pool.reserved() < pool_size,
+            "spillable sorters must not fill the compaction pool"
+        );
+
+        // The scan feeding them still reserves its next batch.
+        let scan = MemoryConsumer::new("cayenne_scan[t, partition=0]")
+            .with_can_spill(false)
+            .register(pool);
+        scan.try_grow(2 * 1024 * 1024)
+            .expect("the compaction scan must get a batch while the sorters hold the pool");
     }
 
     #[test]
@@ -3013,7 +2754,7 @@ mod tests {
     /// with the skip deleted.
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_date_trunc() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3074,7 +2815,7 @@ mod tests {
     /// `factorial(CAST(5 AS INT))` did (regression test for #14361).
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_factorial() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3108,7 +2849,7 @@ mod tests {
     /// Spark's `length` is kept, and registers it itself.)
     #[tokio::test]
     async fn a_spark_only_name_resolves_to_the_kept_built_in() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3160,7 +2901,7 @@ mod tests {
     /// units (`month`, `isodow`) must not move with this binding.
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_date_part() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3337,7 +3078,7 @@ mod tests {
     /// loop's skip, or listed here once it is meant to ship.
     #[tokio::test]
     async fn the_built_session_registers_exactly_the_shipped_spark_functions() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3352,7 +3093,9 @@ mod tests {
                 if state
                     .scalar_functions()
                     .get(name)
-                    .is_some_and(|registered| **registered == *udf)
+                    .is_some_and(|registered| {
+                        crate::datafusion::output_reservation::runs(registered, &udf)
+                    })
                 {
                     resolved_to_spark.insert(format!("scalar {name}"));
                 }
@@ -3503,7 +3246,7 @@ mod tests {
     /// answered `3.9`.
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_math_and_string_functions() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3577,7 +3320,7 @@ mod tests {
     async fn the_built_session_keeps_spark_length_for_binary() {
         use arrow::array::Int32Array;
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3615,7 +3358,7 @@ mod tests {
     /// skip the NULL (#13875, unresolved).
     #[tokio::test]
     async fn the_built_session_keeps_spark_concat_over_the_built_in() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3649,7 +3392,7 @@ mod tests {
     /// rather than a function error (regression test for #14361).
     #[tokio::test]
     async fn the_built_session_keeps_the_built_in_ceil_type() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3678,7 +3421,7 @@ mod tests {
     /// field, so this is what fails when one of these entries is flipped.
     #[tokio::test]
     async fn the_built_session_answers_each_collision_as_decided() {
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3735,7 +3478,7 @@ mod tests {
     async fn the_built_session_concatenates_an_untyped_null() {
         use arrow::array::{ArrayRef, RecordBatch, StringArray};
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -3868,8 +3611,7 @@ mod tests {
             let lent: BTreeSet<&str> = SPARK_SCALAR_NAMES_LENT_TO_BUILT_IN
                 .iter()
                 .find(|(name, _)| *name == udf.name())
-                .map(|(_, lent)| lent.iter().copied().collect())
-                .unwrap_or_default();
+                .map_or_default(|(_, lent)| lent.iter().copied().collect());
             assert_eq!(
                 spare,
                 lent,
@@ -3988,7 +3730,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4020,7 +3762,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -4040,7 +3782,7 @@ mod tests {
         );
 
         // Sanity check the inverse — None sizes the fan-out from the CPU budget.
-        let df_default = DataFusionBuilder::new(
+        let df_default = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4070,7 +3812,7 @@ mod tests {
 
         // Default: spiced enables eager aggregation even though DataFusion's own
         // default is off.
-        let df_default = DataFusionBuilder::new(
+        let df_default = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -4088,7 +3830,7 @@ mod tests {
         );
 
         // An explicit `false` disables the rule.
-        let df_off = DataFusionBuilder::new(
+        let df_off = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -4107,7 +3849,7 @@ mod tests {
         );
 
         // The two tuning knobs wire through to the optimizer options.
-        let df_tuned = DataFusionBuilder::new(
+        let df_tuned = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4162,7 +3904,7 @@ mod tests {
     async fn plan_an_aggregate_over_a_join(eager_aggregation: bool) -> (bool, String, String) {
         use arrow::array::{Int32Array, RecordBatch, StringArray};
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             tokio::runtime::Handle::current(),
@@ -4278,6 +4020,201 @@ mod tests {
         );
     }
 
+    /// Runs `NOT IN` queries whose subquery yields a NULL, then counts, over a
+    /// parquet table in a session built with `eager_aggregation`. Returns whether
+    /// the `count(id)` plan pre-aggregates below the join, that plan rendered, and
+    /// each query with every row it returned (or the error it raised).
+    #[cfg(not(windows))]
+    async fn count_over_a_null_aware_anti_join_on_parquet(
+        eager_aggregation: bool,
+    ) -> (bool, String, Vec<(&'static str, String)>) {
+        use datafusion::parquet::data_type::{Int32Type, Int64Type};
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::writer::SerializedFileWriter;
+        use datafusion::parquet::schema::parser::parse_message_type;
+        use datafusion::prelude::ParquetReadOptions;
+
+        // 20,000 rows; `qty` has 17 distinct values and every tenth row is NULL.
+        // The rule's cost gate reads the number of distinct values from the
+        // file's column statistics and declines the push without it. A writer
+        // that records it, as DuckDB does, is what puts this file within the
+        // rule's reach, so the column chunk is written with that statistic.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("t.parquet");
+        let schema = Arc::new(
+            parse_message_type("message t { optional int64 id; optional int32 qty; }")
+                .expect("parse the parquet schema"),
+        );
+        let mut writer = SerializedFileWriter::new(
+            std::fs::File::create(&path).expect("create the parquet file"),
+            schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .expect("open the parquet writer");
+        let mut row_group = writer.next_row_group().expect("start the row group");
+
+        let ids: Vec<i64> = (1..=20_000).collect();
+        let mut id = row_group
+            .next_column()
+            .expect("open the id column")
+            .expect("the id column");
+        let present = vec![1_i16; ids.len()];
+        id.typed::<Int64Type>()
+            .write_batch_with_statistics(
+                &ids,
+                Some(present.as_slice()),
+                None,
+                Some(&1),
+                Some(&20_000),
+                None,
+            )
+            .expect("write the id column");
+        id.close().expect("close the id column");
+
+        let qty: Vec<Option<i32>> = (1..=20_000_i32)
+            .map(|i| if i % 10 == 0 { None } else { Some(i % 17 - 8) })
+            .collect();
+        let definition_levels: Vec<i16> = qty.iter().map(|v| i16::from(v.is_some())).collect();
+        let values: Vec<i32> = qty.iter().flatten().copied().collect();
+        let mut qty = row_group
+            .next_column()
+            .expect("open the qty column")
+            .expect("the qty column");
+        qty.typed::<Int32Type>()
+            .write_batch_with_statistics(
+                &values,
+                Some(definition_levels.as_slice()),
+                None,
+                Some(&-8),
+                Some(&8),
+                Some(17),
+            )
+            .expect("write the qty column");
+        qty.close().expect("close the qty column");
+        row_group.close().expect("close the row group");
+        writer.close().expect("close the parquet file");
+        let path = path.to_str().expect("utf-8 path");
+
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            tokio::runtime::Handle::current(),
+        )
+        .eager_aggregation(Some(eager_aggregation))
+        .build();
+        df.ctx
+            .register_parquet("t", path, ParquetReadOptions::default())
+            .await
+            .expect("register the parquet table");
+
+        let plan = df
+            .ctx
+            .sql("SELECT count(id) FROM t WHERE qty NOT IN (SELECT NULL::INT)")
+            .await
+            .expect("plan the query")
+            .create_physical_plan()
+            .await
+            .expect("build the physical plan");
+        let rendered = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+
+        let mut results = Vec::new();
+        for query in [
+            "SELECT count(*) FROM t WHERE qty NOT IN (SELECT qty FROM t WHERE id <= 50)",
+            "SELECT count(*) FROM t WHERE qty NOT IN (SELECT NULL::INT)",
+            "SELECT count(id) FROM t WHERE qty NOT IN (SELECT NULL::INT)",
+            "SELECT coalesce(count(*), 42) FROM t WHERE qty NOT IN (SELECT NULL::INT)",
+            // Control: the subquery has no NULL, so rows survive the anti join.
+            "SELECT count(*) FROM t WHERE qty NOT IN (SELECT qty FROM t WHERE id <= 9)",
+        ] {
+            let value = match df.ctx.sql(query).await {
+                Ok(frame) => match frame.collect().await {
+                    Ok(batches) => {
+                        // Every row, so a second row from an ungrouped aggregate
+                        // fails the comparison instead of passing unseen.
+                        let mut rows = Vec::new();
+                        for batch in &batches {
+                            assert_eq!(batch.num_columns(), 1, "{query} returns one column");
+                            let column = batch.column(0);
+                            for row in 0..batch.num_rows() {
+                                rows.push(if column.is_null(row) {
+                                    "NULL".to_string()
+                                } else {
+                                    arrow::util::display::array_value_to_string(column, row)
+                                        .expect("format the value")
+                                });
+                            }
+                        }
+                        if rows.is_empty() {
+                            "<no rows>".to_string()
+                        } else {
+                            rows.join(" | ")
+                        }
+                    }
+                    Err(e) => format!("error: {e}"),
+                },
+                Err(e) => format!("error: {e}"),
+            };
+            results.push((query, value));
+        }
+        (aggregates_below_a_join(&plan, false), rendered, results)
+    }
+
+    /// `count` over a `NOT IN` whose subquery holds a NULL is 0: the null-aware
+    /// anti join emits no rows and an ungrouped aggregate still emits one. With eager
+    /// aggregation the pushed partial count is merged by a `SUM`, which is NULL over
+    /// no rows, so `count(id)` returned NULL and `count(*)` failed its non-nullable
+    /// schema check. The disabled session is the control, and the plan check shows
+    /// the rule fires, so the enabled run exercises the rewrite.
+    #[tokio::test]
+    #[cfg(not(windows))]
+    async fn count_over_not_in_with_a_null_is_zero_under_eager_aggregation() {
+        let expected = vec![
+            (
+                "SELECT count(*) FROM t WHERE qty NOT IN (SELECT qty FROM t WHERE id <= 50)",
+                "0".to_string(),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE qty NOT IN (SELECT NULL::INT)",
+                "0".to_string(),
+            ),
+            (
+                "SELECT count(id) FROM t WHERE qty NOT IN (SELECT NULL::INT)",
+                "0".to_string(),
+            ),
+            (
+                "SELECT coalesce(count(*), 42) FROM t WHERE qty NOT IN (SELECT NULL::INT)",
+                "0".to_string(),
+            ),
+            (
+                "SELECT count(*) FROM t WHERE qty NOT IN (SELECT qty FROM t WHERE id <= 9)",
+                "8467".to_string(),
+            ),
+        ];
+
+        let (pushed, plan, results) = count_over_a_null_aware_anti_join_on_parquet(true).await;
+        assert!(
+            pushed,
+            "with eager aggregation enabled the count has to be pre-aggregated below the \
+             anti join, or this test no longer exercises the rewrite: {plan}"
+        );
+        assert_eq!(
+            results, expected,
+            "eager aggregation changed a count: {plan}"
+        );
+
+        let (pushed, plan, results) = count_over_a_null_aware_anti_join_on_parquet(false).await;
+        assert!(
+            !pushed,
+            "with eager aggregation disabled nothing may be pre-aggregated below the join: {plan}"
+        );
+        assert_eq!(
+            results, expected,
+            "the unrewritten plan returned a wrong count"
+        );
+    }
+
     #[test]
     fn test_cayenne_provider_predicate_detects_poly_accelerator_metadata() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -4305,7 +4242,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4319,6 +4256,7 @@ mod tests {
             rule_names,
             vec![
                 "spice_ddl_rewrite",
+                "decimal_comparison_float_constant",
                 "federation_optimizer_rule",
                 "resolve_grouping_function",
                 "type_coercion",
@@ -4330,6 +4268,41 @@ mod tests {
         );
     }
 
+    /// `text_match_to_index_scan` must run before `push_down_filter`, so the predicates it leaves
+    /// in the filter are pushed into the index-backed scan it creates.
+    #[test]
+    fn test_text_match_rule_runs_before_push_down_filter() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let handle = rt.handle().clone();
+
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            handle,
+        )
+        .build();
+
+        let state = df.ctx.state();
+        let rule_names: Vec<&str> = state.optimizers().iter().map(|r| r.name()).collect();
+        let text_match_position = rule_names
+            .iter()
+            .position(|name| {
+                *name == runtime_search::text_match::TEXT_MATCH_TO_INDEX_SCAN_RULE_NAME
+            })
+            .expect("text_match rule should be registered");
+        let push_down_position = rule_names
+            .iter()
+            .position(|name| *name == "push_down_filter")
+            .expect("DataFusion push_down_filter rule should be registered");
+        assert!(
+            text_match_position < push_down_position,
+            "text_match_to_index_scan must run before push_down_filter"
+        );
+    }
+
     #[test]
     fn test_built_datafusion_uses_conservative_cayenne_optimizer_defaults() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -4338,7 +4311,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4350,7 +4323,7 @@ mod tests {
             .optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("cayenne_"))
+            .filter(|name| is_selectable_cayenne_logical_rule(name))
             .collect();
         let physical_rule_names: Vec<&str> = state
             .physical_optimizers()
@@ -4371,8 +4344,10 @@ mod tests {
             physical_rule_names,
             vec![
                 "CayenneDynamicFilterSharing",
+                "CayenneTopKFileOrder",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
+                "CayenneFileAggregateCacheRewriter",
                 "CayenneAntiJoinSortMergeRewriter",
             ],
             "Default Cayenne physical optimizer selection should preserve prior safe defaults (now including the metadata-only stats aggregate fold) without re-enabling the exact join filter"
@@ -4387,7 +4362,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df_disabled = DataFusionBuilder::new(
+        let df_disabled = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle.clone(),
@@ -4403,7 +4378,7 @@ mod tests {
             "default cte_materialization=disabled must not register the Cayenne CTE rewrite"
         );
 
-        let df_auto = DataFusionBuilder::new(
+        let df_auto = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4427,7 +4402,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4461,7 +4436,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4474,8 +4449,15 @@ mod tests {
             !state
                 .optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("cayenne_")),
+                .any(|r| is_selectable_cayenne_logical_rule(r.name())),
             "No Cayenne logical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_JSON_KEY_REWRITE),
+            "The Cayenne engine installs the JSON key rewrite whatever rules are selected"
         );
         assert!(
             !state
@@ -4498,7 +4480,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4520,8 +4502,6 @@ mod tests {
         let unregistered: Vec<&str> = crate::datafusion::point_lookup::SKIPPABLE_RULES
             .iter()
             .copied()
-            // The `DuckDB` rules are only compiled in with the `duckdb` feature.
-            .filter(|name| cfg!(feature = "duckdb") || !name.starts_with("DuckDB"))
             .filter(|name| !registered.contains(name))
             .collect();
         assert!(
@@ -4537,7 +4517,10 @@ mod tests {
 
         let (_, physical_rule_names) = built_datafusion_cayenne_rule_names(rules);
 
-        assert_eq!(physical_rule_names, vec!["CayenneDynamicFilterSharing"]);
+        assert_eq!(
+            physical_rule_names,
+            vec!["CayenneDynamicFilterSharing", "CayenneTopKFileOrder"]
+        );
     }
 
     #[test]
@@ -4588,7 +4571,7 @@ mod tests {
             (
                 dynamic_filter_sharing,
                 vec![],
-                vec!["CayenneDynamicFilterSharing"],
+                vec!["CayenneDynamicFilterSharing", "CayenneTopKFileOrder"],
             ),
             (
                 maintained_aggregate,
@@ -4598,7 +4581,10 @@ mod tests {
             (
                 stats_aggregate,
                 vec![],
-                vec!["CayenneStatsAggregateRewriter"],
+                vec![
+                    "CayenneStatsAggregateRewriter",
+                    "CayenneFileAggregateCacheRewriter",
+                ],
             ),
             (
                 anti_join_sort_merge,
@@ -4627,7 +4613,7 @@ mod tests {
         let mut rules = CayenneOptimizerRules::none();
         rules.set_inlist_to_range(true);
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4669,7 +4655,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4720,7 +4706,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4774,7 +4760,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4856,7 +4842,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -4945,7 +4931,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5025,7 +5011,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5098,7 +5084,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5164,7 +5150,7 @@ mod tests {
             .expect("tokio runtime");
         let handle = rt.handle().clone();
 
-        let df = DataFusionBuilder::new(
+        let df = cayenne_datafusion_builder(
             status::RuntimeStatus::new(),
             Arc::new(AcceleratorEngineRegistry::default()),
             handle,
@@ -5179,7 +5165,9 @@ mod tests {
             .map(|rule| rule.name().to_string())
             // Cayenne-gated logical rules are `cayenne_*`, plus `reorder_join`
             // (the join-reorder rule, which keeps its DataFusion-style name).
-            .filter(|rule_name| rule_name.starts_with("cayenne_") || rule_name == "reorder_join")
+            .filter(|rule_name| {
+                is_selectable_cayenne_logical_rule(rule_name) || rule_name == "reorder_join"
+            })
             .collect();
         let physical_rule_names = state
             .physical_optimizers()

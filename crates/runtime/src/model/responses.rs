@@ -20,7 +20,7 @@ use crate::model::params::azure::AzureModelParams;
 use crate::model::params::openai::OpenAiModelParams;
 use crate::model::params::xai::XaiModelParams;
 use crate::model::tool_use_responses::OpenAIResponsesTools;
-use crate::model::wrapper::responses::ResponsesWrapper;
+use crate::model::wrapper::responses::{ResponsesRequestDefaults, ResponsesWrapper};
 use crate::tools::registry::{TOOL_EMBEDDING_MODEL_PARAM, prepare_model_tools};
 use crate::tools::utils::{create_table_allowlist, get_tools_with_allowlist};
 use llms::chat::Error as LlmError;
@@ -40,8 +40,6 @@ use tokio::sync::RwLock;
 
 pub type LLMResponsesModelStore = HashMap<String, Arc<dyn Responses>>;
 
-const DEFAULT_SPICE_TOOL_RECURSION_LIMIT: usize = 10;
-
 static OPENAI_RESPONSES_DEFAULT_PARAM_KEYS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["prompt_cache_key", "prompt_cache_retention"]));
 
@@ -53,10 +51,14 @@ macro_rules! extract_secret {
 
 /// Attempt to derive a runnable Responses model from a given component from the Spicepod definition.
 #[expect(clippy::implicit_hasher)]
+///
+/// `context_window` is the model's, in tokens, when known: each of Spice's tool results is sized
+/// to a share of it.
 pub async fn try_to_responses_model(
     component: &Model,
     params: &HashMap<String, SecretString>,
     rt: Arc<Runtime>,
+    context_window: Option<u64>,
 ) -> Result<Arc<dyn Responses>, LlmError> {
     let model = construct_model(component, params, &rt.secrets()).await?;
 
@@ -71,18 +73,7 @@ pub async fn try_to_responses_model(
             )
         });
 
-    let spice_recursion_limit: Option<usize> = extract_secret!(params, "tool_recursion_limit")
-        .map(|x| {
-            x.parse().map_err(|e| LlmError::FailedToLoadModel {
-                source: format!(
-                    "Invalid value specified for `params.recursion_depth`: {x}. Error: {e}"
-                )
-                .into(),
-            })
-        })
-        .transpose()?
-        // Prevent infinite recursion in case of circular tool calls.
-        .or(Some(DEFAULT_SPICE_TOOL_RECURSION_LIMIT));
+    let recursion_limit = super::chat::tool_recursion_limit(params)?;
 
     let spice_tool_opt: Option<SpiceToolsOptions> = extract_secret!(params, "tools")
         .or(extract_secret!(params, "spice_tools"))
@@ -104,17 +95,29 @@ pub async fn try_to_responses_model(
             let tools = prepare_model_tools(Arc::clone(&rt), &opts, tools, tool_embedding_model)
                 .await
                 .map_err(|e| LlmError::FailedToLoadModel { source: e })?;
-            Arc::new(ToolUsingResponses::new(
-                model,
-                openai_responses_tools.unwrap_or_default(),
-                tools,
-                spice_recursion_limit,
-            ))
+            Arc::new(
+                ToolUsingResponses::new(
+                    model,
+                    openai_responses_tools.unwrap_or_default(),
+                    tools,
+                    Some(recursion_limit),
+                )
+                .with_context_window(context_window),
+            )
         }
         Some(_) | None => model,
     };
 
-    Ok(tool_model)
+    // The Spicepod's request defaults go above the tool loop, so they apply once to each client
+    // request rather than again to each round of the loop.
+    let source = component.get_source().ok_or(LlmError::UnknownModelSource {
+        from: component.from.clone(),
+    })?;
+    Ok(Arc::new(ResponsesRequestDefaults::new(
+        tool_model,
+        component.name.as_str(),
+        get_openai_responses_request_overrides(component, source.short_name()),
+    )))
 }
 
 async fn typed_params<P: TypedParams>(
@@ -150,7 +153,7 @@ async fn construct_model(
         ModelSource::Azure => {
             let p = typed_params::<AzureModelParams>(component, params, source.clone(), secrets)
                 .await?;
-            azure(model_id, component.name.as_str(), &p)
+            azure(model_id, component.name.as_str(), &p).await
         }
         ModelSource::Xai => {
             let p =
@@ -177,7 +180,6 @@ async fn construct_model(
         model,
         component.name.as_str(),
         system_prompt,
-        get_openai_responses_request_overrides(component, source.short_name()),
     )))
 }
 
@@ -222,8 +224,9 @@ async fn openai(
     }
 
     let model = model_id.unwrap_or(DEFAULT_LLM_MODEL.to_string());
+    let label = format!("model '{model_name}' (openai)");
     if let Some(client) = llms::workload_identity::openai_federated_client(
-        &format!("model '{model_name}' (openai)"),
+        &label,
         &model,
         &params.federation(),
         llms::workload_identity::openai_api_key_in_spicepod(raw_params),
@@ -234,64 +237,33 @@ async fn openai(
     {
         return Ok(Arc::new(client) as Arc<dyn Responses>);
     }
+    if let Some(message) = llms::workload_identity::openai_missing_credential(
+        &label,
+        api_key,
+        params.endpoint.as_str(),
+    ) {
+        return Err(LlmError::FailedToAuthenticate {
+            source: message.into(),
+        });
+    }
 
-    Ok(Arc::new(llms::openai::new_openai_client(
-        model, api_base, api_key, org_id, project_id, usage_tier,
-    )) as Arc<dyn Responses>)
+    Ok(Arc::new(
+        llms::openai::new_openai_client(model, api_base, api_key, org_id, project_id, usage_tier)
+            .map_err(super::chat::client_error)?,
+    ) as Arc<dyn Responses>)
 }
 
-fn azure(
+async fn azure(
     model_id: Option<String>,
-    model_name: &str,
+    component_name: &str,
     params: &AzureModelParams,
 ) -> Result<Arc<dyn Responses>, LlmError> {
-    let Some(model_name) = model_id else {
-        return Err(LlmError::FailedToLoadModel {
-            source: format!(
-    "Azure model '{model_name}' requires a model ID in the format `from:azure:<model_id>`. See https://spiceai.org/docs/components/models/azure for details."
-).into(),
-        });
-    };
-    let api_base = params.endpoint.as_deref();
-    let api_version = params.api_version.as_deref();
-    let deployment_name = params.deployment_name.as_deref();
-    let api_key = params.api_key.as_ref().map(ExposeSecret::expose_secret);
-    let entra_token = params.entra_token.as_ref().map(ExposeSecret::expose_secret);
-
-    if api_base.is_none() {
-        return Err(LlmError::FailedToLoadModel {
-            source: format!(
-    "Azure model '{model_name}' requires the 'endpoint' parameter. See https://spiceai.org/docs/components/models/azure for details."
-).into(),
-        });
-    }
-
-    if api_key.is_some() && entra_token.is_some() {
-        return Err(LlmError::FailedToLoadModel {
-            source: format!(
-                "Azure model '{model_name}' allows only one of 'azure_api_key' or 'azure_entra_token'. See https://spiceai.org/docs/components/models/azure for details."
-            )
-            .into(),
-        });
-    }
-
-    if api_key.is_none() && entra_token.is_none() {
-        return Err(LlmError::FailedToLoadModel {
-            source: format!(
-                "Azure model '{model_name}' requires either 'azure_api_key' or 'azure_entra_token'. See https://spiceai.org/docs/components/models/azure for details."
-            )
-            .into(),
-        });
-    }
-
-    Ok(Arc::new(llms::openai::new_azure_client(
-        model_name,
-        api_base,
-        api_version,
-        deployment_name,
-        entra_token,
-        api_key,
-    )) as Arc<dyn Responses>)
+    Ok(
+        match super::chat::azure_client(model_id, component_name, params).await? {
+            super::chat::AzureClient::Federated(client) => Arc::new(client) as Arc<dyn Responses>,
+            super::chat::AzureClient::Key(client) => Arc::new(client) as Arc<dyn Responses>,
+        },
+    )
 }
 
 fn xai(model_id: Option<&str>, params: &XaiModelParams) -> Result<Arc<dyn Responses>, LlmError> {
@@ -300,7 +272,10 @@ fn xai(model_id: Option<&str>, params: &XaiModelParams) -> Result<Arc<dyn Respon
             source: "No `xai_api_key` provided for xAI model.".into(),
         });
     };
-    Ok(Arc::new(llms::xai::Xai::new(model_id, api_key)) as Arc<dyn Responses>)
+    Ok(
+        Arc::new(llms::xai::Xai::new(model_id, api_key).map_err(super::chat::client_error)?)
+            as Arc<dyn Responses>,
+    )
 }
 
 #[cfg(test)]
@@ -364,7 +339,7 @@ mod tests {
         let params: HashMap<String, SecretString> = HashMap::new();
 
         assert!(matches!(
-            try_to_responses_model(&model, &params, Arc::new(runtime)).await,
+            try_to_responses_model(&model, &params, Arc::new(runtime), None).await,
             Err(LlmError::ResponsesNotSupported { .. })
         ));
     }

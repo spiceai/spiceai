@@ -79,7 +79,7 @@ pub(crate) struct Ec2ClusterConfig {
     pub region: String,
     /// Subnet that assigns public IPs; the adapter reaches the scheduler over them.
     pub subnet_id: String,
-    /// Ubuntu 24.04 AMI; the instances install Docker at boot.
+    /// Ubuntu 24.04 server AMI for `x86_64`; the instances install Docker at boot.
     pub ami_id: String,
     /// `spiced` container image, e.g. `spiceai/spiceai:2.3.2`.
     pub image: String,

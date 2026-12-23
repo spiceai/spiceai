@@ -362,12 +362,13 @@ async fn lookup_index_matches_the_ordinary_scan() {
         "SELECT * FROM {{table}} WHERE \"TenantId\" = '{INACTIVE_ACCOUNT}' \
          AND \"ServiceId\" = '{INACTIVE_APPLICATION}' AND \"Active\" = 1 LIMIT 1"
     );
-    assert!(
-        rendered(&query(&indexed, INDEXED, &inactive_sql.replace("{table}", INDEXED)).await)
-            .is_empty()
+    assert_eq!(
+        rendered(&query(&indexed, INDEXED, &inactive_sql.replace("{table}", INDEXED)).await),
+        [] as [String; 0]
     );
-    assert!(
-        rendered(&query(&plain, PLAIN, &inactive_sql.replace("{table}", PLAIN)).await).is_empty()
+    assert_eq!(
+        rendered(&query(&plain, PLAIN, &inactive_sql.replace("{table}", PLAIN)).await),
+        [] as [String; 0]
     );
 
     // --- A key present in no row.
@@ -375,10 +376,14 @@ async fn lookup_index_matches_the_ordinary_scan() {
         "SELECT * FROM {{table}} WHERE \"TenantId\" = '{MISSING_ACCOUNT}' \
          AND \"ServiceId\" = '{MISSING_APPLICATION}' AND \"Active\" = 1 LIMIT 1"
     );
-    assert!(
-        rendered(&query(&indexed, INDEXED, &miss_sql.replace("{table}", INDEXED)).await).is_empty()
+    assert_eq!(
+        rendered(&query(&indexed, INDEXED, &miss_sql.replace("{table}", INDEXED)).await),
+        [] as [String; 0]
     );
-    assert!(rendered(&query(&plain, PLAIN, &miss_sql.replace("{table}", PLAIN)).await).is_empty());
+    assert_eq!(
+        rendered(&query(&plain, PLAIN, &miss_sql.replace("{table}", PLAIN)).await),
+        [] as [String; 0]
+    );
     assert!(
         counters(&indexed).full > 0,
         "a complete index miss should be a fully covered probe"
@@ -909,8 +914,8 @@ async fn dynamic_filter_batch_probes_the_lookup_index() {
 /// zero rows even though no per-file access-plan provider is needed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn indexed_miss_has_zero_scan_and_join_statistics() {
+    use datafusion::logical_expr::{ident, lit};
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext, collect, displayable};
-    use datafusion::prelude::{col, lit};
     use datafusion_common::stats::Precision;
 
     const TABLE: &str = "svc_indexed_miss_stats";
@@ -925,8 +930,8 @@ async fn indexed_miss_has_zero_scan_and_join_statistics() {
     ctx.register_table(TABLE, Arc::clone(&indexed) as Arc<dyn TableProvider>)
         .expect("register indexed table");
     let filters = vec![
-        col("\"TenantId\"").eq(lit(MISSING_ACCOUNT)),
-        col("\"ServiceId\"").eq(lit(MISSING_APPLICATION)),
+        ident("TenantId").eq(lit(MISSING_ACCOUNT)),
+        ident("ServiceId").eq(lit(MISSING_APPLICATION)),
     ];
     let before = counters(&indexed);
     let scan = indexed
@@ -942,11 +947,9 @@ async fn indexed_miss_has_zero_scan_and_join_statistics() {
     assert_eq!(scan_stats.num_rows, Precision::Exact(0));
     let scan_display = displayable(scan.as_ref()).indent(true).to_string();
     assert!(scan_display.contains("EmptyExec"), "{scan_display}");
-    assert!(
-        collect(scan, ctx.task_ctx())
-            .await
-            .expect("empty scan")
-            .is_empty()
+    assert_eq!(
+        collect(scan, ctx.task_ctx()).await.expect("empty scan"),
+        [] as [RecordBatch; 0]
     );
 
     let sql = format!(
@@ -971,11 +974,9 @@ async fn indexed_miss_has_zero_scan_and_join_statistics() {
         !join_display.contains("mode=Partitioned"),
         "an absent indexed build must not require a partitioned join:\n{join_display}"
     );
-    assert!(
-        collect(join, ctx.task_ctx())
-            .await
-            .expect("empty join")
-            .is_empty()
+    assert_eq!(
+        collect(join, ctx.task_ctx()).await.expect("empty join"),
+        [] as [RecordBatch; 0]
     );
     println!(
         "fully covered absent key: scan rows={:?}, join rows={:?}; \

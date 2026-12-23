@@ -38,6 +38,9 @@ pub struct RefreshWrite {
     /// Orders the copies of a key the write repeats by version, for
     /// a refresh that orders versions by `time_column`.
     pub row_versions: Option<Arc<dyn util::session_state::RowVersions>>,
+    /// Commit the write's rows together once its input ends, or none of them:
+    /// a refresh's, since the next refresh resumes from the rows stored.
+    pub as_one_write: bool,
 }
 
 impl RefreshWrite {
@@ -46,14 +49,31 @@ impl RefreshWrite {
         &self,
         state: &datafusion::execution::SessionState,
     ) -> datafusion::execution::SessionState {
+        let state = self.shared_state(state);
         let state = match &self.superseded {
-            Some(rows) => util::session_state::with_superseded_rows(state, Arc::clone(rows)),
-            None => state.clone(),
+            Some(rows) => util::session_state::with_superseded_rows(&state, Arc::clone(rows)),
+            None => state,
         };
         match &self.row_versions {
             Some(versions) => util::session_state::with_row_versions(&state, Arc::clone(versions)),
             None => state,
         }
+    }
+
+    /// `state` carrying what this write asks of every table it runs against,
+    /// synchronized ones included: the row counts and versions are the
+    /// dataset's own table's.
+    pub(crate) fn shared_state(
+        &self,
+        state: &datafusion::execution::SessionState,
+    ) -> datafusion::execution::SessionState {
+        let mut state = state.clone();
+        if self.as_one_write {
+            state
+                .config_mut()
+                .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+        }
+        state
     }
 }
 
@@ -241,11 +261,10 @@ pub(crate) async fn prepare_tables_for_reads(
 }
 
 async fn prepare_table_for_reads(provider: &dyn datafusion::datasource::TableProvider) {
-    if let Some(cayenne) = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
-        provider,
-        spice_table::LayerWalk::Write,
-    ) {
-        cayenne.prepare_scan_view_for_reads().await;
+    if let Some(store) =
+        data_accelerator_api::find_engine_store(provider, spice_table::LayerWalk::Write)
+    {
+        store.prepare_scan_view_for_reads().await;
     }
 }
 

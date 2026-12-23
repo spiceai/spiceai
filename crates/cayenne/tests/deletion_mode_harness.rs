@@ -171,8 +171,7 @@ fn report_compaction_outcomes(mode: &str, reader: &telemetry::metrics_reader::Me
                     point
                         .attributes()
                         .find(|attribute| attribute.key.as_str() == key)
-                        .map(|attribute| attribute.value.as_str().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
                 };
                 *totals.entry((label("kind"), label("outcome"))).or_default() += point.value();
             }
@@ -223,7 +222,7 @@ fn checksum(batches: &[RecordBatch]) -> String {
 /// Position-delete files and rows the catalog holds for the table (key-delete
 /// files carry no source data file).
 async fn position_delete_counts(
-    catalog: &Arc<cayenne::CayenneCatalog>,
+    catalog: &Arc<impl MetadataCatalog + ?Sized>,
     table: &CayenneTableProvider,
 ) -> (usize, i64, usize, i64) {
     let files = catalog

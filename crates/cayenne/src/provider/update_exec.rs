@@ -68,6 +68,10 @@ pub(crate) struct CayenneUpdateExec {
     session_state: SessionState,
     filters: Vec<Expr>,
     validator: Option<Arc<dyn UpdateValidator>>,
+    /// The table upserts on its primary key and the statement assigns no key
+    /// or partition column: the insert leg alone supersedes every matched row
+    /// in one commit, so the separate delete leg is skipped.
+    upsert_only: bool,
     properties: Arc<PlanProperties>,
 }
 
@@ -78,6 +82,7 @@ impl CayenneUpdateExec {
         session_state: SessionState,
         filters: Vec<Expr>,
         validator: Option<Arc<dyn UpdateValidator>>,
+        upsert_only: bool,
     ) -> Self {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
@@ -96,6 +101,7 @@ impl CayenneUpdateExec {
             session_state,
             filters,
             validator,
+            upsert_only,
             properties,
         }
     }
@@ -106,7 +112,7 @@ impl PreparableUpdate for CayenneUpdateExec {
     async fn prepare(&self, context: Arc<TaskContext>) -> Result<(), DataFusionError> {
         // Validate only. The next execution rematerializes under `write_lock`
         // so a partitioned prepare-then-apply does not write a stale capture.
-        materialize_from_logical(
+        let rows = materialize_from_logical(
             &self.logical_plan,
             &self.session_state,
             &self.table,
@@ -114,6 +120,12 @@ impl PreparableUpdate for CayenneUpdateExec {
             context,
         )
         .await?;
+        // A row whose partition key cannot be computed refuses the statement
+        // here, before any table it updates is written.
+        self.table
+            .check_partition_key_computes(&rows)
+            .await
+            .map_err(DataFusionError::from)?;
         Ok(())
     }
 }
@@ -183,6 +195,7 @@ impl ExecutionPlan for CayenneUpdateExec {
         let session_state = self.session_state.clone();
         let filters = self.filters.clone();
         let validator = self.validator.clone();
+        let upsert_only = self.upsert_only;
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
             DataType::UInt64,
@@ -190,22 +203,42 @@ impl ExecutionPlan for CayenneUpdateExec {
         )]));
 
         let stream = futures::stream::once(async move {
-            let write_guard = Arc::new(table.write_lock_arc().lock_owned().await);
+            // The delete half writes key tombstones, so on an upserting table it
+            // is ordered after the appends staged before it
+            // (`key_tombstones_wait_for_staged_appends`).
+            let write_guard = Arc::new(if table.key_tombstones_wait_for_staged_appends() {
+                table
+                    .lock_write_after_staged_appends("the delete or update")
+                    .await
+                    .map_err(DataFusionError::from)?
+            } else {
+                table.write_lock_arc().lock_owned().await
+            });
             table
                 .ensure_publication_outcome_known()
                 .map_err(DataFusionError::from)?;
-            write_lock_held::scope(
-                write_guard,
-                apply_update(
-                    logical_plan,
-                    table.clone_for_write(),
-                    session_state,
-                    filters,
-                    validator,
-                    context,
-                ),
-            )
-            .await
+            // Its delete and insert halves are one write: the insert half is
+            // part of it, so a take-over waits for both (`super::hand_over`).
+            let permit = table.admit_write().map_err(DataFusionError::from)?;
+            permit
+                .within(async {
+                    #[cfg(test)]
+                    table.run_test_admitted_write_hook().await;
+                    write_lock_held::scope(
+                        write_guard,
+                        apply_update(
+                            logical_plan,
+                            table.clone_for_write(),
+                            session_state,
+                            filters,
+                            validator,
+                            upsert_only,
+                            context,
+                        ),
+                    )
+                    .await
+                })
+                .await
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
@@ -218,6 +251,7 @@ async fn apply_update(
     session_state: SessionState,
     filters: Vec<Expr>,
     validator: Option<Arc<dyn UpdateValidator>>,
+    upsert_only: bool,
     context: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
     // Always rematerialize under the already-held `write_lock`. Prepare-time
@@ -231,21 +265,31 @@ async fn apply_update(
         Arc::clone(&context),
     )
     .await?;
+    // The affected-row count is the rows the predicate matched — the rows this
+    // statement rewrites. The delete leg's count is not that number: it counts
+    // what the deletion sink newly tombstoned, which misses a key an earlier
+    // UPDATE already re-inserted.
+    let matched: u64 = rows.iter().map(|b| b.num_rows() as u64).sum();
+    // A replacement row whose partition key cannot be computed is refused
+    // before the rows it replaces are deleted: the insert leg would refuse it
+    // only after the delete leg had committed, and the statement would have
+    // removed rows without storing their replacements.
+    table
+        .check_partition_key_computes(&rows)
+        .await
+        .map_err(DataFusionError::from)?;
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
     let target_schema = provider.schema();
 
-    let delete_plan = provider.delete_from(&session_state, filters).await?;
-    let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
-    let delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
-    let deleted_count = delete_batches
-        .iter()
-        .flat_map(RecordBatch::columns)
-        .find_map(|arr| {
-            arr.as_any()
-                .downcast_ref::<UInt64Array>()
-                .and_then(|counts| counts.values().first().copied())
-        })
-        .unwrap_or(0);
+    // A separate delete leg publishes the tombstones in their own commit, so a
+    // reader resolving the snapshot between that commit and the insert sees
+    // the matched rows missing. On an upsert-on-key table the insert leg alone
+    // supersedes each matched row by key in a single commit.
+    if !upsert_only {
+        let delete_plan = provider.delete_from(&session_state, filters).await?;
+        let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
+        let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+    }
 
     if !rows.is_empty() {
         let input_exec =
@@ -259,7 +303,7 @@ async fn apply_update(
 
     RecordBatch::try_from_iter_with_nullable(vec![(
         "count",
-        Arc::new(UInt64Array::from(vec![deleted_count])) as ArrayRef,
+        Arc::new(UInt64Array::from(vec![matched])) as ArrayRef,
         false,
     )])
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))

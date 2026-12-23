@@ -163,8 +163,7 @@ pub async fn get_last_spill_index_for_virtual_index(
         .iter()
         .filter_map(|i| SpillIndex::parse(i).ok().flatten())
         .max_by_key(|s| s.sequence)
-        .map(|s| s.sequence)
-        .unwrap_or_default())
+        .map_or_default(|s| s.sequence))
 }
 
 /// Returns the current index identifier, accounting for spilling.
@@ -196,7 +195,7 @@ pub fn next_index(
     spill_index: &Arc<AtomicU8>,
 ) -> Result<S3VectorIdentifier, super::Error> {
     if spill_index
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
             if x >= MAX_SPILL_SEQUENCE {
                 None
             } else {

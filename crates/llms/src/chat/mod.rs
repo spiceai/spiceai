@@ -38,6 +38,8 @@ use async_openai::types::chat::{
 };
 
 #[cfg(feature = "local_llm")]
+mod earlier_reasoning;
+#[cfg(feature = "local_llm")]
 pub mod engine;
 #[cfg(feature = "local_llm")]
 pub mod gguf_files;
@@ -54,6 +56,8 @@ mod template_content;
 pub use crate::chat::distributed::{DistributedBackend, DistributedConfig};
 #[cfg(feature = "local_llm")]
 use crate::chat::distributed::{configure_ring_distributed, ensure_distributed_build};
+#[cfg(feature = "local_llm")]
+pub use crate::chat::earlier_reasoning::EarlierReasoning;
 #[cfg(feature = "local_llm")]
 pub use crate::chat::template_content::ContentSupport;
 #[cfg(feature = "local_llm")]
@@ -107,16 +111,12 @@ pub fn try_map_boxed_error(e: &(dyn std::error::Error + Send + Sync)) -> Option<
             extensions: WEIGHTS_EXTENSIONS.join(", "),
         })
     } else if err_string.contains("hf api error") && err_string.contains("status: 404") {
-        let file_url = err_string
-            .split("url: ")
-            .last()
-            .map(|url| {
-                url.split(' ')
-                    .next()
-                    .unwrap_or_default()
-                    .replace([']', ')'], "")
-            })
-            .unwrap_or_default();
+        let file_url = err_string.split("url: ").last().map_or_default(|url| {
+            url.split(' ')
+                .next()
+                .unwrap_or_default()
+                .replace([']', ')'], "")
+        });
 
         if file_url.is_empty() {
             None
@@ -281,6 +281,7 @@ pub fn message_to_mistral(
         ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
             content,
             name,
+            reasoning_content,
             tool_calls,
             ..
         }) => {
@@ -306,6 +307,13 @@ pub fn message_to_mistral(
             let mut map = IndexMap::from([role("assistant"), (String::from("content"), content)]);
             if let Some(name) = name {
                 map.insert("name".to_string(), text(name));
+            }
+            // As llama-server, only reasoning with text reaches the template.
+            if let Some(reasoning) = reasoning_content.as_deref().filter(|r| !r.is_empty()) {
+                map.insert(
+                    earlier_reasoning::REASONING_CONTENT.to_string(),
+                    text(reasoning),
+                );
             }
             if let Some(tool_calls) = tool_calls {
                 let tool_call_results: Vec<IndexMap<String, Value>> = tool_calls
@@ -346,6 +354,71 @@ pub fn message_to_mistral(
     })
 }
 
+/// A model's chat template: one, or named ones from a `tokenizer_config.json`.
+#[cfg(feature = "local_llm")]
+pub type ChatTemplates = either::Either<String, Vec<std::collections::HashMap<String, String>>>;
+
+/// The template a request renders with, chosen as mistral.rs chooses
+/// (`apply_chat_template_to`): of named templates, `tool_use` for a request with tools and
+/// `default` for one without. A request with tools fails where no template is named
+/// `tool_use`.
+///
+/// # Errors
+///
+/// When `with_tools` and no template is named `tool_use`, or no template is named
+/// `default` or `tool_use`.
+#[cfg(feature = "local_llm")]
+pub fn chosen_template(
+    template: &ChatTemplates,
+    with_tools: bool,
+) -> std::result::Result<&str, String> {
+    let named = match template {
+        either::Either::Left(one) => return Ok(one),
+        either::Either::Right(named) => named,
+    };
+    let has_tool_use = named.iter().any(|entry| {
+        entry.get("name").is_some_and(|name| name == "tool_use") || entry.contains_key("tool_use")
+    });
+    if with_tools && !has_tool_use {
+        return Err(
+            "Tools were provided but this chat template does not handle tool usage".to_string(),
+        );
+    }
+    let mut found = None;
+    for entry in named {
+        if let Some(name) = entry.get("name") {
+            found = entry.get("template");
+            if (name == "tool_use" && with_tools) || (name == "default" && !with_tools) {
+                break;
+            }
+        } else if with_tools && entry.contains_key("tool_use") {
+            found = entry.get("tool_use");
+            break;
+        } else if !with_tools && entry.contains_key("default") {
+            found = entry.get("default");
+            break;
+        }
+    }
+    found.map(String::as_str).ok_or_else(|| {
+        "its `chat_template` list holds no template named `default` or `tool_use`".to_string()
+    })
+}
+
+/// Removes the reasoning a client sent back on earlier assistant turns
+/// (`reasoning_content`) from `messages`. Only a local model's chat template reads it, and not
+/// every remote provider accepts it, so a remote provider gets the messages without it.
+pub(crate) fn drop_earlier_reasoning(
+    messages: &mut [async_openai::types::chat::ChatCompletionRequestMessage],
+) {
+    for message in messages {
+        if let async_openai::types::chat::ChatCompletionRequestMessage::Assistant(assistant) =
+            message
+        {
+            assistant.reasoning_content = None;
+        }
+    }
+}
+
 /// A message's content sent as an array of text parts: the parts, or empty text when there are
 /// none, as llama-server takes an empty array.
 #[cfg(feature = "local_llm")]
@@ -369,9 +442,11 @@ use crate::hf::HubParams;
 ///    be inferred from the `.model_type` key in a HF's `config.json`, or from the GGUF metadata.
 /// `files` are the model's `files`, as the Spicepod lists them: GGUF files within the repo,
 ///    or a quantization by name (`UD-Q4_K_XL`), resolved against the repo
-///    ([`gguf_files::resolve`]); with none, a GGUF repo's largest quantization that fits the
-///    memory the engine reports. A registered engine that serves the GGUF files gets them all,
-///    every shard and any draft head; mistral.rs loads the first.
+///    ([`gguf_files::resolve`]); with none, the quantization llama.cpp's `-hf` loads (`Q4_K_M`,
+///    else `Q8_0`, else the first), or the largest that fits when the memory the engine reports
+///    cannot hold it. A registered engine that serves the GGUF files gets them all,
+///    every shard and any drafter; mistral.rs loads the one that holds the weights
+///    ([`gguf_files::model_file`]).
 /// `hub` is the model's `hf_token` and `hf_endpoint`.
 /// `distributed` optionally runs the model tensor-parallel across multiple nodes.
 /// `reasoning` names the model and its `reasoning_effort` default for the load-time check.
@@ -389,9 +464,10 @@ pub async fn create_hf_model(
         configuration: error.is_configuration_error(),
         source: Box::new(error),
     };
-    // Every node of a split model resolves the files itself, and each would choose by its own
-    // memory, so a split model takes only a repository's one quantization: every node must name
-    // the same files.
+    // Every node of a split model resolves the files itself, so a split model never chooses by
+    // one node's memory: with no `files`, every node takes the repository's default quantization,
+    // which depends on the repository's listing alone. With the Hub out of reach, a node lists
+    // its own cache instead.
     let budget = if distributed.is_some() {
         hf_files::Budget::Split
     } else {
@@ -421,10 +497,13 @@ pub async fn create_hf_model(
             return (engine.load)(&gguf_files, options).await;
         }
     }
-    let hf_files::Downloaded { dir, gguf } =
-        hf_files::download_model(model_id, files, budget, hub, reasoning.model_name)
-            .await
-            .map_err(download_error)?;
+    let hf_files::Downloaded {
+        dir,
+        gguf,
+        chosen_from_cache,
+    } = hf_files::download_model(model_id, files, budget, hub, reasoning.model_name)
+        .await
+        .map_err(download_error)?;
     let gguf_files: Vec<PathBuf> = gguf.iter().map(PathBuf::from).collect();
     let weights: Vec<PathBuf> = gguf_files.iter().map(|file| dir.join(file)).collect();
     if let Some(engine) = engine::engine_for(&gguf_files)
@@ -443,6 +522,19 @@ pub async fn create_hf_model(
         };
         return (engine.load)(&weights, options).await;
     }
+    // mistral.rs splits a model by having every node load the weights itself, so a quantization
+    // this node chose among what its own cache holds need not be the one another node loads.
+    if distributed.is_some()
+        && let Some(chosen) = chosen_from_cache
+    {
+        return Err(Error::SplitModelChoseFromCache {
+            model: reasoning.model_name.to_string(),
+            quantization: chosen.quantization,
+            pinned: chosen.pinned,
+            reason: chosen.reason,
+            configuration: chosen.offline,
+        });
+    }
     // Configure multi-node distributed (ring) inference before loading: the
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
@@ -459,7 +551,7 @@ pub async fn create_hf_model(
     mistral::MistralLlama::from_snapshot(
         &dir,
         model_type,
-        gguf.first().map(String::as_str),
+        gguf_files::model_file(&gguf),
         chat_template_literal,
         ring_config,
         reasoning,
@@ -490,6 +582,11 @@ pub struct LocalModelOptions<'a> {
     /// The nodes the model is split across, for an engine that serves distributed models
     /// ([`engine::LocalChatEngine::distributed`]); mistral.rs reads its ring from the environment.
     pub distributed: Option<&'a DistributedConfig>,
+    /// How many requests the llama.cpp engine decodes together, each in its own sequence of one
+    /// shared cache. `None` takes the engine's own ceiling, which it lowers at load to what the
+    /// model's memory holds (#15598). Tests set it; no Spicepod field, flag or environment
+    /// variable reaches it.
+    pub concurrent_requests: Option<std::num::NonZeroU32>,
 }
 
 /// A local model's Spicepod name and its `reasoning_effort` default. The loader checks the
@@ -646,6 +743,20 @@ mod tests {
             Error::UnsafePickleWeight { extension, .. } => assert_eq!(extension, "pt"),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_remote_provider_gets_no_earlier_reasoning() {
+        let mut messages: Vec<async_openai::types::chat::ChatCompletionRequestMessage> =
+            serde_json::from_value(serde_json::json!([
+                { "role": "user", "content": "Hi" },
+                { "role": "assistant", "content": "Hello.", "reasoning_content": "Greet back." },
+            ]))
+            .expect("messages");
+        drop_earlier_reasoning(&mut messages);
+        let sent = serde_json::to_string(&messages).expect("serializes");
+        assert!(!sent.contains("reasoning_content"), "{sent}");
+        assert!(sent.contains("Hello."), "{sent}");
     }
 
     #[test]

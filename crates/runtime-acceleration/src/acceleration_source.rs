@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use crate::acceleration::Acceleration;
+use crate::acceleration::{Acceleration, is_sink_connector};
 use crate::schema_change::OnSchemaChange;
 use datafusion::common::TableReference;
 use runtime_secrets::Secrets;
@@ -23,6 +23,46 @@ use tokio::sync::RwLock;
 
 pub type InitializedSourcesFuture<'a> =
     Pin<Box<dyn Future<Output = Vec<Arc<dyn AccelerationSource>>> + Send + 'a>>;
+
+/// Which source an acceleration's rows come from. An engine that keeps the
+/// acceleration as a copy in a shared state location records it with the copy,
+/// and never serves an instance a copy of another source.
+///
+/// Settings that shape the rows of one source (`refresh_sql`, refresh frequency,
+/// retention, credentials, tuning) are not part of it: they apply to the stored
+/// acceleration in place, as on a single instance.
+#[derive(Clone, Debug, Default)]
+pub struct SourceDefinition {
+    /// A dataset's `from`; empty for a view, whose source is what it reads.
+    pub from: String,
+    /// The connection settings that say which source the connector reads: those
+    /// its connector names (`DataConnectorFactory::source_identity`), or every
+    /// setting the Spicepod sets for a connector that names none.
+    pub connection: Vec<ConnectionSetting>,
+    /// For a view, the source of each dataset or view its SQL reads, by name.
+    pub reads: Vec<(String, SourceDefinition)>,
+}
+
+/// One connection setting of a source, as its connector reads it.
+#[derive(Clone, Debug)]
+pub struct ConnectionSetting {
+    /// The name the Spicepod gives the setting (`pg_host`).
+    pub name: String,
+    pub value: secrecy::SecretString,
+    /// Whether the connector declares the setting secret. A secret is recorded
+    /// only together with the other settings, never on its own.
+    pub secret: bool,
+}
+
+/// What [`AccelerationSource::definition`] returns.
+pub type DefinitionFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<Option<SourceDefinition>, Box<dyn std::error::Error + Send + Sync>>,
+            > + Send
+            + 'a,
+    >,
+>;
 
 /// Represents an acceleration source component, such as a dataset or a view.
 /// Provides additional information about the source, such as its name and associated metadata.
@@ -35,6 +75,9 @@ pub trait AccelerationSource: Send + Sync {
 
     /// Returns the application associated with this source
     fn app(&self) -> Arc<app::App>;
+
+    /// The runtime's check of its configured shared state location.
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>>;
 
     /// Returns the secrets store associated with this source
     fn secrets(&self) -> Arc<RwLock<Secrets>>;
@@ -79,6 +122,14 @@ pub trait AccelerationSource: Send + Sync {
     /// somebody else's schema-change policy.
     fn on_schema_change(&self) -> Option<OnSchemaChange>;
 
+    /// The settings in this source's Spicepod that define the rows its acceleration
+    /// stores, or `None` for a source no Spicepod defines (a table created by DDL, an
+    /// internal table).
+    ///
+    /// Deliberately has NO default implementation: a source that silently answered
+    /// `None` would let an engine serve it another definition's copy.
+    fn definition(&self) -> DefinitionFuture<'_>;
+
     /// Whether rows can reach this source through anything other than its refresh path
     /// — `access: read_write` on a dataset, or DML against a DDL-created table.
     ///
@@ -95,6 +146,18 @@ pub trait AccelerationSource: Send + Sync {
     /// Returns the time column name if configured, None otherwise.
     /// Views always return None as they don't support time-based append mode.
     fn time_column(&self) -> Option<&str>;
+
+    /// The column whose full-text index an accelerator that keeps one beside
+    /// its data (Cayenne in the object-native location) should maintain, or
+    /// `None` when this source asks for no such index: no full-text column,
+    /// several, or an external search engine named for it. The runtime builds
+    /// no other index for a source that answers `Some` and is served that way,
+    /// so the answer must come from the same spec the runtime decides from
+    /// (`runtime_component::column::native_full_text_column`).
+    ///
+    /// Deliberately has NO default implementation: a source that silently
+    /// answered `None` would leave its full-text column with no index at all.
+    fn native_full_text_column(&self) -> Option<&str>;
 
     /// Returns a reference to `Any` for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
@@ -131,8 +194,8 @@ pub trait AccelerationSource: Send + Sync {
 /// settings it was built with.
 ///
 /// [`Acceleration::rebuilds_on_settings_change`] for the mode `source` actually runs
-/// with, except for a `sink:` dataset: its rows arrive only by writes to the
-/// acceleration, so whatever its refresh mode, nothing reloads them.
+/// with, except for a `sink` or `otlp` dataset ([`is_sink_connector`]): its rows arrive
+/// only by writes to the acceleration, so whatever its refresh mode, nothing reloads them.
 #[must_use]
 pub fn rebuilds_on_settings_change(source: &dyn AccelerationSource) -> bool {
     source
@@ -143,7 +206,7 @@ pub fn rebuilds_on_settings_change(source: &dyn AccelerationSource) -> bool {
 /// [`rebuilds_on_settings_change`] for `acceleration` read from the connector named
 /// `connector_name`.
 fn rebuilds_for_connector(acceleration: &Acceleration, connector_name: Option<&str>) -> bool {
-    connector_name != Some("sink")
+    !connector_name.is_some_and(is_sink_connector)
         && acceleration
             .rebuilds_on_settings_change(refresh_mode_for_connector(acceleration, connector_name))
 }
@@ -202,6 +265,7 @@ mod tests {
         assert!(rebuilds_for_connector(&full, Some("postgres")));
         assert!(rebuilds_for_connector(&full, None));
         assert!(!rebuilds_for_connector(&full, Some("sink")));
+        assert!(!rebuilds_for_connector(&full, Some("otlp")));
     }
 
     /// An unset refresh mode is the connector's: `full` for most, `changes` for a CDC
@@ -214,5 +278,6 @@ mod tests {
         assert!(!rebuilds_for_connector(&unset, Some("debezium")));
         assert!(!rebuilds_for_connector(&unset, Some("cdc")));
         assert!(!rebuilds_for_connector(&unset, Some("sink")));
+        assert!(!rebuilds_for_connector(&unset, Some("otlp")));
     }
 }

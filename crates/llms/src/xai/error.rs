@@ -21,23 +21,13 @@ limitations under the License.
 //! xAI:    {"code": "invalid-argument", "error": "Temperature must be less than 2 ..."}
 //! ```
 //!
-//! `async-openai` can only parse the `OpenAI` shape, and it drops the HTTP status. An xAI error
-//! therefore became a deserialization failure, which Spice returned as an empty HTTP 500.
-//! [`XaiErrorService`] reads the xAI body while the status is still known, and returns an
-//! [`ApiError`] whose `type` gives the same HTTP status back to the Spice client.
+//! [`crate::error_body`] calls [`read_error`] while the HTTP status is still known.
 
-use std::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-};
-
-use async_openai::{
-    error::{ApiError, OpenAIError},
-    middleware::{HttpRequestFactory, ReqwestService},
-};
-use reqwest::{Response, StatusCode};
+use async_openai::error::ApiError;
+use reqwest::StatusCode;
 use serde::Deserialize;
+
+use crate::error_body::error_type;
 
 /// The error body that xAI returns for a refused request.
 #[derive(Debug, Deserialize)]
@@ -60,73 +50,11 @@ impl XaiErrorBody {
     }
 }
 
-/// The `OpenAI` error `type` that `ApiErrorKind` maps back to `status`.
-fn error_type(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::UNAUTHORIZED => "authentication_error",
-        StatusCode::PAYMENT_REQUIRED => "insufficient_quota",
-        StatusCode::FORBIDDEN => "permission_error",
-        StatusCode::NOT_FOUND => "not_found_error",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-        s if s.is_client_error() => "invalid_request_error",
-        _ => "api_error",
-    }
-}
-
-/// Wraps [`ReqwestService`] and turns an xAI error response into [`OpenAIError::ApiError`].
-///
-/// A failed response with a body in another shape is given back unchanged, for `async-openai`
-/// to read as usual.
-#[derive(Clone, Debug)]
-pub(super) struct XaiErrorService {
-    inner: ReqwestService,
-}
-
-impl XaiErrorService {
-    pub(super) fn new(http_client: reqwest::Client) -> Self {
-        Self {
-            inner: ReqwestService::new(http_client),
-        }
-    }
-}
-
-impl tower::Service<HttpRequestFactory> for XaiErrorService {
-    type Response = Response;
-    type Error = OpenAIError;
-    type Future = Pin<Box<dyn Future<Output = Result<Response, OpenAIError>> + Send + 'static>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: HttpRequestFactory) -> Self::Future {
-        let response = self.inner.call(request);
-        Box::pin(async move {
-            let response = response.await?;
-            let status = response.status();
-            if status.is_success() {
-                return Ok(response);
-            }
-
-            // Reading the body consumes the response, so rebuild it for `async-openai` when the
-            // body is not an xAI error.
-            let mut rebuilt = http::Response::builder()
-                .status(status)
-                .version(response.version());
-            if let Some(headers) = rebuilt.headers_mut() {
-                headers.extend(response.headers().clone());
-            }
-            let body = response.bytes().await.map_err(OpenAIError::Reqwest)?;
-
-            match serde_json::from_slice::<XaiErrorBody>(&body) {
-                Ok(xai) => Err(OpenAIError::ApiError(xai.into_api_error(status))),
-                Err(_) => rebuilt
-                    .body(body)
-                    .map(Response::from)
-                    .map_err(|e| OpenAIError::InvalidArgument(e.to_string())),
-            }
-        })
-    }
+/// Reads an xAI error body. A body in another shape is left for `async-openai` to read.
+pub(super) fn read_error(status: StatusCode, body: &[u8]) -> Option<ApiError> {
+    serde_json::from_slice::<XaiErrorBody>(body)
+        .ok()
+        .map(|xai| xai.into_api_error(status))
 }
 
 #[cfg(test)]
@@ -152,23 +80,6 @@ mod tests {
         assert_eq!(error.r#type.as_deref(), Some("invalid_request_error"));
         assert_eq!(error.code.as_deref(), Some("invalid_argument"));
         assert_eq!(error.param, None);
-    }
-
-    #[test]
-    fn status_sets_error_type() {
-        for (status, expected) in [
-            (StatusCode::BAD_REQUEST, "invalid_request_error"),
-            (StatusCode::UNAUTHORIZED, "authentication_error"),
-            (StatusCode::PAYMENT_REQUIRED, "insufficient_quota"),
-            (StatusCode::FORBIDDEN, "permission_error"),
-            (StatusCode::NOT_FOUND, "not_found_error"),
-            (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request_error"),
-            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
-            (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),
-            (StatusCode::SERVICE_UNAVAILABLE, "api_error"),
-        ] {
-            assert_eq!(error_type(status), expected, "{status}");
-        }
     }
 
     #[test]

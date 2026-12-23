@@ -1,0 +1,1185 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A dataset whose `runtime.state.location` is a local directory is placed in
+//! its dataset folder there and takes the same data path as one in an `s3://`
+//! location: the table path is the folder's `data` prefix, every write puts its
+//! files once at their final keys (no staging prefix, staging WAL, copy or
+//! rename), and a reopen from the directory alone serves the exact rows after
+//! appends, upserts, deletes and a compaction.
+//!
+//! The store is the one the runtime builds for a `file://` location
+//! (`runtime_state_location::build_object_store`): a durable
+//! `LocalConditionalPut` keyed by absolute paths, so the `file://` URL of the
+//! dataset folder names the objects the catalog's keys name.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{Array, Int64Array};
+use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
+use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use cayenne::{CayenneTableProvider, MetadataCatalog};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::TableProvider;
+use datafusion::prelude::SessionContext;
+use datafusion_table_providers::util::{
+    column_reference::ColumnReference, on_conflict::OnConflict,
+};
+use object_store::ObjectStore;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store_occ::LocalConditionalPut;
+use object_store_sim::Op;
+use object_store_sim::fault::FaultStore;
+
+/// A `runtime.state.location` and the store the runtime builds for it.
+enum Location {
+    /// A local directory: a durable `LocalConditionalPut` keyed by absolute paths.
+    Local(std::path::PathBuf),
+    /// An `s3://` bucket, in memory.
+    Bucket(Arc<InMemory>),
+}
+
+impl Location {
+    /// The location's store, under a `FaultStore` with no faults armed, whose
+    /// log records every request the catalog and table make. Each call is a new
+    /// client over the same objects, as a restart builds.
+    fn store(&self) -> Arc<FaultStore> {
+        let inner: Arc<dyn ObjectStore> = match self {
+            Self::Local(state) => {
+                std::fs::create_dir_all(state).expect("state directory");
+                Arc::new(
+                    LocalConditionalPut::new_durable_keyed_by_absolute_path(state)
+                        .expect("durable local store"),
+                )
+            }
+            Self::Bucket(objects) => Arc::clone(objects) as Arc<dyn ObjectStore>,
+        };
+        Arc::new(FaultStore::new(inner))
+    }
+
+    /// The location's key prefix in its store, and the URL the store's keys are
+    /// relative to.
+    fn prefix_and_root(&self) -> (String, &'static str) {
+        match self {
+            Self::Local(state) => (
+                state.to_string_lossy().trim_matches('/').to_string(),
+                "file://",
+            ),
+            Self::Bucket(_) => ("state".to_string(), "s3://bucket"),
+        }
+    }
+
+    async fn open_catalog(&self, store: &Arc<FaultStore>) -> ObjectNativeCatalog {
+        let (prefix, root) = self.prefix_and_root();
+        let catalog = ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(store) as Arc<dyn ObjectStore>,
+            Path::from(format!("{prefix}/cayenne/v1/catalog")),
+            &format!("{root}/{prefix}/cayenne/v1"),
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init");
+        catalog
+    }
+}
+
+fn schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]))
+}
+
+fn object_store_config(store: &Arc<FaultStore>, data_url: &str) -> ObjectStoreConfig {
+    ObjectStoreConfig {
+        url: url::Url::parse(data_url).expect("data url"),
+        store: Arc::clone(store) as Arc<dyn ObjectStore>,
+    }
+}
+
+async fn rows(ctx: &SessionContext, name: &str) -> BTreeMap<i64, i64> {
+    let batches = ctx
+        .sql(&format!("SELECT id, v FROM {name}"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("scan");
+    let mut rows = BTreeMap::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column");
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("v column");
+        for row in 0..batch.num_rows() {
+            assert!(
+                rows.insert(ids.value(row), values.value(row)).is_none(),
+                "{name}: id {} scanned twice",
+                ids.value(row)
+            );
+        }
+    }
+    rows
+}
+
+async fn run(ctx: &SessionContext, sql: &str) {
+    ctx.sql(sql)
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute");
+}
+
+/// Every `.vortex` file under `directory`, as paths relative to it.
+fn vortex_files(directory: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, directory: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(directory).expect("read directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "vortex")
+            {
+                found.push(
+                    path.strip_prefix(root)
+                        .expect("under the root")
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(directory, directory, &mut found);
+    found.sort();
+    found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_location_places_data_and_takes_the_object_store_path() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    placed_writes_and_reopen(&Location::Local(directory.path().join("state"))).await;
+    // On disk the data files are in the datasets' folders in the location, and
+    // nowhere else in the directory.
+    let files = vortex_files(directory.path());
+    assert!(!files.is_empty(), "no data file on disk");
+    let outside: Vec<&String> = files
+        .iter()
+        .filter(|file| {
+            !((file.starts_with("state/cayenne/v1/datasets/events-")
+                || file.starts_with("state/cayenne/v1/datasets/orders-"))
+                && file.contains("/data/"))
+        })
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "data files outside the dataset folders: {outside:?}"
+    );
+}
+
+/// The same scenario in an `s3://` location, the path a local one must match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bucket_location_places_data_and_takes_the_object_store_path() {
+    placed_writes_and_reopen(&Location::Bucket(Arc::new(InMemory::new()))).await;
+}
+
+/// A dataset placed in a location: its table and the URL of its data folder.
+struct Placed {
+    name: &'static str,
+    data_url: String,
+    table: Arc<CayenneTableProvider>,
+}
+
+/// Create `name` in `catalog`, placed in a new dataset folder of `location`,
+/// with `id` as its primary key (upserting) when `keyed`.
+async fn create_placed(
+    location: &Location,
+    store: &Arc<FaultStore>,
+    catalog: &Arc<dyn MetadataCatalog>,
+    datasets_prefix: &str,
+    ctx: &SessionContext,
+    name: &'static str,
+    keyed: bool,
+) -> Placed {
+    let (_, root) = location.prefix_and_root();
+    let data_url = format!("{root}/{datasets_prefix}/{}/data", new_dataset_folder(name));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(catalog),
+            ctx.runtime_env(),
+            object_store_config(store, &data_url),
+        )
+        .create({
+            let mut options = placed_options(
+                name,
+                &data_url,
+                keyed,
+                cayenne::metadata::SettingsChangeAction::default(),
+            );
+            options.vortex_config.deletion_mode = cayenne::metadata::DeletionMode::default();
+            options
+        })
+        .await
+        .expect("create the table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    // Placed: the table path the metastore records is the dataset folder's
+    // `data` prefix in the location, the test the table makes for
+    // `data_in_object_native_location`.
+    let recorded = catalog.get_table(name).await.expect("stored table").path;
+    assert_eq!(
+        recorded, data_url,
+        "{name}: the recorded table path is the placement"
+    );
+    assert!(
+        cayenne::metastore_layout::is_object_native_data_path(&recorded),
+        "{name}: '{recorded}' is not a dataset folder's data prefix in the location"
+    );
+    Placed {
+        name,
+        data_url,
+        table,
+    }
+}
+
+/// Run `sql` on `placed`, check the exact rows against `expected`, and check
+/// that the write took the object-store data path: it staged no file, wrote no
+/// staging WAL and renamed nothing into place, and listed nothing.
+async fn write(
+    store: &Arc<FaultStore>,
+    ctx: &SessionContext,
+    placed: &Placed,
+    step: &str,
+    sql: &str,
+    expected: &BTreeMap<i64, i64>,
+) {
+    let seen = store.log().len();
+    run(ctx, sql).await;
+    placed
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    assert_eq!(
+        &rows(ctx, placed.name).await,
+        expected,
+        "{}: rows after {step}",
+        placed.name
+    );
+    let staged: Vec<String> = store.log()[seen..]
+        .iter()
+        .filter(|applied| {
+            matches!(applied.op, Op::Rename | Op::List)
+                || applied.path.as_ref().contains("_staging")
+                || applied.path.as_ref().ends_with("_wal.json")
+        })
+        .map(|applied| format!("{:?} {}", applied.op, applied.path))
+        .collect();
+    assert!(
+        staged.is_empty(),
+        "{}: {step} wrote at final keys, but staged, renamed or listed: {staged:?}",
+        placed.name
+    );
+}
+
+/// Two datasets placed in `location`, one keyed, one not: placement, writes at
+/// final keys, and exact rows after appends, an upsert, deletes, a compaction
+/// and a reopen from the location alone.
+async fn placed_writes_and_reopen(location: &Location) {
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let datasets_prefix = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let events = create_placed(
+        location,
+        &store,
+        &catalog,
+        &datasets_prefix,
+        &ctx,
+        "events",
+        false,
+    )
+    .await;
+    let orders = create_placed(
+        location,
+        &store,
+        &catalog,
+        &datasets_prefix,
+        &ctx,
+        "orders",
+        true,
+    )
+    .await;
+
+    // Appends, then a compaction of the current snapshot's small files (after a
+    // write, or the pass below), which rewrites it under a new snapshot id, then
+    // a delete.
+    let current = || async {
+        catalog
+            .get_table("events")
+            .await
+            .expect("stored table")
+            .current_snapshot_id
+    };
+    let before_compaction = current().await;
+    let mut events_rows = BTreeMap::new();
+    for append in 0..5_i64 {
+        let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
+        events_rows.extend((first..=last).map(|id| (id, id * 10)));
+        write(
+            &store,
+            &ctx,
+            &events,
+            &format!("append {append}"),
+            &format!("INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
+            &events_rows,
+        )
+        .await;
+    }
+    for _ in 0..40 {
+        if current().await != before_compaction
+            || events
+                .table
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("compact")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    events
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    assert_ne!(
+        current().await,
+        before_compaction,
+        "the small files were compacted into a new snapshot"
+    );
+    assert_eq!(
+        rows(&ctx, "events").await,
+        events_rows,
+        "events: rows after the compaction"
+    );
+    eprintln!(
+        "copies after the compaction: {}",
+        store
+            .log()
+            .iter()
+            .filter(|applied| matches!(applied.op, Op::Copy))
+            .count()
+    );
+    events_rows.retain(|id, _| !(1001..=1500).contains(id));
+    write(
+        &store,
+        &ctx,
+        &events,
+        "delete",
+        "DELETE FROM events WHERE id >= 1001 AND id <= 1500",
+        &events_rows,
+    )
+    .await;
+
+    // A keyed dataset: appends, an upsert over part of them and new keys, a delete.
+    let mut orders_rows = BTreeMap::new();
+    for append in 0..2_i64 {
+        let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
+        orders_rows.extend((first..=last).map(|id| (id, id * 10)));
+        write(
+            &store,
+            &ctx,
+            &orders,
+            &format!("append {append}"),
+            &format!("INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
+            &orders_rows,
+        )
+        .await;
+    }
+    orders_rows.extend((1500..=2500).map(|id| (id, id * 100)));
+    write(
+        &store,
+        &ctx,
+        &orders,
+        "upsert",
+        "INSERT INTO orders SELECT value AS id, value * 100 AS v FROM generate_series(1500, 2500)",
+        &orders_rows,
+    )
+    .await;
+    orders_rows.retain(|id, _| id % 7 != 0);
+    write(
+        &store,
+        &ctx,
+        &orders,
+        "delete",
+        "DELETE FROM orders WHERE id % 7 = 0",
+        &orders_rows,
+    )
+    .await;
+
+    // Reopen from the location alone: a new client, catalog and tables.
+    let urls = [
+        (events.name, events.data_url.clone(), events_rows),
+        (orders.name, orders.data_url.clone(), orders_rows),
+    ];
+    drop(events);
+    drop(orders);
+    drop(ctx);
+    drop(catalog);
+    let store = location.store();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(location.open_catalog(&store).await);
+    let ctx = SessionContext::new();
+    for (name, data_url, expected) in urls {
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .open(name)
+            .await
+            .expect("reopen the table"),
+        );
+        table.wait_for_orphan_sweep().await;
+        ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register");
+        assert_eq!(
+            rows(&ctx, name).await,
+            expected,
+            "{name}: rows after the reopen"
+        );
+        assert_eq!(
+            catalog.get_table(name).await.expect("stored table").path,
+            data_url,
+            "{name}: the reopened table is still placed"
+        );
+    }
+}
+
+/// The options a placed table is created and reopened with.
+fn placed_options(
+    name: &str,
+    data_url: &str,
+    keyed: bool,
+    settings_change: cayenne::metadata::SettingsChangeAction,
+) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: name.to_string(),
+        schema: schema(),
+        primary_key: if keyed {
+            vec!["id".to_string()]
+        } else {
+            Vec::new()
+        },
+        on_conflict: keyed
+            .then(|| OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))),
+        base_path: data_url.to_string(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            target_vortex_file_size_mb: 1,
+            compaction_trigger_files: 3,
+            compaction_max_levels: 3,
+            compaction_max_files_per_pick: 3,
+            compaction_background_interval_ms: 0,
+            deletion_mode: if keyed {
+                cayenne::metadata::DeletionMode::Key
+            } else {
+                cayenne::metadata::DeletionMode::default()
+            },
+            settings_change,
+            ..VortexConfig::default()
+        },
+    }
+}
+
+/// Placed datasets in a local directory, one appended to and compacted, one
+/// keyed and key-deleted, reopen through the catalog's reopen with
+/// `settings_change: rebuild`: their files are flat under each table's
+/// directory, so the startup check of stored data files (which compares a
+/// snapshot folder) does not apply and no rebuild is asked for, and the rows
+/// are exact. The key delete writes its deletion vector as an object, so the
+/// keyed table's directory holds a `deletions` folder the check must pass over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
+    use cayenne::metadata::SettingsChangeAction;
+    use cayenne::provider::InlineDeletionVectors;
+    let directory = tempfile::tempdir().expect("temp dir");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let datasets_prefix = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let (_, root) = location.prefix_and_root();
+    let mut placed = Vec::new();
+    for (name, keyed) in [("events", false), ("orders", true)] {
+        let data_url = format!("{root}/{datasets_prefix}/{}/data", new_dataset_folder(name));
+        let table = Arc::new(
+            crate::common::table_builder_on_store(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                object_store_config(&store, &data_url),
+            )
+            .with_inline_deletion_vectors(InlineDeletionVectors::Never)
+            .create(placed_options(
+                name,
+                &data_url,
+                keyed,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect("create the table"),
+        );
+        ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register");
+        placed.push((name, keyed, data_url, table));
+    }
+    let current = |name: &'static str| {
+        let catalog = Arc::clone(&catalog);
+        async move {
+            catalog
+                .get_table(name)
+                .await
+                .expect("stored table")
+                .current_snapshot_id
+        }
+    };
+
+    // Appends commit into the current snapshot; a compaction (after a write,
+    // or the pass below) rewrites it under a new id.
+    let events = Arc::clone(&placed[0].3);
+    let orders = Arc::clone(&placed[1].3);
+    let before_compaction = current("events").await;
+    let mut events_rows = BTreeMap::new();
+    for append in 0..5_i64 {
+        let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
+        events_rows.extend((first..=last).map(|id| (id, id * 10)));
+        run(
+            &ctx,
+            &format!("INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
+        )
+        .await;
+        events.drain_in_flight_maintenance().await.expect("drain");
+    }
+    for _ in 0..40 {
+        if current("events").await != before_compaction
+            || events
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("compact")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    events.drain_in_flight_maintenance().await.expect("drain");
+    let compacted = current("events").await != before_compaction;
+
+    // A keyed dataset: appends, then a key delete.
+    let mut orders_rows = BTreeMap::new();
+    for append in 0..2_i64 {
+        let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
+        orders_rows.extend((first..=last).map(|id| (id, id * 10)));
+        run(
+            &ctx,
+            &format!("INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
+        )
+        .await;
+    }
+    orders_rows.retain(|id, _| id % 7 != 0);
+    run(&ctx, "DELETE FROM orders WHERE id % 7 = 0").await;
+    orders.drain_in_flight_maintenance().await.expect("drain");
+    let deletion_vectors = catalog
+        .get_table_delete_files(orders.table_id())
+        .await
+        .expect("deletion vectors")
+        .len();
+
+    // On disk each table's directory holds no folder but `deletions`.
+    let mut folders = Vec::new();
+    for (name, _, data_url, table) in &placed {
+        let table_dir =
+            std::path::PathBuf::from(data_url.strip_prefix("file://").expect("a local data url"))
+                .join(table.table_id());
+        let mut found: Vec<String> = std::fs::read_dir(&table_dir)
+            .expect("table directory")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.is_dir())
+            .filter_map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .collect();
+        found.sort();
+        folders.push((*name, found));
+    }
+
+    let reopen: Vec<(&str, bool, String)> = placed
+        .iter()
+        .map(|(name, keyed, data_url, _)| (*name, *keyed, data_url.clone()))
+        .collect();
+    drop((placed, events, orders, ctx, catalog));
+    let store = location.store();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(location.open_catalog(&store).await);
+    let ctx = SessionContext::new();
+    let mut after = Vec::new();
+    for (name, keyed, data_url) in reopen {
+        let reopened = crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_inline_deletion_vectors(InlineDeletionVectors::Never)
+        .create(placed_options(
+            name,
+            &data_url,
+            keyed,
+            SettingsChangeAction::Rebuild,
+        ))
+        .await;
+        after.push(match reopened {
+            Ok(table) => {
+                let table = Arc::new(table);
+                table.wait_for_orphan_sweep().await;
+                ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+                    .expect("register");
+                Ok(rows(&ctx, name).await)
+            }
+            Err(error) => Err(error.to_string()),
+        });
+    }
+    // Each table's metastore blobs (its schema, at least) are in its own
+    // directory's `blobs/`, beside its deletion vectors.
+    let blobs = || "blobs".to_string();
+    assert_eq!(
+        (compacted, deletion_vectors > 0, folders, after),
+        (
+            true,
+            true,
+            vec![
+                ("events", vec![blobs()]),
+                ("orders", vec![blobs(), "deletions".to_string()])
+            ],
+            vec![Ok(events_rows), Ok(orders_rows)],
+        ),
+        "compacted, a deletion vector written, each table directory's folders, rows after the reopen"
+    );
+}
+
+/// A copy an earlier build created with the in-memory CDC tier
+/// (`cdc_durability: memory`) reopens with the durability it is configured with:
+/// in the state location that is `file`, so a CDC row is visible only once it is
+/// committed there. Regression test: the reopen kept the stored durability, so an
+/// upgraded writer kept serving rows its replicas could not see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_created_with_memory_cdc_durability_reopens_with_the_configured_durability() {
+    use cayenne::metadata::{CdcDurability, SettingsChangeAction};
+    let directory = tempfile::tempdir().expect("temp dir");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let datasets_prefix = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let (_, root) = location.prefix_and_root();
+    let name = "orders";
+    let data_url = format!("{root}/{datasets_prefix}/{}/data", new_dataset_folder(name));
+    let options = |durability| {
+        let mut options = placed_options(name, &data_url, true, SettingsChangeAction::default());
+        options.vortex_config.cdc_durability = durability;
+        options
+    };
+    let open = |durability| {
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .create(options(durability))
+    };
+
+    let created = open(CdcDurability::Memory).await.expect("create the table");
+    assert_eq!(created.cdc_durability(), CdcDurability::Memory);
+    drop(created);
+
+    let reopened = open(CdcDurability::File).await.expect("reopen the table");
+    assert_eq!(
+        reopened.cdc_durability(),
+        CdcDurability::File,
+        "the reopened table takes the configured durability"
+    );
+    assert_eq!(
+        catalog
+            .get_table(name)
+            .await
+            .expect("stored table")
+            .vortex_config
+            .cdc_durability,
+        CdcDurability::File,
+        "the catalog records the configured durability"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_text_runs_follow_file_publication_on_local_object_storage() {
+    use arrow::array::{AsArray, RecordBatch};
+    use cayenne::full_text_index::{FullTextWrite, object_path};
+    use cayenne::metadata::SettingsChangeAction;
+    use cayenne_text_search::query::{
+        FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig,
+        search,
+    };
+    use cayenne_text_search::{FullTextColumn, Header};
+    use futures::StreamExt;
+    use object_store::ObjectStoreExt;
+    use tantivy::tokenizer::{SimpleTokenizer, TextAnalyzer};
+    use vortex::VortexSessionDefault;
+    use vortex::array::VortexSessionExecute;
+    use vortex::arrow::ArrowSessionExt;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex_session::VortexSession;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "articles";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let builder =
+        |catalog: Arc<dyn MetadataCatalog>, ctx: &SessionContext, store: &Arc<FaultStore>| {
+            crate::common::table_builder_on_store(
+                catalog,
+                ctx.runtime_env(),
+                object_store_config(store, &data_url),
+            )
+            .with_secondary_indexes(vec![vec!["id".to_string()]])
+            .with_full_text_write(FullTextWrite::new(
+                "body".to_string(),
+                "test-simple-v1".to_string(),
+                |text, emit| {
+                    for (position, term) in text.split_whitespace().enumerate() {
+                        emit(term, position as u64)?;
+                    }
+                    Ok(())
+                },
+            ))
+        };
+    let table = Arc::new(
+        builder(Arc::clone(&catalog), &ctx, &store)
+            .create(options.clone())
+            .await
+            .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register indexed table");
+
+    let table_id = table.table_id().to_string();
+    let table_url = url::Url::parse(&data_url).expect("table URL");
+    let table_root = Path::from(table_url.path()).join(table_id.as_str());
+    let index_key = FullTextColumn {
+        name: "body",
+        analyzer: "test-simple-v1",
+    }
+    .index_key();
+    let runs = |catalog: Arc<dyn MetadataCatalog>| {
+        let table_id = table_id.clone();
+        let index_key = index_key.clone();
+        async move {
+            let mut records = catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list index runs");
+            records.retain(|record| record.index_key == index_key);
+            records.sort_unstable_by(|left, right| left.run_name.cmp(&right.run_name));
+            records
+        }
+    };
+    let exec = |sql: &'static str| {
+        let ctx = &ctx;
+        async move { ctx.sql(sql).await.expect("plan statement").collect().await }
+    };
+    exec("INSERT INTO articles VALUES (10, 'red blue red')")
+        .await
+        .expect("append one article");
+
+    let committed = runs(Arc::clone(&catalog)).await;
+    let [run] = committed.as_slice() else {
+        panic!("expected one full-text run, got {committed:?}");
+    };
+    assert_eq!(run.row_count, 1);
+    let bytes = store
+        .get(&object_path(&table_root, run))
+        .await
+        .expect("read run from local object store")
+        .bytes()
+        .await
+        .expect("read run bytes");
+    let header = Header::decode(&bytes, run.size_bytes).expect("decode run header");
+    let snapshot = catalog.get_table(name).await.expect("table metadata");
+    let files = catalog
+        .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+        .await
+        .expect("snapshot manifest");
+    let [file] = files.as_slice() else {
+        panic!("expected one Vortex file, got {files:?}");
+    };
+    assert_eq!(
+        header
+            .files
+            .iter()
+            .map(|file| (file.name, file.row_count))
+            .collect::<Vec<_>>(),
+        vec![(file.file_path.as_str(), 1)]
+    );
+    let word = |offset: u64| {
+        let offset = usize::try_from(offset).expect("test offset");
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
+    };
+    assert_eq!(word(header.files[0].row_lengths.start), 12);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .map(|entry| entry.term)
+            .collect::<Vec<_>>(),
+        vec!["blue", "red"],
+    );
+    let posting = &header.terms[1].listings[0];
+    let offset = posting.bytes.start;
+    let positions = word(offset + 16);
+    assert_eq!(
+        (
+            posting.file_id,
+            posting.bytes.end - offset,
+            word(offset),
+            word(offset + 8),
+            word(positions),
+            word(positions + 8)
+        ),
+        (0, 24, 0, 2, 0, 2)
+    );
+
+    store.fail_while(Op::Create, |path: &Path| {
+        path.as_ref().contains("/_fts_index/")
+    });
+    let error = exec("INSERT INTO articles VALUES (20, 'write blocked')")
+        .await
+        .expect_err("the index upload fault rejects the write");
+    assert!(
+        error.to_string().contains("write a full-text run"),
+        "{error}"
+    );
+    store.clear_rules();
+    assert_eq!(runs(Arc::clone(&catalog)).await, committed);
+    assert_eq!(
+        catalog
+            .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+            .await
+            .expect("manifest after failed append")
+            .iter()
+            .map(|record| record.file_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![file.file_path.as_str()],
+    );
+    let ids = || async {
+        exec("SELECT id FROM articles ORDER BY id")
+            .await
+            .expect("scan visible articles")
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id array")
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids().await, vec![10]);
+    exec("INSERT INTO articles VALUES (20, 'write blocked')")
+        .await
+        .expect("retry the failed append");
+    assert_eq!(ids().await, vec![10, 20]);
+    let after_retry = runs(Arc::clone(&catalog)).await;
+    assert_eq!(after_retry.len(), 2);
+    assert!(after_retry.contains(run));
+
+    // Search the runs produced by SQL, then read the physical Vortex row
+    // from the returned address. The fixture has no concurrent writes or deletions.
+    let live_snapshot = catalog
+        .get_table(name)
+        .await
+        .expect("live snapshot for search");
+    let visible_files: BTreeMap<_, _> = catalog
+        .get_snapshot_files(&table_id, &live_snapshot.current_snapshot_id)
+        .await
+        .expect("read the live manifest for search")
+        .into_iter()
+        .map(|file| {
+            (
+                file.file_path,
+                FileVisibility {
+                    row_count: u64::try_from(file.row_count).expect("physical row count"),
+                    deleted_rows: &[],
+                },
+            )
+        })
+        .collect();
+    assert_eq!(visible_files.len(), 2);
+    let run_objects: Vec<_> = after_retry
+        .iter()
+        .map(|record| RunObject {
+            path: object_path(&table_root, record),
+            size_bytes: record.size_bytes,
+        })
+        .collect();
+    let hits = search(
+        store.as_ref(),
+        &RunHeaderCache::new(std::num::NonZeroU64::new(1 << 20).expect("nonzero cache size")),
+        &run_objects,
+        &Snapshot {
+            files: &visible_files,
+            total_field_bytes: 25,
+        },
+        &mut TextAnalyzer::from(SimpleTokenizer::default()),
+        &SearchRequest::new(r#""blue red""#, "body", 10),
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("search the FTS runs written by Cayenne");
+    let [hit] = hits.as_slice() else {
+        panic!("expected exactly one phrase match, got {hits:?}");
+    };
+    assert_eq!((hit.file.as_str(), hit.row), (file.file_path.as_str(), 0));
+
+    let data = store
+        .get(&table_root.clone().join(hit.file.as_str()))
+        .await
+        .expect("read the matching Vortex file")
+        .bytes()
+        .await
+        .expect("Vortex bytes");
+    let session = VortexSession::default();
+    let vortex_file = session
+        .open_options()
+        .open_buffer(data.to_vec())
+        .expect("open Vortex file");
+    let stream = vortex_file
+        .scan()
+        .expect("scan matching file")
+        .into_array_stream()
+        .expect("Vortex row stream");
+    futures::pin_mut!(stream);
+    let mut ids_in_file = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let mut execution = session.create_execution_ctx();
+        let arrow_session = execution.session().clone();
+        let arrow = arrow_session
+            .arrow()
+            .execute_arrow(chunk.expect("read Vortex rows"), None, &mut execution)
+            .expect("convert the Vortex rows");
+        let batch = RecordBatch::from(arrow.as_struct().clone());
+        let id = batch
+            .column_by_name("id")
+            .expect("id in Vortex file")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 id");
+        ids_in_file.extend(id.iter());
+    }
+    let row = usize::try_from(hit.row).expect("test row number");
+    assert_eq!(ids_in_file.get(row), Some(&Some(10)));
+    eprintln!("Native Cayenne FTS matched article 10 for the phrase \"blue red\"");
+
+    exec("INSERT OVERWRITE articles VALUES (30, NULL)")
+        .await
+        .expect("overwrite with one null article");
+    let after_overwrite = runs(Arc::clone(&catalog)).await;
+    let replacement = after_overwrite
+        .iter()
+        .find(|record| !after_retry.contains(record))
+        .expect("overwrite publishes a replacement run");
+    assert_eq!(after_overwrite.len(), 3);
+    let bytes = store
+        .get(&object_path(&table_root, replacement))
+        .await
+        .expect("read replacement run")
+        .bytes()
+        .await
+        .expect("read replacement bytes");
+    let header = Header::decode(&bytes, replacement.size_bytes).expect("decode replacement header");
+    let snapshot = catalog.get_table(name).await.expect("replacement metadata");
+    let files = catalog
+        .get_snapshot_files(&table_id, &snapshot.current_snapshot_id)
+        .await
+        .expect("replacement manifest");
+    let [file] = files.as_slice() else {
+        panic!("expected one replacement Vortex file, got {files:?}");
+    };
+    assert_eq!(
+        header
+            .files
+            .iter()
+            .map(|file| (file.name, file.row_count))
+            .collect::<Vec<_>>(),
+        vec![(file.file_path.as_str(), 1)]
+    );
+    assert_eq!(replacement.row_count, 1);
+    assert!(header.terms.is_empty(), "NULL produces no postings");
+    assert_eq!(
+        &bytes[usize::try_from(header.files[0].row_lengths.start).expect("row length offset")..],
+        &0_u64.to_le_bytes()
+    );
+
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let store = location.store();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(location.open_catalog(&store).await);
+    let ctx = SessionContext::new();
+    let table = builder(Arc::clone(&catalog), &ctx, &store)
+        .create(options)
+        .await
+        .expect("reopen with the lookup and FTS indexes");
+    assert_eq!(table.table_id(), table_id);
+    assert_eq!(runs(catalog).await, after_overwrite);
+}
+
+/// `text_match` on the native index returns every matching row with the table's schema,
+/// across data files, and evaluates regex clauses. `text_search` reads a regex as words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_match_returns_every_match_and_evaluates_regexes() {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    // Three appends: three data files, each with its own index run.
+    for sql in [
+        "INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue sky'), (3, 'red car')",
+        "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'rod iron')",
+        "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'blue brick')",
+    ] {
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
+    }
+
+    let ids = |provider: Arc<dyn TableProvider>| {
+        let ctx = &ctx;
+        async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+
+    let red = table.local_text_match("red").expect("native text match");
+    assert_eq!(red.schema(), table.table_schema(), "no _score column");
+    assert_eq!(ids(red).await, vec![1, 3, 4, 7]);
+    let regex = table.local_text_match("body:/r.d/").expect("regex match");
+    assert_eq!(ids(regex).await, vec![1, 3, 4, 6, 7]);
+    let regex = table
+        .local_text_match("body:/bl.*/")
+        .expect("prefix regex match");
+    assert_eq!(ids(regex).await, vec![2, 9]);
+    // text_search keeps Tantivy's query parser rule: without regexes allowed, the clause is
+    // read as words, and no row contains them.
+    let search = table
+        .local_text_search("body:/bl.*/", None, false)
+        .expect("native text search");
+    assert_eq!(ids(search).await, Vec::<i64>::new());
+}

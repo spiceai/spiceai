@@ -34,7 +34,7 @@ use datafusion::{
 };
 use datafusion_expr::{
     Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, Operator, ScalarUDF,
-    TableProviderFilterPushDown, binary_expr, col, lit,
+    TableProviderFilterPushDown, binary_expr, ident, lit,
 };
 use parking_lot::RwLock;
 use runtime_datafusion_udfs::{
@@ -305,7 +305,7 @@ impl TableProvider for MemoryVectorQueryTable {
             builder = builder.filter(filter)?;
         }
 
-        builder = builder.sort(vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?;
+        builder = builder.sort(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?;
 
         if limit.is_some() {
             builder = builder.limit(0, limit)?;

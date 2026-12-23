@@ -17,7 +17,6 @@ keywords = [
 ]
 categories = ["database", "network-programming", "asynchronous"]
 repository = "https://github.com/vnvo/pgwire-replication"
-homepage = "https://github.com/vnvo/pgwire-replication"
 documentation = "https://docs.rs/pgwire-replication"
 readme = "README.md"
 exclude = ["Cargo.lock"]
@@ -68,7 +67,6 @@ tokio = { version = "1", features = [
 ] }
 tokio-util = "0.7"
 thiserror = "1"
-anyhow = "1"
 tracing = "0.1"
 
 # Optional TLS
@@ -84,10 +82,13 @@ rand = { version = "0.9", optional = true }
 md5 = { version = "0.7", optional = true }
 
 [dev-dependencies]
+anyhow = "1"
 # `hex` and `proptest` (upstream dev-deps) are omitted: their only consumers
 # were the un-vendored `tests/integration_postgres.rs`. `tempfile` is used by
 # the `tls` unit tests, `tokio-postgres` by the examples, `criterion` by the bench.
 tempfile = "3"
+# `test-util` lets the worker's timing tests run on a paused clock.
+tokio = { version = "1", features = ["test-util"] }
 tokio-postgres = "0.7"
 
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -110,3 +111,7 @@ name = "with_mtls"
 path = "examples/with_mtls.rs"
 required-features = ["tls-rustls"]
 
+
+# Vendored upstream code: it keeps its own lint levels and does not inherit
+# the workspace's.
+[lints]

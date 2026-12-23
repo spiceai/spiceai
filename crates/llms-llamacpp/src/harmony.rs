@@ -36,7 +36,9 @@ limitations under the License.
 //! The markers are read as tokens, never as text, so text that spells one is only text.
 
 use llama_cpp::{Token, Vocab};
-use mistralrs_core::{CalledFunction, ToolCallResponse, ToolCallType};
+use mistralrs_core::ToolCallResponse;
+
+use crate::reply::{self, Block, Held, Text, call};
 
 const START: &str = "<|start|>";
 const CHANNEL: &str = "<|channel|>";
@@ -94,38 +96,20 @@ impl Markers {
     }
 
     /// `text` as the markers it spells, each as its token with its text, and the text between
-    /// them, as a prompt tokenized with its markers as tokens holds it. Every marker starts
-    /// with `<|`, so the text is scanned once, for those two bytes.
+    /// them, as a prompt tokenized with its markers as tokens holds it.
     fn spell<'t>(&self, text: &'t str) -> Vec<(Option<Token>, &'t str)> {
-        let spelled = [
-            (START, self.start),
-            (CHANNEL, self.channel),
-            ("<|message|>", self.message),
-            ("<|end|>", self.end),
-            ("<|return|>", self.done),
-            ("<|call|>", self.call),
-            (CONSTRAIN, self.constrain),
-        ];
-        let mut out = Vec::new();
-        // The text before `from` is spelled; a marker may start at `at` or after it.
-        let (mut from, mut at) = (0, 0);
-        while let Some(found) = text[at..].find("<|") {
-            let i = at + found;
-            if let Some((s, token)) = spelled.iter().find(|(s, _)| text[i..].starts_with(s)) {
-                if from < i {
-                    out.push((None, &text[from..i]));
-                }
-                out.push((Some(*token), &text[i..i + s.len()]));
-                from = i + s.len();
-                at = from;
-            } else {
-                at = i + "<|".len();
-            }
-        }
-        if from < text.len() {
-            out.push((None, &text[from..]));
-        }
-        out
+        reply::spell(
+            text,
+            &[
+                (START, self.start),
+                (CHANNEL, self.channel),
+                ("<|message|>", self.message),
+                ("<|end|>", self.end),
+                ("<|return|>", self.done),
+                ("<|call|>", self.call),
+                (CONSTRAIN, self.constrain),
+            ],
+        )
     }
 }
 
@@ -144,15 +128,6 @@ enum Route {
     Dropped,
 }
 
-/// Where a piece of a reply's text goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Text {
-    Reasoning,
-    Content,
-    /// Read into the message's header, or a call's arguments, or dropped: nothing to send.
-    Held,
-}
-
 /// What a marker does to the reply.
 #[derive(Debug)]
 pub(crate) enum Mark {
@@ -162,17 +137,6 @@ pub(crate) enum Mark {
     Call(ToolCallResponse),
     /// The reply ends.
     Done,
-}
-
-/// What a grammar holds a reply to, as llama.cpp's server holds it: the whole reply, or none
-/// of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Held {
-    Nothing,
-    /// Analysis messages, then a final message whose body is a `response_format`'s JSON.
-    Reply,
-    /// Any analysis, then a call to one of the tools a required call may name.
-    Call,
 }
 
 /// Where a prompt leaves a reply that a grammar holds, as the grammar goes on from it.
@@ -303,6 +267,18 @@ impl Reader {
                 Continued::Fed => self.pending = prompt[header_from..].to_string(),
                 Continued::Restart => self.restart(),
             }
+        }
+        self
+    }
+
+    /// Changes each text of the reply that [`Reader::after`] read from the prompt, as the client
+    /// gets it.
+    pub(crate) fn with_begun(mut self, change: impl Fn(&mut String)) -> Self {
+        change(&mut self.begun);
+        match &mut self.route {
+            Route::Header(header) => change(header),
+            Route::Call { name, arguments } => [name, arguments].into_iter().for_each(change),
+            Route::Reasoning | Route::Content { .. } | Route::Dropped => {}
         }
         self
     }
@@ -446,16 +422,32 @@ impl Reader {
         }
     }
 
+    /// Where in the reply the reader is. A Harmony reply has no text between messages.
+    pub(crate) fn block(&self) -> Block {
+        match &self.route {
+            Route::Header(_) => Block::Header,
+            Route::Reasoning => Block::Reasoning,
+            Route::Content { .. } | Route::Call { .. } | Route::Dropped => Block::Body,
+        }
+    }
+
+    /// Where text read now goes ([`Reader::text`]), without reading it.
+    pub(crate) fn goes_to(&self) -> Text {
+        match &self.route {
+            Route::Reasoning => Text::Reasoning,
+            Route::Content { .. } => Text::Content,
+            Route::Header(_) | Route::Call { .. } | Route::Dropped => Text::Held,
+        }
+    }
+
     /// Reads `text`, which is not a marker, and says where it goes.
     pub(crate) fn text(&mut self, text: &str) -> Text {
         match &mut self.route {
             Route::Header(header) => header.push_str(text),
             Route::Call { arguments, .. } => arguments.push_str(text),
-            Route::Reasoning => return Text::Reasoning,
-            Route::Content { .. } => return Text::Content,
-            Route::Dropped => {}
+            Route::Reasoning | Route::Content { .. } | Route::Dropped => {}
         }
-        Text::Held
+        self.goes_to()
     }
 }
 
@@ -558,18 +550,6 @@ fn recipient(text: &str) -> &str {
         .find(|c: char| c.is_whitespace() || c == '<')
         .unwrap_or(text.len());
     &text[..end]
-}
-
-fn call(name: String, arguments: &str) -> ToolCallResponse {
-    ToolCallResponse {
-        index: 0,
-        id: format!("call-{}", uuid::Uuid::new_v4()),
-        tp: ToolCallType::Function,
-        function: CalledFunction {
-            name,
-            arguments: arguments.to_string(),
-        },
-    }
 }
 
 /// Markers for tests, as a vocabulary with them as tokens 1 to 7 would hold them.
@@ -988,6 +968,38 @@ mod tests {
         assert_eq!(free.pending(), "");
         assert_eq!(free.begin(true), "Think: ");
         assert_eq!(free.route, Route::Reasoning);
+    }
+
+    /// What the prompt holds only for the tokenizer is no part of what the client gets: the
+    /// text, name and arguments the prompt began.
+    #[test]
+    fn what_a_prompt_began_can_be_changed_for_the_client() {
+        let begun = |prompt: &str| {
+            let mut reader = Reader::new(TEST_MARKERS, vec!["f".to_string()], Held::Nothing)
+                .after(prompt)
+                .with_begun(|text| *text = text.replace('#', ""));
+            (reader.begin(true), reader.route)
+        };
+        assert_eq!(
+            begun("<|start|>assistant<|channel|>final<|message|>a <|en#d|>"),
+            ("a <|end|>".to_string(), Route::Content { last: true })
+        );
+        assert_eq!(
+            begun(
+                "<|start|>assistant<|channel|>commentary to=functions.f<|message|>{\"a\":\"<|en#d|>"
+            ),
+            (
+                String::new(),
+                Route::Call {
+                    name: "f".to_string(),
+                    arguments: "{\"a\":\"<|end|>".to_string()
+                }
+            )
+        );
+        assert_eq!(
+            begun("<|start|>assistant to=functions.#f").1,
+            Route::Header(" to=functions.f".to_string())
+        );
     }
 
     #[test]

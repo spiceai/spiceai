@@ -68,14 +68,13 @@ pub fn extract_primary_key_columns(
                 None
             }
         })
-        .map(|indices| {
+        .map_or_default(|indices| {
             let fields = arrow_schema.fields();
             indices
                 .iter()
                 .filter_map(|&idx| fields.get(idx).map(|f| f.name().clone()))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Returns `true` if `catalog_name` is present in the DDL-enabled catalog set.
@@ -184,7 +183,10 @@ mod tests {
     fn extract_primary_key_empty_when_no_constraints() {
         let schema = test_schema();
         let constraints = Constraints::new_unverified(vec![]);
-        assert!(extract_primary_key_columns(&constraints, &schema).is_empty());
+        assert_eq!(
+            extract_primary_key_columns(&constraints, &schema),
+            [] as [String; 0]
+        );
     }
 
     #[test]

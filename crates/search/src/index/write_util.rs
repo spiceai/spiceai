@@ -21,8 +21,8 @@ limitations under the License.
 use std::{num::TryFromIntError, sync::Arc};
 
 use arrow::array::{
-    Array, FixedSizeListBuilder, Float32Builder, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray,
+    Array, FixedSizeListArray, FixedSizeListBuilder, Float32Array, Float32Builder,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use itertools::Itertools;
@@ -253,6 +253,42 @@ pub async fn embed_column(
         std::sync::Arc::unwrap_or_clone(embedded_data),
         nulls,
     ))
+}
+
+/// The vectors already saved in `rb`'s embedding column for the text in `column_idx`, in the
+/// shape [`embed_column`] returns (`None` for a null or empty text), or `None` when the batch
+/// does not carry a `dimension`-wide vector for every row with text. A replica replaying the
+/// committed acceleration uses these instead of calling the embedding model again.
+#[must_use]
+pub fn saved_embeddings(
+    rb: &RecordBatch,
+    column_idx: usize,
+    embedded_column_name: &str,
+    dimension: i32,
+) -> Option<Vec<Option<Vec<f32>>>> {
+    let saved = rb.column_by_name(&embedding_col(embedded_column_name))?;
+    let saved = saved.as_any().downcast_ref::<FixedSizeListArray>()?;
+    if saved.value_length() != dimension {
+        return None;
+    }
+    let text = convert_string_arrow_to_iterator!(rb.column(column_idx))?;
+    let mut vectors = Vec::with_capacity(rb.num_rows());
+    for (row, text) in text.enumerate() {
+        if text.is_none_or(str::is_empty) {
+            vectors.push(None);
+            continue;
+        }
+        if saved.is_null(row) {
+            return None;
+        }
+        let vector = saved.value(row);
+        let vector = vector.as_any().downcast_ref::<Float32Array>()?;
+        if vector.null_count() > 0 {
+            return None;
+        }
+        vectors.push(Some(vector.values().to_vec()));
+    }
+    Some(vectors)
 }
 
 /// Update the embedding column in the `RecordBatch` with the computed embeddings.
@@ -630,7 +666,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp)]
     fn test_create_embedding_array_valid_embeddings() {
         let embeddings = vec![Some(vec![0.1, 0.2, 0.3]), None, Some(vec![0.7, 0.8, 0.9])];
 
@@ -678,7 +713,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp)]
     fn test_update_embedding_column_in_batch_with_existing_column() {
         let record = create_test_record_batch_with_embeddings(
             vec![Some("hello"), Some("world")],
@@ -712,7 +746,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp)]
     fn test_update_embedding_column_in_batch_append_embedding_column() {
         let record = create_test_record_batch_text_only(vec![Some("hello"), Some("world")]);
 
@@ -904,12 +937,15 @@ mod tests {
 
     #[test]
     fn keys_to_evict_is_empty_when_the_write_rejected_nothing() {
-        assert!(keys_to_evict([("a", Indexed), ("b", Indexed)]).is_empty());
+        assert_eq!(
+            keys_to_evict([("a", Indexed), ("b", Indexed)]),
+            [] as [String; 0]
+        );
     }
 
     #[test]
     fn keys_to_evict_is_empty_for_a_batch_that_names_no_key() {
-        assert!(keys_to_evict(std::iter::empty()).is_empty());
+        assert_eq!(keys_to_evict(std::iter::empty()), [] as [String; 0]);
     }
 
     #[test]

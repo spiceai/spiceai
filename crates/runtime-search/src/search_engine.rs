@@ -74,7 +74,7 @@ use crate::types::VectorSearchResult;
 pub struct SearchEngine<E: TableProviderExplorer> {
     pub df: Arc<dyn QueryEngine>,
 
-    explicit_primary_keys: HashMap<TableReference, Vec<String>>,
+    explicit_primary_keys: ExplicitPrimaryKeys,
 
     search_cache: Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>>,
 
@@ -84,7 +84,7 @@ pub struct SearchEngine<E: TableProviderExplorer> {
 impl<E: TableProviderExplorer> SearchEngine<E> {
     pub fn new(
         df: Arc<dyn QueryEngine>,
-        explicit_primary_keys: HashMap<TableReference, Vec<String>>,
+        explicit_primary_keys: ExplicitPrimaryKeys,
         explorer: E,
     ) -> Self {
         SearchEngine {
@@ -175,7 +175,22 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             }
         }
 
-        Some(embedding_columns.into_iter().collect())
+        // A sidecar's Spice table is searched by the upstream that embeds it.
+        if embedding_columns.is_empty() {
+            embedding_columns.extend(crate::delegated::delegated_embedding_columns(
+                table_provider.as_ref(),
+            ));
+        }
+
+        // In the table's column order, so the searches run in the same order on every call
+        // whatever the set's hash seed.
+        let schema = table_provider.schema();
+        let mut embedding_columns: Vec<String> = embedding_columns.into_iter().collect();
+        embedding_columns.sort_by(|a, b| {
+            let position = |column: &String| schema.index_of(column).unwrap_or(usize::MAX);
+            position(a).cmp(&position(b)).then_with(|| a.cmp(b))
+        });
+        Some(embedding_columns)
     }
 
     async fn full_text_search_candidates(
@@ -248,6 +263,25 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         .map_err(|source| Error::SearchGenerationError { source }),
                 );
             }
+        }
+
+        // Cayenne's native index answers `text_search()` for its column, so
+        // the candidates come from that function.
+        if let Some((native, _)) = self
+            .explorer
+            .find_index::<search::index::native_text::NativeTextIndex>(&base_table_provider)
+            && !native.is_empty()
+        {
+            return Some(Ok(native
+                .into_iter()
+                .map(|index| {
+                    Arc::new(crate::candidate::udtf_text::UdtfTextSearchCandidate::new(
+                        index.column().to_owned(),
+                        Arc::clone(&self.df),
+                        tbl.clone(),
+                    )) as Arc<dyn CandidateGeneration>
+                })
+                .collect()));
         }
 
         Some(Ok(vec![]))
@@ -336,6 +370,19 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                 table_provider.as_ref(),
                 spice_table::LayerWalk::Read,
             ) else {
+                // `vector_search` over a sidecar's Spice table runs on the
+                // upstream that embeds the column.
+                if crate::delegated::delegated_embedding_columns(table_provider.as_ref())
+                    .iter()
+                    .any(|column| column == embedding_column)
+                {
+                    return Ok(Arc::new(VectorUDTFGeneration::new(
+                        &self.df,
+                        tbl,
+                        embedding_column,
+                        false,
+                    )));
+                }
                 return Err(Error::CannotVectorSearchDataset {
                     data_source: tbl.clone(),
                 });
@@ -468,9 +515,11 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                 } else {
                     None
                 };
+            // A client key partitions the search key; it never replaces it.
+            let search_cache_key = CacheKey::Search(&search_key);
             let cache_key = match scoped_user_cache_key.as_deref() {
-                Some(cache_key) => CacheKey::ClientSupplied(cache_key),
-                _ => CacheKey::Search(&search_key),
+                Some(cache_key) => CacheKey::ClientSupplied(cache_key, &search_cache_key),
+                _ => search_cache_key,
             };
 
             let raw_cache_key = {
@@ -566,7 +615,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
         let explicit_datasets_requested = data_source_opt.is_some();
 
         let tables = match data_source_opt {
-            Some(ts) => ts.iter().map(TableReference::from).collect(),
+            Some(ts) => distinct_tables(ts.iter().map(TableReference::from)),
             None => self.user_tables_that_can_search().await?,
         };
 
@@ -588,7 +637,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
 
         let search_result = async {
             tracing::info!(target: "task_history", tables = tables.iter().join(","), limit = %limit, "labels");
-            let table_primary_keys = get_primary_keys_with_overrides(&self.df, &tables, &self.explicit_primary_keys)
+            let table_primary_keys = get_primary_keys_with_overrides(&self.df, &tables, &self.explicit_primary_keys.snapshot())
                 .await?;
 
             // Stringify the WHERE filter once; per-table work only rebinds it to each schema.
@@ -651,7 +700,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         .collect();
 
                     let pipe = SearchPipeline::new(generators, ReciprocalRankFusion, Arc::clone(&self.df));
-                    let agg_result = pipe.run(
+                    let mut agg_result = pipe.run(
                         query.clone(),
                         &tbl,
                         get_filter_for_table(&self.df, &tbl, where_filter_sql).await?,
@@ -660,6 +709,11 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                         keywords,
                         *limit
                     ).await.context(SearchPipelineSnafu)?;
+
+                    // Every result lists its matches in the table's column order.
+                    if let (Some(result), Some(table)) = (agg_result.as_mut(), self.df.get_table(&tbl).await) {
+                        result.order_matches_by_columns_of(&table.schema());
+                    }
 
                     Ok((tbl.clone(), agg_result))
                 }
@@ -687,6 +741,21 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             }
         }
     }
+}
+
+/// Each table of `tables` once, under the name it was first given, in that order. `docs`,
+/// `public.docs` and `spice.public.docs` name one table: it is searched once, and its matches
+/// are returned once.
+fn distinct_tables(tables: impl Iterator<Item = TableReference>) -> Vec<TableReference> {
+    let mut seen = HashSet::new();
+    tables
+        .filter(|tbl| {
+            seen.insert(
+                tbl.clone()
+                    .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA),
+            )
+        })
+        .collect()
 }
 
 async fn get_filter_for_table(
@@ -920,6 +989,49 @@ async fn get_primary_keys_with_overrides(
         }
     }
     Ok(tbl_to_pks)
+}
+
+/// The primary keys that the installed app declares for its datasets and views (`row_id`).
+/// Clones share one set, which [`Self::update`] replaces when the app changes.
+#[derive(Clone, Debug, Default)]
+pub struct ExplicitPrimaryKeys(Arc<std::sync::RwLock<HashMap<TableReference, Vec<String>>>>);
+
+impl ExplicitPrimaryKeys {
+    /// Replaces the keys with those of the app in `app`.
+    pub async fn update(&self, app: Arc<tokio::sync::RwLock<Option<Arc<app::App>>>>) {
+        let keys = parse_explicit_primary_keys(app).await;
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
+    }
+
+    #[must_use]
+    pub fn get(&self, table: &TableReference) -> Option<Vec<String>> {
+        self.read().get(table).cloned()
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> HashMap<TableReference, Vec<String>> {
+        self.read().clone()
+    }
+
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<TableReference, Vec<String>>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl From<HashMap<TableReference, Vec<String>>> for ExplicitPrimaryKeys {
+    fn from(keys: HashMap<TableReference, Vec<String>>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(keys)))
+    }
 }
 
 /// Compute the primary keys for each table in the app.

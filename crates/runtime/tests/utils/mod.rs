@@ -23,12 +23,6 @@ limitations under the License.
 // `accelerator_crates_register_their_engines` guards the mechanism; this is where the
 // binaries that share these helpers get it.
 use accelerator_cayenne as _;
-#[cfg(feature = "duckdb")]
-use accelerator_duckdb as _;
-#[cfg(feature = "postgres-accel")]
-use accelerator_postgres as _;
-#[cfg(feature = "sqlite")]
-use accelerator_sqlite as _;
 
 use std::{
     fmt::Display,
@@ -54,7 +48,9 @@ use tracing_subscriber::{EnvFilter, Layer, filter, fmt, layer::SubscriberExt};
 use arrow::array::RecordBatch;
 use chrono::Timelike;
 use futures::StreamExt;
-use runtime_request_context::{Protocol, RequestContext, UserAgent};
+use runtime_request_context::{Protocol, RequestContext, RequestContextBuilder, UserAgent};
+
+pub(crate) mod sql_clients;
 
 /// The one `MeterProvider` for the test process, installed before any instrument
 /// exists: instruments bind to the provider installed when they are first used, so
@@ -324,8 +320,40 @@ pub(crate) async fn verify_env_secret_exists(secret_name: &str) -> Result<(), St
     Ok(())
 }
 
+/// The value of `env_var`, or `None` when it is unset or empty.
+pub(crate) fn nonempty_env(env_var: &str) -> Option<String> {
+    std::env::var(env_var)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// A `(param, "${ env:<env_var> }")` pair for an AWS session token, or `None`
+/// when `env_var` is unset or empty.
+///
+/// CI uses short-lived AWS credentials, which need the token. Local runs use
+/// static keys without one, and there the parameter is left out so an
+/// unresolved `${ env:... }` does not log a missing-secret error.
+pub(crate) fn aws_session_token_param(param: &str, env_var: &str) -> Option<(String, String)> {
+    nonempty_env(env_var).map(|_| (param.to_string(), format!("${{ env:{env_var} }}")))
+}
+
 pub(crate) fn test_request_context() -> Arc<RequestContext> {
     Arc::clone(&TEST_REQUEST_CONTEXT)
+}
+
+/// The context of a collector on this machine exporting to a runtime without `runtime.auth`:
+/// the local operator, which may write. A test that calls a handler directly, without the
+/// listener's auth middleware, runs the call in this context.
+pub(crate) fn local_operator_context() -> Arc<RequestContext> {
+    use runtime_auth::AuthRequestContext as _;
+
+    let context = Arc::new(RequestContextBuilder::new(Protocol::Flight).build());
+    context
+        .set_auth_principal(
+            Arc::new(runtime_auth::anonymous::LocalPrincipal) as runtime_auth::AuthPrincipalRef
+        )
+        .expect("auth principal should be set");
+    context
 }
 
 /// `N` distinct free ports. Every listener stays bound until all `N` are picked, so the
@@ -481,6 +509,25 @@ pub(crate) fn init_tracing_with_task_history_plan_capture(
     let guard = tracing::subscriber::set_default(subscriber);
 
     (guard, provider)
+}
+
+/// Export every finished `task_history` span without blocking the test's runtime.
+///
+/// `SdkTracerProvider::force_flush` blocks its thread until the batch processor
+/// finishes exporting. Under `#[tokio::test]` that thread is the only one driving
+/// the runtime, so an export that needs the runtime to make progress stalls until
+/// the processor's 30-second timeout, which drops the batch. Flushing from a
+/// blocking-pool thread leaves the runtime free to run.
+///
+/// A flush error is printed rather than returned, so the wait that follows still
+/// decides the test, and its failure arrives beside the error that explains it.
+pub(crate) async fn flush_task_history(provider: &SdkTracerProvider) {
+    let provider = provider.clone();
+    match tokio::task::spawn_blocking(move || provider.force_flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("task_history flush failed: {e}"),
+        Err(e) => eprintln!("task_history flush task did not complete: {e}"),
+    }
 }
 
 /// Response structure for xAI models list API
@@ -673,7 +720,7 @@ async fn openai_bearer() -> Result<String, String> {
     }
     let source = SubjectTokenSource::github_actions_from_env(openai_audience())
         .map_err(|e| e.to_string())?;
-    let provider = WorkloadIdentityTokenProvider::try_new(
+    let provider = WorkloadIdentityTokenProvider::shared(
         "the tests' OpenAI availability check",
         source,
         Exchange::openai(
@@ -787,7 +834,7 @@ async fn anthropic_credential_value() -> Result<(String, bool), String> {
         AnthropicCredential::WorkloadIdentity => {
             let source = SubjectTokenSource::github_actions_from_env(ANTHROPIC_AUDIENCE)
                 .map_err(|e| e.to_string())?;
-            let provider = WorkloadIdentityTokenProvider::try_new(
+            let provider = WorkloadIdentityTokenProvider::shared(
                 "the tests' Anthropic availability check",
                 source,
                 Exchange::anthropic(
@@ -1028,11 +1075,6 @@ async fn do_register_test_connectors() {
     )
     .await;
     register_connector_factory(
-        connector_databricks::CONNECTOR_NAME,
-        connector_databricks::factory(),
-    )
-    .await;
-    register_connector_factory(
         connector_delta_lake::CONNECTOR_NAME,
         connector_delta_lake::factory(),
     )
@@ -1121,17 +1163,24 @@ async fn do_register_test_connectors() {
         connector_github::factory(),
     )
     .await;
-    register_connector_factory(connector_glue::CONNECTOR_NAME, connector_glue::factory()).await;
+    // `connector-glue` and `connector-spiceai` register these factories, which live in
+    // `runtime`, from crates that depend on `runtime`; registering them here keeps those
+    // crates out of `runtime`'s dev-dependencies.
+    register_connector_factory(
+        "glue",
+        runtime::dataconnector::glue::GlueDataConnectorFactory::new_arc(),
+    )
+    .await;
     register_connector_factory(connector_kafka::CONNECTOR_NAME, connector_kafka::factory()).await;
     register_connector_factory(
-        connector_spiceai::CONNECTOR_NAME,
-        connector_spiceai::factory(),
+        "spice.ai",
+        runtime::dataconnector::spiceai::SpiceAIFactory::new_arc(),
     )
     .await;
     // Also register the legacy "spiceai" prefix
     register_connector_factory(
-        connector_spiceai::LEGACY_CONNECTOR_NAME,
-        connector_spiceai::legacy_factory(),
+        "spiceai",
+        runtime::dataconnector::spiceai::SpiceAIFactory::new_arc(),
     )
     .await;
 
@@ -1152,4 +1201,20 @@ pub fn require_process_per_test(why: &str) {
          `cargo nextest run -p runtime --test integration <test name>`: plain \
          `cargo test` runs every test in the binary on threads of one process"
     );
+}
+
+/// Whether any `.vortex` file exists under `dir` — the gate a Cayenne test uses to
+/// prove its rows reached a file rather than staying in the metastore's inline tier.
+pub(crate) fn has_vortex_file(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            has_vortex_file(&path)
+        } else {
+            path.extension().is_some_and(|ext| ext == "vortex")
+        }
+    })
 }

@@ -45,18 +45,6 @@
     {
       "run": "connector-errors-gaps",
       "who": "default",
-      "key": "assert-status: {\"dataset\":\"kf_bad_topic\",\"message-contains\":\"no_such_topic\",\"status\":\"Error\"}",
-      "kind": "error",
-      "signature": "expected a message containing 'no_such_topic', saw status=Error ready=false message=Failed to load the dataset kf_bad_topic (kafka). Unable to receive message from Kafka: Message consumption error: BrokerTransportFailure (Local: Broker transpor…",
-      "also": [
-        "expected a message containing 'no_such_topic', saw status=Error ready=false message=Failed to load the dataset kf_bad_topic (kafka). Unable to receive message from Kafka: Message consumption error: UnknownTopicOrPartition (Broker: Unknown topic…"
-      ],
-      "varies": true,
-      "group": "api-and-errors"
-    },
-    {
-      "run": "connector-errors-gaps",
-      "who": "default",
       "key": "assert-status: {\"dataset\":\"s3_bad_secret\",\"message-contains\":\"Authentication failed\",\"status\":\"Error\"}",
       "kind": "error",
       "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>…",
@@ -97,10 +85,56 @@
       "group": "api-and-errors"
     }
   ],
+  "object-native-location-down-status": [
+    {
+      "run": "object-native-location-down-status",
+      "who": "default",
+      "key": "http: {\"body\":\"SELECT count(*) AS n FROM items\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 400, expected 503",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "object-native-location-down-status",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\"} #2",
+      "kind": "status",
+      "signature": "status 200, expected 503",
+      "group": "api-and-errors"
+    }
+  ],
+  "object-native-replica-write-status": [
+    {
+      "run": "object-native-replica-write-status",
+      "who": "b",
+      "key": "http: {\"body\":\"INSERT INTO w VALUES (101, 1010)\",\"headers\":{\"content-type\":\"text/plain\"},\"method\":\"POST\",\"path\":\"/v1/sql\"}",
+      "kind": "status",
+      "signature": "status 400, expected 409",
+      "group": "api-and-errors"
+    }
+  ],
+  "ready-allow-unhealthy-all-failed": [
+    {
+      "run": "ready-allow-unhealthy-all-failed",
+      "who": "default",
+      "key": "http: {\"path\":\"/v1/ready\",\"query\":{\"allow_unhealthy\":\"true\"}}",
+      "kind": "status",
+      "signature": "status 200, expected 503",
+      "group": "api-and-errors"
+    }
+  ],
   "refresh-api-changes": [
     {
       "run": "refresh-api-changes",
-      "who": "default",
+      "who": "as-written",
+      "key": "http: {\"method\":\"POST\",\"path\":\"/v1/datasets/c/acceleration/refresh\"}",
+      "kind": "status",
+      "signature": "status 500, expected 400; body does not match /changes/: {\"message\":\"Failed to refresh the dataset c. Manual refresh is not supported for `append` mode. Only `full` refresh mode supports manual refreshes.\"}; body matches /`append` mode/ at '`append` mode'",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "refresh-api-changes",
+      "who": "object-native",
       "key": "http: {\"method\":\"POST\",\"path\":\"/v1/datasets/c/acceleration/refresh\"}",
       "kind": "status",
       "signature": "status 500, expected 400; body does not match /changes/: {\"message\":\"Failed to refresh the dataset c. Manual refresh is not supported for `append` mode. Only `full` refresh mode supports manual refreshes.\"}; body matches /`append` mode/ at '`append` mode'",
@@ -119,6 +153,14 @@
     {
       "run": "refresh-api-invalid-sql",
       "who": "full",
+      "key": "http: {\"body\":\"{\\\"refresh_sql\\\": \\\"DELETE FROM t\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"PATCH\",\"path\":\"/v1/datasets/t/acceleration\"}",
+      "kind": "status",
+      "signature": "status 500, expected 400",
+      "group": "api-and-errors"
+    },
+    {
+      "run": "refresh-api-invalid-sql",
+      "who": "object-native",
       "key": "http: {\"body\":\"{\\\"refresh_sql\\\": \\\"DELETE FROM t\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"PATCH\",\"path\":\"/v1/datasets/t/acceleration\"}",
       "kind": "status",
       "signature": "status 500, expected 400",

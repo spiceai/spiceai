@@ -43,7 +43,7 @@ use runtime_table_partition::provider::PartitionTableProvider;
 use crate::MetadataCatalog;
 use crate::catalog::CatalogError;
 use crate::catalog_provider::{
-    CayenneCatalogProvider, CayenneSchemaProvider, catalog_table_builder,
+    CayenneCatalogProvider, CayenneSchemaProvider, catalog_table_builder, open_catalog_table,
 };
 use crate::metadata::CreateTableOptions;
 use crate::partition_creator::CayennePartitionCreator;
@@ -167,13 +167,23 @@ pub async fn create_table(
                 &runtime_env,
             )?;
             if !schema_provider.table_exist(&params.table_name) {
-                let builder = catalog_table_builder(
+                // Through the same checked open as discovery, so a table whose
+                // data files are damaged is refused here too rather than
+                // registered and served.
+                let opened = open_catalog_table(
                     &metadata_catalog,
                     &runtime_env,
                     &metadata_table_name,
-                    &existing.vortex_config,
-                );
-                if let Ok(provider) = builder.open(&metadata_table_name).await {
+                    &existing,
+                )
+                .await;
+                if let Err(crate::provider::Error::Catalog {
+                    source: error @ CatalogError::CatalogTableDataFilesDamaged { .. },
+                }) = opened
+                {
+                    return Err(DataFusionError::External(Box::new(error)));
+                }
+                if let Ok(provider) = opened {
                     let wrapped: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
                     if let Err(e) =
                         schema_provider.register_table(params.table_name.clone(), wrapped)

@@ -34,7 +34,8 @@ use runtime_acceleration::acceleration_source::{AccelerationSource, resolved_ref
 use runtime_acceleration::snapshot::engine::SnapshotEngine;
 use runtime_acceleration::snapshot::notifications;
 use runtime_acceleration::snapshot::{
-    AccelerationEngine, AccelerationLayout, ForceCreate, SnapshotBehavior, SnapshotManager, metrics,
+    AccelerationEngine, AccelerationLayout, ForceCreate, LocalData, SnapshotBehavior,
+    SnapshotManager, metrics,
 };
 use snafu::Snafu;
 
@@ -346,12 +347,20 @@ pub async fn snapshot_before_recreate(
         Arc::clone(&schema)
     };
 
-    // Create a mutex just for this one-off snapshot; no other operations are concurrent at init time.
-    let mutex = Arc::new(tokio::sync::Mutex::new(()));
-    let lock_guard = mutex.lock_owned().await;
+    // A lock just for this one-off snapshot; no other operations are concurrent at init time.
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let lock_guard = lock.write_owned().await;
 
     match manager
-        .create_snapshot(&snapshot_schema, lock_guard, None, None, ForceCreate(true))
+        // The file is about to be replaced and was not refreshed in this run, so it
+        // cannot replace a current snapshot that may hold newer data.
+        .create_snapshot(
+            &snapshot_schema,
+            lock_guard,
+            LocalData::Unsynced,
+            None,
+            ForceCreate(true),
+        )
         .await
     {
         Ok(Some(path)) => {
@@ -408,7 +417,7 @@ pub async fn validate_snapshot_paths(
     }
 
     if let Some((path, datasets)) = paths.into_iter().find(|(_, ds)| ds.len() > 1) {
-        return Err(SharedAccelerationSnapshotError::DuckDbSharedFile {
+        return Err(SharedAccelerationSnapshotError::SharedFile {
             datasets: datasets.join(", "),
             path: path.display().to_string(),
         });
@@ -420,9 +429,9 @@ pub async fn validate_snapshot_paths(
 #[derive(Debug, Snafu)]
 pub enum SharedAccelerationSnapshotError {
     #[snafu(display(
-        "DuckDB doesn't support snapshots for shared acceleration. \
+        "Snapshots are not supported for datasets that share an acceleration file. \
         Datasets [{datasets}] share the same file '{path}'. \
-        Configure datasets to point to different location using duckdb_file"
+        Configure each dataset to use its own acceleration file."
     ))]
-    DuckDbSharedFile { datasets: String, path: String },
+    SharedFile { datasets: String, path: String },
 }

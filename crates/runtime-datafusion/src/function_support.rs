@@ -264,10 +264,14 @@ pub fn deny_spice_functions_for_bigquery_table_providers() -> FunctionSupport {
 /// A cast from a fractional value into an integer stays local too: `BigQuery`
 /// documents that it rounds one where `DataFusion` truncates
 /// ([`crate::dialect::integer_cast_is_renderable`]).
+///
+/// So does a cast into a decimal scale past `BIGNUMERIC`, which `BigQuery`
+/// rounds away silently ([`crate::dialect::bigquery_cast_is_renderable`]).
 #[must_use]
 pub fn bigquery_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) -> bool {
     !matches!(expr, Expr::Like(like) if like.case_insensitive)
         && crate::dialect::integer_cast_is_renderable(expr, schema)
+        && crate::dialect::bigquery_cast_is_renderable(expr)
 }
 
 /// The per-expression gate for an engine reached through a generic driver,
@@ -295,7 +299,12 @@ pub fn expression_support_for_engine(engine: &str) -> Option<ExpressionSupport> 
         "sqlite" => Some(Arc::new(sqlite_driver_can_evaluate_expression)),
         // Documented to round a fractional value cast into an integer, like the
         // engines above; the gate costs them only the cast's pushdown.
-        "snowflake" | "athena" => Some(Arc::new(crate::dialect::integer_cast_is_renderable)),
+        // Both also read a string's timestamp differently than `DataFusion` (an
+        // offset-free `TIMESTAMP_NTZ` / `timestamp` drops a string's offset).
+        "snowflake" | "athena" => Some(Arc::new(|expr: &Expr, scope: Option<&DFSchema>| {
+            crate::dialect::integer_cast_is_renderable(expr, scope)
+                && crate::dialect::string_timestamp_cast_is_renderable(expr, scope)
+        })),
         _ => None,
     }
 }
@@ -319,6 +328,8 @@ pub fn expression_support_for_engine(engine: &str) -> Option<ExpressionSupport> 
 ///   `regexp_count` — `SQLite` has none of these, so a federated call
 ///   fails with `no such function` or, for `date_trunc`, a cast of the
 ///   truncated `'2026-01'` text back into a timestamp.
+/// * `strpos` (and its aliases `instr` and `position`) — `SQLite` names it
+///   `instr`, so a federated call fails with `no such function: strpos`.
 ///
 /// Aggregates (only [`SQLITE_AGGREGATES`] federate), windows, `LIKE` / `ILIKE`
 /// and `ROLLUP` / `CUBE` / `GROUPING SETS` are not names the scalar deny-list
@@ -335,6 +346,7 @@ pub const SQLITE_DENIED_BUILTINS: &[&str] = &[
     "encode",
     "date_part",
     "date_trunc",
+    "strpos",
     crate::dialect::REGEXP_LIKE_NAME,
     crate::dialect::REGEXP_REPLACE_NAME,
     crate::dialect::REGEXP_MATCH_NAME,
@@ -465,8 +477,14 @@ pub fn sqlite_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) ->
         // case (`'alice' LIKE '%ALICE%'` is true) and `ILIKE` does not exist,
         // so both Like forms stay local rather than matching the wrong rows
         // or failing remotely. SQLite has no `ROLLUP`, `CUBE` or
-        // `GROUPING SETS` (`no such function: ROLLUP`).
-        Expr::TryCast(_) | Expr::Like(_) | Expr::GroupingSet(_) => false,
+        // `GROUPING SETS` (`no such function: ROLLUP`). SQLite has no
+        // `IS [NOT] UNKNOWN` and reads `UNKNOWN` as a column name, so the
+        // query fails with `no such column: UNKNOWN`.
+        Expr::TryCast(_)
+        | Expr::Like(_)
+        | Expr::GroupingSet(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_) => false,
         // SQLite has no decimal type: it stores a decimal as a REAL or an
         // INTEGER and computes `avg` and `sum` over it in floating point or in
         // 64-bit integers. `avg` reads one unit high in the last place against
@@ -569,13 +587,23 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
 /// strips repetitions of `chars` as a *string*, where `btrim` strips any
 /// character in it — so a rewrite would trade a failed query for wrong rows.
 ///
-/// A cast from a fractional value into an integer stays local too, because
-/// `MySQL` rounds it where `DataFusion` truncates
-/// ([`crate::dialect::mysql_can_evaluate_expression`]).
+/// Arithmetic `MySQL` evaluates differently stays local too
+/// ([`crate::dialect::mysql_can_evaluate_expression`]): a cast from a
+/// fractional value into an integer and a decimal `/`, which `MySQL` rounds
+/// where `DataFusion` truncates, a `/` or `%` whose divisor might be zero,
+/// which `MySQL` answers with `NULL` where `DataFusion` fails the query, and a
+/// `DISTINCT` aggregate `MySQL` cannot parse, such as `stddev(DISTINCT x)`.
+///
+/// So does every `DataFusion` array, list and map function: `MySQL` has none of
+/// those types, so `range`, `make_array` and the rest fail there, and an
+/// `UNNEST` over one goes with them (`ERROR 1064 … near 'range(0, 100))'`).
 #[must_use]
 pub fn deny_spice_functions_for_mysql_table_providers() -> FunctionSupport {
     FunctionSupportBuilder::new()
-        .deny_also([crate::dialect::BTRIM_NAME.to_string()])
+        .deny_also(
+            std::iter::once(crate::dialect::BTRIM_NAME.to_string())
+                .chain(datafusion_nested_function_names().iter().cloned()),
+        )
         .expression(Arc::new(crate::dialect::mysql_can_evaluate_expression))
         .build()
 }
@@ -607,7 +635,9 @@ pub const POSTGRES_PUSHABLE_ARRAY_FUNCTIONS: &[&str] = &[
 /// `PostgreSQL` connector's federation deny-list. See issue #10703.
 ///
 /// A cast from a fractional value into an integer stays local too, because
-/// `PostgreSQL` rounds it where `DataFusion` truncates
+/// `PostgreSQL` rounds it where `DataFusion` truncates, and so do a decimal `/`,
+/// which `PostgreSQL` answers with more digits than `DataFusion`'s scale, and a
+/// window function with `DISTINCT`, which `PostgreSQL` does not implement
 /// ([`crate::dialect::postgres_can_evaluate_expression`]).
 #[must_use]
 pub fn deny_spice_functions_for_postgres_table_providers() -> FunctionSupport {
@@ -2187,6 +2217,72 @@ mod tests {
             ],
             &batches
         );
+    }
+
+    /// Regression test for #13887, through the `BigQuery` policy: a plan that
+    /// casts a column into a decimal scale past `BIGNUMERIC` stays local, while
+    /// a text column cast into a timestamp of any unit, the most common
+    /// `BigQuery` query shape, keeps federating as one statement.
+    #[test]
+    fn only_a_decimal_cast_past_bignumeric_scale_is_kept_from_bigquery() {
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::cast;
+        let support = deny_spice_functions_for_bigquery_table_providers();
+        let wide_decimal_and_id = vec![
+            Field::new("d", DataType::Decimal256(76, 38), true),
+            Field::new("id", DataType::Int64, true),
+        ];
+        let plan = plan_over(
+            wide_decimal_and_id,
+            Some(
+                cast(col("d"), DataType::Decimal256(76, 42))
+                    .gt(lit(ScalarValue::Decimal256(None, 76, 42))),
+            ),
+            col("id"),
+        );
+        assert!(
+            contains_unsupported_functions(&plan, &support)
+                .expect("the support check must not error"),
+            "the BigQuery policy must keep this plan local:\n{plan}"
+        );
+        let text_and_id = || {
+            vec![
+                Field::new("s", DataType::Utf8, true),
+                Field::new("id", DataType::Int64, true),
+            ]
+        };
+        let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+        for plan in [
+            plan_projecting(cast(col("s"), nanos.clone())),
+            plan_over(
+                text_and_id(),
+                Some(
+                    cast(col("s"), nanos).gt(lit(ScalarValue::TimestampNanosecond(
+                        Some(1_768_473_000_390_436_170),
+                        None,
+                    ))),
+                ),
+                col("id"),
+            ),
+            plan_projecting(cast(col("s"), micros.clone())),
+            plan_over(
+                text_and_id(),
+                Some(
+                    cast(col("s"), micros).gt(lit(ScalarValue::TimestampMicrosecond(
+                        Some(1_768_473_000_390_436),
+                        None,
+                    ))),
+                ),
+                col("id"),
+            ),
+        ] {
+            assert!(
+                !contains_unsupported_functions(&plan, &support)
+                    .expect("the support check must not error"),
+                "the BigQuery policy must still federate:\n{plan}"
+            );
+        }
     }
 
     /// The backend policies every test of a universal refusal runs over: the

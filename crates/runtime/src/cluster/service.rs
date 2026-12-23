@@ -73,6 +73,7 @@ use tonic::{
     transport::{ClientTlsConfig, Endpoint},
 };
 
+use crate::cluster::peer::{Advertised, authorize_executor_claim, registered_elsewhere_message};
 use crate::cluster::{
     ExecutorRegistry, TablePartitions,
     {SchedulerPeers, partition::partition_value_to_bytes},
@@ -81,6 +82,7 @@ use crate::datafusion::{
     DataFusion, SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA, SPICE_RUNTIME_SCHEMA,
 };
 use crate::task_history::{DEFAULT_TASK_HISTORY_TABLE, LOCAL_TASK_HISTORY_TABLE};
+use runtime_cluster::peer::PeerCertificate;
 use runtime_cluster::{ExecutorRegistration, Registered};
 use telemetry::metrics_reader::MetricsReader;
 
@@ -88,6 +90,9 @@ use telemetry::metrics_reader::MetricsReader;
 /// before it treats the executor as gone. Executors send a heartbeat every 10
 /// seconds.
 const CONTROL_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a refused control stream is described as, in the refusal.
+const OPEN_CONTROL_STREAM: &str = "open the control stream";
 
 /// Handle for sending messages to a connected executor.
 struct ExecutorStreamHandle {
@@ -280,7 +285,12 @@ impl ClusterServiceImpl {
     async fn first_unready_accelerated_table(&self) -> Option<TableReference> {
         let app = self.app.read().await.clone();
         let app = app?;
-        super::partition::first_unready_accelerated_table(&app, self.datafusion.as_ref()).await
+        super::partition::first_unready_accelerated_table(
+            &app,
+            self.datafusion.as_ref(),
+            &self.datafusion.runtime_status(),
+        )
+        .await
     }
 
     /// Whether the app declares any accelerated, partitioned table. When it does
@@ -308,7 +318,8 @@ struct ControlStreamOutbound {
     /// The task that reads the executor's messages. The response ends when it ends, so an
     /// executor the scheduler no longer reads (it sent nothing for
     /// `CONTROL_STREAM_IDLE_TIMEOUT` and was unregistered) sees its stream end and reconnects.
-    reader: Option<tokio::task::JoinHandle<()>>,
+    /// It ends with the status the stream was refused with, if it was.
+    reader: Option<tokio::task::JoinHandle<Option<Status>>>,
     _outbound_tx: mpsc::Sender<SchedulerControlMessage>,
 }
 
@@ -324,6 +335,10 @@ impl Stream for ControlStreamOutbound {
         }
         match this.reader.as_mut().map(|reader| Pin::new(reader).poll(cx)) {
             Some(Poll::Pending) => Poll::Pending,
+            Some(Poll::Ready(Ok(Some(refusal)))) => {
+                this.reader = None;
+                Poll::Ready(Some(Err(refusal)))
+            }
             Some(Poll::Ready(_)) | None => {
                 this.reader = None;
                 Poll::Ready(None)
@@ -448,15 +463,20 @@ impl ClusterService for ClusterServiceImpl {
         // other request is limited to the stores the app references the key
         // through.
         let store = request.store.as_str();
+        //
+        // The `_or_outage` lookups report a miss as an error when a consulted
+        // store failed, so the executor sees a retriable store error rather
+        // than a definitive "not found" (which would permanently fail a
+        // dataset whose secret lives in the store that is down).
         let lookup = if store != SECRETS && allowed_stores.contains(store) {
             secrets
-                .get_secret_from_stores(&request.key, &HashSet::from([store.to_string()]))
+                .get_secret_from_stores_or_outage(&request.key, &HashSet::from([store.to_string()]))
                 .await
         } else if allowed_stores.contains(SECRETS) {
-            secrets.get_secret(&request.key).await
+            secrets.get_secret_or_outage(&request.key).await
         } else {
             secrets
-                .get_secret_from_stores(&request.key, allowed_stores)
+                .get_secret_from_stores_or_outage(&request.key, allowed_stores)
                 .await
         };
         let Some(value) =
@@ -539,7 +559,7 @@ impl ClusterService for ClusterServiceImpl {
         let query_result = self
             .datafusion
             .query_builder(&local_sql)
-            .read_only(true)
+            .read_only_for_every_caller()
             .for_peer_scheduler_read()
             .build()
             .run()
@@ -568,8 +588,7 @@ impl ClusterService for ClusterServiceImpl {
         let otlp_metrics = self
             .metrics_reader
             .as_ref()
-            .map(MetricsReader::collect_otlp)
-            .unwrap_or_default();
+            .map_or_default(MetricsReader::collect_otlp);
 
         Ok(Response::new(GetMetricsResponse { otlp_metrics }))
     }
@@ -581,6 +600,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         request: Request<Streaming<ExecutorControlMessage>>,
     ) -> Result<Response<Self::ControlStreamStream>, Status> {
+        let certificate = PeerCertificate::from_request(&request);
         let mut inbound = request.into_inner();
         let cancel = CancellationToken::new();
         let inbound_cancel = cancel.clone();
@@ -602,36 +622,38 @@ impl ClusterService for ClusterServiceImpl {
         let metrics_node_id = self.advertise_address.clone();
         let state_location = self.state_location().await;
         let reader = tokio::spawn(async move {
-            let (executor_id, process_id) = match inbound.next().await {
+            let (executor_id, process_id, first_message) = match inbound.next().await {
                 Some(Ok(msg)) => {
-                    let executor_id = msg.executor_id.clone();
+                    let executor_id = msg.executor_id;
                     if executor_id.is_empty() {
                         tracing::warn!("Executor connected with empty executor_id, closing stream");
-                        return;
+                        return None;
                     }
                     tracing::debug!("Executor control stream connected: {executor_id}");
-
-                    // Handle the first message if it contains data.
-                    if let Some(message) = msg.message {
-                        handle_executor_message(
-                            &executor_id,
-                            &msg.process_id,
-                            &message,
-                            &datafusion,
-                        )
-                        .await;
-                    }
-                    (executor_id, msg.process_id)
+                    (executor_id, msg.process_id, msg.message)
                 }
                 Some(Err(e)) => {
                     tracing::warn!("Error receiving first executor control message: {e}");
-                    return;
+                    return None;
                 }
                 None => {
                     tracing::debug!("Executor control stream closed before sending any messages");
-                    return;
+                    return None;
                 }
             };
+
+            // Nothing the stream carries is acted on before it is known to come
+            // from the node that registered the executor.
+            if let Err(refusal) = authorize_executor_claim(
+                &executor_registry,
+                certificate.as_ref(),
+                &executor_id,
+                None,
+                OPEN_CONTROL_STREAM,
+            ) {
+                return Some(refusal);
+            }
+            let identity = certificate.as_ref().map(|c| c.identity().clone());
 
             // Register the executor with the registry.
             let Registered {
@@ -639,9 +661,27 @@ impl ClusterService for ClusterServiceImpl {
                 registration,
                 connection,
             } = executor_registry
-                .register(executor_id.clone(), &process_id, outbound_tx_for_registry)
+                .register(
+                    executor_id.clone(),
+                    &process_id,
+                    identity.clone(),
+                    outbound_tx_for_registry,
+                )
                 .await;
             match registration {
+                ExecutorRegistration::IdentityMismatch => {
+                    let registered = executor_registry
+                        .registered_identity_conflict(&executor_id, identity.as_ref())
+                        .flatten();
+                    let message = registered_elsewhere_message(
+                        OPEN_CONTROL_STREAM,
+                        &executor_id,
+                        identity.as_ref(),
+                        registered.as_ref(),
+                    );
+                    tracing::warn!("{message}");
+                    return Some(Status::permission_denied(message));
+                }
                 ExecutorRegistration::Duplicate => {
                     tracing::error!(
                         "{}",
@@ -653,7 +693,7 @@ impl ClusterService for ClusterServiceImpl {
                     // Keep the stream open and ignore it, so the duplicate does not
                     // reconnect and register again.
                     while let Some(Ok(_)) = inbound.next().await {}
-                    return;
+                    return None;
                 }
                 ExecutorRegistration::Restarted => {
                     tracing::info!(
@@ -675,6 +715,10 @@ impl ClusterService for ClusterServiceImpl {
                     }
                 }
                 ExecutorRegistration::New | ExecutorRegistration::Reconnected => {}
+            }
+
+            if let Some(message) = first_message.as_ref() {
+                handle_executor_message(&executor_id, &process_id, message, &datafusion).await;
             }
 
             // Update active executor count metric.
@@ -741,14 +785,24 @@ impl ClusterService for ClusterServiceImpl {
                                             }
                                         }
                                         ExecutorMessage::FlightEndpoint(endpoint) => {
-                                            register_executor_flight_endpoint(
+                                            if authorize_executor_claim(
                                                 &executor_registry,
-                                                &datafusion,
+                                                certificate.as_ref(),
                                                 &executor_id,
-                                                &endpoint.executor_url,
-                                                &process_id,
+                                                Some(Advertised::Address(&endpoint.executor_url)),
+                                                "register the Flight endpoint",
                                             )
-                                            .await;
+                                            .is_ok()
+                                            {
+                                                register_executor_flight_endpoint(
+                                                    &executor_registry,
+                                                    &datafusion,
+                                                    &executor_id,
+                                                    &endpoint.executor_url,
+                                                    &process_id,
+                                                )
+                                                .await;
+                                            }
                                         }
                                         ExecutorMessage::Shutdown(_) => {
                                             handle_executor_message(
@@ -792,7 +846,7 @@ impl ClusterService for ClusterServiceImpl {
             // connection under its id replaced this one.
             if !executor_registry.unregister(&executor_id, connection).await {
                 tracing::debug!("Replaced executor control stream ended: {executor_id}");
-                return;
+                return None;
             }
 
             // Update active executor count metric.
@@ -810,6 +864,7 @@ impl ClusterService for ClusterServiceImpl {
             }
 
             tracing::debug!("Executor control stream ended: {executor_id}");
+            None
         });
 
         let stream = ControlStreamOutbound {
@@ -826,6 +881,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         request: Request<AllocateInitialPartitionsRequest>,
     ) -> Result<Response<AllocateInitialPartitionsResponse>, Status> {
+        let certificate = PeerCertificate::from_request(&request);
         let AllocateInitialPartitionsRequest {
             executor_url,
             executor_id,
@@ -842,6 +898,14 @@ impl ClusterService for ClusterServiceImpl {
         } else {
             executor_id.as_str()
         };
+
+        authorize_executor_claim(
+            &self.executor_registry,
+            certificate.as_ref(),
+            executor_id,
+            Some(Advertised::Address(&executor_url)),
+            "allocate partitions",
+        )?;
 
         // Gate on dataset readiness. Partition-expression serialization needs
         // every accelerated table's schema to be in the SessionContext; if a
@@ -932,7 +996,22 @@ impl ClusterService for ClusterServiceImpl {
             // executor so a reconnecting or failed-over executor recovers its
             // existing assignments. On a cold start this is empty; the first
             // assignment cycle assigns and pushes shortly after.
+            let status = self.datafusion.runtime_status();
             for table_ref in super::partition::accelerated_tables(app).keys() {
+                // A dataset that failed to load has no table to encode its
+                // partitions against, and this executor cannot load them
+                // either; the readiness gate above skips it the same way. A
+                // dataset in `Error` whose table is still registered keeps
+                // its assignments.
+                if super::partition::dataset_failed_to_load(
+                    &status,
+                    self.datafusion.as_ref(),
+                    table_ref,
+                )
+                .await
+                {
+                    continue;
+                }
                 let Some(metadata) = partition_store.get_cached_table_metadata(table_ref) else {
                     continue;
                 };
@@ -1134,10 +1213,18 @@ async fn handle_executor_message(
             } else {
                 shutdown.reason.clone()
             };
-            let ballista_executor_id = if shutdown.ballista_executor_id.is_empty() {
+            // An executor reports its own shutdown; its Ballista registration uses
+            // the same id.
+            let ballista_executor_id = if shutdown.ballista_executor_id.is_empty()
+                || shutdown.ballista_executor_id == executor_id
+            {
                 executor_id
             } else {
-                shutdown.ballista_executor_id.as_str()
+                tracing::warn!(
+                    "Executor '{executor_id}' reported the shutdown of executor '{}' on its control stream; only its own shutdown is applied",
+                    shutdown.ballista_executor_id
+                );
+                executor_id
             };
             tracing::info!(
                 executor_id = %executor_id,
@@ -1268,16 +1355,13 @@ async fn handle_partitions_loaded(
         Arc::<str>::clone(&resolved.table),
     );
 
-    let partition_expr_bytes: std::collections::HashSet<bytes::Bytes> = loaded
-        .partition_expr_bytes
-        .as_ref()
-        .map(|arr| {
+    let partition_expr_bytes: std::collections::HashSet<bytes::Bytes> =
+        loaded.partition_expr_bytes.as_ref().map_or_default(|arr| {
             arr.items
                 .iter()
                 .map(|v| bytes::Bytes::copy_from_slice(v))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     tracing::debug!(
         executor_id,
@@ -1492,7 +1576,6 @@ pub(crate) async fn evaluate_acked_tables_readiness(datafusion: &DataFusion) {
 /// for Cayenne tables are forwarded to the executor.
 pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<TableReference> {
     use crate::datafusion::cayenne_ddl::is_cayenne_catalog;
-    use cayenne::CayenneSchemaProvider;
 
     let mut tables = Vec::new();
     let mut seen = HashSet::new();
@@ -1509,25 +1592,11 @@ pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<Tabl
             };
 
             // Prefer metadata-catalog discovery to avoid relying on in-memory schema cache.
-            if let Some(cayenne_schema) = schema.downcast_ref::<CayenneSchemaProvider>() {
-                let namespace_prefix = format!("{}/", cayenne_schema.namespace());
-                match cayenne_schema.metadata_catalog().list_table_names().await {
-                    Ok(all_table_names) => {
-                        for full_name in all_table_names {
-                            let Some(short_name) = full_name.strip_prefix(&namespace_prefix) else {
-                                continue;
-                            };
-                            // Listing the metadata catalog reaches tables the
-                            // catalog's include/exclude withheld, which the
-                            // schema provider itself never registered.
-                            if !cayenne_schema.selects_table(short_name) {
-                                continue;
-                            }
-                            let key = (
-                                catalog_name.clone(),
-                                schema_name.clone(),
-                                short_name.to_string(),
-                            );
+            if let Some(cayenne_schema) = data_accelerator_api::engine_metadata_schema(&schema) {
+                match cayenne_schema.selected_table_names().await {
+                    Ok(short_names) => {
+                        for short_name in short_names {
+                            let key = (catalog_name.clone(), schema_name.clone(), short_name);
                             if seen.insert(key.clone()) {
                                 tables.push(TableReference::full(key.0, key.1, key.2));
                             }
@@ -1543,11 +1612,7 @@ pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<Tabl
             }
 
             for table_name in schema.table_names() {
-                let key = (
-                    catalog_name.clone(),
-                    schema_name.clone(),
-                    table_name.clone(),
-                );
+                let key = (catalog_name.clone(), schema_name.clone(), table_name);
                 if seen.insert(key.clone()) {
                     tables.push(TableReference::full(key.0, key.1, key.2));
                 }
@@ -1589,13 +1654,22 @@ fn encode_batches_to_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>, arrow::erro
 /// The app definition executors receive, and whose secret references they may expand.
 /// It leaves out `runtime.auth` (API keys) and `runtime.tls` (the public endpoints'
 /// private key): an executor builds its endpoint auth and TLS from its own config.
+/// It also leaves out the `params` of each secret store, which hold the credentials
+/// the scheduler uses to reach the store: an executor reads every secret through
+/// the scheduler and needs only the store names.
 fn executor_app_definition(app: &App) -> App {
     let mut app = app.clone();
     app.runtime.auth = None;
     app.runtime.tls = None;
+    for secret in &mut app.secrets {
+        secret.params = None;
+    }
     for spicepod in &mut app.spicepods {
         spicepod.runtime.auth = None;
         spicepod.runtime.tls = None;
+        for secret in &mut spicepod.secrets {
+            secret.params = None;
+        }
     }
     app
 }
@@ -2033,7 +2107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_app_definition_omits_runtime_auth_and_tls_key() {
+    async fn get_app_definition_omits_runtime_auth_tls_key_and_secret_store_params() {
         let dir = tempfile::tempdir().expect("temp dir should be created");
         std::fs::write(
             dir.path().join("spicepod.yaml"),
@@ -2051,6 +2125,11 @@ mod tests {
                  enabled: true\n    \
                  certificate: test-certificate\n    \
                  key: tls-private-test-key\n\
+             secrets:\n  \
+               - from: hashicorp_vault:myapp/config\n    \
+                 name: vault\n    \
+                 params:\n      \
+                   hashicorp_vault_token: vault-store-test-token\n\
              datasets:\n  \
                - from: memory:data\n    \
                  name: orders\n",
@@ -2071,7 +2150,11 @@ mod tests {
             .into_inner()
             .app_json;
 
-        for credential in ["cluster-test-key", "tls-private-test-key"] {
+        for credential in [
+            "cluster-test-key",
+            "tls-private-test-key",
+            "vault-store-test-token",
+        ] {
             assert!(
                 !app_json.contains(credential),
                 "app definition must not carry {credential}: {app_json}"
@@ -2081,6 +2164,18 @@ mod tests {
             serde_json::from_str(&app_json).expect("app definition should deserialize");
         assert_eq!(definition.datasets.len(), 1);
         assert_eq!(definition.datasets[0].name, "orders");
+        let spicepod_stores = definition.spicepods.iter().flat_map(|pod| &pod.secrets);
+        let stores: Vec<_> = definition
+            .secrets
+            .iter()
+            .chain(spicepod_stores)
+            .map(|store| (&*store.name, &*store.from, store.params.is_none()))
+            .collect();
+        assert_eq!(
+            stores,
+            [("vault", "hashicorp_vault:myapp/config", true); 2],
+            "executors build their secret stores from the store names, without params: {app_json}"
+        );
         shutdown.cancel();
     }
 
@@ -2303,6 +2398,55 @@ mod tests {
             .expect_err("a key only runtime.auth references must not expand");
 
         assert_eq!(err.code(), tonic::Code::NotFound);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn expand_secret_denies_key_referenced_only_by_a_secret_store() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("spicepod.yaml"),
+            "version: v1\n\
+             kind: Spicepod\n\
+             name: store_app\n\
+             secrets:\n  \
+               - from: hashicorp_vault:myapp/config\n    \
+                 name: vault\n    \
+                 params:\n      \
+                   hashicorp_vault_token: ${ secrets:VAULT_TOKEN }\n\
+             datasets:\n  \
+               - from: memory:data\n    \
+                 name: orders\n    \
+                 params:\n      \
+                   pg_pass: ${ secrets:PG_PASS }\n",
+        )
+        .expect("spicepod should be written");
+        let app = AppBuilder::build_from_path(dir.path())
+            .await
+            .expect("spicepod should load");
+        let secrets = secrets_with(&[("PG_PASS", "correct-horse"), ("VAULT_TOKEN", "store-token")]);
+        let service = make_test_service_with(Some(Arc::new(app)), secrets).await;
+        let (mut client, shutdown) = serve_test_service(service).await;
+
+        let err = client
+            .expand_secret(Request::new(ExpandSecretRequest {
+                executor_id: "executor-1".to_string(),
+                key: "VAULT_TOKEN".to_string(),
+                store: String::new(),
+            }))
+            .await
+            .expect_err("a key only a secret store's params reference must not expand");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let response = client
+            .expand_secret(Request::new(ExpandSecretRequest {
+                executor_id: "executor-1".to_string(),
+                key: "PG_PASS".to_string(),
+                store: String::new(),
+            }))
+            .await
+            .expect("a key a dataset references still expands");
+        assert_eq!(response.into_inner().value, "correct-horse");
         shutdown.cancel();
     }
 
@@ -2899,7 +3043,7 @@ mod tests {
     #[test]
     fn test_encode_batches_to_ipc_empty_is_empty() {
         let encoded = encode_batches_to_ipc(&[]).expect("encoding empty slice should succeed");
-        assert!(encoded.is_empty());
+        assert_eq!(encoded, [] as [u8; 0]);
     }
 
     /// Round-trips multiple batches through a single IPC stream. This both
@@ -2932,5 +3076,97 @@ mod tests {
         for (got, want) in decoded.iter().zip(batches.iter()) {
             assert_eq!(got, want);
         }
+    }
+
+    /// An executor's initial allocation returns its stored assignments of a
+    /// dataset in `Error` whose table is still registered (a failed refresh,
+    /// for example), and leaves out those of a dataset that never registered
+    /// (its load was refused), whose partitions cannot be encoded.
+    #[tokio::test]
+    async fn initial_allocation_leaves_out_only_a_dataset_with_no_table() {
+        use runtime_cluster::metadata::{PartitionMetadata, TablePartitionMetadata};
+        let serving = TableReference::bare("serving");
+        let refused = TableReference::bare("refused");
+        let mut builder = AppBuilder::new("test");
+        for table in [&serving, &refused] {
+            let mut dataset = Dataset::new("memory:data", table.table());
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                partition_by: vec![spicepod::partitioning::PartitionedBy {
+                    name: "region".to_string(),
+                    expression: "region".to_string(),
+                }],
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            builder = builder.with_dataset(dataset);
+        }
+        let service = make_test_service_with(Some(Arc::new(builder.build())), Secrets::new()).await;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "region",
+            DataType::Utf8,
+            true,
+        )]));
+        service
+            .datafusion
+            .ctx
+            .register_table(
+                serving.clone(),
+                Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("table")),
+            )
+            .expect("register table");
+        let store = service.executor_registry.accelerations_partition_store();
+        for table in [&serving, &refused] {
+            service.datafusion.runtime_status().update_dataset(
+                table,
+                runtime_status::ComponentStatus::Error(Some("refresh failed".to_string())),
+            );
+            store
+                .initialize_metadata(table, vec!["region".to_string()])
+                .await
+                .expect("initialize metadata");
+            let mut metadata = TablePartitionMetadata::new(table, 1000, vec!["region".to_string()]);
+            let mut partition = PartitionMetadata::new(
+                [("region".to_string(), Some("east".to_string()))]
+                    .into_iter()
+                    .collect(),
+            );
+            partition.assign_to("exec1".to_string(), 1000);
+            metadata.add_partition(partition);
+            store
+                .write_metadata(table, metadata)
+                .await
+                .expect("write metadata");
+        }
+        store.refresh().await.expect("refresh");
+
+        let response = service
+            .allocate_initial_partitions(Request::new(AllocateInitialPartitionsRequest {
+                executor_url: "http://127.0.0.1:1".to_string(),
+                executor_id: "exec1".to_string(),
+                process_id: "ffffffff-ffff-7fff-bfff-ffffffffffff".to_string(),
+            }))
+            .await
+            .expect("initial allocation succeeds")
+            .into_inner();
+
+        let expected = runtime_cluster::metadata::partition_value_to_bytes(
+            [("region".to_string(), Some("east".to_string()))]
+                .into_iter()
+                .collect(),
+            &serving,
+            service.datafusion.as_ref(),
+        )
+        .await
+        .expect("encode");
+        assert_eq!(
+            response.table_partitions.keys().collect::<Vec<_>>(),
+            vec!["serving"],
+            "{response:?}"
+        );
+        assert_eq!(
+            response.table_partitions["serving"].items,
+            vec![expected.to_vec()]
+        );
     }
 }

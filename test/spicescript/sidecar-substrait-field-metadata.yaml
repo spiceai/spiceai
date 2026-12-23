@@ -1,0 +1,133 @@
+# A sidecar over a federated PostgreSQL upstream plans each column with the
+# upstream's descriptive metadata (`source_type`), and the upstream's answer
+# need not carry it. The sidecar takes descriptive metadata from its plan
+# (`conform_batch` in crates/data_components/src/flight/substrait.rs). A
+# sidecar that compared it would refuse these answers with "Remote Substrait
+# result schema differs from the planned schema", most visibly lookups that
+# return the column they filter on.
+#
+# The sidecar also sends LIKE and ILIKE as the Substrait `like` and `ilike`
+# functions. The upstream must make them LIKE and ILIKE expressions again,
+# not calls to a scalar function of that name, which a source may not have.
+name: sidecar-substrait-field-metadata
+duration: 8s
+description: >
+  Through a sidecar, point lookups and filters that also return the column
+  they filter on answer as PostgreSQL does, as they do on the upstream. LIKE
+  and ILIKE filters (an escaped `_` or `%`, an explicit ESCAPE, a pattern
+  that is a cast, NOT ILIKE) answer as PostgreSQL does and as the upstream
+  answers the same SQL, over a federated table and a Cayenne acceleration.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: {}
+  # The LIKE table accelerated on the upstream. `orders` stays federated: its
+  # checks are for the metadata of a federated PostgreSQL column.
+  cayenne:
+    datasets:
+      like_t: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-substrait-field-metadata-upstream
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.like_t', name: like_t, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-substrait-field-metadata-app
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:like_t
+        name: like_t
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+
+defaults:
+  expect: { oracle: src }
+  # Each answer is checked against the upstream and the source; the variants
+  # differ only upstream.
+  compare-variants: false
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 5000
+        seed: 12
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 320], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+  - source-exec:
+      src: |
+        CREATE TABLE like_t (id int PRIMARY KEY, s text);
+        INSERT INTO like_t VALUES (1, 'a_b'), (2, 'a%b'), (3, E'a\\b'), (4, 'A_B'), (5, 'axb'), (6, '1'), (7, 'ab');
+  - start: {}
+  # The upstream answers each of them, and so does the sidecar.
+  - query: SELECT id, amount FROM orders WHERE id = 1234
+    on: upstream
+  - query: SELECT customer_id, amount FROM orders WHERE customer_id = 7
+    on: upstream
+  - query: SELECT id, amount FROM orders WHERE amount > 995
+    on: upstream
+  - query: SELECT id, amount FROM orders WHERE id = 1234
+  - query: SELECT id, customer_id, amount, status FROM orders WHERE id = 1234
+  - query: SELECT customer_id, amount FROM orders WHERE customer_id = 7
+  - query: SELECT id, amount FROM orders WHERE amount > 995
+  # And these, which filter on a column they do not return.
+  - query: SELECT amount, status FROM orders WHERE id = 1234
+  - query: SELECT id, amount FROM orders WHERE customer_id = 7
+
+  # LIKE and ILIKE through Substrait.
+  - query: SELECT count(*) AS n FROM like_t
+    eventually: 60s
+  # PostgreSQL, the upstream and the sidecar all take backslash as the default
+  # LIKE escape.
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\_b'
+    on: upstream
+    id: escaped-underscore
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\_b'
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\_b'
+    expect: { same-as: escaped-underscore }
+  - query: SELECT id, s FROM like_t WHERE s ILIKE 'a_b'
+    on: upstream
+    id: ilike
+  - query: SELECT id, s FROM like_t WHERE s ILIKE 'a_b'
+  - query: SELECT id, s FROM like_t WHERE s ILIKE 'a_b'
+    expect: { same-as: ilike }
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\%b' ESCAPE '\'
+    on: upstream
+    id: explicit-escape
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\%b' ESCAPE '\'
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\%b' ESCAPE '\'
+    expect: { same-as: explicit-escape }
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\\b'
+    on: upstream
+    id: escaped-backslash
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\\b'
+  - query: SELECT id, s FROM like_t WHERE s LIKE 'a\\b'
+    expect: { same-as: escaped-backslash }
+  - query: SELECT id, s FROM like_t WHERE s LIKE CAST(1 AS VARCHAR)
+    oracle-sql: SELECT id, s FROM like_t WHERE s LIKE CAST(1 AS text)
+    on: upstream
+    id: cast-pattern
+  - query: SELECT id, s FROM like_t WHERE s LIKE CAST(1 AS VARCHAR)
+    oracle-sql: SELECT id, s FROM like_t WHERE s LIKE CAST(1 AS text)
+  - query: SELECT id, s FROM like_t WHERE s LIKE CAST(1 AS VARCHAR)
+    expect: { same-as: cast-pattern }
+  - query: SELECT id, s FROM like_t WHERE s NOT ILIKE 'a%'
+    on: upstream
+    id: not-ilike
+  - query: SELECT id, s FROM like_t WHERE s NOT ILIKE 'a%'
+  - query: SELECT id, s FROM like_t WHERE s NOT ILIKE 'a%'
+    expect: { same-as: not-ilike }

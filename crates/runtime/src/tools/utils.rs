@@ -293,8 +293,7 @@ async fn all_available_tools(
 async fn configured_tool_names(rt: &Arc<Runtime>) -> HashSet<String> {
     rt.read_app()
         .await
-        .map(|app| app.tools.iter().map(|tool| tool.name.clone()).collect())
-        .unwrap_or_default()
+        .map_or_default(|app| app.tools.iter().map(|tool| tool.name.clone()).collect())
 }
 
 async fn get_tool_by_name(
@@ -418,7 +417,11 @@ mod tests {
             None
         }
 
-        async fn call(&self, _: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, _: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             Err("boom".into())
         }
     }

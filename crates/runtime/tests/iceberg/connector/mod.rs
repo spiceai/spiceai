@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use super::fixtures::glue_s3_params;
 use crate::{
     acceleration::get_params,
     configure_test_datafusion, init_tracing,
@@ -30,7 +31,6 @@ use spicepod::{
     component::dataset::Dataset,
     param::Params as DatasetParams,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 mod audit_log;
@@ -60,22 +60,24 @@ async fn iceberg_integration_test_dataset() -> Result<(), anyhow::Error> {
 }
 
 #[tokio::test]
-async fn iceberg_integration_test_duckdb_acceleration() -> Result<(), anyhow::Error> {
+async fn iceberg_integration_test_cayenne_acceleration() -> Result<(), anyhow::Error> {
     let _ = rustls::crypto::CryptoProvider::install_default(
         rustls::crypto::aws_lc_rs::default_provider(),
     );
     let _tracing = init_tracing(None);
     test_request_context()
         .scope(async {
+            let acceleration_dir =
+                tempfile::tempdir().context("Creating the Cayenne acceleration directory")?;
             let mut dataset = make_iceberg_dataset("tpch_sf1", "customer", "customer")?;
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                engine: Some("duckdb".to_string()),
+                engine: Some("cayenne".to_string()),
                 mode: Mode::File,
                 params: get_params(
                     &Mode::File,
-                    Some("./iceberg_duckdb_simple.db".to_string()),
-                    "duckdb",
+                    Some(acceleration_dir.path().to_string_lossy().into_owned()),
+                    "cayenne",
                 ),
                 ..Acceleration::default()
             });
@@ -83,9 +85,9 @@ async fn iceberg_integration_test_duckdb_acceleration() -> Result<(), anyhow::Er
             let _ = run_iceberg_test(
                 "iceberg_dataset_test",
                 dataset,
-                "SELECT * FROM customer LIMIT 10",
+                "SELECT * FROM customer ORDER BY c_custkey LIMIT 10",
                 true,
-                Some("iceberg_integration_test_duckdb_acceleration"),
+                Some("iceberg_integration_test_cayenne_acceleration"),
             )
             .await?;
 
@@ -95,22 +97,24 @@ async fn iceberg_integration_test_duckdb_acceleration() -> Result<(), anyhow::Er
 }
 
 #[tokio::test]
-async fn iceberg_integration_test_duckdb_acceleration_restart() -> Result<(), anyhow::Error> {
+async fn iceberg_integration_test_cayenne_acceleration_restart() -> Result<(), anyhow::Error> {
     let _ = rustls::crypto::CryptoProvider::install_default(
         rustls::crypto::aws_lc_rs::default_provider(),
     );
     let _tracing = init_tracing(None);
     test_request_context()
         .scope(async {
+            let acceleration_dir = tempfile::tempdir()
+                .context("Creating the Cayenne acceleration directory both runtimes share")?;
             let mut dataset = make_iceberg_dataset("tpch_sf1", "customer", "customer")?;
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                engine: Some("duckdb".to_string()),
+                engine: Some("cayenne".to_string()),
                 mode: Mode::File,
                 params: get_params(
                     &Mode::File,
-                    Some("./iceberg_duckdb_restart.db".to_string()),
-                    "duckdb",
+                    Some(acceleration_dir.path().to_string_lossy().into_owned()),
+                    "cayenne",
                 ),
                 ..Acceleration::default()
             });
@@ -118,7 +122,7 @@ async fn iceberg_integration_test_duckdb_acceleration_restart() -> Result<(), an
             let rt = run_iceberg_test(
                 "iceberg_dataset_test",
                 dataset.clone(),
-                "SELECT * FROM customer LIMIT 10",
+                "SELECT * FROM customer ORDER BY c_custkey LIMIT 10",
                 false,
                 None,
             )
@@ -130,9 +134,9 @@ async fn iceberg_integration_test_duckdb_acceleration_restart() -> Result<(), an
             let _ = run_iceberg_test(
                 "iceberg_dataset_test",
                 dataset,
-                "SELECT * FROM customer LIMIT 10",
+                "SELECT * FROM customer ORDER BY c_custkey LIMIT 10",
                 true,
-                Some("iceberg_integration_test_duckdb_acceleration_restart"),
+                Some("iceberg_integration_test_cayenne_acceleration_restart"),
             )
             .await?;
 
@@ -194,23 +198,4 @@ pub(crate) fn make_iceberg_dataset(
     let mut dataset = Dataset::new(from, name);
     dataset.params = Some(DatasetParams::from_string_map(glue_s3_params()));
     Ok(dataset)
-}
-
-/// The S3 parameters that read the shared Glue fixture's data, from the
-/// `AWS_ICEBERG_*` environment.
-pub(crate) fn glue_s3_params() -> HashMap<String, String> {
-    HashMap::from([
-        (
-            "iceberg_s3_region".to_string(),
-            "${ env:AWS_ICEBERG_REGION }".to_string(),
-        ),
-        (
-            "iceberg_s3_access_key_id".to_string(),
-            "${ env:AWS_ICEBERG_ACCESS_KEY_ID }".to_string(),
-        ),
-        (
-            "iceberg_s3_secret_access_key".to_string(),
-            "${ env:AWS_ICEBERG_SECRET_ACCESS_KEY }".to_string(),
-        ),
-    ])
 }

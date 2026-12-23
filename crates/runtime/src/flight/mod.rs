@@ -20,11 +20,12 @@ use crate::datafusion::DataFusion;
 use crate::datafusion::app_context_extension::AppContextExtension;
 use crate::datafusion::error::{SpiceExternalError, find_datafusion_root};
 use crate::datafusion::query::{self, QueryBuilder};
-use crate::datafusion::sql_validator::validate_sql_query_read_only;
+use crate::datafusion::sql_validator::{ReadOnlyCaller, validate_sql_query_read_only};
 use crate::dataupdate::DataUpdateBroadcaster;
 use crate::egress::EgressAccount;
 use crate::opentelemetry::create_metrics_service;
 use crate::opentelemetry_logs::create_logs_service;
+use crate::opentelemetry_traces::create_traces_service;
 use app::{App, spicepod::component::runtime::FlightIpcCompression};
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Schema};
@@ -39,9 +40,10 @@ use arrow_flight::{
     Ticket, flight_service_server::FlightServiceServer,
 };
 use arrow_ipc::{CompressionType, writer::IpcWriteOptions};
+use arrow_tools::ipc::{FLIGHT_TARGET_MESSAGE_BYTES, split_batch_for_flight};
 use bytes::Bytes;
 use cache::result::{
-    CacheStatus,
+    CacheOutcome,
     query::{QueryResult, QueryResultSource, SendableCachedRawStream},
 };
 use datafusion::common::ParamValues;
@@ -76,8 +78,9 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{Instrument, Span};
 
 mod actions;
+pub(crate) mod append_stream;
 mod async_actions;
-mod do_exchange;
+pub(crate) mod do_exchange;
 mod do_get;
 mod do_put;
 mod flightsql;
@@ -246,7 +249,7 @@ impl Service {
         sql: &str,
         parameters: Option<datafusion::common::ParamValues>,
     ) -> Result<(Schema, Option<Schema>), Status> {
-        let read_only = crate::http::v1::current_principal_requires_read_only().await;
+        let read_only = crate::auth::write_access::current_principal_requires_read_only().await;
         let query = QueryBuilder::new(sql, datafusion)
             .parameters(parameters)
             .read_only(read_only)
@@ -291,7 +294,7 @@ impl Service {
         sql: &str,
         parameters: Option<ParamValues>,
         read_only_plan: Option<LogicalPlan>,
-    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheStatus), Status> {
+    ) -> Result<(BoxStream<'static, Result<FlightData, Status>>, CacheOutcome), Status> {
         let query_builder = if let Some(plan) = read_only_plan {
             QueryBuilder::from_plan(plan, sql, Arc::clone(&datafusion))
         } else {
@@ -350,10 +353,10 @@ impl Service {
         cpu_runtime: Option<Handle>,
         memory_pool: &Arc<dyn MemoryPool>,
         request_context: Arc<RequestContext>,
-    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheStatus) {
+    ) -> (BoxStream<'static, Result<FlightData, Status>>, CacheOutcome) {
         // Reuse the same options for all messages.
         let options = ipc_write_options;
-        let cache_status = query_result.cache_status;
+        let cache_outcome = query_result.cache_outcome();
         let (raw_schema, data_stream) = match query_result.into_source() {
             QueryResultSource::CachedRaw { data, schema, .. } => {
                 (schema, FlightBatchStream::Shared(data))
@@ -422,7 +425,7 @@ impl Service {
             }),
         };
 
-        (stream.boxed(), cache_status)
+        (stream.boxed(), cache_outcome)
     }
 
     async fn wrap_response_stream_with_scope<S>(
@@ -629,11 +632,10 @@ impl Stream for InlineFlightStream {
                         &args.options,
                         &mut args.compression_context,
                     ) {
-                        Ok((dicts, batch_data)) => {
-                            for dict in dicts {
-                                this.queue_encoded(dict);
+                        Ok(messages) => {
+                            for message in messages {
+                                this.queue_encoded(message);
                             }
-                            this.queue_encoded(batch_data);
                         }
                         Err(status) => {
                             // Drop the source so a later poll cannot encode the
@@ -723,16 +725,12 @@ fn spawn_flight_encode_stream(
                         &options,
                         &mut compression_context,
                     ) {
-                        Ok((dicts, batch_data)) => {
-                            for dict in dicts {
-                                account.reserve(flight_data_size(&dict)).await;
-                                if tx.send(Ok(dict)).await.is_err() {
+                        Ok(messages) => {
+                            for message in messages {
+                                account.reserve(flight_data_size(&message)).await;
+                                if tx.send(Ok(message)).await.is_err() {
                                     return;
                                 }
-                            }
-                            account.reserve(flight_data_size(&batch_data)).await;
-                            if tx.send(Ok(batch_data)).await.is_err() {
-                                return;
                             }
                         }
                         Err(status) => {
@@ -760,8 +758,14 @@ fn spawn_flight_encode_stream(
 }
 
 /// Encode one served batch into its Flight dictionary + record-batch
-/// messages, applying the `Utf8View`/`BinaryView` → `Large*` cast when the
-/// advertised schema was expanded.
+/// messages, in send order, applying the `Utf8View`/`BinaryView` → `Large*`
+/// cast when the advertised schema was expanded.
+///
+/// A batch over [`FLIGHT_TARGET_MESSAGE_BYTES`] is split into zero-copy row
+/// slices first, each its own record-batch message, so one large batch (an
+/// accelerator scan, a coalesced sort, an engine that returns its whole
+/// result at once) never becomes a message over a client's gRPC receive
+/// limit — 4 MiB by default in tonic, grpc-go and grpc-java.
 ///
 /// [`ServedFlightBatch::Owned`] is moved into the cast so a non-cache Flight
 /// query does not pay `RecordBatch::clone` before `cast_view_columns`.
@@ -774,7 +778,7 @@ fn encode_flight_batch(
     dict_tracker: &mut DictionaryTracker,
     options: &IpcWriteOptions,
     compression_context: &mut IpcWriteContext,
-) -> Result<(Vec<FlightData>, FlightData), Status> {
+) -> Result<Vec<FlightData>, Status> {
     let cast;
     let batch = if needs_view_cast {
         let owned = match batch {
@@ -788,14 +792,18 @@ fn encode_flight_batch(
         batch.as_record_batch()
     };
 
-    let (dicts, batch_data) = encoder
-        .encode(batch, dict_tracker, options, compression_context)
-        .map_err(|e| Status::internal(e.to_string()))?;
-
-    Ok((
-        dicts.into_iter().map(Into::into).collect(),
-        batch_data.into(),
-    ))
+    // `RecordBatch::clone` is a handful of `Arc` bumps; the slices share the
+    // batch's buffers.
+    let slices = split_batch_for_flight(batch.clone(), FLIGHT_TARGET_MESSAGE_BYTES);
+    let mut messages = Vec::with_capacity(slices.len());
+    for slice in &slices {
+        let (dicts, batch_data) = encoder
+            .encode(slice, dict_tracker, options, compression_context)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        messages.extend(dicts.into_iter().map(Into::into));
+        messages.push(batch_data.into());
+    }
+    Ok(messages)
 }
 
 /// Heap/wire bytes a single [`FlightData`] message occupies while buffered for
@@ -899,24 +907,58 @@ pub(crate) fn transaction_outcome_to_flight_stream(
         result,
         reservation,
     } = outcome;
-    let batches = result.map(|(batches, _)| batches).unwrap_or_default();
+    let batches = result.map_or_default(|(batches, _)| batches);
     record_batches_to_flight_stream(batches).map(move |item| {
         let _held = &reservation;
         item
     })
 }
 
-/// Returns `true` when the request has an authenticated principal that
-/// lacks write permission (`"write"` or `"read_write"` group).
-/// Returns `false` when there is no principal (auth not configured)
-/// or the principal has write access.
+/// Returns `true` when the request may only read: its principal lacks write permission
+/// (`"write"` or `"read_write"` group), or it has none and
+/// [`crate::cluster::peer::request_without_credentials_is_read_only`] says so. A request
+/// without credentials has no principal unless it is the local operator, on a loopback-only
+/// listener of a runtime without `runtime.auth` (see `runtime_auth::anonymous`).
 pub(crate) fn is_auth_read_only(context: &RequestContext) -> bool {
-    context.auth_principal().is_some_and(|principal| {
-        !principal
-            .groups()
-            .iter()
-            .any(|g| *g == "write" || *g == "read_write")
-    })
+    match context.auth_principal() {
+        Some(principal) => !runtime_auth::principal_has_write_access(principal),
+        None => crate::cluster::peer::request_without_credentials_is_read_only(context),
+    }
+}
+
+/// Why `context` may not write, for a Flight call that changes data: `read_only_key` for a
+/// principal without write access, or the refusal of a request without credentials that may
+/// only read ([`crate::cluster::peer::request_without_credentials_is_read_only`]). `None` when
+/// it may write.
+pub(crate) fn write_access_refusal(
+    context: &RequestContext,
+    read_only_key: &str,
+) -> Option<String> {
+    match context.auth_principal() {
+        Some(principal) if runtime_auth::principal_has_write_access(principal) => None,
+        Some(_) => Some(read_only_key.to_string()),
+        None if crate::cluster::peer::request_without_credentials_is_read_only(context) => {
+            Some(runtime_auth::anonymous::write_route_refusal())
+        }
+        None => None,
+    }
+}
+
+/// The refusal of a Flight write (a `DoPut` or a statement update) that arrives without
+/// credentials and that the scheduler did not forward.
+///
+/// On an executor's Flight server it came from another cluster node, which the executor does
+/// not take writes from: it is refused as unauthenticated. On any other listener it reached
+/// Spice over the network or through a proxy, which a runtime without `runtime.auth` serves
+/// read-only (`runtime.auth` refuses a request without credentials before it gets here).
+pub(crate) fn write_without_credentials_refusal(context: &RequestContext) -> Status {
+    if crate::cluster::peer::cluster_peer_role(context).is_some() {
+        Status::unauthenticated(
+            "Flight DoPut requires authentication.\nFor auth details, visit https://spiceai.org/docs/api/auth",
+        )
+    } else {
+        Status::permission_denied(runtime_auth::anonymous::write_route_refusal())
+    }
 }
 
 /// If the current principal is read-only, validates that `sql` does not contain
@@ -954,7 +996,7 @@ pub(crate) async fn check_read_only_sql(
     } else {
         plan
     };
-    if let Err(e) = validate_sql_query_read_only(&plan) {
+    if let Err(e) = validate_sql_query_read_only(&plan, ReadOnlyCaller::of(context)) {
         return Err(Status::permission_denied(format!(
             "Write access denied. {e}"
         )));
@@ -997,7 +1039,9 @@ pub(crate) fn transaction_error_to_status(error: query::TransactionError) -> Sta
     use query::TransactionError;
     match error {
         TransactionError::Rejected(message) => Status::invalid_argument(message),
-        TransactionError::Plan(e) | TransactionError::Stream(e) => handle_datafusion_error(&e),
+        TransactionError::Plan(e)
+        | TransactionError::Stream(e)
+        | TransactionError::ResultTooLarge(e) => handle_datafusion_error(&e),
         TransactionError::Query(e) => handle_query_error(e),
         TransactionError::Conflict { table } => Status::aborted(format!(
             "transaction write conflict on '{table}': a participant table changed since the transaction started; retry"
@@ -1031,6 +1075,14 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
         },
         DataFusionError::SchemaError(schema_err, _) => {
             Status::invalid_argument(format!("{schema_err}"))
+        }
+        // Data a connector refused as a compression bomb: the query is the client's to
+        // change, so a client error, as `/v1/sql` answers it.
+        DataFusionError::External(e)
+            if data_components::refusal::is_compression_refusal(e.as_ref())
+                || data_components::refusal::is_request_bound_refusal(e.as_ref()) =>
+        {
+            Status::invalid_argument(e.to_string())
         }
         DataFusionError::External(e) => {
             if let Some(e) = e.downcast_ref::<SpiceExternalError>() {
@@ -1227,6 +1279,17 @@ pub async fn start(
 
     let server = configure_flight_server_transport(Server::builder());
     let auth_configured = endpoint_auth.flight_basic_auth.is_some();
+    // Without `runtime.auth` and a required client certificate, a request may arrive without
+    // credentials; this listener's bind address decides how it is served.
+    let serves_anonymous_requests = !auth_configured
+        && !tls_config.as_ref().is_some_and(|tls| {
+            matches!(
+                tls.client_auth,
+                runtime_tls::ClientAuthEnforcement::Required
+            )
+        });
+    let anonymous_access =
+        (!auth_configured).then(|| runtime_auth::AnonymousAccess::of_listener(&bind_address));
     let session_aware_auth = session_auth::with_session_awareness(
         endpoint_auth.flight_basic_auth,
         session_store.clone(),
@@ -1236,15 +1299,19 @@ pub async fn start(
         .layer(BasicAuthLayer::new(session_aware_auth))
         .into_inner();
 
-    // Create the OpenTelemetry MetricsService. Pass a weak runtime handle so ingest can
-    // evolve an accelerated metric table's schema in place when new dimensions arrive.
+    // Create the OpenTelemetry MetricsService, LogsService and TraceService. Pass a weak
+    // runtime handle so ingest finds the datasets that store each signal, and can evolve an
+    // accelerated metric table's schema in place when new dimensions arrive.
     let query_engine: Arc<dyn runtime_query_engine::query_engine::QueryEngine> = rt.datafusion();
     let otel_logs_service =
         create_logs_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
+    let otel_traces_service =
+        create_traces_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
     let otel_service = create_metrics_service(query_engine, Some(Arc::downgrade(&rt)));
 
-    // Get job executor if available (cluster mode)
-    let job_executor = rt.job_executor();
+    // Shared job executor slot (cluster scheduler only). The scheduler fills it after this
+    // server starts, so the middleware resolves it per request instead of copying it here.
+    let job_executor = rt.job_executor_handle();
     let flight_write_rate_limit_enabled = rt.flight_write_rate_limit_enabled();
 
     let mut server = server
@@ -1258,6 +1325,7 @@ pub async fn start(
         // principal is already present).
         .layer(mtls::MtlsLayer::new(identity_source))
         .layer(auth_layer)
+        .layer(middleware::AnonymousAccessLayer::new(anonymous_access))
         .layer(FlightSessionLayer::new(
             rt.datafusion(),
             session_store,
@@ -1271,7 +1339,8 @@ pub async fn start(
     let server = server
         .add_service(spice_flight_service)
         .add_service(otel_service)
-        .add_service(otel_logs_service);
+        .add_service(otel_logs_service)
+        .add_service(otel_traces_service);
 
     let serve_result = if let Some(ref tls_config) = tls_config {
         // TLS path: bind a TCP listener ourselves, run tokio-rustls per
@@ -1293,6 +1362,9 @@ pub async fn start(
         // Bind succeeded; emit the started log + metric now so a failed
         // bind doesn't show up as a phantom "Flight listening" line.
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
+        if serves_anonymous_requests {
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
+        }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         let incoming = runtime_tls::flight_incoming::tls_incoming(
             listener,
@@ -1311,12 +1383,18 @@ pub async fn start(
         // is_address_in_use_error mapping below still surfaces
         // bind-time failures to the caller.
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
+        if serves_anonymous_requests {
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
+        }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         server
             .serve_with_shutdown(bind_address, token.cancelled())
             .await
     } else {
         tracing::info!("Spice Runtime Flight listening on {bind_address}");
+        if serves_anonymous_requests {
+            crate::http_server::log_anonymous_access("Flight", &bind_address);
+        }
         runtime_metrics::spiced_runtime::FLIGHT_SERVER_START.add(1, &[]);
         server.serve(bind_address).await
     };
@@ -1346,13 +1424,14 @@ pub struct RateLimits {
     /// Whether write rate limiting is enabled. When `false`, the rate limiter
     /// layer is still present but the check function always succeeds.
     flight_write_enabled: AtomicBool,
-    /// Rate limit applied to every request served by the `/metrics` HTTP endpoint
-    /// (both local scrapes and `?scope=cluster` fan-out). It is independent of the
-    /// data-path write limit so that clients can still retrieve observability data
-    /// even when their data requests are rate-limited. Because this throttles all
-    /// `/metrics` callers, lowering it to protect the expensive cluster fan-out
-    /// will also throttle ordinary local Prometheus scrapes.
+    /// Rate limit applied to the `/metrics` HTTP endpoint's scrapes of this
+    /// instance. It is independent of the data-path write limit so that clients
+    /// can still retrieve observability data even when their data requests are
+    /// rate-limited.
     pub metrics_endpoint_limit: Quota,
+    /// Rate limit applied to `/metrics?scope=cluster`, where each request fans
+    /// out to the cluster's nodes.
+    pub cluster_metrics_limit: Quota,
 }
 
 impl RateLimits {
@@ -1397,11 +1476,16 @@ impl Default for RateLimits {
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
             flight_write_enabled: AtomicBool::new(true),
-            // Allow 100 /metrics HTTP requests every 60 seconds by default.
-            // This is a separate limiter from the data-path write limit so that
-            // clients can still retrieve observability data even when data
-            // requests are rate-limited.
+            // Allow 1,200 /metrics HTTP requests every 60 seconds by default, in
+            // bursts of at most 100
             metrics_endpoint_limit: Quota::per_minute(
+                NonZeroU32::new(1_200).unwrap_or_else(|| unreachable!("1,200 is always non-zero")),
+            )
+            .allow_burst(
+                NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
+            ),
+            // Allow 100 /metrics?scope=cluster HTTP requests every 60 seconds by default
+            cluster_metrics_limit: Quota::per_minute(
                 NonZeroU32::new(100).unwrap_or_else(|| unreachable!("100 is always non-zero")),
             ),
         }
@@ -1412,15 +1496,72 @@ impl Default for RateLimits {
 mod tests {
     use super::*;
     use arrow::array::{
-        ArrayRef, DictionaryArray, Int64Array, StringArray, StringViewArray, StructArray,
+        Array, ArrayRef, DictionaryArray, Int64Array, StringArray, StringViewArray, StructArray,
     };
     use arrow::datatypes::{Field, Fields, Int32Type, SchemaRef};
+    use cache::result::CacheStatus;
     use datafusion::execution::SendableRecordBatchStream;
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use datafusion::physical_plan::RecordBatchStream;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::FutureExt;
     use runtime_request_context::Protocol;
+
+    /// Data refused as a compression bomb is a client error with the refusal's own
+    /// message, however it was wrapped; text alone does not make an error one.
+    #[test]
+    fn a_compression_refusal_is_a_client_error_by_its_type() {
+        let refusal = http_body_limit::Error::CompressionRatio {
+            codec: http_body_limit::Codec::Gzip,
+            input: http_body_limit::Input::File,
+            decoded: 67_200_000,
+            received: 33_600,
+        };
+        let typed =
+            http_body_limit::CompressionRefusal::new("a reworded refusal".to_string(), &refusal)
+                .expect("a compression refusal");
+        let error = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(typed))),
+        );
+        let status = handle_datafusion_error(&error);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "a reworded refusal");
+
+        let text_only = DataFusionError::External(Box::new(std::io::Error::other(
+            "the response was refused as a compression bomb",
+        )));
+        assert_eq!(
+            handle_datafusion_error(&text_only).code(),
+            tonic::Code::Internal
+        );
+    }
+
+    /// A query over an HTTP dataset's request bound is a client error with the
+    /// refusal's own message, however it was wrapped; text alone does not make an
+    /// error one.
+    #[test]
+    fn a_request_bound_refusal_is_a_client_error_by_its_type() {
+        let error = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(
+                data_components::http::provider::Error::TooManyRequests {
+                    message: "a reworded request-bound refusal".to_string(),
+                },
+            ))),
+        );
+        let status = handle_datafusion_error(&error);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "a reworded request-bound refusal");
+
+        let text_only = DataFusionError::External(Box::new(std::io::Error::other(
+            "set `max_request_partitions` on the dataset",
+        )));
+        assert_eq!(
+            handle_datafusion_error(&text_only).code(),
+            tonic::Code::Internal
+        );
+    }
 
     /// The messages a Flight response sent, and the failure that ended it, if any.
     type Sent = (Vec<FlightData>, Option<(tonic::Code, String)>);
@@ -1495,6 +1636,80 @@ mod tests {
 
     fn batch(schema: &SchemaRef, columns: Vec<ArrayRef>) -> RecordBatch {
         RecordBatch::try_new(Arc::clone(schema), columns).expect("record batch")
+    }
+
+    /// One batch whose single message would be over a gRPC client's default 4 MiB
+    /// receive limit — the ~7.6 MB message an accelerated `SELECT *` sent — must go
+    /// out as several messages under it, on the inline, encode-task and cached-raw
+    /// paths alike, with every row arriving in order.
+    #[tokio::test]
+    async fn a_large_batch_is_sent_as_messages_under_the_client_receive_limit() {
+        const CLIENT_DEFAULT_DECODE_LIMIT: usize = 4 * 1024 * 1024;
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("js", DataType::Utf8View, false),
+        ]));
+        let rows = 32_768_i64;
+        let pad = "x".repeat(231);
+        let ids: Vec<i64> = (0..rows).collect();
+        let large = batch(
+            &schema,
+            vec![
+                Arc::new(Int64Array::from(ids.clone())) as ArrayRef,
+                Arc::new(StringViewArray::from_iter_values(
+                    ids.iter().map(|i| format!("{i:09}{pad}")),
+                )) as ArrayRef,
+            ],
+        );
+        assert!(large.get_array_memory_size() > CLIENT_DEFAULT_DECODE_LIMIT);
+
+        for (path, response) in [
+            ("inline", respond(&schema, vec![Ok(large.clone())], true)),
+            (
+                "encode task",
+                respond(&schema, vec![Ok(large.clone())], false),
+            ),
+            (
+                "cached raw",
+                respond_cached_raw(&schema, vec![large.clone()]),
+            ),
+        ] {
+            let (messages, failure) = sent(response).await;
+            assert_eq!(failure, None, "{path}");
+            for message in &messages {
+                let bytes = message.data_header.len() + message.data_body.len();
+                assert!(
+                    bytes <= CLIENT_DEFAULT_DECODE_LIMIT,
+                    "{path}: a {bytes}-byte message exceeds the client limit"
+                );
+            }
+            let decoded =
+                arrow_flight::utils::flight_data_to_batches(&messages).expect("decode messages");
+            assert!(decoded.len() > 1, "{path}: the batch was not split");
+            let decoded_ids: Vec<i64> = decoded
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(decoded_ids, ids, "{path}");
+            let last = decoded.last().expect("a batch");
+            let js = arrow::compute::cast(last.column(1), &DataType::Utf8).expect("cast js");
+            let js = js
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("js column");
+            assert_eq!(
+                js.value(js.len() - 1),
+                format!("{:09}{pad}", rows - 1),
+                "{path}"
+            );
+        }
     }
 
     /// A result encoded on the request's task must send exactly the messages the
@@ -1990,7 +2205,7 @@ mod tests {
         );
         let (messages, error) = sent(response).await;
         assert!(error.is_none(), "{error:?}");
-        assert!(!messages.is_empty());
+        assert_ne!(messages, [] as [FlightData; 0]);
         assert_eq!(pool.reserved(), 0);
     }
 
@@ -2205,7 +2420,7 @@ mod tests {
         )
         .expect("record batch");
         let outcome = query::TransactionOutcome {
-            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss)),
+            result: Some((vec![batch], cache::result::CacheStatus::CacheMiss.into())),
             reservation,
         };
 

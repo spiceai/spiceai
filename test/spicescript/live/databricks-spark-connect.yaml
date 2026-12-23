@@ -1,0 +1,122 @@
+name: databricks-spark-connect
+tags: [manual]
+duration: 39s
+requires-env:
+  - DATABRICKS_HOST
+  - DATABRICKS_CLUSTER_ID
+  - DATABRICKS_OIDC_CLIENT_ID
+  - DATABRICKS_OIDC_AUDIENCE
+  - ACTIONS_ID_TOKEN_REQUEST_URL
+  - ACTIONS_ID_TOKEN_REQUEST_TOKEN
+description: >
+  Databricks catalogs (mode: spark_connect) read through a running cluster,
+  authenticating by workload identity federation: a catalog registers the
+  tables its `include` patterns name and no others, with their schemas, and
+  answers with their rows (TPC-H's own, and a demo table's). Needs
+  DATABRICKS_HOST, DATABRICKS_CLUSTER_ID (a cluster that is running: CI starts
+  it only on a `trunk_tests.yml` dispatch with `manual_live`, hence the `manual`
+  tag), DATABRICKS_OIDC_CLIENT_ID,
+  DATABRICKS_OIDC_AUDIENCE and a GitHub Actions job with `id-token: write`.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: databricks-spark-connect
+  catalogs:
+    - from: databricks:spiceai_ci
+      name: db_uc
+      include: ['tpch.*']
+      params: &spark
+        mode: spark_connect
+        databricks_endpoint: ${env:DATABRICKS_HOST}
+        databricks_cluster_id: ${env:DATABRICKS_CLUSTER_ID}
+        databricks_client_id: ${secrets:DATABRICKS_OIDC_CLIENT_ID}
+        databricks_token_audience: ${secrets:DATABRICKS_OIDC_AUDIENCE}
+    - from: databricks:spiceai_ci
+      name: db_ds
+      include: ['tpcds.catalog_sales']
+      params: *spark
+    - from: databricks:catalog-dash-test
+      name: db_demo
+      include: ['default.databricks_demo']
+      params: *spark
+
+steps:
+  - start: { ready-timeout: 5m }
+  # `spiceai_ci` also holds `tpcds` and `integration`, which `include` leaves out.
+  - query: >
+      SELECT DISTINCT table_schema FROM information_schema.tables
+      WHERE table_catalog = 'db_uc' AND table_schema <> 'information_schema'
+    expect: { rows: [[tpch]] }
+  # TPC-H 1.5: the eight tables, LINEITEM's sixteen columns.
+  - query: >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'db_uc' AND table_schema = 'tpch'
+    expect:
+      rows: [[customer], [lineitem], [nation], [orders], [part], [partsupp], [region], [supplier]]
+  - query: >
+      SELECT count(*) AS n FROM information_schema.columns
+      WHERE table_catalog = 'db_uc' AND table_schema = 'tpch' AND table_name = 'lineitem'
+    expect: { rows: [['16']] }
+  - query: SELECT r_regionkey, r_name FROM db_uc.tpch.region
+    expect:
+      rows: [['0', AFRICA], ['1', AMERICA], ['2', ASIA], ['3', EUROPE], ['4', MIDDLE EAST]]
+  # The first rows dbgen writes at scale factor 1: DuckDB's `dbgen(sf=1)` writes the same
+  # values in every column but `l_comment`, whose text its generator draws differently.
+  - query: >
+      SELECT l_orderkey, l_partkey, l_suppkey, l_linenumber, l_quantity, l_extendedprice, l_discount,
+        l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, l_receiptdate, l_shipinstruct,
+        l_shipmode
+      FROM db_uc.tpch.lineitem ORDER BY l_orderkey, l_linenumber LIMIT 10
+    expect:
+      rows:
+        - ['1', '155190', '7706', '1', '17.00', '21168.23', '0.04', '0.02', 'N', 'O', '1996-03-13', '1996-02-12', '1996-03-22', 'DELIVER IN PERSON', 'TRUCK']
+        - ['1', '67310', '7311', '2', '36.00', '45983.16', '0.09', '0.06', 'N', 'O', '1996-04-12', '1996-02-28', '1996-04-20', 'TAKE BACK RETURN', 'MAIL']
+        - ['1', '63700', '3701', '3', '8.00', '13309.60', '0.10', '0.02', 'N', 'O', '1996-01-29', '1996-03-05', '1996-01-31', 'TAKE BACK RETURN', 'REG AIR']
+        - ['1', '2132', '4633', '4', '28.00', '28955.64', '0.09', '0.06', 'N', 'O', '1996-04-21', '1996-03-30', '1996-05-16', 'NONE', 'AIR']
+        - ['1', '24027', '1534', '5', '24.00', '22824.48', '0.10', '0.04', 'N', 'O', '1996-03-30', '1996-03-14', '1996-04-01', 'NONE', 'FOB']
+        - ['1', '15635', '638', '6', '32.00', '49620.16', '0.07', '0.02', 'N', 'O', '1996-01-30', '1996-02-07', '1996-02-03', 'DELIVER IN PERSON', 'MAIL']
+        - ['2', '106170', '1191', '1', '38.00', '44694.46', '0.00', '0.05', 'N', 'O', '1997-01-28', '1997-01-14', '1997-02-02', 'TAKE BACK RETURN', 'RAIL']
+        - ['3', '4297', '1798', '1', '45.00', '54058.05', '0.06', '0.00', 'R', 'F', '1994-02-02', '1994-01-04', '1994-02-23', 'NONE', 'AIR']
+        - ['3', '19036', '6540', '2', '49.00', '46796.47', '0.10', '0.00', 'R', 'F', '1993-11-09', '1993-12-20', '1993-11-24', 'TAKE BACK RETURN', 'RAIL']
+        - ['3', '128449', '3474', '3', '27.00', '39890.88', '0.06', '0.07', 'A', 'F', '1994-01-16', '1993-11-22', '1994-01-23', 'DELIVER IN PERSON', 'SHIP']
+  # TPC-DS at scale factor 1 (DuckDB's `dsdgen(sf=1)` agrees): every CATALOG_SALES row
+  # read, and its 34 columns.
+  - query: SELECT count(*) AS n FROM db_ds.tpcds.catalog_sales
+    expect: { rows: [['1441548']] }
+  - query: >
+      SELECT count(*) AS n FROM information_schema.columns
+      WHERE table_catalog = 'db_ds' AND table_name = 'catalog_sales'
+    expect: { rows: [['34']] }
+  - query: >
+      SELECT column_name FROM information_schema.columns
+      WHERE table_catalog = 'db_demo' AND table_schema = 'default'
+        AND table_name = 'databricks_demo'
+      ORDER BY ordinal_position
+    expect:
+      rows: [[network], [isp], [organization], [autonomous_system_number],
+             [autonomous_system_organization], [mobile_country_code], [mobile_network_code]]
+  # Sorted and limited by Spark, not by Spice.
+  - explain: >
+      SELECT * FROM db_demo.default.databricks_demo
+      ORDER BY network, isp LIMIT 10
+    contains: ['VirtualExecutionPlan name=SparkConnect']
+    omits: [SortExec, GlobalLimitExec]
+  # The table's first rows by network: the deleted Rust test's snapshot, which
+  # Spark Connect still returned on trunk_tests run 47469947195. Not yet checked
+  # against a direct Databricks query (`radoslav_ja?ar` may be a mangled `č`).
+  - query: >
+      SELECT * FROM db_demo.default.databricks_demo
+      ORDER BY network, isp LIMIT 10
+    expect:
+      rows:
+        - [1.0.128.0/17, TOT Public Company Limited, TOT Public Company Limited, null, null, null, null]
+        - [1.128.0.0/11, Telstra Internet, Telstra Internet, '1221', Telstra Pty Ltd, null, null]
+        - [100.43.128.0/24, Firecold_Inc, Firecold_Inc, null, null, null, null]
+        - [100.43.129.0/26, bernice_ulloa, bernice_ulloa, null, null, null, null]
+        - [100.43.129.128/28, dewei_feng, dewei_feng, null, null, null, null]
+        - [100.43.129.144/28, radoslav_ja?ar, radoslav_ja?ar, null, null, null, null]
+        - [100.43.129.160/28, jakub_henderson, jakub_henderson, null, null, null, null]
+        - [100.43.129.176/28, elisa_blom, elisa_blom, null, null, null, null]
+        - [100.43.129.192/29, gertrude_burnham, gertrude_burnham, null, null, null, null]
+        - [100.43.129.200/29, mariam_lovett, mariam_lovett, null, null, null, null]

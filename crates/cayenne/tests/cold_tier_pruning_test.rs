@@ -32,10 +32,11 @@ use crate::common;
 
 use std::sync::Arc;
 
-use arrow::array::{BinaryArray, Int64Array};
+use arrow::array::{BinaryArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use cayenne::metadata::{CreateTableOptions, DeletionMode, VortexConfig};
+use cayenne::provider::partition_key::PartitionKeyField;
 use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::physical_plan::ExecutionPlan;
@@ -44,6 +45,7 @@ use datafusion_common::ScalarValue;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_expr::dml::InsertOp;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -315,7 +317,10 @@ async fn test_warm_tier_normalized_clustering_prunes_both_dimensions_impl(
         table.effective_sort_columns_for_rewrite().is_empty(),
         "automatic/inferred sort columns must be disabled by explicit cluster_by"
     );
-    table.sort_and_rewrite_data(1024 * 1024).await?;
+    assert!(
+        table.force_full_compaction().await?,
+        "the full compaction must commit"
+    );
 
     let all_files = planned_files_for(&ctx, "SELECT id FROM warm_cluster_prune_t").await?;
     assert!(
@@ -364,6 +369,199 @@ async fn test_warm_tier_normalized_clustering_prunes_both_dimensions_impl(
         .await?,
         expected_tenant
     );
+    Ok(())
+}
+
+test_with_backends!(test_warm_tier_single_column_clustering_separates_shared_prefixes_impl);
+test_with_backends!(test_cold_tier_single_column_clustering_separates_shared_prefixes_impl);
+test_with_backends!(test_replace_single_column_clustering_separates_shared_prefixes_impl);
+
+const PREFIX_TENANTS: i64 = 32;
+const PREFIX_SLOTS: i64 = 2;
+/// The tenant whose rows have a NULL `scope_name`.
+const NULL_TENANT: i64 = PREFIX_TENANTS - 1;
+
+fn prefixed_tenant_of(row: i64) -> i64 {
+    (row * 7) % PREFIX_TENANTS
+}
+
+/// Tenant names whose first 16 bytes are identical, like OTLP scope names.
+fn prefixed_tenant_name(tenant: i64) -> String {
+    format!("io.opentelemetry.instrumentation.tenant-{tenant:02}")
+}
+
+/// The rewrite [`assert_shared_prefix_tenants_prune`] runs over the inserted rows.
+#[derive(Clone, Copy)]
+enum PrefixRewrite {
+    WarmCompaction,
+    ColdPromotion,
+    /// A whole-table replace writes the rows in one `INSERT OVERWRITE`.
+    Replace,
+}
+
+async fn test_warm_tier_single_column_clustering_separates_shared_prefixes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::WarmCompaction, false).await
+}
+
+async fn test_cold_tier_single_column_clustering_separates_shared_prefixes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::ColdPromotion, false).await
+}
+
+async fn test_replace_single_column_clustering_separates_shared_prefixes_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::Replace, false).await
+}
+
+#[tokio::test]
+async fn test_partitioned_warm_tier_single_column_clustering_separates_shared_prefixes()
+-> TestResult<()> {
+    let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+    assert_shared_prefix_tenants_prune(&fixture, PrefixRewrite::WarmCompaction, true).await
+}
+
+/// A rewrite clustered on one string column must give each file a narrow range
+/// of that column even when every value shares a long prefix, so a tenant filter
+/// skips most files. A partitioned table splits rows by `id % PREFIX_SLOTS`,
+/// and its files are clustered within each partition.
+async fn assert_shared_prefix_tenants_prune(
+    fixture: &common::TestFixture,
+    rewrite: PrefixRewrite,
+    partitioned: bool,
+) -> TestResult<()> {
+    const TABLE: &str = "prefix_cluster_t";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("scope_name", DataType::Utf8, true),
+        Field::new("pad", DataType::Binary, false),
+    ]));
+    let cold_dir = fixture.temp_dir.path().join("cold");
+    std::fs::create_dir_all(&cold_dir)?;
+    let vortex_config = match rewrite {
+        PrefixRewrite::WarmCompaction | PrefixRewrite::Replace => VortexConfig {
+            cluster_by: vec!["scope_name".to_string()],
+            target_vortex_file_size_mb: 1,
+            ..VortexConfig::default()
+        },
+        PrefixRewrite::ColdPromotion => VortexConfig {
+            cold_tier_location: Some(format!("file://{}", cold_dir.to_string_lossy())),
+            cluster_by: vec!["scope_name".to_string()],
+            cold_tier_warm_max_files: 1,
+            cold_target_file_size_mb: 1,
+            // One sort run: separately sorted runs each hold every tenant.
+            cold_clustering_run_size_mb: Some(1024),
+            deletion_mode: DeletionMode::Key,
+            ..VortexConfig::default()
+        },
+    };
+    let catalog: Arc<dyn MetadataCatalog> =
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let ctx = SessionContext::new();
+    let table = Arc::new(if partitioned {
+        let options = CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: fixture.data_store.base_path(TABLE),
+            partition_column: None,
+            vortex_config,
+        };
+        fixture
+            .data_store
+            .create_with(catalog, ctx.runtime_env(), options, |builder| {
+                builder.with_partition_key(vec![PartitionKeyField {
+                    name: "slot".to_string(),
+                    expression: format!("id % {PREFIX_SLOTS}"),
+                    expr: col("id") % lit(PREFIX_SLOTS),
+                }])
+            })
+            .await?
+    } else {
+        let options = CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: None,
+            base_path: fixture.data_path.to_string_lossy().to_string(),
+            partition_column: None,
+            vortex_config,
+        };
+        CayenneTableProvider::create_table(catalog, options, ctx.runtime_env()).await?
+    });
+    ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from((0..CLUSTER_ROWS).collect::<Vec<_>>())),
+            Arc::new(StringArray::from_iter((0..CLUSTER_ROWS).map(|row| {
+                let tenant = prefixed_tenant_of(row);
+                (tenant != NULL_TENANT).then(|| prefixed_tenant_name(tenant))
+            }))),
+            Arc::new(BinaryArray::from_iter_values(
+                (0..CLUSTER_ROWS).map(cluster_pad),
+            )),
+        ],
+    )?;
+    if matches!(rewrite, PrefixRewrite::Replace) {
+        common::write_batches(table.as_ref(), vec![batch], InsertOp::Overwrite).await?;
+    } else {
+        common::insert_batch(table.as_ref(), batch).await?;
+    }
+    table.flush_pending_maintenance().await?;
+    table.checkpoint_inlined_data().await?;
+    table.checkpoint_mem_tier().await?;
+    match rewrite {
+        PrefixRewrite::WarmCompaction => assert!(
+            table.force_full_compaction().await?,
+            "the full compaction must commit"
+        ),
+        PrefixRewrite::ColdPromotion => assert!(
+            table.promote_warm_to_cold().await?,
+            "promotion should fire with cold_tier_warm_max_files = 1"
+        ),
+        PrefixRewrite::Replace => {}
+    }
+
+    let all_files = planned_distinct_files_for(&ctx, &format!("SELECT id FROM {TABLE}")).await?;
+    assert!(
+        all_files >= 8,
+        "the rewrite must roll several files so pruning is observable, got {all_files}"
+    );
+
+    // A tenant's rows are one contiguous range of the clustered order in each partition.
+    let per_tenant_limit = if partitioned { 2 * PREFIX_SLOTS } else { 2 };
+    let mut planned = 0;
+    for tenant in 0..NULL_TENANT {
+        let name = prefixed_tenant_name(tenant);
+        let sql = format!("SELECT id FROM {TABLE} WHERE scope_name = '{name}'");
+        let files = planned_distinct_files_for(&ctx, &sql).await?;
+        assert!(
+            i64::try_from(files)? <= per_tenant_limit,
+            "{name} planned {files} of {all_files} files; each file must hold a narrow tenant range"
+        );
+        planned += files;
+        let expected: Vec<i64> = (0..CLUSTER_ROWS)
+            .filter(|&row| prefixed_tenant_of(row) == tenant)
+            .collect();
+        assert_eq!(collect_ids(&ctx, &sql).await?, expected, "{name} rows");
+    }
+    let probed = all_files * usize::try_from(NULL_TENANT)?;
+    assert!(
+        planned * 100 <= probed * 15,
+        "tenant filters pruned only {} of {probed} planned files",
+        probed - planned
+    );
+    let expected: Vec<i64> = (0..CLUSTER_ROWS)
+        .filter(|&row| prefixed_tenant_of(row) == NULL_TENANT)
+        .collect();
+    let sql = format!("SELECT id FROM {TABLE} WHERE scope_name IS NULL");
+    assert_eq!(collect_ids(&ctx, &sql).await?, expected, "NULL tenant rows");
     Ok(())
 }
 
@@ -835,7 +1033,7 @@ async fn test_cold_tier_pk_bloom_composite_key_impl(
         "SELECT id FROM bloom_comp_t WHERE id = {id} AND region = {}",
         (region + 1) % 3
     );
-    assert!(collect_ids(&ctx, &wrong).await?.is_empty());
+    assert_eq!(collect_ids(&ctx, &wrong).await?, [] as [i64; 0]);
     assert!(
         planned_distinct_files_for(&ctx, &wrong).await? <= 2,
         "a pair no file holds is rejected by the blooms"

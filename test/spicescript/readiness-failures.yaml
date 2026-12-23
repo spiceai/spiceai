@@ -1,13 +1,19 @@
 name: readiness-failures
+duration: 165s
+tags: [long]
 description: >
   A dataset that cannot load is reported in Error with a message naming the
   table; it keeps the runtime from being ready unless the runtime is ready
   `on_registration`, and the healthy dataset beside it serves either way. A
   dataset whose source is down at its first start, or whose role may not yet
-  read the table, loads once the source lets it, without a restart.
+  read the table, loads once the source lets it, without a restart. While a
+  dataset that never loaded retries, `/v1/ready?allow_unhealthy=true` stays
+  200 through each retry, since another dataset serves.
 
 sources:
   src: { kind: postgres }
+  # Stopped before the first start, so the datasets on it fail and retry.
+  down: { kind: postgres }
 
 variants:
   runtime-on-load: {}
@@ -33,6 +39,10 @@ spicepod:
         pg_user: reader_${sources.src.namespace}
         pg_pass: reader-secret
       acceleration: { enabled: true, engine: cayenne, refresh_check_interval: 2s }
+    - from: postgres:public.r
+      name: retrying
+      params: ${sources.down.params}
+      acceleration: { enabled: true, engine: cayenne, refresh_check_interval: 2s }
 
 defaults:
   expect: { oracle: src }
@@ -48,6 +58,11 @@ steps:
         CREATE ROLE reader_${sources.src.namespace} LOGIN PASSWORD 'reader-secret';
         GRANT CONNECT ON DATABASE ${sources.src.namespace} TO reader_${sources.src.namespace};
         GRANT USAGE ON SCHEMA public TO reader_${sources.src.namespace};
+  - source-exec:
+      down: |
+        CREATE TABLE r (id int PRIMARY KEY, v text);
+        INSERT INTO r SELECT i, 'r' || i FROM generate_series(1, 30) i;
+  - stop-source: down
   # The reader role may not read `late` yet.
   - start: { ready: false }
   - query: SELECT * FROM healthy
@@ -64,6 +79,24 @@ steps:
     consistently: 5s
     only: runtime-on-load
 
+  # `retrying` has failed its first load and retries while its source is down.
+  - assert-status: { dataset: retrying, status: Error }
+    eventually: 60s
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 30s
+    except: runtime-on-registration
+  # Datasets that failed before they were ever ready do not hold back
+  # `allow_unhealthy`, also while they pass through Refreshing on a retry.
+  - http: { path: /v1/ready, query: { allow_unhealthy: 'true' } }
+    expect: { status: 200 }
+    eventually: 30s
+  - http: { path: /v1/ready, query: { allow_unhealthy: 'true' } }
+    expect: { status: 200 }
+    consistently: 30s
+  - assert-status: { dataset: retrying, status: Error }
+    eventually: 30s
+
   # Granting the read lets the dataset load, without a restart.
   - source-exec: { src: "GRANT SELECT ON late TO reader_${sources.src.namespace}" }
   - query: SELECT * FROM late
@@ -71,3 +104,19 @@ steps:
     eventually: 120s
   - assert-status: { dataset: late, status: Ready }
     eventually: 30s
+
+  # The source comes back; the retrying datasets load without a restart.
+  - start-source: down
+  - assert-status: { dataset: retrying, status: Ready }
+    eventually: 120s
+  - query: SELECT * FROM retrying
+    oracle-sql: SELECT * FROM r
+    expect: { oracle: down }
+    eventually: 30s
+  # `broken` still fails, so only `allow_unhealthy` reports ready.
+  - http: { path: /v1/ready, query: { allow_unhealthy: 'true' } }
+    expect: { status: 200 }
+    only: runtime-on-load
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    only: runtime-on-load
