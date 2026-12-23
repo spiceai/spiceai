@@ -2462,6 +2462,34 @@ pub fn single_line(message: &str) -> Cow<'_, str> {
     }
 }
 
+// DataFusion's spill writer currently reports its own budget refusal as an
+// untyped I/O error. Match only that diagnostic, never a filesystem failure.
+const SPILL_LIMIT: &str = "The shared spill limit of ";
+const DATAFUSION_SPILL_LIMIT: &str =
+    "The used disk space during the spilling process has exceeded the allowable limit of ";
+
+fn stream_error(error: DataFusionError) -> DataFusionError {
+    let error = find_datafusion_root(error);
+    let io = match error.find_root() {
+        DataFusionError::ArrowError(source, _) => match source.as_ref() {
+            arrow_schema::ArrowError::IoError(_, io) => io,
+            _ => return error,
+        },
+        DataFusionError::IoError(io) => io,
+        _ => return error,
+    };
+    if let Some((limit, _)) = io
+        .to_string()
+        .strip_prefix(DATAFUSION_SPILL_LIMIT)
+        .and_then(|message| message.split_once(". Please try increasing the config"))
+    {
+        return DataFusionError::ResourcesExhausted(format!(
+            "{SPILL_LIMIT}{limit} was reached. Process fewer rows per query or retry after other spills finish."
+        ));
+    }
+    error
+}
+
 /// The `err_code` a failure raised while batches are being polled is recorded
 /// under.
 ///
@@ -2599,7 +2627,7 @@ where
                 Poll::Ready(None)
             }
             Poll::Ready(Some(item)) => {
-                let item = item.map_err(find_datafusion_root);
+                let item = item.map_err(stream_error);
                 match &item {
                     Ok(batch) => {
                         let record_batch = batch.as_record_batch();
@@ -4184,6 +4212,13 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn stream_error_preserves_other_io_errors() {
+        let io = std::io::Error::other("write failed");
+        let error = stream_error(arrow_schema::ArrowError::from(io).into());
+        assert!(matches!(error, DataFusionError::ArrowError(..)));
+    }
 
     /// A pool refusal is the one condition this site names, in every wrapper
     /// the join and execution paths produce.

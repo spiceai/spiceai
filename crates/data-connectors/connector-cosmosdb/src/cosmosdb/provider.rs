@@ -30,8 +30,6 @@ limitations under the License.
 //!   supersets that `DataFusion` filters again (see [`super::filter`]).
 //! * Schema inferred from a sample; pin the schema via the dataset
 //!   `columns:` spicepod property when stability is required.
-//! * Retries/backoff apply to the schema-inference pass only; mid-stream
-//!   pager errors during scan execution propagate directly.
 //! * Cosmos DB Rust SDK 0.30 has limited cross-partition capabilities; see
 //!   the module-level documentation.
 
@@ -60,16 +58,22 @@ use futures::StreamExt;
 use serde_json::Value;
 use snafu::ResultExt;
 
+use azure_core::http::headers::{HeaderName, HeaderValue};
 use azure_data_cosmos::clients::ContainerClient;
-use azure_data_cosmos::{PartitionKey, Query};
+use azure_data_cosmos::{FeedPager, PartitionKey, Query, QueryOptions};
 
 use super::filter::{Parameters, Translator, property};
-use super::resilience::{CosmosResilienceConfig, ResilienceError, run_with_resilience};
+use super::resilience::{
+    CosmosResilienceConfig, ResilienceError, retry_delay, run_with_resilience,
+};
 use super::schema::{infer_schema, strip_system_fields};
 use super::{DEFAULT_SCHEMA_INFER_MAX_RECORDS, EmptyContainerSnafu, Error, JsonDecodeSnafu};
 
 /// Number of documents emitted per `RecordBatch` when streaming results.
 const STREAM_BATCH_SIZE: usize = 1024;
+
+/// Header that carries the position a query's next page starts from.
+const CONTINUATION_HEADER: HeaderName = HeaderName::from_static("x-ms-continuation");
 
 /// Configuration for a single Cosmos DB dataset.
 #[derive(Debug, Clone)]
@@ -585,19 +589,7 @@ impl ExecutionPlan for CosmosDBExec {
                 Arc::<AtomicU64>::clone(&config.resilience.inflight),
             );
 
-            let handle_stream_error = |resilience: &CosmosResilienceConfig,
-                                       endpoint: &str,
-                                       err: azure_core::Error|
-             -> DataFusionError {
-                if crate::cosmosdb::resilience::is_permanent_error(&err)
-                    && resilience.disable_on_permanent_error
-                {
-                    resilience.disabled.store(true, Ordering::Release);
-                    tracing::error!(
-                        endpoint = %endpoint,
-                        "Permanent error from Azure Cosmos DB; disabling connector. {err}"
-                    );
-                }
+            let query_failed = |err: azure_core::Error| -> DataFusionError {
                 to_df_error(Error::QueryFailed {
                     database: config.database.clone(),
                     container: config.container.clone(),
@@ -609,11 +601,12 @@ impl ExecutionPlan for CosmosDBExec {
             for (name, value) in &query.parameters {
                 request = request
                     .with_parameter(name.clone(), value)
-                    .map_err(|e| handle_stream_error(&config.resilience, &endpoint, e))?;
+                    .map_err(query_failed)?;
             }
-            let mut pager = container_client
-                .query_items::<Value>(request, PartitionKey::EMPTY, None)
-                .map_err(|e| handle_stream_error(&config.resilience, &endpoint, e))?;
+            // Where the failed page starts, and how often it was retried.
+            let mut resume_at: Option<String> = None;
+            let mut attempt = 0_u32;
+            let mut pager = query_from(&container_client, &request, None).map_err(query_failed)?;
 
             let to_batch = |docs: &[Value]| match &decode {
                 Decode::Projected => decode_batch(docs, &projected_schema, None),
@@ -628,8 +621,32 @@ impl ExecutionPlan for CosmosDBExec {
                 let Some(item) = pager.next().await else {
                     break;
                 };
-                let doc =
-                    item.map_err(|e| handle_stream_error(&config.resilience, &endpoint, e))?;
+                let doc = match item {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        // A page yields its documents only once all of it has
+                        // arrived, so none of the failed page's were read, and
+                        // reading resumes at that page without repeating a row.
+                        let failed_at = pager
+                            .into_continuation_token()
+                            .or_else(|| resume_at.clone());
+                        // Each page has its own retries. A page can be empty, so
+                        // a new position, not a document, shows progress.
+                        if failed_at != resume_at {
+                            attempt = 0;
+                        }
+                        let Some(delay) = retry_delay(&config.resilience, &endpoint, attempt, &err)
+                        else {
+                            return Err(query_failed(err));
+                        };
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        pager = query_from(&container_client, &request, failed_at.as_deref())
+                            .map_err(query_failed)?;
+                        resume_at = failed_at;
+                        continue;
+                    }
+                };
 
                 buffer.push(strip_system_fields(doc));
                 read += 1;
@@ -654,6 +671,23 @@ impl ExecutionPlan for CosmosDBExec {
 
         Ok(builder.build())
     }
+}
+
+/// Pages of `query` across every logical partition, from the page that
+/// `continuation` names, or from the first.
+fn query_from(
+    container_client: &ContainerClient,
+    query: &Query,
+    continuation: Option<&str>,
+) -> azure_core::Result<FeedPager<Value>> {
+    let mut options = QueryOptions::default();
+    if let Some(continuation) = continuation {
+        options.custom_headers.insert(
+            CONTINUATION_HEADER,
+            HeaderValue::from(continuation.to_string()),
+        );
+    }
+    container_client.query_items::<Value>(query.clone(), PartitionKey::EMPTY, Some(options))
 }
 
 fn decode_batch(
