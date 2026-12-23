@@ -1525,6 +1525,8 @@ async fn text_match_ids(
     table: &Arc<CayenneTableProvider>,
     text: &str,
 ) -> Vec<i64> {
+    use arrow::array::AsArray;
+
     let batches = ctx
         .read_table(table.local_text_match(text).expect("text match"))
         .expect("read provider")
