@@ -368,33 +368,24 @@ fn kv(k: &str, v: &str) -> KeyValue {
 mod tests {
     use super::*;
 
-    /// Every row of `payload`, with its two times.
-    fn rows(payload: Bytes) -> Vec<(u64, u64, LogRecord)> {
-        let request = ExportLogsServiceRequest::decode(payload).expect("a valid request");
-        let scopes = request.resource_logs.into_iter().flat_map(|r| r.scope_logs);
-        scopes
-            .flat_map(|scope| scope.log_records)
-            .map(|mut row| {
-                let time = std::mem::take(&mut row.time_unix_nano);
-                (time, std::mem::take(&mut row.observed_time_unix_nano), row)
-            })
-            .collect()
-    }
-
     #[test]
-    fn a_batch_sent_again_has_the_time_of_that_send_and_the_same_rows() {
+    fn a_batch_sent_again_has_the_time_of_that_send_and_is_otherwise_the_same() {
         let ring = PreBuiltBatchRing::build(7, 2, 10, 2, "NEEDLE").expect("ring");
-        let sends = [1_800_000_000_000_000_000, 1_800_000_060_000_000_123];
-        let [first, again] = sends.map(|now| rows(ring.get(1).payload_at(now)));
-        assert_eq!(first.len(), 10);
-        for (now, rows) in sends.into_iter().zip([&first, &again]) {
-            // Two services with five rows each, a nanosecond apart.
-            let times: Vec<_> = rows.iter().map(|(time, _, _)| time - now).collect();
-            assert_eq!(times, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
-            assert!(rows.iter().all(|(time, observed, _)| time == observed));
-        }
-        for ((_, _, first), (_, _, again)) in first.iter().zip(&again) {
-            assert_eq!(first, again);
+        let batch = ring.get(1);
+        let decode = |payload: Bytes| ExportLogsServiceRequest::decode(payload).expect("request");
+        for now in [1_800_000_000_000_000_000, 1_800_000_060_000_000_123] {
+            let mut expected = decode(batch.payload.clone().into());
+            // Two resource groups with five rows each, a nanosecond apart.
+            assert_eq!(expected.resource_logs.len(), 2);
+            for resource in &mut expected.resource_logs {
+                let rows = &mut resource.scope_logs[0].log_records;
+                assert_eq!(rows.len(), 5);
+                for (time, row) in (now..).zip(rows) {
+                    row.time_unix_nano = time;
+                    row.observed_time_unix_nano = time;
+                }
+            }
+            assert_eq!(decode(batch.payload_at(now)), expected);
         }
     }
 }
