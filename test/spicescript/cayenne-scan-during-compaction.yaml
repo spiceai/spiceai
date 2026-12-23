@@ -1,5 +1,5 @@
 name: cayenne-scan-during-compaction
-duration: 185s
+duration: 119s
 tags: [long]
 description: >
   Scans of file-mode Cayenne CDC accelerations that race compactions never

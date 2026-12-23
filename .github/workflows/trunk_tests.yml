@@ -278,10 +278,12 @@ jobs:
       matrix:
         include:
           # Every script in test/spicescript, `long` ones included.
-          - { name: 'spicescript: scripts (1/4)', shard: scripts-1, args: --partition 1/4 test/spicescript }
-          - { name: 'spicescript: scripts (2/4)', shard: scripts-2, args: --partition 2/4 test/spicescript }
-          - { name: 'spicescript: scripts (3/4)', shard: scripts-3, args: --partition 3/4 test/spicescript }
-          - { name: 'spicescript: scripts (4/4)', shard: scripts-4, args: --partition 4/4 test/spicescript }
+          - { name: 'spicescript: scripts (1/6)', shard: scripts-1, args: --partition 1/6 test/spicescript }
+          - { name: 'spicescript: scripts (2/6)', shard: scripts-2, args: --partition 2/6 test/spicescript }
+          - { name: 'spicescript: scripts (3/6)', shard: scripts-3, args: --partition 3/6 test/spicescript }
+          - { name: 'spicescript: scripts (4/6)', shard: scripts-4, args: --partition 4/6 test/spicescript }
+          - { name: 'spicescript: scripts (5/6)', shard: scripts-5, args: --partition 5/6 test/spicescript }
+          - { name: 'spicescript: scripts (6/6)', shard: scripts-6, args: --partition 6/6 test/spicescript }
           # --max-wait: a known-failing script otherwise waits out every
           # limit of the checks it is expected to fail.
           - { name: 'spicescript: known failing (1/2)', shard: known-failing-1, args: --partition 1/2 --max-wait 30s test/spicescript/known-failing }
