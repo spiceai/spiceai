@@ -1,5 +1,5 @@
 /*
-Copyright 2024-2025 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -36,7 +36,8 @@ use crate::embeddings::{
     FailedToCreateEmbeddingSnafu, Result as EmbedResult,
 };
 use async_openai::types::embeddings::{
-    CreateEmbeddingRequest, CreateEmbeddingRequestArgs, CreateEmbeddingResponse, EmbeddingInput,
+    CreateEmbeddingRequest, CreateEmbeddingRequestArgs, CreateEmbeddingResponse, Embedding,
+    EmbeddingInput,
 };
 
 use async_trait::async_trait;
@@ -49,6 +50,10 @@ use super::{Openai, default_rate_controller};
 pub(crate) const TEXT_EMBED_3_SMALL: &str = "text-embedding-3-small";
 
 pub const DEFAULT_EMBEDDING_MODEL: &str = TEXT_EMBED_3_SMALL;
+
+/// The error code of a rate limit, which clears by itself. An account out of quota is also refused
+/// with HTTP 429, but with the code `insufficient_quota`, and waiting does not clear that.
+const RATE_LIMIT_EXCEEDED: &str = "rate_limit_exceeded";
 
 fn default_retry_strategy() -> FibonacciBackoff {
     FibonacciBackoffBuilder::new().max_retries(Some(10)).build()
@@ -200,12 +205,12 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
                         let permit = rate_controller.acquire().await.context(FailedToAcquireRateControllerPermitSnafu)?;
                         let start = Instant::now();
 
-                        let embeddings: Vec<Vec<f32>> = client.embeddings().create_float(req.clone()).await
+                        let data = client.embeddings().create_float(req.clone()).await
                             .map(|resp| {
                                 let end = Instant::now();
                                 drop(permit);
                                 tracing::trace!("OpenAI embedding request completed in {:?}", end - start);
-                                resp.data.into_iter().map(|d| d.embedding.into()).collect::<Vec<_>>()
+                                resp.data
                             })
                             .map_err(|err| {
                                 if is_retriable_error(&err) {
@@ -225,7 +230,7 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
                                 RetryError::permanent(EmbedError::FailedToCreateEmbedding { source: err.into() })
                             })?;
 
-                        let embeddings = std::sync::Arc::new(embeddings);
+                        let embeddings = std::sync::Arc::new(vectors_in_input_order(data).map_err(RetryError::permanent)?);
                         self.put_cached_embed((&req).into(), CachedEmbeddingResult::Vector(std::sync::Arc::clone(&embeddings))).await;
 
                         Ok(embeddings)
@@ -275,11 +280,53 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
     }
 }
 
+/// The vectors of one response, in the order of the texts they embed.
+///
+/// `index` is the position of a vector's text in the request, and an endpoint may answer in any
+/// order. Some servers with the `OpenAI` API leave `index` at 0 on every vector; that says nothing
+/// about the order, so such a response is read in the order it arrived.
+///
+/// # Errors
+///
+/// Returns an error when the indexes do not give each vector a text of its own, because a vector
+/// stored beside another row's text is a wrong result.
+fn vectors_in_input_order(data: Vec<Embedding>) -> EmbedResult<Vec<Vec<f32>>> {
+    if data.iter().all(|d| d.index == 0) {
+        return Ok(data.into_iter().map(|d| d.embedding.into()).collect());
+    }
+
+    let count = data.len();
+    let mut ordered: Vec<Option<Vec<f32>>> = vec![None; count];
+    for Embedding {
+        index, embedding, ..
+    } in data
+    {
+        let slot = usize::try_from(index)
+            .ok()
+            .and_then(|i| ordered.get_mut(i))
+            .filter(|slot| slot.is_none());
+        let Some(slot) = slot else {
+            return Err(EmbedError::FailedToCreateEmbedding {
+                source: format!(
+                    "the endpoint returned {count} vectors, and `index` {index} of one is repeated or out of range, so they cannot be matched to their texts. Verify that the model's endpoint numbers its vectors from 0 in the order of the inputs"
+                )
+                .into(),
+            });
+        };
+        *slot = Some(embedding.into());
+    }
+    // `count` vectors each filled an empty slot of `count`, so none is left empty.
+    Ok(ordered.into_iter().flatten().collect())
+}
+
 fn is_retriable_error(err: &OpenAIError) -> bool {
     match err {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
-            matches!(api_err.code.as_deref(), None | Some("429" | "500" | "503"))
+            matches!(
+                api_err.code.as_deref(),
+                None | Some("429" | "500" | "503" | RATE_LIMIT_EXCEEDED)
+            )
         }
         OpenAIError::JSONDeserialize(..) => true,
         OpenAIError::Reqwest(request) => {
@@ -306,7 +353,7 @@ fn is_throttling_error(err: &OpenAIError) -> bool {
     match err {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
-            matches!(api_err.code.as_deref(), Some("429"))
+            matches!(api_err.code.as_deref(), Some("429" | RATE_LIMIT_EXCEEDED))
         }
         OpenAIError::Reqwest(request) => {
             matches!(request.status(), Some(StatusCode::TOO_MANY_REQUESTS))
@@ -360,6 +407,78 @@ fn chunk_embedding_input(input: &EmbeddingInput) -> Vec<EmbeddingInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_openai::error::ApiError;
+    use async_openai::types::embeddings::EmbeddingVector;
+
+    /// Vectors with the given indexes, where the vector of text `i` is `[i]`.
+    fn response(indexes: &[u32]) -> Vec<Embedding> {
+        indexes
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| Embedding {
+                index,
+                object: "embedding".to_string(),
+                #[expect(clippy::cast_precision_loss)]
+                embedding: EmbeddingVector::Float(vec![index as f32, position as f32]),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vectors_follow_the_index_of_their_text() {
+        let vectors = vectors_in_input_order(response(&[2, 0, 1])).expect("a permutation");
+        assert_eq!(
+            vectors,
+            vec![vec![0.0, 1.0], vec![1.0, 2.0], vec![2.0, 0.0]]
+        );
+        assert_eq!(
+            vectors_in_input_order(vec![]).expect("no vectors"),
+            Vec::<Vec<f32>>::new()
+        );
+    }
+
+    #[test]
+    fn vectors_without_an_index_keep_the_order_they_arrived_in() {
+        let vectors = vectors_in_input_order(response(&[0, 0, 0])).expect("no index given");
+        assert_eq!(
+            vectors,
+            vec![vec![0.0, 0.0], vec![0.0, 1.0], vec![0.0, 2.0]]
+        );
+    }
+
+    #[test]
+    fn vectors_that_match_no_text_are_refused() {
+        for (indexes, named) in [
+            (&[0, 1, 1][..], "`index` 1 "),
+            (&[1, 2, 3], "`index` 3 "),
+            (&[0, u32::MAX], "`index` 4294967295 "),
+        ] {
+            let err = vectors_in_input_order(response(indexes))
+                .expect_err("indexes that are not a permutation")
+                .to_string();
+            assert!(err.contains(named), "{indexes:?}: {err}");
+        }
+    }
+
+    /// The codes are the ones <https://platform.openai.com/docs/guides/error-codes> gives for
+    /// HTTP 429: a rate limit clears by itself, an exhausted quota does not.
+    #[test]
+    fn a_rate_limit_is_retried_and_an_exhausted_quota_is_not() {
+        let refusal = |code: &str| {
+            OpenAIError::ApiError(ApiError {
+                message: "refused".to_string(),
+                r#type: None,
+                param: None,
+                code: Some(code.to_string()),
+            })
+        };
+        let rate_limit = refusal("rate_limit_exceeded");
+        assert!(is_retriable_error(&rate_limit));
+        assert!(is_throttling_error(&rate_limit));
+        let quota = refusal("insufficient_quota");
+        assert!(!is_retriable_error(&quota));
+        assert!(!is_throttling_error(&quota));
+    }
 
     #[test]
     fn test_chunk_embedding_input_single_batch() {
