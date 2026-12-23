@@ -1831,8 +1831,9 @@ fn uses_small_write_refresh_profile(
 
 /// Whether gated SQL transactions stage writes on `source`: its writes go to
 /// the acceleration alone (`write_mode: acceleration`, or a sink source), or
-/// through durable write-back. Only those staged upserts validate keys through
-/// Cayenne's automatic primary-key index, so no other dataset pays for one.
+/// through durable write-back. Only those datasets take Cayenne's automatic
+/// primary-key index, through which their writes validate keys, so no other
+/// dataset pays for one.
 fn stages_transactional_writes(source: &dyn AccelerationSource, durable_write_back: bool) -> bool {
     durable_write_back
         || (source.allows_write()
