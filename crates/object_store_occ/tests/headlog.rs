@@ -162,6 +162,9 @@ async fn headlog_500_records_cold_open_and_lagging_poll() {
 struct FaultStore {
     inner: Arc<dyn ObjectStore>,
     mode: AtomicU8,
+    /// A fault for the next checkpoint object's create, kept apart from
+    /// `mode`, which every head update consumes.
+    checkpoint: AtomicU8,
     gets: AtomicUsize,
     sends: parking_lot::Mutex<Vec<(Bytes, String)>>,
 }
@@ -184,6 +187,53 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if location.as_ref().contains("/checkpoints/")
+            && matches!(options.mode, PutMode::Create)
+            && self
+                .checkpoint
+                .compare_exchange(6, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            // The create succeeds, then other bytes of the same length replace
+            // the object before the creator hears back.
+            let mut changed = payload
+                .iter()
+                .flat_map(|chunk| chunk.iter().copied())
+                .collect::<Vec<_>>();
+            let created = self.inner.put_opts(location, payload, options).await?;
+            let last = changed.len() - 20;
+            changed[last] ^= 0xff;
+            self.inner
+                .put(location, Bytes::from(changed).into())
+                .await?;
+            return Ok(created);
+        }
+        if location.as_ref().contains("/checkpoints/")
+            && matches!(options.mode, PutMode::Create)
+            && self
+                .checkpoint
+                .compare_exchange(7, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            // The create reports a version its object's `HEAD` never will, as
+            // a store answering a create and a `HEAD` from different replicas
+            // can.
+            let created = self.inner.put_opts(location, payload, options).await?;
+            return Ok(PutResult {
+                e_tag: Some(format!("other replica {:?}", created.e_tag)),
+                version: created.version,
+            });
+        }
+        if location.as_ref().contains("/checkpoints/")
+            && matches!(options.mode, PutMode::Create)
+            && self
+                .checkpoint
+                .compare_exchange(8, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            self.inner.put_opts(location, payload, options).await?;
+            return Err(lost());
+        }
         if location.as_ref().ends_with("/head") && matches!(options.mode, PutMode::Update(_)) {
             let bytes = payload
                 .iter()
@@ -260,6 +310,7 @@ async fn headlog_uncertain_responses_identical_retry_and_restart() {
         let fault = Arc::new(FaultStore {
             inner: Arc::clone(&backend.store),
             mode: AtomicU8::new(0),
+            checkpoint: AtomicU8::new(0),
             gets: AtomicUsize::new(0),
             sends: parking_lot::Mutex::new(Vec::new()),
         });
@@ -2105,9 +2156,13 @@ async fn headlog_checkpoint_refuses_a_page_the_floor_does_not_use() {
 async fn headlog_checkpoint_refuses_its_own_floor_changed() {
     for backend in backends() {
         let (mut writer, ..) = spilling_log(&backend).await;
-        changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
+        let (previous, _) = changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
         let (floor, upload) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
-        assert_eq!(upload.floor_object_bytes, 0, "the floor this writer landed");
+        assert_eq!(
+            upload.floor_object_bytes,
+            landed_floor_read(&backend, previous).await,
+            "the floor this writer landed"
+        );
         let mut changed = object(&backend, floor).await.to_vec();
         let last = changed.len() - 20;
         changed[last] ^= 0xff;
@@ -2134,6 +2189,153 @@ async fn headlog_checkpoint_refuses_its_own_floor_changed() {
             "{refused}"
         );
     }
+}
+
+/// The bytes a writer reads of the floor's object `at` it landed itself when
+/// it stages the next checkpoint: none where the store returned a version for
+/// its create, and the whole object on the local store, whose immutable
+/// creates return none, since its versions are not bound to an object's bytes.
+async fn landed_floor_read(backend: &Backend, at: u64) -> u64 {
+    if backend.prefix.as_ref() == "local" {
+        object(backend, at).await.len() as u64
+    } else {
+        0
+    }
+}
+
+/// On the local store a writer reads the floor's object it landed itself and
+/// checks it against the head's digest: a local version is the file's inode,
+/// modification time and length, which a deleted and recreated object of the
+/// same length can repeat, so its immutable creates return none to keep.
+#[tokio::test]
+async fn headlog_local_writer_reads_the_floor_it_landed() {
+    let backend = backends()
+        .into_iter()
+        .find(|backend| backend.prefix.as_ref() == "local")
+        .expect("local backend");
+    let (mut writer, ..) = spilling_log(&backend).await;
+    let (first, _) = changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
+    let (second, upload) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
+    assert_eq!(
+        upload.floor_object_bytes,
+        object(&backend, first).await.len() as u64
+    );
+    let (_, upload) = changed_floor(&mut writer, &[1, 2, 3, 4, 5], &[5]).await;
+    assert_eq!(
+        upload.floor_object_bytes,
+        object(&backend, second).await.len() as u64
+    );
+}
+
+/// A writer keeps the version the store returned for its own create, never
+/// one read afterwards: when other bytes replace its checkpoint's object
+/// before it hears back, its next checkpoint reads the object, finds it does
+/// not match the head's digest, and is refused.
+#[tokio::test]
+async fn headlog_checkpoint_refuses_a_floor_replaced_while_it_landed() {
+    let fault = Arc::new(FaultStore {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        mode: AtomicU8::new(0),
+        checkpoint: AtomicU8::new(0),
+        gets: AtomicUsize::new(0),
+        sends: parking_lot::Mutex::new(Vec::new()),
+    });
+    let backend = Backend {
+        store: Arc::clone(&fault) as Arc<dyn ObjectStore>,
+        _directory: None,
+        prefix: Path::from("memory"),
+    };
+    let (mut writer, ..) = spilling_log(&backend).await;
+    changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
+    fault.checkpoint.store(6, Ordering::SeqCst);
+    changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
+    assert_eq!(fault.checkpoint.load(Ordering::SeqCst), 0, "the object was replaced");
+    for _ in 0..7 {
+        append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+    }
+    writer.wait_for_sealing().await;
+    let at = *writer.state().head.batches.last().expect("batch");
+    let refused = writer
+        .stage_checkpoint_pages(at, || vec![listed(1), listed(2), PageOut::new(page(5))])
+        .expect("stage")
+        .await
+        .expect_err("a floor replaced while it landed is refused");
+    assert!(
+        refused.to_string().contains("does not match head"),
+        "{refused}"
+    );
+}
+
+/// A create whose response was lost, resolved by reading the object back,
+/// keeps no version: on the local store the read reports the file's inode,
+/// modification time and length, which a recreated object can repeat, so the
+/// next checkpoint reads the floor's object whole.
+#[tokio::test]
+async fn headlog_writer_reads_a_floor_whose_create_response_was_lost() {
+    let local = backends()
+        .into_iter()
+        .find(|backend| backend.prefix.as_ref() == "local")
+        .expect("local backend");
+    let fault = Arc::new(FaultStore {
+        inner: Arc::clone(&local.store),
+        mode: AtomicU8::new(0),
+        checkpoint: AtomicU8::new(0),
+        gets: AtomicUsize::new(0),
+        sends: parking_lot::Mutex::new(Vec::new()),
+    });
+    let backend = Backend {
+        store: Arc::clone(&fault) as Arc<dyn ObjectStore>,
+        _directory: local._directory,
+        prefix: local.prefix,
+    };
+    let (mut writer, ..) = spilling_log(&backend).await;
+    changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
+    fault.checkpoint.store(8, Ordering::SeqCst);
+    let (second, _) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
+    assert_eq!(fault.checkpoint.load(Ordering::SeqCst), 0, "the response was lost");
+    let (_, upload) = changed_floor(&mut writer, &[1, 2, 3, 4, 5], &[5]).await;
+    assert_eq!(
+        upload.floor_object_bytes,
+        object(&backend, second).await.len() as u64,
+        "the floor's object, read whole"
+    );
+}
+
+/// A version from the create that the object's `HEAD` does not report costs
+/// a read, not a refusal or a wrong checkpoint: the writer reads the floor's
+/// object whole, finds it matches the head's digest, and stages on it.
+#[tokio::test]
+async fn headlog_writer_reads_a_floor_whose_version_differs() {
+    let fault = Arc::new(FaultStore {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        mode: AtomicU8::new(0),
+        checkpoint: AtomicU8::new(0),
+        gets: AtomicUsize::new(0),
+        sends: parking_lot::Mutex::new(Vec::new()),
+    });
+    let backend = Backend {
+        store: Arc::clone(&fault) as Arc<dyn ObjectStore>,
+        _directory: None,
+        prefix: Path::from("memory"),
+    };
+    let (mut writer, ..) = spilling_log(&backend).await;
+    changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
+    fault.checkpoint.store(7, Ordering::SeqCst);
+    let (second, _) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
+    assert_eq!(fault.checkpoint.load(Ordering::SeqCst), 0, "the version differed");
+    let (third, upload) = changed_floor(&mut writer, &[1, 2, 3, 4, 5], &[5]).await;
+    assert_eq!(
+        upload.floor_object_bytes,
+        object(&backend, second).await.len() as u64,
+        "the floor's object, read whole"
+    );
+    let (_, upload) = changed_floor(&mut writer, &[1, 2, 3, 4, 5, 6], &[6]).await;
+    assert_eq!(upload.floor_object_bytes, 0, "a version that matches");
+    assert_eq!(
+        opened_root(&backend).await,
+        Some(root_of(&[1, 2, 3, 4, 5, 6])),
+        "after the checkpoint at {third}"
+    );
 }
 
 /// An older object whose index or pages changed under its name is refused,

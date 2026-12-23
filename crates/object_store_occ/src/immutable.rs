@@ -55,8 +55,25 @@ pub(crate) async fn put_immutable_opts(
     store: &dyn ObjectStore,
     path: &Path,
     bytes: Bytes,
-    mut options: PutOptions,
+    options: PutOptions,
 ) -> object_store::Result<()> {
+    put_immutable_versioned(store, path, bytes, options)
+        .await
+        .map(|_| ())
+}
+
+/// [`put_immutable_opts`], returning the version (`e_tag`) the store's create
+/// reported for these bytes, or `None`: when the store reported none, as the
+/// local backend does for immutable objects, or when the create failed and an
+/// object with these bytes was found. A version read after the create could
+/// belong to bytes that replaced these, and a local one names the file, not
+/// its bytes.
+pub(crate) async fn put_immutable_versioned(
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: Bytes,
+    mut options: PutOptions,
+) -> object_store::Result<Option<String>> {
     options.mode = PutMode::Create;
     options.extensions.insert(ImmutableCreate);
     let readback = DurableRead {
@@ -64,14 +81,14 @@ pub(crate) async fn put_immutable_opts(
     };
     let result = store.put_opts(path, bytes.clone().into(), options).await;
     match result {
-        Ok(_) => Ok(()),
+        Ok(created) => Ok(created.e_tag),
         Err(error) => {
             let mut options = GetOptions::default();
             options.extensions.insert(readback);
             match store.get_opts(path, options).await {
                 Ok(existing) => {
                     if existing.bytes().await? == bytes {
-                        Ok(())
+                        Ok(None)
                     } else {
                         Err(object_store::Error::AlreadyExists {
                             path: path.to_string(),
