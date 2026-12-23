@@ -39,10 +39,15 @@ pub fn with_declared_types(inferred: SchemaRef, declared: Option<&Schema>) -> Sc
         .fields()
         .iter()
         .map(|field| match declared.field_with_name(field.name()) {
-            Ok(declared) if widens(field.data_type(), declared.data_type()) => field
-                .as_ref()
-                .clone()
-                .with_data_type(declared.data_type().clone()),
+            Ok(declared)
+                if widens(field.data_type(), declared.data_type())
+                    && !holds_negative_scale(declared.data_type()) =>
+            {
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(declared.data_type().clone())
+            }
             _ => field.as_ref().clone(),
         })
         .collect();
@@ -56,14 +61,6 @@ pub fn with_declared_types(inferred: SchemaRef, declared: Option<&Schema>) -> Sc
 /// same shape: a list matches a list, and a struct a struct with at least the same names.
 fn widens(inferred: &DataType, declared: &DataType) -> bool {
     match (inferred, declared) {
-        // The JSON reader ignores a negative scale: it reads 40 into `Decimal128(10, -1)` as 400.
-        (
-            DataType::Null,
-            DataType::Decimal32(_, scale)
-            | DataType::Decimal64(_, scale)
-            | DataType::Decimal128(_, scale)
-            | DataType::Decimal256(_, scale),
-        ) => *scale >= 0,
         (DataType::Null, _) => true,
         (DataType::Int64, DataType::Float64) => true,
         (
@@ -80,6 +77,30 @@ fn widens(inferred: &DataType, declared: &DataType) -> bool {
                 .is_some_and(|(_, declared)| widens(field.data_type(), declared.data_type()))
         }),
         (inferred, declared) => inferred == declared,
+    }
+}
+
+/// Whether `data_type` is, or holds at any depth, a decimal with a negative scale. The JSON
+/// reader ignores such a scale: it reads 40 into `Decimal128(10, -1)` as 400.
+fn holds_negative_scale(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale)
+        | DataType::Decimal256(_, scale) => *scale < 0,
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::Map(item, _) => holds_negative_scale(item.data_type()),
+        DataType::RunEndEncoded(_, values) => holds_negative_scale(values.data_type()),
+        DataType::Dictionary(_, values) => holds_negative_scale(values),
+        DataType::Struct(fields) => fields.iter().any(|f| holds_negative_scale(f.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| holds_negative_scale(f.data_type())),
+        _ => false,
     }
 }
 
@@ -122,6 +143,11 @@ mod tests {
             (DataType::Int64, DataType::Utf8),
             (DataType::Null, DataType::Decimal128(10, -1)),
             (list(DataType::Null), list(DataType::Decimal128(10, -1))),
+            (DataType::Null, list(DataType::Decimal128(10, -1))),
+            (
+                DataType::Null,
+                object(DataType::Utf8, list(DataType::Decimal256(10, -1))),
+            ),
             (DataType::Int64, DataType::Int32),
             (DataType::Int64, DataType::Float32),
             (DataType::Int64, DataType::Decimal128(10, 2)),

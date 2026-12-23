@@ -1302,7 +1302,7 @@ mod tests {
     }
 
     /// Guards the arrow-rs fork patch that keeps a value wider than its column from being
-    /// truncated (docs/dev/fork_patches.md).
+    /// truncated (`docs/dev/fork_patches.md`).
     #[test]
     fn a_fractional_number_is_refused_for_an_integer_column() {
         use arrow::array::AsArray;
