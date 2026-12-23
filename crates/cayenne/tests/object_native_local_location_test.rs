@@ -1488,12 +1488,61 @@ async fn text_query_spanning_a_compaction_in_place(location: &Location) {
         after.1
     );
 
+    // Rows appended under the same snapshot id after the commit are not in the
+    // view the query captured, so its hits tell its view from the files a
+    // later read of the snapshot names.
+    run(
+        &ctx,
+        "INSERT INTO notes SELECT value AS id, CASE WHEN value % 3 = 0 \
+         THEN 'fizz every' ELSE 'buzz every' END AS body \
+         FROM generate_series(61, 80)",
+    )
+    .await;
+    assert_eq!(
+        snapshot_and_files(&catalog, name).await.0,
+        before,
+        "precondition: the append kept the snapshot id"
+    );
+
     drop(hold);
     let ids = query
         .await
         .expect("the query task ran")
         .expect("the text query over its captured view");
+    let later = text_match_ids(&ctx, &table, "fizz").await;
     // Expected from the rule the rows were written by.
-    let fizz: Vec<i64> = (1..=60).filter(|id| id % 3 == 0).collect();
-    assert_eq!(ids, fizz);
+    let fizz = |last: i64| -> Vec<i64> { (1..=last).filter(|id| id % 3 == 0).collect() };
+    assert_eq!(
+        (ids, later),
+        (fizz(60), fizz(80)),
+        "(the held query's hits: its captured view; a query after the append: every row)"
+    );
+}
+
+/// The ids a `fizz`-style native text match over `table` returns, sorted.
+async fn text_match_ids(
+    ctx: &SessionContext,
+    table: &Arc<CayenneTableProvider>,
+    text: &str,
+) -> Vec<i64> {
+    let batches = ctx
+        .read_table(table.local_text_match(text).expect("text match"))
+        .expect("read provider")
+        .select_columns(&["id"])
+        .expect("select id")
+        .collect()
+        .await
+        .expect("run the text match");
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
 }
