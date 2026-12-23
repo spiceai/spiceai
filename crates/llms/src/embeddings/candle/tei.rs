@@ -43,8 +43,8 @@ use tei_core::{
 use tokenizers::{Tokenizer, TruncationDirection};
 
 use super::util::{
-    EncoderConfig, LoadedTokenization, PoolConfig, download_hf_artifacts, inputs_from_openai,
-    load_tokenization, pool_from_str,
+    LoadedTokenization, PoolConfig, download_hf_artifacts, inputs_from_openai, load_tokenization,
+    pool_from_str,
 };
 use crate::hf::HubParams;
 
@@ -166,22 +166,27 @@ impl TeiEmbed {
     ) -> Result<Self> {
         // Reads config.json / the sentence-transformers config and parses
         // tokenizer.json on a blocking thread (see `load_tokenization`).
-        let LoadedTokenization {
-            tokenizer,
-            config,
-            tokenization: token,
-            max_input_length,
-        } = load_tokenization(root, max_seq_length_overwrite).await?;
-
-        let config = match config {
-            EncoderConfig::Gemma(config) => {
+        let (tokenizer, config, token) = match load_tokenization(root, max_seq_length_overwrite)
+            .await?
+        {
+            LoadedTokenization::Tei {
+                tokenizer,
+                config,
+                tokenization,
+            } => (tokenizer, config, tokenization),
+            LoadedTokenization::Gemma {
+                tokenizer,
+                config,
+                max_tokens,
+            } => {
                 if pooling_overwrite.is_some_and(|pool| pool != Pool::Mean) {
                     return Err(Error::FailedToInstantiateEmbeddingModel {
                         source: "EmbeddingGemma 2 requires mean pooling. Remove `pooling` or set it to `mean`.".into(),
                     });
                 }
-                let (encoder, model_size) =
-                    super::gemma2::Encoder::load(root, *config, token, max_input_length).await?;
+                let (encoder, model_size, tokenizer) =
+                    super::gemma2::Encoder::load(root, *config, tokenizer, max_tokens, truncation)
+                        .await?;
                 return Ok(Self {
                     infer: Encoder::Gemma(encoder),
                     model_size,
@@ -191,7 +196,6 @@ impl TeiEmbed {
                     cache_model_id: None,
                 });
             }
-            EncoderConfig::Tei(config) => config,
         };
 
         // Load [`Backend`]

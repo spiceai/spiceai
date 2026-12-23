@@ -221,3 +221,109 @@ async fn embeddinggemma2_rejects_incompatible_checkpoints() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn embeddinggemma2_keeps_the_suffix_of_long_text() {
+    let samples: [Sample; 3] =
+        serde_json::from_str(include_str!("fixtures/embeddinggemma2/reference.json"))
+            .expect("reference");
+    let model = load(Some(6), Some(TruncationDirection::Left))
+        .await
+        .expect("left truncation");
+    let input = "blue ".repeat(400) + &samples[2].text;
+    let result = model
+        .embed(EmbeddingInput::String(input))
+        .await
+        .expect("long text");
+    compare(&result[0], &samples[2].vector);
+}
+
+#[tokio::test]
+async fn embeddinggemma2_respects_checkpoint_defaults() {
+    let tmp = tempfile::tempdir().expect("model directory");
+    let dir = tmp.path();
+    for file in ["model.safetensors", "tokenizer.json", "config.json"] {
+        std::fs::copy(fixture().join(file), dir.join(file)).expect("copy fixture");
+    }
+    std::fs::create_dir(dir.join("1_Pooling")).expect("pooling directory");
+    std::fs::write(
+        dir.join("1_Pooling/config.json"),
+        r#"{"pooling_mode":"mean","include_prompt":true}"#,
+    )
+    .expect("mean pooling");
+    std::fs::write(
+        dir.join("sentence_bert_config.json"),
+        r#"{"max_seq_length":6}"#,
+    )
+    .expect("shorter checkpoint");
+    let model = TeiEmbed::from_dir(dir, None, None, None)
+        .await
+        .expect("mean pooling");
+    let err = model
+        .embed(EmbeddingInput::String("red blue green yellow red".into()))
+        .await
+        .expect_err("model limit");
+    assert!(err.to_string().contains("6 tokens"), "{err}");
+    for pool in [
+        r#"{"pooling_mode_cls_token":true,"pooling_mode_mean_tokens":false}"#,
+        r#"{"pooling_mode":"lasttoken"}"#,
+    ] {
+        std::fs::write(dir.join("1_Pooling/config.json"), pool).expect("unsupported pooling");
+        let err = TeiEmbed::from_dir(dir, None, None, None)
+            .await
+            .expect_err("incompatible pooling");
+        assert!(err.to_string().contains("requires mean pooling"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn embeddinggemma2_validates_text_tensors_only() {
+    use candle_core::{Device, Tensor, safetensors};
+    let tmp = tempfile::tempdir().expect("model directory");
+    let dir = tmp.path();
+    for file in ["tokenizer.json", "config.json"] {
+        std::fs::copy(fixture().join(file), dir.join(file)).expect("copy fixture");
+    }
+    let mut tensors =
+        safetensors::load(fixture().join("model.safetensors"), &Device::Cpu).expect("weights");
+    let extra = Tensor::new(&[0_f32], &Device::Cpu).expect("non-text tensor");
+    let filename = dir.join("model.safetensors");
+    tensors.insert("vision_tower.projection.weight".to_owned(), extra.clone());
+    safetensors::save(&tensors, &filename).expect("multimodal weights");
+    let model = TeiEmbed::from_dir(dir, None, None, None)
+        .await
+        .expect("other tower ignored");
+    let samples: [Sample; 3] =
+        serde_json::from_str(include_str!("fixtures/embeddinggemma2/reference.json"))
+            .expect("reference");
+    let result = model
+        .embed(EmbeddingInput::String(samples[1].text.clone()))
+        .await
+        .expect("text vector");
+    compare(&result[0], &samples[1].vector);
+    let bias = "language_model.layers.0.self_attn.q_proj.bias";
+    tensors.insert(bias.into(), extra);
+    safetensors::save(&tensors, &filename).expect("extra bias");
+    let err = TeiEmbed::from_dir(dir, None, None, None)
+        .await
+        .expect_err("unhandled text weight");
+    assert!(err.to_string().contains("Unexpected text weights"), "{err}");
+    tensors.remove(bias);
+    for (bad, cause) in [
+        (
+            Tensor::zeros((12, 8), candle_core::DType::U32, &Device::Cpu).expect("integer"),
+            "floating-point",
+        ),
+        (
+            Tensor::full(f32::NAN, (12, 8), &Device::Cpu).expect("nonfinite"),
+            "non-finite",
+        ),
+    ] {
+        tensors.insert("language_model.embedding_projection.weight".to_owned(), bad);
+        safetensors::save(&tensors, &filename).expect("unsupported projection");
+        let err = TeiEmbed::from_dir(dir, None, None, None)
+            .await
+            .expect_err("invalid text weight");
+        assert!(err.to_string().contains(cause), "{err}");
+    }
+}
