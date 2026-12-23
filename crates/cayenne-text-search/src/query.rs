@@ -51,7 +51,7 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use crate::WORD;
 use candidates::{ROW_BATCH_SIZE, find_candidates};
-use postings::{Scoring, read_postings};
+use postings::{Scoring, load_files, plan_reads};
 use scoring::Weights;
 use top_hits::TopHits;
 
@@ -180,6 +180,9 @@ pub enum Error {
     /// A payload value or aggregate cannot be represented.
     #[snafu(display("Full-text query value overflow"))]
     Overflow,
+    /// A decode task was cancelled before it finished.
+    #[snafu(display("Full-text decode task was cancelled"))]
+    Cancelled,
 }
 
 /// Result of executing a full-text search.
@@ -227,7 +230,7 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(
+    let (reads, shape) = plan_reads(
         store,
         headers,
         runs,
@@ -237,6 +240,8 @@ pub async fn search(
         Scoring::Scored,
     )
     .await?;
+    // BM25 statistics need every file's postings before the first score.
+    let files = load_files(store, runs, reads, shape, config).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }

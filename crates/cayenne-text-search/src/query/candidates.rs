@@ -45,16 +45,16 @@ pub(super) struct PrefixCount {
     pub(super) phrase: u64,
 }
 
-pub(super) fn possible_phrase(file: &FilePostings<'_>, row: u64, phrase: &Phrase) -> bool {
+pub(super) fn possible_phrase(file: &FilePostings, row: u64, phrase: &Phrase) -> bool {
     has_all(file, row, &phrase.terms)
 }
 
-fn has_all(file: &FilePostings<'_>, row: u64, terms: &[(usize, u64)]) -> bool {
+fn has_all(file: &FilePostings, row: u64, terms: &[(usize, u64)]) -> bool {
     terms.iter().all(|&(term, _)| file.contains(row, term))
 }
 
 pub(super) fn possible_prefix_phrase(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,
@@ -66,7 +66,7 @@ pub(super) fn possible_prefix_phrase(
 // Note the positions block that holds one term's posting for this row.
 fn need_positions(
     needed: &mut BTreeSet<(usize, usize)>,
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     term: usize,
 ) -> Result<()> {
@@ -83,7 +83,7 @@ pub(super) const ROW_BATCH_SIZE: usize = 128;
 pub(super) async fn find_candidates(
     store: &dyn ObjectStore,
     path: &Path,
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     plan: &Plan,
     rows: &[u64],
     mut cutoff: Option<(&Weights, f32)>,
@@ -167,7 +167,7 @@ pub(super) async fn find_candidates(
     Ok(matched)
 }
 
-pub(super) fn match_leaf(file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf) -> Match {
+pub(super) fn match_leaf(file: &FilePostings, hit: &Candidate, leaf: Leaf) -> Match {
     match leaf {
         Leaf::All => Match::Yes,
         Leaf::Term(term) if file.contains(hit.row, term) => Match::Yes,

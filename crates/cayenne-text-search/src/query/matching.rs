@@ -18,13 +18,16 @@ limitations under the License.
 //! a query, read file by file.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use roaring::RoaringBitmap;
 use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
-use super::postings::{Scoring, read_postings};
+use super::plan::Plan;
+use super::postings::{FilePostings, Scoring, load_file_then, plan_reads};
 use super::row_sets::{Matched, evaluate};
 use super::{
     Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
@@ -66,7 +69,9 @@ pub struct TextSearchConfig {
     /// decide. Larger than the scored search's batch because [`matches`] reads no row
     /// lengths, so each batch costs one round trip, for the positions of its rows.
     pub match_batch_size: NonZeroUsize,
-    /// Object reads in flight at once while run headers and postings are read.
+    /// Object reads in flight at once while run headers, dictionary blocks and postings are
+    /// read. [`matches`] also reads and decodes up to this many files ahead of the file it
+    /// matches.
     pub read_concurrency: NonZeroUsize,
     /// A phrase term's POSITIONS slice up to this size is read in the same request as its
     /// ROWS slice. A larger slice is read later, only for the blocks that hold candidates.
@@ -116,7 +121,7 @@ pub async fn matches(
         return Ok(Vec::new());
     }
     count_live_rows(snapshot)?;
-    let files = read_postings(
+    let (reads, shape) = plan_reads(
         store,
         headers,
         runs,
@@ -126,22 +131,34 @@ pub async fn matches(
         Scoring::Unscored,
     )
     .await?;
+    let shape = Arc::new(shape);
+    let plan = Arc::new(plan);
+    // One file at a time in order, with the next files read and decoded ahead of it, so
+    // memory holds the postings of a few files. Futures are built up front: a stream whose
+    // closure borrows `store` makes callers' futures fail `Send` inside `async_trait`.
+    let loads = reads
+        .into_iter()
+        .map(|read| {
+            let path = &runs[read.run_id()].path;
+            let shape = Arc::clone(&shape);
+            let plan = Arc::clone(&plan);
+            load_file_then(store, path, read, shape, move |file| decide(file, &plan))
+        })
+        .collect::<Vec<_>>();
+    let mut files = futures::stream::iter(loads).buffered(config.read_concurrency.get());
     let mut matched = Matches {
         files: Vec::new(),
         remaining: request.limit,
     };
-    for (name, file) in &files {
-        tokio::task::consume_budget().await;
-        let universe = file.universe();
-        let rows = match evaluate(&plan.expr, &plan, file, &universe) {
-            // The posting lists decide every row.
-            Matched::Sure(rows) => rows.into_rows(&universe).into_owned(),
-            // Rows in `yes` match whatever the positions. Only the other possible rows read
-            // positions, a batch at a time.
-            Matched::Unsure { yes, possible } => {
-                let mut rows = yes.into_rows(&universe).into_owned();
-                let mut unsure = possible.into_rows(&universe).into_owned();
-                unsure -= &rows;
+    while let Some(decided) = files.try_next().await? {
+        let (name, rows) = match decided {
+            Decided::Rows { name, rows } => (name, rows),
+            // Only the rows that a phrase decides read positions, a batch at a time.
+            Decided::Unsure {
+                file,
+                yes: mut rows,
+                unsure,
+            } => {
                 let mut unsure = unsure.iter().map(u64::from);
                 loop {
                     let batch = unsure
@@ -152,7 +169,7 @@ pub async fn matches(
                         break;
                     }
                     let path = &runs[file.run_id].path;
-                    for hit in find_candidates(store, path, file, &plan, &batch, None).await? {
+                    for hit in find_candidates(store, path, &file, &plan, &batch, None).await? {
                         rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
                     }
                     // With a limit, stop once enough rows below the next batch are known.
@@ -163,14 +180,50 @@ pub async fn matches(
                         break;
                     }
                 }
-                rows
+                (file.name, rows)
             }
         };
-        if matched.add(name, rows) {
+        if matched.add(&name, rows) {
             break;
         }
     }
     Ok(matched.files)
+}
+
+/// A file's rows as the posting lists decide them.
+enum Decided {
+    /// Every matching row.
+    Rows { name: String, rows: RoaringBitmap },
+    /// Rows in `yes` match; rows in `unsure` match only if their phrases do.
+    Unsure {
+        file: FilePostings,
+        yes: RoaringBitmap,
+        unsure: RoaringBitmap,
+    },
+}
+
+/// Evaluate `plan` on `file` by set operations. The postings are dropped unless a phrase
+/// needs them.
+fn decide(file: FilePostings, plan: &Plan) -> Result<Decided> {
+    let (yes, unsure) = {
+        let universe = file.universe();
+        match evaluate(&plan.expr, plan, &file, &universe) {
+            Matched::Sure(rows) => (rows.into_rows(&universe).into_owned(), None),
+            Matched::Unsure { yes, possible } => {
+                let yes = yes.into_rows(&universe).into_owned();
+                let mut unsure = possible.into_rows(&universe).into_owned();
+                unsure -= &yes;
+                (yes, Some(unsure))
+            }
+        }
+    };
+    Ok(match unsure {
+        Some(unsure) if !unsure.is_empty() => Decided::Unsure { file, yes, unsure },
+        _ => Decided::Rows {
+            name: file.name,
+            rows: yes,
+        },
+    })
 }
 
 /// Matched rows per file, up to a limit in all.

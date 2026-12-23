@@ -38,7 +38,7 @@ use super::postings::{FilePostings, PositionsKey};
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
 pub(super) async fn phrase_count(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     phrase: &Phrase,
     positions: &BTreeMap<PositionsKey, Vec<u64>>,
@@ -232,7 +232,7 @@ fn carrying_slop_count(
 // Count a prefix phrase the way Tantivy's `PhrasePrefixScorer` does: each
 // expanded suffix term adds the phrase starts that it directly follows.
 pub(super) fn prefix_phrase_count(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,

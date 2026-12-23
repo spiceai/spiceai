@@ -267,6 +267,25 @@ fn encode(rows: &[&str]) -> Vec<u8> {
     .bytes
 }
 
+/// Optional phrases beside terms, prefix phrases and match-all, under each occur. Matching
+/// decides most rows by set operations and checks positions only for the rest, so these
+/// check that the sets keep every row that a phrase can match.
+const MIXED_QUERIES: &[(&str, &str)] = &[
+    (r#""hello happy" tax"#, "mixed"),
+    (r#""submit target" title"#, "mixed"),
+    (r#""submit target" OR "target button""#, "mixed"),
+    (r#"+title ("submit target" foo)"#, "mixed"),
+    (r#"+"target submit" +button"#, "mixed"),
+    (r#""target submit" -button"#, "mixed"),
+    (r#"-"target submit" button"#, "mixed"),
+    (r#""target submit"~2 abc"#, "mixed"),
+    (r#""target su"* foo"#, "mixed"),
+    (r#""tar"* title"#, "mixed"),
+    (r#"* "target submit""#, "mixed"),
+    (r#"+* -"target submit""#, "mixed"),
+    (r#"("target submit" title)^2 foo"#, "mixed"),
+];
+
 // Compare every query and return the queries that Cayenne rejects.
 async fn compare(regexes_allowed: bool) -> String {
     let rows = data::CORPUS;
@@ -296,7 +315,7 @@ async fn compare(regexes_allowed: bool) -> String {
 
     let mut mismatches = String::new();
     let mut rejected = String::new();
-    for &(query, source) in data::QUERIES {
+    for &(query, source) in data::QUERIES.iter().chain(MIXED_QUERIES) {
         // Tantivy 0.26.1 fails a debug assertion in `PhraseScorer::seek_danger`
         // for at least one of its own queries. Such queries have no reference.
         let Ok(expected) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

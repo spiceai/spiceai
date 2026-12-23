@@ -121,7 +121,8 @@ impl Default for FullTextIndexConfig {
 pub struct NativeTextSearchConfig {
     /// Tuning passed to the run reader.
     pub text_search: TextSearchConfig,
-    /// Data files read at the same time when matching rows are read back.
+    /// Data files read at the same time, each on its own task, when matching rows are
+    /// filtered and read back.
     pub hydrate_concurrency: NonZeroUsize,
     /// Rows per output batch when no data file is read.
     pub output_batch_rows: NonZeroUsize,

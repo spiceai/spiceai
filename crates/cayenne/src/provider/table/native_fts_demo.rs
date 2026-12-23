@@ -578,7 +578,7 @@ impl NativeTextQuery {
                 let fields = fields.clone();
                 let schema = Arc::clone(&filter_schema);
                 let physical = Arc::clone(&physical);
-                async move {
+                spawned(async move {
                     let batch = read_hit_rows(&data, &object, &fields, &schema, &hits.rows).await?;
                     let mask = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
                     let mask = mask
@@ -595,7 +595,7 @@ impl NativeTextQuery {
                         file: hits.file,
                         rows,
                     })
-                }
+                })
             })
             .buffered(self.config.hydrate_concurrency.get());
         let mut kept = Vec::new();
@@ -681,7 +681,7 @@ impl NativeTextQuery {
                 let data = data.clone();
                 let fields = fields.clone();
                 let schema = Arc::clone(&schema);
-                async move { read_hit_rows(&data, &object, &fields, &schema, &rows).await }
+                spawned(async move { read_hit_rows(&data, &object, &fields, &schema, &rows).await })
             })
             .buffered(self.config.hydrate_concurrency.get())
             .try_collect()
@@ -883,6 +883,29 @@ fn arrange(
 /// A [`ScoredHit::file`] as an index into the `files` of [`Hits::Scored`].
 fn file_index(file: u32) -> Result<usize> {
     usize::try_from(file).map_err(|_| invalid("Native text hit file is out of range"))
+}
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run `task` on its own tokio task, so that the file reads of a window decode in parallel.
+/// Dropping the returned future aborts the task: a scan that has its rows stops the rest.
+async fn spawned<T: Send + 'static>(
+    task: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let handle = tokio::spawn(task);
+    let _abort = AbortOnDrop(handle.abort_handle());
+    match handle.await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(external(error)),
+    }
 }
 
 /// The object of a file the scan reads.
