@@ -434,11 +434,9 @@ pub(super) async fn plan_reads(
     // the index in that list of the required listing that drives the others).
     let mut requests = Vec::new();
     for ((run_id, header, file_ids), blocks) in headers.iter().zip(&blocks) {
-        let terms = plan
-            .terms
-            .iter()
-            .map(|term| blocks.get(header, term))
-            .collect::<Result<Vec<_>>>()?;
+        // One merge per block for every plan term, expansion terms included.
+        let names = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
+        let terms = blocks.get_many(header, &names)?;
         for &id in file_ids {
             let file = usize::try_from(id)
                 .ok()

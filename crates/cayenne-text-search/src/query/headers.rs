@@ -282,24 +282,49 @@ impl LoadedBlocks {
         self.0.values().flat_map(|block| &block.terms).collect()
     }
 
-    /// The entry of `term` in the run, if it has the term.
+    /// The entry of each of `terms` in the run, if it has the term, in `terms` order. The
+    /// terms are sorted and grouped by the block that can hold them, and each block is merged
+    /// once with its group.
     ///
     /// # Errors
-    /// Returns an error when the block that can hold `term` is not loaded.
-    pub(super) fn get(&self, index: &RunIndex, term: &str) -> Result<Option<&RunTerm>> {
-        let Some(block) = index.dictionary.block_of(term) else {
-            return Ok(None);
-        };
-        let decoded = self
-            .0
-            .get(&block)
-            .context(crate::BlockNotLoadedSnafu { block })
-            .context(FormatSnafu)?;
-        Ok(decoded
-            .terms
-            .binary_search_by_key(&term, |entry| &*entry.term)
-            .ok()
-            .map(|position| &decoded.terms[position]))
+    /// Returns an error when a block that can hold one of `terms` is not loaded.
+    pub(super) fn get_many<'b>(
+        &'b self,
+        index: &RunIndex,
+        terms: &[&str],
+    ) -> Result<Vec<Option<&'b RunTerm>>> {
+        let dictionary = &index.dictionary;
+        let mut order: Vec<usize> = (0..terms.len()).collect();
+        order.sort_by_key(|&term| terms[term]);
+        let mut found = vec![None; terms.len()];
+        let mut next = 0;
+        while next < order.len() {
+            let Some(block) = dictionary.block_of(terms[order[next]]) else {
+                // Before the first block: only this term is absent.
+                next += 1;
+                continue;
+            };
+            // Sorted terms map to blocks in order, so this block's group is contiguous.
+            let end = next
+                + order[next..]
+                    .partition_point(|&term| dictionary.block_of(terms[term]) == Some(block));
+            let decoded = self
+                .0
+                .get(&block)
+                .context(crate::BlockNotLoadedSnafu { block })
+                .context(FormatSnafu)?;
+            let mut cursor = 0;
+            for &term in &order[next..end] {
+                let wanted = terms[term];
+                cursor += decoded.terms[cursor..].partition_point(|entry| &*entry.term < wanted);
+                found[term] = decoded
+                    .terms
+                    .get(cursor)
+                    .filter(|entry| &*entry.term == wanted);
+            }
+            next = end;
+        }
+        Ok(found)
     }
 
     /// Whether the block that can hold `term` is loaded, or no block can hold it.
@@ -313,5 +338,65 @@ impl LoadedBlocks {
     /// Add more blocks.
     pub(super) fn extend(&mut self, other: Self) {
         self.0.extend(other.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{DecodedBlock, LoadedBlocks, RunIndex};
+    use crate::RunBuilder;
+
+    #[test]
+    fn a_batch_lookup_equals_a_lookup_of_each_term() {
+        // 100 terms t000, t002, ... t198 over four blocks.
+        let words = (0..100)
+            .map(|word| format!("t{:03}", 2 * word))
+            .collect::<Vec<_>>();
+        let mut builder = RunBuilder::default();
+        builder.start_file("a.vortex").expect("start file");
+        for word in &words {
+            builder.add_token(word, 0).expect("add token");
+            builder.end_row(4).expect("end row");
+        }
+        let run = builder.finish().expect("encode");
+        let index = RunIndex::decode(&run.bytes, run.bytes.len() as u64).expect("decode index");
+        let dictionary = &index.dictionary;
+        let mut blocks = BTreeMap::new();
+        for block in 0..dictionary.block_count() {
+            let range = dictionary.block_bytes(block);
+            let bytes = &run.bytes[usize::try_from(range.start).expect("start")
+                ..usize::try_from(range.end).expect("end")];
+            let terms = dictionary.decode_block(block, bytes).expect("decode block");
+            blocks.insert(block, Arc::new(DecodedBlock::new(terms)));
+        }
+        let loaded = LoadedBlocks(blocks);
+
+        // Shuffled, with misses inside and between blocks, terms before the first block and
+        // after the last, and a repeated term.
+        let mut batch: Vec<&str> = words.iter().rev().step_by(3).map(String::as_str).collect();
+        batch.extend([
+            "a", "t", "t001", "t0631", "t063", "u", "t100", "t100", "t000",
+        ]);
+        let many = loaded.get_many(&index, &batch).expect("batch lookup");
+        // The reference: a scan of every loaded term.
+        let all = loaded.terms();
+        for (term, entry) in batch.iter().zip(&many) {
+            let single = all.iter().find(|entry| &*entry.term == *term);
+            assert_eq!(
+                entry.map(|entry| &*entry.term),
+                single.map(|entry| &*entry.term),
+                "{term}"
+            );
+            if let (Some(entry), Some(single)) = (entry, single) {
+                assert_eq!(entry.listings[0].rows_bytes, single.listings[0].rows_bytes);
+            }
+        }
+        assert_eq!(many.iter().filter(|entry| entry.is_some()).count(), 37);
+        // A block that is not loaded is an error, not a miss.
+        let partial = LoadedBlocks(BTreeMap::new());
+        assert!(partial.get_many(&index, &["t100"]).is_err());
     }
 }
