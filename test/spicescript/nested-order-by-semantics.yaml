@@ -96,6 +96,11 @@ steps:
       SELECT v.tag, o.id, row_number() OVER (ORDER BY v.tag NULLS LAST, o.id) AS rn
       FROM one o FULL JOIN (SELECT id, 'vip' AS tag FROM vip) v ON v.id = o.id ORDER BY rn LIMIT 30
 
+  # A cross join pads neither side, so `val` stays constant and out of the sort key.
+  - explain: >-
+      SELECT v.val, o.id FROM (SELECT val FROM vip WHERE val = 10) v CROSS JOIN one o ORDER BY v.val, o.id
+    contains: ['SortExec: expr=[id@1 ASC NULLS LAST]', CrossJoinExec]
+
   # The outer sort is finer than the one the partitions are merged by.
   - query: SELECT grp, val, id FROM (SELECT grp, val, id FROM many ORDER BY grp LIMIT 100000) ORDER BY grp, val, id
   - query: >-

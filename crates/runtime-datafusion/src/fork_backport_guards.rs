@@ -207,22 +207,24 @@ async fn nested_projections_keep_every_layer() {
 }
 
 /// apache/datafusion#24958. A sort pushed below a `GlobalLimitExec` ignored its
-/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. The inner limit has no order,
-/// so which four rows it keeps is not fixed; how many it keeps is.
+/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. A sort is pushed there only
+/// when it refines the sort directly below the limit, as `b, a` refines `b`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sort_over_limit_offset_keeps_every_row() {
     let ctx = spice_session(|_| {});
     run_statements(
         &ctx,
-        &["CREATE TABLE t1(a INT) AS VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)"],
+        &["CREATE TABLE t1(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3), (7, 3), (8, 4)"],
     )
     .await;
-    let rows = answer(
-        &ctx,
-        "SELECT * FROM (SELECT a FROM t1 LIMIT 4 OFFSET 3) ORDER BY a",
-    )
-    .await;
-    assert_eq!(rows.map(|rows| rows.len()), Ok(4));
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT * FROM (SELECT a, b FROM t1 ORDER BY b LIMIT 4 OFFSET 3) ORDER BY b, a"
+        )
+        .await,
+        Ok(owned(&["4,2", "5,2", "6,3", "7,3"]))
+    );
 }
 
 /// apache/datafusion#24997. `COUNT` with `ORDER BY` counted only its first
