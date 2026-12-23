@@ -125,8 +125,10 @@ jobs:
       - name: Set up PDFium
         uses: $/.github/actions/setup-pdfium
 
+      # Only the compiler cache reads these, and trunk sets none up (below).
       - name: Get RustFS credentials
         id: rustfs
+        if: github.ref != 'refs/heads/trunk'
         continue-on-error: true
         uses: $/.github/actions/rustfs-credentials
         with:

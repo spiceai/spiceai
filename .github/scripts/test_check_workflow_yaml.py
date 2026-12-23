@@ -845,6 +845,11 @@ class CheckAttestedBuildsTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("job `integration` runs a test archive with a token that can write the repository", found[0])
         self.assertIn("step `Set up sccache` of `build`", found[0])
+        # The store credentials are the cache's alone, so trunk asks for none.
+        readers = [step.get("name") for step in jobs["build"]["steps"] if "steps.rustfs.outputs." in str(step.get("with", "")) + str(step.get("env", "")) + str(step.get("run", ""))]
+        self.assertEqual(readers, ["Set up sccache"])
+        credentials = [step for step in jobs["build"]["steps"] if step.get("id") == "rustfs"]
+        self.assertEqual([step.get("if") for step in credentials], ["github.ref != 'refs/heads/trunk'"])
 
     def test_the_archive_integration_yml_hands_to_the_github_tests_is_built_without_the_cache_on_trunk(self):
         # integration.yml's `test-github` calls integration_github.yml with `integration: caller`,
