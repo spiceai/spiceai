@@ -173,6 +173,9 @@ pub struct Writer {
     /// The indexes of the packs the last staged checkpoint lists, by commit
     /// and index digest, so the next one reads only the floor's object.
     indexes: PackIndexes,
+    /// The checkpoint this writer last landed, so the next one, staged on
+    /// it, reads none of the floor's object.
+    landed_checkpoint: LandedCheckpoint,
     sealing_error: Option<Error>,
     /// The newest batch this writer has created or confirmed, as its first
     /// commit number. Its records can be dropped without another request.
@@ -233,6 +236,7 @@ impl Writer {
             checkpoint_digest: Vec::new(),
             staged: None,
             indexes: PackIndexes::default(),
+            landed_checkpoint: LandedCheckpoint::default(),
             sealing_error: None,
             sealed: None,
             sealing: None,
@@ -268,6 +272,7 @@ impl Writer {
             checkpoint_digest: Vec::new(),
             staged: None,
             indexes: PackIndexes::default(),
+            landed_checkpoint: LandedCheckpoint::default(),
             sealing_error: None,
             sealed: None,
             sealing: None,
@@ -826,6 +831,7 @@ impl Writer {
         let head = self.state.head.clone();
         let attempt_horizon = self.attempt_horizon;
         let indexes = self.indexes.clone();
+        let landed_checkpoint = self.landed_checkpoint.clone();
         async move {
             let head = &head;
             let started = std::time::Instant::now();
@@ -874,16 +880,25 @@ impl Writer {
             // the positions it uses, and the floor's own object.
             let mut floor_packs: Vec<(PackRef, Arc<pack::Parsed>, roaring::RoaringBitmap)> =
                 Vec::new();
-            let mut floor_object = Bytes::new();
+            let mut floor_object = None;
             let index_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             if head.floor > 0 {
-                let (previous, object) =
-                    load_checkpoint_object(store.as_ref(), &prefix, head).await?;
+                // The floor's checkpoint is read only when this writer did not
+                // land the object the head names: it then reads the whole
+                // object, to check it against the head's digest.
+                let (previous, object) = if let Some(previous) = landed_checkpoint.of_floor(head) {
+                    (previous, None)
+                } else {
+                    let (previous, object) =
+                        load_checkpoint_object(store.as_ref(), &prefix, head).await?;
+                    upload.floor_object_bytes = object.len() as u64;
+                    (previous, Some(object))
+                };
                 let parsed = indexes
                     .load(
                         store.as_ref(),
                         &prefix,
-                        (head.floor, &object),
+                        (head.floor, object.as_ref()),
                         &previous.packs,
                         &index_reads,
                     )
@@ -943,7 +958,7 @@ impl Writer {
             let reread = read_repacked(
                 store.as_ref(),
                 &prefix,
-                (head.floor, &floor_object),
+                (head.floor, floor_object.as_ref()),
                 &floor_view,
                 &pages,
                 &sources,
@@ -1017,6 +1032,7 @@ impl Writer {
             )
             .await?;
             upload.cached_index_pages = indexes.keep(&checkpoint.packs, at, &object)?;
+            landed_checkpoint.set(at, digest.clone(), checkpoint);
             // `immutable` succeeds only when the object holds these bytes.
             let _ = landed.set(digest);
             upload.root_us = started.elapsed().as_micros();
@@ -1145,6 +1161,9 @@ pub struct CheckpointUpload {
     /// cache, and the pages the cache indexes once the checkpoint lands.
     pub index_reads: usize,
     pub cached_index_pages: usize,
+    /// Bytes of the floor's object read to stage on it: the whole object,
+    /// or none when this writer landed it.
+    pub floor_object_bytes: u64,
     /// Microseconds spent encoding the root, reading the floor's checkpoint
     /// and the records since it, writing pages, and writing the checkpoint.
     pub encode_us: u128,
@@ -1362,8 +1381,8 @@ fn page_bytes(object: &Bytes, parsed: &pack::Parsed, position: u32) -> Result<By
 }
 
 /// The pages `plan` repacks that the caller gave no bytes for, by slot and
-/// position in the floor's packs: from the floor's own object, `object`, or
-/// with ranged reads of the others, each checked against its index.
+/// position in the floor's packs: from the floor's own object, `object`, when
+/// it was read, or with ranged reads, each checked against its index.
 ///
 /// Each read is one run of adjacent wanted pages, so no byte between them is
 /// read, and at most `MAX_PACKS` reads run at once across all packs: on a
@@ -1372,7 +1391,7 @@ fn page_bytes(object: &Bytes, parsed: &pack::Parsed, position: u32) -> Result<By
 async fn read_repacked(
     store: &dyn ObjectStore,
     prefix: &Path,
-    (floor, object): (u64, &Bytes),
+    (floor, object): (u64, Option<&Bytes>),
     packs: &[pack::FloorPack<'_>],
     pages: &[PageOut],
     sources: &[pack::Source],
@@ -1391,7 +1410,9 @@ async fn read_repacked(
     let mut requests: Vec<(usize, u32, u32, std::ops::Range<u64>)> = Vec::new();
     for (slot, positions) in wanted {
         let parsed = packs[slot].parsed;
-        if packs[slot].pack.at == floor {
+        if packs[slot].pack.at == floor
+            && let Some(object) = object
+        {
             for position in positions {
                 read.insert((slot, position), page_bytes(object, parsed, position)?);
             }
@@ -1468,15 +1489,43 @@ struct PackIndexes(Arc<parking_lot::Mutex<HashMap<PackKey, Arc<pack::Parsed>>>>)
 /// A pack by the commit of its object and the digest of its index.
 type PackKey = (u64, Vec<u8>);
 
+/// The checkpoint a writer last landed: its commit, the digest of its object
+/// and the checkpoint the object holds.
+#[derive(Clone, Default)]
+struct LandedCheckpoint(Arc<parking_lot::Mutex<Option<Landed>>>);
+
+/// A landed checkpoint's commit, object digest and checkpoint.
+type Landed = (u64, Vec<u8>, Arc<Checkpoint>);
+
+impl LandedCheckpoint {
+    fn set(&self, at: u64, digest: Vec<u8>, checkpoint: Checkpoint) {
+        *self.0.lock() = Some((at, digest, Arc::new(checkpoint)));
+    }
+
+    /// The checkpoint the head names as its floor's, when it is the one this
+    /// writer landed: the head names the object by the digest of its bytes,
+    /// which this writer wrote, so they decode to this checkpoint.
+    fn of_floor(&self, head: &Head) -> Option<Checkpoint> {
+        let landed = self.0.lock();
+        let (at, digest, checkpoint) = landed.as_ref()?;
+        (*at == head.floor
+            && !head.floor_checkpoint.is_empty()
+            && *digest == head.floor_checkpoint
+            && checkpoint.incarnation == head.incarnation
+            && checkpoint.commit == head.floor)
+            .then(|| Checkpoint::clone(checkpoint))
+    }
+}
+
 impl PackIndexes {
-    /// The index of each of `packs`, which the checkpoint in the object
-    /// `object` at `floor` lists: the floor's own from `object`, the others
+    /// The index of each of `packs`, which the checkpoint at `floor` lists:
+    /// the floor's own from its object `object` when it was read, the others
     /// from this cache or, on a miss, one ranged read each.
     async fn load(
         &self,
         store: &dyn ObjectStore,
         prefix: &Path,
-        (floor, object): (u64, &Bytes),
+        (floor, object): (u64, Option<&Bytes>),
         packs: &[PackRef],
         reads: &std::sync::atomic::AtomicUsize,
     ) -> Result<Vec<Arc<pack::Parsed>>> {
@@ -1496,11 +1545,13 @@ impl PackIndexes {
         &self,
         store: &dyn ObjectStore,
         prefix: &Path,
-        (floor, object): (u64, &Bytes),
+        (floor, object): (u64, Option<&Bytes>),
         pack: &PackRef,
         reads: &std::sync::atomic::AtomicUsize,
     ) -> Result<Arc<pack::Parsed>> {
-        if pack.at == floor {
+        if pack.at == floor
+            && let Some(object) = object
+        {
             return pack::parse_index(object, pack).map(Arc::new);
         }
         let key = (pack.at, pack.index_digest.clone());

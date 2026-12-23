@@ -2348,10 +2348,11 @@ async fn headlog_reader_reads_each_object_with_one_request() {
     }
 }
 
-/// A writer reads the index of each older object its floor lists once: the
-/// next checkpoint it stages reads only the floor's object, while a writer
-/// that takes the log over reads each older object's index with one ranged
-/// request, and not its pages.
+/// A writer reads the index of each older object its floor lists once, and
+/// none of a floor's object it landed itself: the next checkpoint it stages
+/// reads nothing, while a writer that takes the log over reads the floor's
+/// object whole, once, to check it against the head's digest, and each older
+/// object's index with one ranged request, and not its pages.
 #[tokio::test]
 async fn headlog_writer_reads_each_older_index_once() {
     let requests = Arc::new(GatedStore::new(Arc::new(
@@ -2374,9 +2375,14 @@ async fn headlog_writer_reads_each_older_index_once() {
             .collect()
     };
     let before = requests.log().len();
-    let (third, _) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
+    let (third, upload) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
     assert_eq!(reads_of(before, first), Vec::<String>::new(), "cached");
-    assert_eq!(reads_of(before, second).len(), 1, "the floor's object");
+    assert_eq!(
+        reads_of(before, second),
+        Vec::<String>::new(),
+        "the floor's object, which this writer landed"
+    );
+    assert_eq!(upload.floor_object_bytes, 0);
 
     let mut next = Writer::take_over(
         Arc::clone(&backend.store),
@@ -2397,15 +2403,28 @@ async fn headlog_writer_reads_each_older_index_once() {
             second_index.clone()
         }
     };
+    let third_len = object(&backend, third).await.len() as u64;
     let before = requests.log().len();
-    changed_floor(&mut next, &[1, 2, 3, 4, 5], &[5]).await;
+    let (fourth, upload) = changed_floor(&mut next, &[1, 2, 3, 4, 5], &[5]).await;
+    assert_eq!(upload.floor_object_bytes, third_len);
     let first_reads = reads_of(before, first);
     assert_eq!(first_reads.len(), 1, "{first_reads:?}");
     assert!(first_reads[0].contains(&index(first)), "{first_reads:?}");
     let second_reads = reads_of(before, second);
     assert_eq!(second_reads.len(), 1, "{second_reads:?}");
     assert!(second_reads[0].contains(&index(second)), "{second_reads:?}");
-    assert_eq!(reads_of(before, third).len(), 1, "the floor's object");
+    let third_reads = reads_of(before, third);
+    assert_eq!(third_reads.len(), 1, "the floor's object: {third_reads:?}");
+    assert!(
+        third_reads[0].contains("range: None"),
+        "whole: {third_reads:?}"
+    );
+
+    // On a floor it landed, the writer that took over reads none of it.
+    let before = requests.log().len();
+    let (_, upload) = changed_floor(&mut next, &[1, 2, 3, 4, 5, 6], &[6]).await;
+    assert_eq!(upload.floor_object_bytes, 0);
+    assert_eq!(reads_of(before, fourth), Vec::<String>::new());
 }
 
 /// A checkpoint that writes an object's kept pages again reads only those
