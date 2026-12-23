@@ -2358,6 +2358,124 @@ async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     );
 }
 
+/// A change-stream table without a primary key, holding `seed`.
+async fn append_only_stream(
+    name: &str,
+    seed: &[(i64, i64)],
+) -> (
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        setup
+            .builder(&setup.store(None), Arc::clone(&catalog), &ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: setup.data_url.clone(),
+                partition_column: None,
+                vortex_config: cdc_config(CdcDurability::File),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    cdc_upsert(&table, seed).await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    (catalog, table, ctx)
+}
+
+/// The row count the table reports as exact, if it does.
+fn exact_count(table: &CayenneTableProvider) -> Option<usize> {
+    match table.optimizer_table_statistics()?.num_rows {
+        datafusion::common::stats::Precision::Exact(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+/// A row count reported as exact answers `COUNT(*)` without a scan, so at every
+/// step of a burst's append it is the count a scan returns: while the append is
+/// only buffered, once its record commits but before the burst publishes it, and
+/// after. Each step reads a table of its own, whose listing nothing has cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exact_count_matches_a_scan_at_every_step_of_a_bursts_append() {
+    let mut seen = Vec::new();
+    for (step, name) in [
+        "count_while_buffered",
+        "count_once_committed",
+        "count_once_published",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+        assert_eq!(exact_count(&table), Some(50), "precondition: {name}");
+        let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+            cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+        })
+        .await;
+        let mut after_commit = Some(after_commit);
+        if step >= 1 {
+            catalog
+                .commit_pending_for(table.table_id())
+                .await
+                .expect("commit the scope");
+        }
+        if step >= 2 {
+            after_commit.take().expect("not run yet").run().await;
+        }
+        table.drain_in_flight_maintenance().await.expect("drain");
+        let exact = exact_count(&table);
+        seen.push((name, exact, sorted_rows(&ctx, name).await.len()));
+    }
+    for (name, exact, scanned) in &seen {
+        assert!(
+            exact.is_none_or(|exact| exact == *scanned),
+            "{name}: an exact count of {exact:?} over {scanned} scanned rows, of {seen:?}"
+        );
+    }
+    assert_eq!(
+        seen[2],
+        ("count_once_published", Some(100), 100),
+        "a published append is counted exactly"
+    );
+}
+
+/// A full rewrite that runs between the commit of a burst's record and its
+/// publish reads the burst's rows and counts them, so the publish does not count
+/// them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_between_a_bursts_commit_and_its_publish_counts_its_rows_once() {
+    let name = "rewrite_before_publish";
+    let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+    let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+        cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+    })
+    .await;
+    catalog
+        .commit_pending_for(table.table_id())
+        .await
+        .expect("commit the scope");
+    assert!(
+        table.force_full_compaction().await.expect("rewrite"),
+        "precondition: the rewrite commits"
+    );
+    after_commit.run().await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    assert_eq!(
+        (exact_count(&table), sorted_rows(&ctx, name).await),
+        (Some(100), prefix_rows(100)),
+        "the exact count and the rows"
+    );
+}
+
 /// A checkpoint of a RAM tier that holds the deletes of many source transactions
 /// writes one deletion-vector object for its pure deletes and one for its
 /// re-inserted keys, not one per transaction, and the rows stay exact through a
@@ -3047,7 +3165,7 @@ async fn scans_do_not_wait_for_a_slow_head_write() {
     // is the apply's.
     table.drain_in_flight_maintenance().await.expect("drain");
     let before = i64::try_from(sorted_rows(&ctx, name).await.len()).expect("row count");
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let rows: Vec<(i64, i64)> = (before + 1..=before + 50).map(|id| (id, id * 10)).collect();
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
@@ -3173,7 +3291,7 @@ async fn a_scan_during_a_held_change_stream_commit_answers_the_prior_rows() {
     table.drain_in_flight_maintenance().await.expect("drain");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
         async move { cdc_upsert(&table, &prefix_rows(100).split_off(50)).await }
@@ -3231,7 +3349,7 @@ async fn a_scan_during_a_held_append_commit_answers_the_prior_rows() {
         .expect("register");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(51..101))).await }
@@ -3337,7 +3455,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     // Every head write of the append goes through; the first one after the
     // append returns is its maintenance's statistics write, and is held.
     let (table, ctx) = open_cold(&fixture, name).await;
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let mut append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(201..251))).await }
@@ -3350,7 +3468,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
         if append.is_finished() {
             break held;
         }
-        faults.arm(Op::Cas, is_head, Fault::Hold);
+        faults.arm(Op::Cas, is_head, Fault::Stall);
         faults
             .deliver(held)
             .await
@@ -3365,15 +3483,19 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
             _ = faults.wait_held(last) => {}
         }
     };
+    let head_writes = || {
+        faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Cas && is_head(&request.path))
+            .count()
+    };
+    let before = head_writes();
     let during = tokio::time::timeout(Duration::from_secs(10), sorted_rows(&ctx, name))
         .await
         .expect("a scan does not wait for the held statistics write");
     assert_eq!(during, prefix_rows(250));
-    assert_eq!(
-        faults.held_ids().last(),
-        Some(&held),
-        "the statistics write is still held"
-    );
+    assert_eq!(head_writes(), before, "the statistics write is still held");
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
         counters.persisted_hits,
@@ -4812,6 +4934,214 @@ async fn a_sql_delete_all_counts_rows_in_a_protected_snapshot_of_an_upsert() {
     a_sql_key_delete_counts_rows_in_a_protected_snapshot(true, true).await;
 }
 
+const HOUR: i64 = 3_600_000_000_000;
+
+async fn timed_table(
+    name: &str,
+    key: Vec<cayenne::provider::partition_key::PartitionKeyField>,
+    seconds: u64,
+) -> (Setup, String, Arc<CayenneTableProvider>, SessionContext) {
+    use arrow::datatypes::TimeUnit;
+    let (setup, catalog, _anchor, ctx) = create("anchor").await;
+    let prefix = format!(
+        "{}/{}/data",
+        catalog_datasets_prefix(&setup.data_prefix),
+        new_dataset_folder(name)
+    );
+    let url = format!("s3://bucket/{prefix}");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    let table = crate::common::table_builder_on_store(
+        catalog,
+        ctx.runtime_env(),
+        ObjectStoreConfig {
+            url: url::Url::parse(&url).expect("data URL"),
+            store: Arc::clone(&setup.store),
+        },
+    )
+    .with_partition_key(key)
+    .with_time_retention_filter_builder(
+        cayenne::TimeRetentionFilterBuilder::try_new("EventTime", seconds, &schema)
+            .expect("time column"),
+    )
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_background_interval_ms: 0,
+            compaction_trigger_files: 1000,
+            ..vortex_config()
+        },
+    })
+    .await
+    .expect("time table");
+    let table = Arc::new(table);
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    table.wait_for_orphan_sweep().await;
+    (setup, url, table, ctx)
+}
+
+fn timed_rows(
+    table: &CayenneTableProvider,
+    first: i64,
+    times: Vec<Option<i64>>,
+) -> arrow::array::RecordBatch {
+    use arrow::array::{RecordBatch, TimestampNanosecondArray};
+    let ids = Int64Array::from_iter_values((first..).take(times.len()));
+    RecordBatch::try_new(
+        table.schema(),
+        vec![
+            Arc::new(ids.clone()),
+            Arc::new(ids),
+            Arc::new(TimestampNanosecondArray::from(times).with_timezone("UTC")),
+        ],
+    )
+    .expect("rows")
+}
+
+async fn delete_before(table: &CayenneTableProvider, ctx: &SessionContext, nanos: i64) -> u64 {
+    use arrow::array::AsArray;
+    use datafusion::{common::ScalarValue, logical_expr::ident};
+    let cutoff = ScalarValue::TimestampNanosecond(Some(nanos), Some("UTC".into()));
+    let plan = table
+        .delete_from(&ctx.state(), vec![ident("EventTime").lt(lit(cutoff))])
+        .await
+        .expect("plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention");
+    output[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::UInt64Type>()
+        .value(0)
+}
+
+/// An entire expired file needs no GET, including when a previous position
+/// delete already hid a row. The cutoff row and null times survive a restart.
+#[tokio::test]
+async fn time_retention_does_not_read_wholly_expired_files() {
+    const NAME: &str = "timed";
+    let (setup, url, table, ctx) = timed_table(NAME, Vec::new(), u64::MAX).await;
+    let prefix = url.strip_prefix("s3://bucket/").expect("data path");
+    crate::common::insert_batch(&table, timed_rows(&table, 1, vec![Some(1), Some(HOUR - 1)]))
+        .await
+        .expect("old file");
+    table.flush_pending_maintenance().await.expect("settle");
+    let expired = objects_under(&setup, prefix, ".vortex").await;
+    assert_eq!(expired.len(), 1);
+    run(&ctx, "DELETE FROM timed WHERE id = 1").await;
+    crate::common::insert_batch(&table, timed_rows(&table, 3, vec![Some(2), Some(HOUR)]))
+        .await
+        .expect("mixed file");
+    crate::common::insert_batch(&table, timed_rows(&table, 5, vec![Some(HOUR - 1), None]))
+        .await
+        .expect("the maximum alone cannot expire a nullable file");
+    table.flush_pending_maintenance().await.expect("settle");
+    setup.counting.forbid(&expired[0]);
+    assert_eq!(
+        delete_before(&table, &ctx, HOUR).await,
+        3,
+        "only ids 2, 3 and 5 are newly deleted"
+    );
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened the expired file"
+    );
+    let expected = [(4, 4), (6, 6)];
+    assert_eq!(sorted_rows(&ctx, NAME).await, expected);
+    table.quiesce().await;
+    let (_, _, reopened) = reopen_in(&setup.store, &url, NAME).await;
+    assert_eq!(sorted_rows(&reopened, NAME).await, expected);
+}
+
+/// The periodic worker can leave a partial hour stored. The same comparison
+/// in SQL must delete rows, and the next closed hour counts only the survivors.
+#[tokio::test]
+async fn time_retention_defers_only_the_partial_hour_until_it_closes() {
+    use arrow::array::AsArray;
+    use cayenne::provider::partition_key::PartitionKeyField;
+    use datafusion::logical_expr::ident;
+    const NAME: &str = "hourly";
+    // Place the read cutoff near 01:30 UTC on the first day of the epoch.
+    // No row is within 29 minutes of that cutoff.
+    let seconds = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() - 5400;
+    let key = PartitionKeyField {
+        name: "hour".to_string(),
+        expression: "date_trunc('hour', \"EventTime\")".to_string(),
+        expr: datafusion::functions::expr_fn::date_trunc(lit("hour"), ident("EventTime")),
+    };
+    let (setup, url, table, writer) = timed_table(NAME, vec![key], seconds).await;
+    let times = [1, HOUR + 1, 2 * HOUR - 1, 2 * HOUR, HOUR + 2];
+    crate::common::insert_batch(&table, timed_rows(&table, 0, times.map(Some).into()))
+        .await
+        .expect("three hours");
+    table.flush_pending_maintenance().await.expect("settle");
+
+    // The first and last ids are both hidden. The coordinator must not
+    // substitute either physical bound or the number of stored rows.
+    let stats = table.optimizer_table_statistics().expect("statistics");
+    assert_eq!(stats.num_rows, Precision::Inexact(5));
+    let ids = &stats.column_statistics[0];
+    assert!(!matches!(ids.min_value, Precision::Exact(_)));
+    assert!(!matches!(ids.max_value, Precision::Exact(_)));
+    let worker = SessionContext::new_with_config_rt(
+        writer
+            .state()
+            .config()
+            .clone()
+            .with_extension(Arc::new(util::session_state::TimeRetentionDelete)),
+        writer.runtime_env(),
+    );
+    setup
+        .counting
+        .forbid(url.strip_prefix("s3://bucket/").expect("data path"));
+    assert_eq!(
+        delete_before(&table, &worker, HOUR + HOUR / 2).await,
+        1,
+        "only the closed hour is retired"
+    );
+    assert_eq!(delete_before(&table, &worker, HOUR + HOUR / 2).await, 0);
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened tagged data"
+    );
+    let batches = writer
+        .sql("SELECT count(*), min(id), max(id) FROM hourly")
+        .await
+        .expect("aggregates")
+        .collect()
+        .await
+        .expect("execute");
+    let values = [0, 1, 2].map(|i| {
+        batches[0]
+            .column(i)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0)
+    });
+    assert_eq!(values, [2, 2, 3]);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(2, 2), (3, 3)]);
+
+    // The two hidden rows in the partial hour still exist. A plain delete
+    // takes id 1. At the exact hour end retention takes ids 2 and 4.
+    assert_eq!(delete_before(&table, &writer, HOUR + 2).await, 1);
+    assert_eq!(delete_before(&table, &worker, 2 * HOUR).await, 2);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(3, 3)]);
+}
+
 /// Retention of a dataset whose data is in the location lists nothing: it finds
 /// the expired rows in the files each live snapshot's committed state names, on
 /// a table without a key (position deletes) and on a keyed one (key deletes).
@@ -5536,7 +5866,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         let head = head.clone();
         setup
             .faults
-            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Stall);
     };
 
     run(
@@ -5873,6 +6203,186 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         count_and_sum(&ctx, "refreshed").await,
         (10, expected_sum(1, 10))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
+    use cayenne::full_text_index::{FullTextWrite, object_path};
+    use cayenne_text_search::{FullTextColumn, Header};
+
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let native = open_catalog(&store).await;
+    let data_prefix = format!(
+        "{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder("docs")
+    );
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data URL"),
+                store: Arc::clone(&store),
+            },
+        )
+        .with_full_text_write(FullTextWrite::new(
+            "body".to_string(),
+            "test-whitespace-v1".to_string(),
+            |text, emit| {
+                for (position, term) in text.split_whitespace().enumerate() {
+                    emit(term, position as u64)?;
+                }
+                Ok(())
+            },
+        ))
+        .create(CreateTableOptions {
+            table_name: "docs".to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("body", DataType::Utf8, false),
+            ])),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 0,
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table("docs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register indexed table");
+
+    run(&ctx, "INSERT INTO docs VALUES (1, 10, 'red red')").await;
+    run(&ctx, "INSERT INTO docs VALUES (2, 20, 'blue')").await;
+    let table_id = table.table_id();
+    let before = catalog
+        .get_table("docs")
+        .await
+        .expect("source snapshot")
+        .current_snapshot_id;
+    let source_files = catalog
+        .get_snapshot_files(table_id, &before)
+        .await
+        .expect("source manifest");
+    let source_paths: std::collections::BTreeSet<_> = source_files
+        .iter()
+        .map(|file| file.file_path.as_str())
+        .collect();
+    assert_eq!(source_paths.len(), 2);
+    let index_key = FullTextColumn {
+        name: "body",
+        analyzer: "test-whitespace-v1",
+    }
+    .index_key();
+    let fts_runs = || async {
+        let mut runs = catalog.list_index_runs(table_id).await.expect("index runs");
+        runs.retain(|run| run.index_key == index_key);
+        runs.sort_unstable_by(|left, right| left.run_name.cmp(&right.run_name));
+        runs
+    };
+    let before_runs = fts_runs().await;
+    assert_eq!(before_runs.len(), 2);
+
+    faults.fail_while(Op::Create, |path: &Path| {
+        path.as_ref().contains("/_fts_index/")
+    });
+    let error = table
+        .force_full_compaction()
+        .await
+        .expect_err("FTS upload failed");
+    assert!(
+        error.to_string().contains("write a full-text run"),
+        "{error}"
+    );
+    faults.clear_rules();
+    assert_eq!(
+        catalog
+            .get_table("docs")
+            .await
+            .expect("snapshot after fault")
+            .current_snapshot_id,
+        before
+    );
+    assert_eq!(fts_runs().await, before_runs);
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
+
+    assert!(
+        table
+            .force_full_compaction()
+            .await
+            .expect("retry compaction")
+    );
+    let after = catalog
+        .get_table("docs")
+        .await
+        .expect("compacted snapshot")
+        .current_snapshot_id;
+    assert_ne!(before, after);
+    let replacement_files = catalog
+        .get_snapshot_files(table_id, &after)
+        .await
+        .expect("replacement manifest");
+    // Compaction writes one file per output partition, so the count varies.
+    assert!(!replacement_files.is_empty(), "no replacement Vortex files");
+    assert!(
+        replacement_files
+            .iter()
+            .all(|file| !source_paths.contains(file.file_path.as_str()))
+    );
+    let after_runs = fts_runs().await;
+    assert_eq!(after_runs.len(), 3);
+    assert!(before_runs.iter().all(|run| after_runs.contains(run)));
+    let run = after_runs
+        .iter()
+        .find(|run| !before_runs.contains(run))
+        .expect("compacted run");
+    assert_eq!(run.row_count, 2);
+    let root = Path::from(data_prefix).join(table_id);
+    let bytes = store
+        .get(&object_path(&root, run))
+        .await
+        .expect("read compacted run")
+        .bytes()
+        .await
+        .expect("compacted run bytes");
+    let header = Header::decode(&bytes, run.size_bytes).expect("decode compacted run");
+    let mut run_files: Vec<_> = header
+        .files
+        .iter()
+        .map(|file| (file.name, file.row_count))
+        .collect();
+    run_files.sort_unstable();
+    let mut replacement_rows: Vec<_> = replacement_files
+        .iter()
+        .map(|file| {
+            (
+                file.file_path.as_str(),
+                u64::try_from(file.row_count).expect("non-negative row count"),
+            )
+        })
+        .collect();
+    replacement_rows.sort_unstable();
+    assert_eq!(run_files, replacement_rows);
+    assert_eq!(run_files.iter().map(|(_, rows)| rows).sum::<u64>(), 2);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .map(|term| term.term)
+            .collect::<Vec<_>>(),
+        vec!["blue", "red"]
+    );
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
 }
 
 /// The NDV sketches the table's statistics record publishes.
