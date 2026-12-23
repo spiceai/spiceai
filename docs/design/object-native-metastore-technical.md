@@ -1485,7 +1485,12 @@ their count, not their bytes, sets the cost of commits and of opening a table.
     So the clear after a datalake compaction holds `mem_checkpoint_lock`
     (after `write_lock`, the order every holder of both uses) from its span
     read to its prune: no vector its read did not see can publish keys the
-    prune would drop.
+    prune would drop. The current-snapshot rewrite reads its cap, commits and
+    clears the index under `listing_fence`, under which a checkpoint
+    publishes its keys, so a checkpoint's keys reach the index only after the
+    clear. A promotion holds `write_lock`, which every apply takes, and
+    checkpoints the mem tier before it reads anything, so no checkpoint has
+    deletes to publish while it runs.
   - *Merge groups keep the bake from pruning less.* The merge reads, under the
     writer's lock, every sequence a cutoff is taken from (protected snapshot
     tags, each data file's sequence range, each inline entry, insert records,

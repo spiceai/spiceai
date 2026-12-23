@@ -4022,11 +4022,16 @@ pub struct CayenneTableProvider {
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired by the tombstone clear after a datalake compaction
-    /// ([`Self::clear_tombstones_no_cold_row_needs`]) once it has chosen its
-    /// cutoff, as late as a mem-tier checkpoint can still publish before the
-    /// clear, so a test can land one there. Consumed on first fire.
+    /// ([`Self::clear_tombstones_no_cold_row_needs`]) between its span read
+    /// and its catalog clear, so a test can start a mem-tier checkpoint there.
+    /// Consumed on first fire.
     #[cfg(test)]
     test_cold_tombstone_clear_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired by a current-snapshot rewrite right after it reads
+    /// the datalake tombstone cap, under `listing_fence`, so a test can start a
+    /// mem-tier checkpoint there. Consumed on first fire.
+    #[cfg(test)]
+    test_cold_cap_read_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
     /// has read them and before it records their statistics, so a test can
     /// land an overwrite in between. Consumed on first fire.
@@ -18205,6 +18210,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_cold_tombstone_clear_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_cold_cap_read_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_survivors_read_hook: Arc::new(ParkingMutex::new(None)),
@@ -21393,6 +21400,8 @@ impl CayenneTableProvider {
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
             test_cold_tombstone_clear_hook: Arc::clone(&self.test_cold_tombstone_clear_hook),
+            #[cfg(test)]
+            test_cold_cap_read_hook: Arc::clone(&self.test_cold_cap_read_hook),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::clone(&self.test_pre_unsketched_persist_hook),
             #[cfg(test)]
@@ -39817,7 +39826,13 @@ impl CayenneTableProvider {
                     hook().await;
                 }
             }
+            // Read under `listing_fence`, as the commit and the in-memory clear
+            // below are: a mem-tier checkpoint publishes its keys to the index
+            // under the same fence, so none can publish keys between this read
+            // and the clear that the cap's span check did not see.
             let cold_cap = self.cold_tombstone_prune_cap().await;
+            #[cfg(test)]
+            self.run_test_cold_cap_read_hook().await;
             let outcome = CommitOutcomeGuard::arm(self);
             if let Err(e) = self
                 .commit_snapshot_rewrite(
@@ -41973,8 +41988,6 @@ impl CayenneTableProvider {
                 return;
             }
         };
-        #[cfg(test)]
-        self.run_test_cold_tombstone_clear_hook().await;
         // A mem-tier checkpoint or seal adds its vector's span, commits the
         // vector and publishes its keys to the index all under
         // `mem_checkpoint_lock`, and with one shard it takes no `write_lock`.
@@ -41987,6 +42000,8 @@ impl CayenneTableProvider {
         // and drop its low keys from memory. Clearing less, in the catalog and
         // in memory alike, is always sound.
         let cutoff = self.key_vector_spans.lock().unsplit_cutoff(cutoff).get();
+        #[cfg(test)]
+        self.run_test_cold_tombstone_clear_hook().await;
         if let Err(error) = self
             .catalog
             .clear_key_tombstones_at_or_below(table_id, cutoff)
@@ -47690,6 +47705,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_cold_tombstone_clear_hook(&self) {
         let hook = self.test_cold_tombstone_clear_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only cold cap read hook, if one is
+    /// installed. See [`Self::test_cold_cap_read_hook`].
+    #[cfg(test)]
+    async fn run_test_cold_cap_read_hook(&self) {
+        let hook = self.test_cold_cap_read_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }

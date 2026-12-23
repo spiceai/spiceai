@@ -450,13 +450,75 @@ async fn a_cold_capped_rewrite_inside_a_checkpoint_vector_keeps_a_later_insert()
     assert_eq!(recovered, live, "rows after restart");
 }
 
-/// A mem-tier checkpoint that publishes while a datalake compaction's tombstone
-/// clear runs must not have its vector split by that clear. Deletes of keys 50
-/// and 51 are still in the mem tier: 50 at a sequence below the newest datalake
-/// file (an apply that reserved its sequence before the promotion's checkpoint
-/// and landed after it), 51 above. The checkpoint writes one vector for both,
-/// recorded at 51's sequence, and lands after the clear chose its cutoff. The
-/// vector must leave the catalog, or both of its keys must stay in memory.
+/// Plant deletes of keys 50 at `low` and 51 at `high` that are still in the mem
+/// tier, as an apply that reserved `low` before the promotion's checkpoint and
+/// landed after it would leave them.
+fn plant_pending_deletes(table: &CayenneTableProvider, low: i64, high: i64) {
+    for (sequence, id) in [(low, 50), (high, 51)] {
+        let mut tombstones = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([id]);
+        tombstones.stamp(sequence);
+        let shard = table.mem_tier.shard(0);
+        let next = shard
+            .load()
+            .append_segment(Arc::new(vec![]), sequence, tombstones, 0, 0, 0);
+        shard.store(Arc::new(next));
+    }
+}
+
+/// A test seam that runs a mem-tier checkpoint at the seam, after planting the
+/// deletes `plant` names there when it names any: to completion when `held`
+/// says the pass holds nothing a checkpoint waits for, else in a task that waits
+/// for the pass to let it go, left in the returned slot for the test to await
+/// afterwards (running it inline then would deadlock).
+type CheckpointSlot = Arc<ParkingMutex<Option<tokio::task::JoinHandle<()>>>>;
+fn checkpoint_at_seam(
+    table: &CayenneTableProvider,
+    plant: Option<(i64, i64)>,
+    held: impl FnOnce() -> bool + Send + 'static,
+) -> (TestPostCaptureHook, CheckpointSlot) {
+    let checkpointing = table.clone_for_write();
+    let slot: CheckpointSlot = Arc::new(ParkingMutex::new(None));
+    let spawned = Arc::clone(&slot);
+    let hook: TestPostCaptureHook = Box::new(move || {
+        Box::pin(async move {
+            if let Some((low, high)) = plant {
+                plant_pending_deletes(&checkpointing, low, high);
+            }
+            let run = async move {
+                checkpointing
+                    .checkpoint_mem_tier()
+                    .await
+                    .expect("the checkpoint at the seam");
+            };
+            if held() {
+                *spawned.lock() = Some(tokio::spawn(run));
+            } else {
+                run.await;
+            }
+        })
+    });
+    (hook, slot)
+}
+
+async fn await_checkpoint(slot: &CheckpointSlot) -> bool {
+    let handle = slot.lock().take();
+    match handle {
+        Some(handle) => {
+            handle.await.expect("the checkpoint task");
+            true
+        }
+        None => false,
+    }
+}
+
+/// A mem-tier checkpoint that starts between the span read and the prune of a
+/// datalake compaction's tombstone clear must not have its vector split by that
+/// clear. Deletes of keys 50 and 51 are still in the mem tier, 50 below the
+/// newest datalake file and 51 above it, so the checkpoint writes one vector for
+/// both, recorded at 51's sequence. The clear holds `mem_checkpoint_lock` from
+/// its span read to its prune, so the checkpoint waits for it; without that the
+/// checkpoint publishes in the window. The vector must leave the catalog, or
+/// both of its keys must stay in memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_checkpoint_during_a_cold_tombstone_clear_keeps_its_vector_whole() {
     let location = Location::with_cold_tier();
@@ -475,29 +537,16 @@ async fn a_checkpoint_during_a_cold_tombstone_clear_keeps_its_vector_whole() {
         .reserve_sequences_local(1)
         .await
         .expect("reserve a sequence");
-    for (sequence, id) in [(low, 50), (high, 51)] {
-        let mut tombstones = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([id]);
-        tombstones.stamp(sequence);
-        let shard = table.mem_tier.shard(0);
-        let next = shard
-            .load()
-            .append_segment(Arc::new(vec![]), sequence, tombstones, 0, 0, 0);
-        shard.store(Arc::new(next));
-    }
-    let checkpointing = table.clone_for_write();
-    *table.test_cold_tombstone_clear_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            checkpointing
-                .checkpoint_mem_tier()
-                .await
-                .expect("the checkpoint during the clear");
-        })
-    }));
+    plant_pending_deletes(&table, low, high);
+    let lock = table.mem_checkpoint_lock_for_writer();
+    let (hook, slot) = checkpoint_at_seam(&table, None, move || lock.try_lock().is_err());
+    *table.test_cold_tombstone_clear_hook.lock() = Some(hook);
     table.clear_tombstones_no_cold_row_needs().await;
     assert!(
         table.test_cold_tombstone_clear_hook.lock().is_none(),
-        "precondition: the checkpoint ran inside the clear"
+        "precondition: the seam fired inside the clear"
     );
+    let waited = await_checkpoint(&slot).await;
     let vectors_after = vectors(&table).await;
     let index_after = tombstones(&table, &[50, 51]);
     table.clear_cached_pk_keyset();
@@ -509,8 +558,9 @@ async fn a_checkpoint_during_a_cold_tombstone_clear_keeps_its_vector_whole() {
     let recovered = rows(&reopened).await;
     reopened.quiesce().await;
     eprintln!(
-        "low {low}, high {high}; vectors after {vectors_after:?}, index after {index_after:?}; \
-         live {live:?}; after restart {recovered:?}"
+        "low {low}, high {high}; checkpoint waited for the clear: {waited}; vectors after \
+         {vectors_after:?}, index after {index_after:?}; live {live:?}; after restart \
+         {recovered:?}"
     );
     assert_eq!(
         vectors_after,
@@ -525,4 +575,72 @@ async fn a_checkpoint_during_a_cold_tombstone_clear_keeps_its_vector_whole() {
     let expected = vec![(0, 0), (1, 10), (2, 20), (3, 30), (50, 500)];
     assert_eq!(live, expected, "live rows");
     assert_eq!(recovered, expected, "rows after restart");
+}
+
+/// The same for a current-snapshot rewrite of a table with a datalake, whose
+/// clear is capped at the oldest datalake file. The rewrite runs beside
+/// writers, so the deletes land in the mem tier after it captured its state,
+/// and a checkpoint starts right after it reads the cap. The rewrite reads the
+/// cap, commits and clears the index under `listing_fence`, where a checkpoint
+/// publishes its keys, so the checkpoint publishes after the clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_during_a_cold_capped_rewrite_keeps_its_vector_whole() {
+    let location = Location::with_cold_tier();
+    let table = location.create().await;
+    insert(&table, &[(0, 0), (1, 10)]).await;
+    let low = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    insert(&table, &[(2, 20), (3, 30)]).await;
+    assert!(
+        table.promote_warm_to_cold().await.expect("promotion"),
+        "precondition: the promotion moves the rows to the datalake"
+    );
+    let high = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    insert(&table, &[(60, 600)]).await;
+    let fence = Arc::clone(&table.listing_fence);
+    let (hook, slot) = checkpoint_at_seam(&table, Some((low, high)), move || {
+        fence.try_write().is_err()
+    });
+    *table.test_cold_cap_read_hook.lock() = Some(hook);
+    let rewrote = table.force_full_compaction().await.expect("rewrite");
+    assert!(
+        table.test_cold_cap_read_hook.lock().is_none(),
+        "precondition: the seam fired inside the rewrite"
+    );
+    let waited = await_checkpoint(&slot).await;
+    let vectors_after = vectors(&table).await;
+    let index_after = tombstones(&table, &[50, 51]);
+    table.clear_cached_pk_keyset();
+    insert(&table, &[(50, 500)]).await;
+    let live = rows(&table).await;
+    table.quiesce().await;
+    drop(table);
+    let reopened = location.reopen().await;
+    let recovered = rows(&reopened).await;
+    reopened.quiesce().await;
+    eprintln!(
+        "low {low}, high {high}; rewrote {rewrote}; checkpoint waited for the rewrite: \
+         {waited}; vectors after {vectors_after:?}, index after {index_after:?}; live \
+         {live:?}; after restart {recovered:?}"
+    );
+    assert_eq!(
+        vectors_after,
+        [(high, 2)],
+        "precondition: the checkpoint wrote one vector for both deletes"
+    );
+    assert_eq!(
+        index_after,
+        [Some(low), Some(high)],
+        "the vector stays, so both of its keys stay in memory"
+    );
+    assert!(
+        live.contains(&(50, 500)) && live.contains(&(60, 600)),
+        "live rows: {live:?}"
+    );
+    assert_eq!(recovered, live, "rows after restart");
 }
