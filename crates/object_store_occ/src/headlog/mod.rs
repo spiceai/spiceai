@@ -883,10 +883,19 @@ impl Writer {
             let mut floor_object = None;
             let index_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             if head.floor > 0 {
-                // The floor's checkpoint is read only when this writer did not
-                // land the object the head names: it then reads the whole
-                // object, to check it against the head's digest.
-                let (previous, object) = if let Some(previous) = landed_checkpoint.of_floor(head) {
+                // The floor's checkpoint is read whole, and checked against the
+                // head's digest, unless this writer landed the object the head
+                // names and the store still reports the version it landed.
+                let landed_floor = match landed_checkpoint.of_floor(head) {
+                    Some((previous, e_tag)) => store
+                        .head(&numbered(&prefix, CHECKPOINTS, head.floor))
+                        .await
+                        .ok()
+                        .filter(|meta| meta.e_tag.as_deref() == Some(e_tag.as_str()))
+                        .map(|_| previous),
+                    None => None,
+                };
+                let (previous, object) = if let Some(previous) = landed_floor {
                     (previous, None)
                 } else {
                     let (previous, object) =
@@ -1032,7 +1041,15 @@ impl Writer {
             )
             .await?;
             upload.cached_index_pages = indexes.keep(&checkpoint.packs, at, &object)?;
-            landed_checkpoint.set(at, digest.clone(), checkpoint);
+            // The version the store reports for the object, which the next
+            // checkpoint compares before trusting this one; without one, it
+            // reads the object.
+            let e_tag = store
+                .head(&numbered(&prefix, CHECKPOINTS, at))
+                .await
+                .ok()
+                .and_then(|meta| meta.e_tag);
+            landed_checkpoint.set(at, digest.clone(), checkpoint, e_tag);
             // `immutable` succeeds only when the object holds these bytes.
             let _ = landed.set(digest);
             upload.root_us = started.elapsed().as_micros();
@@ -1162,7 +1179,8 @@ pub struct CheckpointUpload {
     pub index_reads: usize,
     pub cached_index_pages: usize,
     /// Bytes of the floor's object read to stage on it: the whole object,
-    /// or none when this writer landed it.
+    /// or none when this writer landed it and the store reports the version
+    /// it landed.
     pub floor_object_bytes: u64,
     /// Microseconds spent encoding the root, reading the floor's checkpoint
     /// and the records since it, writing pages, and writing the checkpoint.
@@ -1494,26 +1512,29 @@ type PackKey = (u64, Vec<u8>);
 #[derive(Clone, Default)]
 struct LandedCheckpoint(Arc<parking_lot::Mutex<Option<Landed>>>);
 
-/// A landed checkpoint's commit, object digest and checkpoint.
-type Landed = (u64, Vec<u8>, Arc<Checkpoint>);
+/// A landed checkpoint's commit, object digest, checkpoint, and the version
+/// (`e_tag`) the store reported for its object.
+type Landed = (u64, Vec<u8>, Arc<Checkpoint>, String);
 
 impl LandedCheckpoint {
-    fn set(&self, at: u64, digest: Vec<u8>, checkpoint: Checkpoint) {
-        *self.0.lock() = Some((at, digest, Arc::new(checkpoint)));
+    fn set(&self, at: u64, digest: Vec<u8>, checkpoint: Checkpoint, e_tag: Option<String>) {
+        *self.0.lock() = e_tag.map(|e_tag| (at, digest, Arc::new(checkpoint), e_tag));
     }
 
     /// The checkpoint the head names as its floor's, when it is the one this
-    /// writer landed: the head names the object by the digest of its bytes,
-    /// which this writer wrote, so they decode to this checkpoint.
-    fn of_floor(&self, head: &Head) -> Option<Checkpoint> {
+    /// writer landed, and the version the store reported for its object: the
+    /// head names the object by the digest of its bytes, which this writer
+    /// wrote, so while the store reports that version they decode to this
+    /// checkpoint.
+    fn of_floor(&self, head: &Head) -> Option<(Checkpoint, String)> {
         let landed = self.0.lock();
-        let (at, digest, checkpoint) = landed.as_ref()?;
+        let (at, digest, checkpoint, e_tag) = landed.as_ref()?;
         (*at == head.floor
             && !head.floor_checkpoint.is_empty()
             && *digest == head.floor_checkpoint
             && checkpoint.incarnation == head.incarnation
             && checkpoint.commit == head.floor)
-            .then(|| Checkpoint::clone(checkpoint))
+            .then(|| (Checkpoint::clone(checkpoint), e_tag.clone()))
     }
 }
 
