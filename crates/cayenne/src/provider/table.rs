@@ -33093,11 +33093,11 @@ impl CayenneTableProvider {
     /// `error`, landed, read back once the log has recovered from the failure:
     /// the recovery takes the log over at a new generation, so no copy of the
     /// record still in flight lands after the read. It landed when the current
-    /// snapshot names every output, or, for a pass whose merged rows were all
-    /// deleted and that wrote none, no input; it did not when the snapshot names
-    /// every input and no output. Anything else, such as a later replace by
-    /// another writer that retired the outputs, is an error that leaves the
-    /// table reloading from its catalog.
+    /// snapshot names every output, of at least one; it did not when the
+    /// snapshot names every input and no output. Anything else, such as a later
+    /// replace by another writer that retired the outputs, or a pass that wrote
+    /// no file and whose inputs are gone, is an error that leaves the table
+    /// reloading from its catalog.
     async fn replace_in_place_landed(
         &self,
         snapshot_id: &str,
@@ -33124,13 +33124,12 @@ impl CayenneTableProvider {
             .filter(|row| named.contains(&row.file_path))
             .count();
         let inputs_named = inputs.iter().filter(|name| named.contains(*name)).count();
-        // A pass that merged live rows writes a file; one that wrote none can be
-        // told only by its inputs.
-        let landed = if outputs.is_empty() {
-            inputs_named == 0
-        } else {
-            outputs_named == outputs.len()
-        };
+        // Only named outputs show the record landed. A pass that wrote no file
+        // has none to show: its inputs gone may be another change's work, and a
+        // snapshot the catalog no longer holds names nothing, so it reads back
+        // as not landed only while every input is named, and otherwise leaves
+        // the table reloading.
+        let landed = !outputs.is_empty() && outputs_named == outputs.len();
         let not_landed = outputs_named == 0 && inputs_named == inputs.len();
         tracing::debug!(
             target: "cayenne::compaction",
