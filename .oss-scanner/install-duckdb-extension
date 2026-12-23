@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Installs DuckDB extensions into this user's ~/.duckdb with the installed
+# libduckdb itself, so each extension matches the library's version and
+# platform, and loads each one to prove that it works.
+#
+# .oss-scanner/Dockerfile runs this while the image build has the network.
+# DuckDB downloads an extension it lacks on first use and checks its signature.
+# The audit has no network, so an extension `spiced` asks for must be here
+# already: `icu` for every `duckdb:` and `ducklake:` dataset (`spiced` opens
+# DuckDB with `TimeZone` set), and `ducklake` and `httpfs` for `ducklake:`
+# datasets. `INSTALL` of an extension that is already installed needs no
+# network.
+#
+# Usage: install-duckdb-extension EXTENSION...
+#
+# Pure stdlib; no third-party deps.
+
+import ctypes
+import re
+import sys
+
+EXTENSION_NAME = re.compile(r"[a-z][a-z0-9_]*")
+
+
+class Result(ctypes.Structure):
+    """`duckdb_result`: six pointer-sized fields the caller never reads."""
+
+    _fields_ = [("opaque", ctypes.c_uint64 * 6)]
+
+
+def load_library() -> ctypes.CDLL:
+    lib = ctypes.CDLL("libduckdb.so")
+    lib.duckdb_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.duckdb_connect.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.duckdb_query.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(Result)]
+    lib.duckdb_result_error.argtypes = [ctypes.POINTER(Result)]
+    lib.duckdb_result_error.restype = ctypes.c_char_p
+    lib.duckdb_destroy_result.argtypes = [ctypes.POINTER(Result)]
+    lib.duckdb_destroy_result.restype = None
+    lib.duckdb_disconnect.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.duckdb_disconnect.restype = None
+    lib.duckdb_close.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.duckdb_close.restype = None
+    lib.duckdb_library_version.argtypes = []
+    lib.duckdb_library_version.restype = ctypes.c_char_p
+    return lib
+
+
+def run(lib: ctypes.CDLL, connection: ctypes.c_void_p, statement: str) -> str | None:
+    """Runs one statement; returns DuckDB's error message if it fails."""
+    result = Result()
+    try:
+        if not lib.duckdb_query(connection, statement.encode(), ctypes.byref(result)):
+            return None
+        # The message belongs to the result, so it is copied before the result goes.
+        return (lib.duckdb_result_error(ctypes.byref(result)) or b"").decode(errors="replace")
+    finally:
+        lib.duckdb_destroy_result(ctypes.byref(result))
+
+
+def install(lib: ctypes.CDLL, connection: ctypes.c_void_p, extensions: list[str]) -> int:
+    version = lib.duckdb_library_version().decode()
+    for extension in extensions:
+        for statement in (f"INSTALL {extension}", f"LOAD {extension}"):
+            message = run(lib, connection, statement)
+            if message is not None:
+                print(f"error: {statement} failed on libduckdb {version}: {message}", file=sys.stderr)
+                return 1
+        print(f"libduckdb {version}: installed and loaded {extension}")
+    return 0
+
+
+def main() -> int:
+    extensions = sys.argv[1:]
+    if not extensions:
+        print("usage: install-duckdb-extension EXTENSION...", file=sys.stderr)
+        return 2
+    for extension in extensions:
+        if EXTENSION_NAME.fullmatch(extension) is None:
+            print(f"error: {extension!r} is not an extension name", file=sys.stderr)
+            return 2
+
+    lib = load_library()
+    database, connection = ctypes.c_void_p(), ctypes.c_void_p()
+    if lib.duckdb_open(None, ctypes.byref(database)):
+        print("error: could not open an in-memory DuckDB database", file=sys.stderr)
+        return 1
+    try:
+        if lib.duckdb_connect(database, ctypes.byref(connection)):
+            print("error: could not connect to the in-memory DuckDB database", file=sys.stderr)
+            return 1
+        try:
+            return install(lib, connection, extensions)
+        finally:
+            lib.duckdb_disconnect(ctypes.byref(connection))
+    finally:
+        lib.duckdb_close(ctypes.byref(database))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
