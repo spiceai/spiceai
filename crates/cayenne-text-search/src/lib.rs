@@ -89,7 +89,7 @@ pub mod query;
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, HashMap};
-use std::ops::Range;
+use std::ops::{Bound, Range};
 
 use object_store::path::Path;
 use snafu::{OptionExt, Snafu, ensure};
@@ -200,6 +200,12 @@ pub enum Error {
     /// The encoded size cannot be represented.
     #[snafu(display("Full-text index run size overflow"))]
     SizeOverflow,
+    /// A lookup needed a dictionary block that the caller did not load.
+    #[snafu(display("Dictionary block {block} is not loaded"))]
+    BlockNotLoaded {
+        /// Index of the block.
+        block: usize,
+    },
 }
 
 /// Result of a full-text index run format operation.
@@ -721,8 +727,248 @@ impl<'a> Header<'a> {
     /// Returns an error for truncated or malformed headers and inconsistent body
     /// section boundaries.
     pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
-        let header_bytes = Self::byte_len(bytes, object_size)?;
-        let mut input = Input(Input(bytes).take(header_bytes)?);
+        let RunHeader { files, dictionary } = RunHeader::decode(bytes, object_size)?;
+        let blocks = &dictionary.blocks_bytes;
+        let section = usize::try_from(blocks.start)
+            .ok()
+            .zip(usize::try_from(blocks.end).ok())
+            .and_then(|(start, end)| bytes.get(start..end))
+            .context(InvalidRunSnafu {
+                reason: "truncated header",
+            })?;
+        let mut terms = Vec::new();
+        for block in 0..dictionary.block_count() {
+            let range = dictionary.block_bytes(block);
+            let start = usize::try_from(range.start - blocks.start)
+                .ok()
+                .context(SizeOverflowSnafu)?;
+            let end = usize::try_from(range.end - blocks.start)
+                .ok()
+                .context(SizeOverflowSnafu)?;
+            terms.extend(dictionary.decode_block(block, &section[start..end])?);
+        }
+        Ok(Self {
+            files,
+            terms,
+            rows_bytes: dictionary.rows_bytes.clone(),
+            positions_bytes: dictionary.positions_bytes.clone(),
+        })
+    }
+}
+
+/// A run's files and the index of its term dictionary, without the dictionary blocks. Read
+/// the blocks a lookup needs with [`DictionaryIndex::block_bytes`] and decode them with
+/// [`DictionaryIndex::decode_block`].
+pub struct RunHeader<'a> {
+    /// Physical files in file ID order.
+    pub files: Vec<FileEntry<'a>>,
+    /// The index of the term dictionary.
+    pub dictionary: DictionaryIndex,
+}
+
+/// The in-memory index of a run's dictionary blocks.
+pub struct DictionaryIndex {
+    blocks: Vec<DictionaryBlock>,
+    term_count: u64,
+    file_count: u64,
+    /// Byte range of the dictionary blocks in the run.
+    blocks_bytes: Range<u64>,
+    /// Byte range of the ROWS section in the run.
+    rows_bytes: Range<u64>,
+    /// Byte range of the POSITIONS section in the run.
+    positions_bytes: Range<u64>,
+}
+
+impl DictionaryIndex {
+    /// Number of terms.
+    #[must_use]
+    pub fn term_count(&self) -> u64 {
+        self.term_count
+    }
+
+    /// Number of dictionary blocks.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Byte range of the ROWS section in the run.
+    #[must_use]
+    pub fn rows_bytes(&self) -> Range<u64> {
+        self.rows_bytes.clone()
+    }
+
+    /// Byte range of the POSITIONS section in the run.
+    #[must_use]
+    pub fn positions_bytes(&self) -> Range<u64> {
+        self.positions_bytes.clone()
+    }
+
+    /// Byte range of `block` in the run.
+    ///
+    /// # Panics
+    /// Panics if `block` is out of range.
+    #[must_use]
+    pub fn block_bytes(&self, block: usize) -> Range<u64> {
+        let start = self.blocks_bytes.start + self.blocks[block].block_byte_offset;
+        let end = self
+            .blocks
+            .get(block + 1)
+            .map_or(self.blocks_bytes.end, |next| {
+                self.blocks_bytes.start + next.block_byte_offset
+            });
+        start..end
+    }
+
+    /// The blocks that can hold terms between `lower` and `upper`. Bounds compare UTF-8
+    /// bytes, as terms sort.
+    #[must_use]
+    pub fn blocks_between(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Range<usize> {
+        let first = match lower {
+            Bound::Included(value) | Bound::Excluded(value) => self
+                .blocks
+                .partition_point(|block| block.first_term.as_bytes() <= value)
+                .saturating_sub(1),
+            Bound::Unbounded => 0,
+        };
+        let end = match upper {
+            Bound::Included(value) => self
+                .blocks
+                .partition_point(|block| block.first_term.as_bytes() <= value),
+            Bound::Excluded(value) => self
+                .blocks
+                .partition_point(|block| block.first_term.as_bytes() < value),
+            Bound::Unbounded => self.blocks.len(),
+        };
+        first..end.max(first)
+    }
+
+    /// The block that can hold `term`, if any block can.
+    #[must_use]
+    pub fn block_of(&self, term: &str) -> Option<usize> {
+        let bound = Bound::Included(term.as_bytes());
+        let blocks = self.blocks_between(bound, bound);
+        (!blocks.is_empty()).then_some(blocks.start)
+    }
+
+    /// Bytes this index holds in memory, approximately.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .blocks
+                .iter()
+                .map(|block| block.first_term.capacity() + size_of::<DictionaryBlock>())
+                .sum::<usize>()
+    }
+
+    /// Decode dictionary block `block` from its bytes, the [`Self::block_bytes`] range of the
+    /// run, and check it against the index.
+    ///
+    /// # Errors
+    /// Returns an error for a block that is malformed or disagrees with the index.
+    pub fn decode_block(&self, block: usize, bytes: &[u8]) -> Result<Vec<TermEntry>> {
+        let entry = self
+            .blocks
+            .get(block)
+            .context(BlockNotLoadedSnafu { block })?;
+        let next = self.blocks.get(block + 1);
+        let block_terms = (self.term_count - (block * DICTIONARY_BLOCK_TERMS) as u64)
+            .min(DICTIONARY_BLOCK_TERMS as u64);
+        let mut input = Input(bytes);
+        let mut rows_offset = entry.rows_byte_offset;
+        let mut positions_offset = entry.positions_byte_offset;
+        let mut terms: Vec<TermEntry> = Vec::new();
+        let mut previous = String::new();
+        for index_in_block in 0..block_terms {
+            let shared = usize::try_from(input.varint()?)
+                .ok()
+                .filter(|&shared| previous.is_char_boundary(shared))
+                .context(InvalidRunSnafu {
+                    reason: "invalid shared term prefix",
+                })?;
+            let mut term = previous[..shared].to_owned();
+            term.push_str(input.string()?);
+            ensure!(
+                !term.is_empty()
+                    && terms.last().is_none_or(|last| last.term < term)
+                    && (index_in_block > 0 || term == entry.first_term)
+                    && next.is_none_or(|next| term < next.first_term),
+                InvalidRunSnafu {
+                    reason: "empty or out-of-order term"
+                }
+            );
+            let list_count = input.varint()?;
+            ensure!(
+                list_count > 0,
+                InvalidRunSnafu {
+                    reason: "term without postings"
+                }
+            );
+            let mut listings: Vec<PostingList> = Vec::new();
+            for _ in 0..list_count {
+                let delta = input.varint()?;
+                let file_id = match listings.last() {
+                    None => Some(delta),
+                    Some(last) if delta > 0 => last.file_id.checked_add(delta),
+                    Some(_) => None,
+                }
+                .filter(|&id| id < self.file_count)
+                .context(InvalidRunSnafu {
+                    reason: "unknown or out-of-order posting file ID",
+                })?;
+                let rows_len = input.varint()?;
+                let positions_len = input.varint()?;
+                ensure!(
+                    rows_len > 0 && positions_len > 0,
+                    InvalidRunSnafu {
+                        reason: "empty posting list"
+                    }
+                );
+                let rows = add(self.rows_bytes.start, rows_offset)?;
+                let positions = add(self.positions_bytes.start, positions_offset)?;
+                rows_offset = add(rows_offset, rows_len)?;
+                positions_offset = add(positions_offset, positions_len)?;
+                listings.push(PostingList {
+                    file_id,
+                    rows_bytes: rows..add(rows, rows_len)?,
+                    positions_bytes: positions..add(positions, positions_len)?,
+                });
+            }
+            previous.clone_from(&term);
+            terms.push(TermEntry { term, listings });
+        }
+        let (rows_end, positions_end) = next.map_or(
+            (
+                self.rows_bytes.end - self.rows_bytes.start,
+                self.positions_bytes.end - self.positions_bytes.start,
+            ),
+            |next| (next.rows_byte_offset, next.positions_byte_offset),
+        );
+        ensure!(
+            input.0.is_empty() && rows_offset == rows_end && positions_offset == positions_end,
+            InvalidRunSnafu {
+                reason: "dictionary index disagrees with its blocks"
+            }
+        );
+        Ok(terms)
+    }
+}
+
+impl<'a> RunHeader<'a> {
+    /// Decode the files and the dictionary index, and validate the section boundaries
+    /// against the object size. `bytes` starts at the start of the run and holds at least
+    /// [`RunHeader::index_end`] bytes. Dictionary blocks are checked as they are decoded.
+    ///
+    /// # Errors
+    /// Returns an error for truncated or malformed headers and inconsistent section
+    /// boundaries.
+    pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
+        let header_bytes = Header::byte_len(bytes, object_size)?;
+        let available = bytes
+            .len()
+            .min(usize::try_from(header_bytes).unwrap_or(usize::MAX));
+        let mut input = Input(&bytes[..available]);
         input.take(PREFIX_BYTES)?;
 
         let rows_start = header_bytes;
@@ -771,110 +1017,100 @@ impl<'a> Header<'a> {
                 reason: "dictionary block count disagrees with the term count"
             }
         );
-        let mut index = Vec::new();
+        let rows_len = positions_start - rows_start;
+        let positions_len = row_lengths_start - positions_start;
+        let mut blocks: Vec<DictionaryBlock> = Vec::new();
         for _ in 0..block_count {
-            index.push(DictionaryBlock {
+            let block = DictionaryBlock {
                 first_term: input.string()?.to_owned(),
                 block_byte_offset: input.varint()?,
                 rows_byte_offset: input.varint()?,
                 positions_byte_offset: input.varint()?,
-            });
-        }
-        ensure!(
-            input.0.len() as u64 == blocks_bytes,
-            InvalidRunSnafu {
-                reason: "dictionary blocks size disagrees with the header size"
-            }
-        );
-
-        let mut terms: Vec<TermEntry> = Vec::new();
-        let mut rows_offset = 0_u64;
-        let mut positions_offset = 0_u64;
-        let mut remaining = term_count;
-        for block in &index {
+            };
+            // Each block has terms, and each term has listings, so every offset increases.
+            let ordered = match blocks.last() {
+                None => {
+                    block.block_byte_offset == 0
+                        && block.rows_byte_offset == 0
+                        && block.positions_byte_offset == 0
+                }
+                Some(previous) => {
+                    previous.first_term < block.first_term
+                        && previous.block_byte_offset < block.block_byte_offset
+                        && previous.rows_byte_offset < block.rows_byte_offset
+                        && previous.positions_byte_offset < block.positions_byte_offset
+                }
+            };
             ensure!(
-                block.block_byte_offset == blocks_bytes - input.0.len() as u64
-                    && block.rows_byte_offset == rows_offset
-                    && block.positions_byte_offset == positions_offset,
+                ordered
+                    && !block.first_term.is_empty()
+                    && block.block_byte_offset < blocks_bytes
+                    && block.rows_byte_offset < rows_len
+                    && block.positions_byte_offset < positions_len,
                 InvalidRunSnafu {
                     reason: "dictionary index disagrees with its blocks"
                 }
             );
-            let block_terms = remaining.min(DICTIONARY_BLOCK_TERMS as u64);
-            remaining -= block_terms;
-            let mut previous = String::new();
-            for index_in_block in 0..block_terms {
-                let shared = usize::try_from(input.varint()?)
-                    .ok()
-                    .filter(|&shared| previous.is_char_boundary(shared))
-                    .context(InvalidRunSnafu {
-                        reason: "invalid shared term prefix",
-                    })?;
-                let mut term = previous[..shared].to_owned();
-                term.push_str(input.string()?);
-                ensure!(
-                    !term.is_empty()
-                        && terms.last().is_none_or(|last| last.term < term)
-                        && (index_in_block > 0 || term == block.first_term),
-                    InvalidRunSnafu {
-                        reason: "empty or out-of-order term"
-                    }
-                );
-                let list_count = input.varint()?;
-                ensure!(
-                    list_count > 0,
-                    InvalidRunSnafu {
-                        reason: "term without postings"
-                    }
-                );
-                let mut listings: Vec<PostingList> = Vec::new();
-                for _ in 0..list_count {
-                    let delta = input.varint()?;
-                    let file_id = match listings.last() {
-                        None => Some(delta),
-                        Some(last) if delta > 0 => last.file_id.checked_add(delta),
-                        Some(_) => None,
-                    }
-                    .filter(|&id| usize::try_from(id).is_ok_and(|id| id < files.len()))
-                    .context(InvalidRunSnafu {
-                        reason: "unknown or out-of-order posting file ID",
-                    })?;
-                    let rows_len = input.varint()?;
-                    let positions_len = input.varint()?;
-                    ensure!(
-                        rows_len > 0 && positions_len > 0,
-                        InvalidRunSnafu {
-                            reason: "empty posting list"
-                        }
-                    );
-                    let rows = add(rows_start, rows_offset)?;
-                    let positions = add(positions_start, positions_offset)?;
-                    rows_offset = add(rows_offset, rows_len)?;
-                    positions_offset = add(positions_offset, positions_len)?;
-                    listings.push(PostingList {
-                        file_id,
-                        rows_bytes: rows..add(rows, rows_len)?,
-                        positions_bytes: positions..add(positions, positions_len)?,
-                    });
-                }
-                previous.clone_from(&term);
-                terms.push(TermEntry { term, listings });
-            }
+            blocks.push(block);
         }
+        let index_end = (available - input.0.len()) as u64;
         ensure!(
-            input.0.is_empty()
-                && add(rows_start, rows_offset)? == positions_start
-                && add(positions_start, positions_offset)? == row_lengths_start,
+            add(index_end, blocks_bytes)? == header_bytes,
+            InvalidRunSnafu {
+                reason: "dictionary blocks size disagrees with the header size"
+            }
+        );
+        ensure!(
+            term_count > 0 || (rows_len == 0 && positions_len == 0),
             InvalidRunSnafu {
                 reason: "listing sizes disagree with the section sizes"
             }
         );
         Ok(Self {
+            dictionary: DictionaryIndex {
+                blocks,
+                term_count,
+                file_count: files.len() as u64,
+                blocks_bytes: index_end..header_bytes,
+                rows_bytes: rows_start..positions_start,
+                positions_bytes: positions_start..row_lengths_start,
+            },
             files,
-            terms,
-            rows_bytes: rows_start..positions_start,
-            positions_bytes: positions_start..row_lengths_start,
         })
+    }
+
+    /// The end of the dictionary index, from the first bytes of a run, or `None` when
+    /// `bytes` is too short to tell. A reader that has this many bytes can decode the
+    /// header without its dictionary blocks.
+    ///
+    /// # Errors
+    /// Returns an error for an unsupported encoding or a malformed prefix.
+    pub fn index_end(bytes: &[u8], object_size: u64) -> Result<Option<u64>> {
+        let header_bytes = Header::byte_len(bytes, object_size)?;
+        let layout = || -> Result<u64> {
+            let mut input = Input(bytes);
+            input.take(PREFIX_BYTES)?;
+            input.varint()?;
+            input.varint()?;
+            for _ in 0..input.varint()? {
+                input.string()?;
+                input.varint()?;
+            }
+            input.varint()?;
+            input.varint()?;
+            let blocks_bytes = input.varint()?;
+            header_bytes
+                .checked_sub(blocks_bytes)
+                .context(InvalidRunSnafu {
+                    reason: "dictionary blocks larger than the header",
+                })
+        };
+        match layout() {
+            Ok(end) => Ok(Some(end)),
+            // Malformed or truncated: decide only once the whole header is here.
+            Err(error) if bytes.len() as u64 >= header_bytes => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 }
 

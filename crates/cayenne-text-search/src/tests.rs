@@ -348,3 +348,100 @@ fn dictionary_blocks_split_across_merged_files() {
         Some(2)
     );
 }
+
+/// One file of 100 rows; row `i` has the one term `t{i:03}`, so the dictionary has four blocks.
+fn hundred_terms() -> EncodedRun {
+    let mut builder = RunBuilder::default();
+    builder.start_file("a.vortex").expect("start file");
+    for row in 0..100 {
+        builder
+            .add_token(&format!("t{row:03}"), 0)
+            .expect("add token");
+        builder.end_row(4).expect("end row");
+    }
+    builder.finish().expect("encode")
+}
+
+#[test]
+fn the_index_end_is_found_from_the_first_bytes() {
+    let run = hundred_terms();
+    let size = run.bytes.len() as u64;
+    let header_len = Header::byte_len(&run.bytes, size).expect("header size");
+    let end = RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    assert!(end < header_len, "the blocks follow the index");
+    // The bytes up to the index end are enough to find it.
+    let prefix = usize::try_from(end).expect("end");
+    assert_eq!(
+        RunHeader::index_end(&run.bytes[..prefix], size).expect("index end"),
+        Some(end)
+    );
+    // The fixed prefix alone is not.
+    assert_eq!(RunHeader::index_end(&run.bytes[..20], size), Ok(None));
+}
+
+#[test]
+fn a_run_header_decodes_without_its_blocks_and_blocks_decode_alone() {
+    let run = hundred_terms();
+    let size = run.bytes.len() as u64;
+    let end = RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    let header = RunHeader::decode(&run.bytes[..usize::try_from(end).expect("end")], size)
+        .expect("decode without blocks");
+    let dictionary = &header.dictionary;
+    assert_eq!(header.files.len(), 1);
+    assert_eq!(dictionary.term_count(), 100);
+    assert_eq!(dictionary.block_count(), 4);
+
+    // One block, decoded from its own bytes, equals the same terms of a full decode.
+    let full = Header::decode(&run.bytes, size).expect("full decode");
+    let range = dictionary.block_bytes(2);
+    let bytes = &run.bytes
+        [usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")];
+    let block = dictionary.decode_block(2, bytes).expect("decode block 2");
+    assert_eq!(block.len(), 32);
+    for (decoded, expected) in block.iter().zip(&full.terms[64..96]) {
+        assert_eq!(decoded.term, expected.term);
+        assert_eq!(
+            decoded.listings[0].rows_bytes,
+            expected.listings[0].rows_bytes
+        );
+        assert_eq!(
+            decoded.listings[0].positions_bytes,
+            expected.listings[0].positions_bytes
+        );
+    }
+    // A block's bytes do not decode as another block.
+    assert!(dictionary.decode_block(1, bytes).is_err());
+    assert_eq!(
+        dictionary.decode_block(9, bytes).err(),
+        Some(Error::BlockNotLoaded { block: 9 })
+    );
+}
+
+#[test]
+fn a_term_needs_one_block_and_a_range_needs_its_blocks() {
+    use std::ops::Bound;
+
+    let run = hundred_terms();
+    let header = RunHeader::decode(&run.bytes, run.bytes.len() as u64).expect("decode");
+    let dictionary = &header.dictionary;
+    assert_eq!(dictionary.block_of("t050"), Some(1));
+    assert_eq!(dictionary.block_of("t000"), Some(0));
+    // Before the first term no block can hold a term.
+    assert_eq!(dictionary.block_of("a"), None);
+    assert_eq!(dictionary.block_of("zzz"), Some(3));
+    assert_eq!(
+        dictionary.blocks_between(
+            Bound::Included(b"t030".as_slice()),
+            Bound::Excluded(b"t070".as_slice())
+        ),
+        0..3
+    );
+    assert_eq!(
+        dictionary.blocks_between(Bound::Unbounded, Bound::Unbounded),
+        0..4
+    );
+}

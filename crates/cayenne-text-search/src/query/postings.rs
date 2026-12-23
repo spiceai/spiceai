@@ -29,7 +29,7 @@ use object_store::path::Path;
 use roaring::RoaringBitmap;
 use snafu::{OptionExt, ResultExt, ensure};
 
-use super::headers::{RunHeaderCache, RunIndex, RunTerm};
+use super::headers::{LoadedBlocks, RunHeaderCache, RunIndex, RunTerm};
 use super::plan::Plan;
 use super::row_sets::{LeafRows, Universe};
 use super::{
@@ -309,7 +309,8 @@ pub(super) async fn read_postings<'a>(
     let mut indexes: Vec<Arc<RunIndex>> = Vec::with_capacity(runs.len());
     for chunk in runs.chunks(read_concurrency) {
         indexes.extend(
-            futures::future::try_join_all(chunk.iter().map(|run| cache.read(store, run))).await?,
+            futures::future::try_join_all(chunk.iter().map(|run| cache.read(store, run, config)))
+                .await?,
         );
     }
     // The first run that covers a file owns the whole file for this search.
@@ -346,11 +347,32 @@ pub(super) async fn read_postings<'a>(
         }
     );
 
+    // The dictionary blocks each run needs: one per term, and those of each expansion.
+    let mut blocks: Vec<LoadedBlocks> = Vec::with_capacity(headers.len());
+    for chunk in headers.chunks(read_concurrency) {
+        let reads = chunk.iter().map(|(run_id, header, _)| {
+            let mut needed = BTreeSet::new();
+            needed.extend(
+                plan.terms
+                    .iter()
+                    .filter_map(|term| header.dictionary.block_of(term)),
+            );
+            for expansion in &plan.expansions {
+                for range in expansion.pattern.blocks(&header.dictionary) {
+                    needed.extend(range);
+                }
+            }
+            cache.read_blocks(store, &runs[*run_id], header, needed)
+        });
+        blocks.extend(futures::future::try_join_all(reads).await?);
+    }
+
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
-        for (_, header, file_ids) in &headers {
+        for ((_, _, file_ids), blocks) in headers.iter().zip(&blocks) {
+            let loaded = blocks.terms();
             // Count only terms that occur in a file this run owns.
-            let owned_term = |entry: &&RunTerm| {
+            let owned_term = |entry: &RunTerm| {
                 entry
                     .listings
                     .iter()
@@ -362,15 +384,32 @@ pub(super) async fn read_postings<'a>(
                 terms.extend(
                     expansion
                         .pattern
-                        .select(&header.terms, |entry| &entry.term)
+                        .select(&loaded, |entry| &*entry.term)
                         .into_iter()
-                        .filter(owned_term)
+                        .filter(|entry| owned_term(entry))
                         .take(limit)
                         .map(|entry| entry.term.to_string()),
                 );
             }
         }
         plan.expand(selected);
+        // A term selected in one run lies in the blocks of its pattern in every run, so this
+        // usually reads nothing.
+        for ((run_id, header, _), blocks) in headers.iter().zip(&mut blocks) {
+            let needed = plan
+                .terms
+                .iter()
+                .filter(|term| !blocks.covers(header, term))
+                .filter_map(|term| header.dictionary.block_of(term))
+                .collect::<BTreeSet<_>>();
+            if !needed.is_empty() {
+                blocks.extend(
+                    cache
+                        .read_blocks(store, &runs[*run_id], header, needed)
+                        .await?,
+                );
+            }
+        }
     }
 
     // Terms with phrases read positions. A listing whose POSITIONS slice is small is read
@@ -386,18 +425,12 @@ pub(super) async fn read_postings<'a>(
     // The listings of every owned file: (run, file, visibility, [(term, listing, eager)],
     // the index in that list of the required listing that drives the others).
     let mut requests = Vec::new();
-    for (run_id, header, file_ids) in &headers {
+    for ((run_id, header, file_ids), blocks) in headers.iter().zip(&blocks) {
         let terms = plan
             .terms
             .iter()
-            .map(|term| {
-                header
-                    .terms
-                    .binary_search_by_key(&term.as_str(), |entry| &*entry.term)
-                    .ok()
-                    .map(|index| &header.terms[index])
-            })
-            .collect::<Vec<_>>();
+            .map(|term| blocks.get(header, term))
+            .collect::<Result<Vec<_>>>()?;
         for &id in file_ids {
             let file = usize::try_from(id)
                 .ok()

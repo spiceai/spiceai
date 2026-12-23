@@ -22,7 +22,7 @@ use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     TextSearchConfig, matches, search,
 };
-use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
+use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
 use object_store::{
     ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
 };
@@ -1270,4 +1270,59 @@ async fn match_limits_cut_across_files_in_path_order() {
             .collect::<Vec<_>>();
         assert_eq!(got, expected, "{query} limit {limit}");
     }
+}
+
+#[tokio::test]
+async fn a_term_lookup_reads_one_dictionary_block() {
+    // 100 rows, each with its own term: four dictionary blocks.
+    let texts = (0..100).map(|row| format!("t{row:03}")).collect::<Vec<_>>();
+    let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let bytes = build_run(&[("a", &texts)]);
+    let size = bytes.len() as u64;
+    let end = RunHeader::index_end(&bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    let header = RunHeader::decode(&bytes, size).expect("decode");
+    let dictionary = &header.dictionary;
+    assert_eq!(dictionary.block_count(), 4);
+    let blocks = dictionary.block_bytes(0).start..dictionary.block_bytes(3).end;
+    let one_block = dictionary.block_bytes(dictionary.block_of("t050").expect("a block"));
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let run = upload(&local, "run", bytes).await;
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), blocks)]));
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 100,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 400,
+    };
+    // The first read ends at the end of the dictionary index, so it reads no block.
+    let config = TextSearchConfig {
+        index_read_bytes: std::num::NonZeroUsize::new(usize::try_from(end).expect("end"))
+            .expect("nonzero"),
+        ..TextSearchConfig::default()
+    };
+    assert_eq!(
+        match_rows(&store, &runs, &snapshot, "t050", &config).await,
+        [50]
+    );
+    assert_eq!(
+        store.take_length_bytes(),
+        one_block.end - one_block.start,
+        "exactly the bytes of the term's block"
+    );
+    // A regex with a literal prefix reads only the blocks of that prefix.
+    assert_eq!(
+        match_rows(&store, &runs, &snapshot, "body:/t05.*/", &config).await,
+        (50..60).collect::<Vec<u64>>()
+    );
+    assert_eq!(store.take_length_bytes(), one_block.end - one_block.start);
 }

@@ -49,7 +49,7 @@ use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::tokenizer::TextAnalyzer;
 
-use crate::{PREFIX_BYTES, WORD};
+use crate::WORD;
 use candidates::{ROW_BATCH_SIZE, find_candidates};
 use postings::{Scoring, read_postings};
 use scoring::Weights;
@@ -326,12 +326,13 @@ fn count_live_rows(snapshot: &Snapshot<'_>) -> Result<u64> {
     })
 }
 
-async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+/// The first `len` bytes of `run`.
+async fn read_prefix(store: &dyn ObjectStore, run: &RunObject, len: u64) -> Result<Bytes> {
     // Checking the range response's object size also detects truncation in
     // payload ranges that this query can safely skip.
     let path = &run.path;
     let response = store
-        .get_opts(path, GetOptions::new().with_range(Some(0..PREFIX_BYTES)))
+        .get_opts(path, GetOptions::new().with_range(Some(0..len)))
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
     ensure!(
@@ -346,7 +347,7 @@ async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> 
         .bytes()
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
-    if bytes.len() as u64 != PREFIX_BYTES {
+    if bytes.len() as u64 != len {
         return Err(invalid_payload("short range read"));
     }
     Ok(bytes)

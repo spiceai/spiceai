@@ -73,32 +73,44 @@ pub(crate) struct FullTextIndexState {
 impl FullTextIndexState {
     pub(crate) fn new(config: FullTextIndexConfig) -> Self {
         Self {
-            run_headers: RunHeaderCache::new(config.run_header_cache_bytes),
+            run_headers: RunHeaderCache::with_budgets(
+                config.run_index_cache_bytes,
+                config.dictionary_block_cache_bytes,
+            ),
         }
     }
 
-    /// Decoded run headers kept between native searches.
+    /// Decoded run indexes and dictionary blocks kept between native searches.
     pub(crate) fn run_headers(&self) -> &RunHeaderCache {
         &self.run_headers
     }
 }
 
-const DEFAULT_RUN_HEADER_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(1 << 30) {
+const DEFAULT_RUN_INDEX_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(256 << 20) {
     Some(bytes) => bytes,
-    None => panic!("the default run header cache size is nonzero"),
+    None => panic!("the default run index cache size is nonzero"),
+};
+
+const DEFAULT_DICTIONARY_BLOCK_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(768 << 20) {
+    Some(bytes) => bytes,
+    None => panic!("the default dictionary block cache size is nonzero"),
 };
 
 /// Sizes of the full-text index state that a [`CayenneContext`](crate::CayenneContext) holds.
+/// Each size is of the decoded data in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullTextIndexConfig {
-    /// Bytes of encoded run headers kept in memory between searches.
-    pub run_header_cache_bytes: NonZeroU64,
+    /// Bytes of decoded run indexes (files and dictionary index) kept between searches.
+    pub run_index_cache_bytes: NonZeroU64,
+    /// Bytes of decoded dictionary blocks kept between searches.
+    pub dictionary_block_cache_bytes: NonZeroU64,
 }
 
 impl Default for FullTextIndexConfig {
     fn default() -> Self {
         Self {
-            run_header_cache_bytes: DEFAULT_RUN_HEADER_CACHE_BYTES,
+            run_index_cache_bytes: DEFAULT_RUN_INDEX_CACHE_BYTES,
+            dictionary_block_cache_bytes: DEFAULT_DICTIONARY_BLOCK_CACHE_BYTES,
         }
     }
 }

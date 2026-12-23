@@ -25,7 +25,8 @@ use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
-    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, matches,
+    search,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Statistics;
@@ -450,8 +451,14 @@ impl NativeTextQuery {
         let run_headers = table.context.full_text_index().run_headers();
         let hits = match self.query {
             LocalTextQuery::Search { .. } => {
-                let total_field_bytes =
-                    live_field_bytes(store.as_ref(), run_headers, &runs, &visibility).await?;
+                let total_field_bytes = live_field_bytes(
+                    store.as_ref(),
+                    run_headers,
+                    &runs,
+                    &visibility,
+                    &self.config.text_search,
+                )
+                .await?;
                 let request = self.query.request(&self.text, &self.column);
                 let found = search(
                     store.as_ref(),
@@ -1127,11 +1134,13 @@ async fn live_field_bytes(
     headers: &RunHeaderCache,
     runs: &[RunObject],
     files: &BTreeMap<String, FileVisibility<'_>>,
+    config: &TextSearchConfig,
 ) -> Result<u64> {
     let mut counted = std::collections::HashSet::new();
     let mut sum = 0_u64;
     for run in runs {
-        let header = headers.read(store, run).await.map_err(external)?;
+        // Only the files section is needed: the read stops at the end of the dictionary index.
+        let header = headers.read(store, run, config).await.map_err(external)?;
         for file in header.files() {
             let Some(live) = files.get(&*file.name) else {
                 continue;
