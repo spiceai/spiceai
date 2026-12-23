@@ -1,0 +1,21 @@
+[package]
+name = "otlp-metrics-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "metrics"] }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tonic = { workspace = true }
+
+[lints]
+workspace = true
