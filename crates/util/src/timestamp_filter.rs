@@ -489,28 +489,30 @@ pub struct TimestampFilterConvert {
     /// Whether `time_column`'s Arrow type is day-granular ([`is_day_granular`]).
     /// Consulted by the high-water-mark builders only.
     time_is_day_granular: bool,
-    /// Whether `time_partition_column`'s Arrow type is day-granular. Bounds the
-    /// partition side of [`TimestampFilterConvert::convert_window_start`].
+    /// Whether `time_partition_column`'s Arrow type is day-granular. A
+    /// [`PartitionMark`] is then never later than the start of the day read from.
     time_partition_is_day_granular: bool,
 }
 
-/// What an append refresh knows about `time_partition_column` at its mark.
+/// What a refresh knows about `time_partition_column` at the time it reads from:
+/// an append mark, or the start of a `refresh_data_window`.
 ///
 /// A partition value is derived from the row's time and never decreases as the
 /// time advances: an hour bucket, the first day of the month, a date in a local
-/// time zone. How it is derived is not known here, so the mark itself says
+/// time zone. How it is derived is not known here, so the time read from says
 /// nothing about it: `2031-05-15T10:20Z` is in the bucket `10:00`, which sorts
-/// *before* the mark. Only a stored row's own partition value is a safe bound.
+/// *before* that time. Only a stored row's own partition value is a safe bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionMark {
     /// No stored row gives a bound. The filter compares the time column alone.
     Unbounded,
     /// The partition value, in nanoseconds, of the newest stored row at or
-    /// before the mark. Every later row is in that partition or a later one.
+    /// before the time read from. Every later row is in that partition or a
+    /// later one.
     ///
-    /// The filter never bounds the partition later than the mark itself (the
+    /// The filter never bounds the partition later than that time itself (the
     /// start of its day for a day-granular partition column), so a stored value
-    /// that is ahead of its row's time cannot exclude a partition the mark is in.
+    /// that is ahead of its row's time cannot exclude a partition the time is in.
     At(i128),
 }
 
@@ -576,25 +578,20 @@ impl TimestampFilterConvert {
 
     /// Build the `refresh_data_window` filter: rows newer than `start_in_nanos`.
     ///
-    /// The time column compares `> start` exactly. A day-granular *partition* column
-    /// instead compares `>=` against midnight of `start`'s day: each of its values
-    /// casts to midnight, so `CAST(day AS Timestamp) > start` is false for the
-    /// partition holding the window's oldest rows whenever `start` falls after
-    /// midnight — a `24h` window would then load only rows since midnight UTC
-    /// today. The time column still trims the window precisely.
+    /// The time column compares `> start` exactly. The partition column is bounded
+    /// by `partition`, never by the start: the partition that holds the window's
+    /// oldest rows begins before it (see [`PartitionMark`]), so a comparison with
+    /// the start leaves those rows out, and with a month or a year as the
+    /// partition, most of the window. A row whose partition value is NULL passes
+    /// the partition bound. Without a bound the time column alone selects the
+    /// window, and the source reads every partition.
     #[must_use]
-    pub fn convert_window_start(&self, start_in_nanos: i128) -> Expr {
-        self.convert_with_bounds(
-            Bound {
-                timestamp_in_nanos: start_in_nanos,
-                op: Operator::Gt,
-            },
-            mark_bound(
-                start_in_nanos,
-                self.time_partition_is_day_granular,
-                Operator::Gt,
-            ),
-        )
+    pub fn convert_window_start(&self, start_in_nanos: i128, partition: PartitionMark) -> Expr {
+        let time_expr = self.time_expr(Bound {
+            timestamp_in_nanos: start_in_nanos,
+            op: Operator::Gt,
+        });
+        self.and_partition_from(time_expr, start_in_nanos, partition)
     }
 
     /// Build a filter expression selecting rows *after* an append high-water mark
@@ -1736,6 +1733,21 @@ mod tests {
         );
     }
 
+    /// `refresh_data_window: 24h` before 2021-05-03T12:00Z is 2021-05-02T12:00Z
+    /// (1619956800 s). The partition that holds the window's oldest rows starts
+    /// before the window does, by a length nothing here knows, so the start
+    /// itself never bounds the partition column.
+    #[test]
+    fn window_start_without_a_stored_partition_value_compares_the_time_column_alone() {
+        let window_start = TS_MIDDAY_NANOS - 86_400_000_000_000;
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_window_start(window_start, PartitionMark::Unbounded)
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None)",
+        );
+    }
+
     /// The text half of an ISO 8601 partition bound stays a conjunct of its own,
     /// with no cast in it, so a source can still evaluate it.
     #[test]
@@ -1782,34 +1794,25 @@ mod tests {
     }
 
     #[test]
-    fn window_start_floors_a_day_partition_and_keeps_the_time_column_exact() {
-        // refresh_data_window: 24h before 2021-05-03T12:00Z is 2021-05-02T12:00Z. The
-        // `day` partition holding the window's oldest rows is 2021-05-02, which casts to
-        // midnight — `> 12:00` would exclude it and leave only today's partition.
+    fn window_start_bounds_the_partition_by_the_stored_value_and_admits_a_null_one() {
         let window_start = TS_MIDDAY_NANOS - 86_400_000_000_000;
+        // The newest stored row at or before the start is in the partition of
+        // 2021-05-01 (1619827200 s): the first day of its month, say.
+        let stored = 1_619_827_200_000_000_000;
         assert_eq!(
             sub_day_time_with_day_partition()
-                .convert_window_start(window_start)
+                .convert_window_start(window_start, PartitionMark::At(stored))
                 .to_string(),
-            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None) AND CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619913600000000000, None)",
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619827200000000000, None) OR day IS NULL)",
         );
-    }
-
-    #[test]
-    fn window_start_leaves_a_sub_day_partition_strict() {
-        let format =
-            data_type_to_timestamp_format(&DataType::Timestamp(TimeUnit::Nanosecond, None), None)
-                .expect("resolves");
-        let converter = TimestampFilterConvert::new(
-            "ts".to_string(),
-            format.clone(),
-            Some("hour".to_string()),
-            Some(format),
-        )
-        .with_day_granular_columns(false, false);
+        // A stored value ahead of the start's own day (a date east of UTC) is capped
+        // at that day, 2021-05-02 (1619913600 s).
+        let ahead = 1_620_000_000_000_000_000;
         assert_eq!(
-            converter.convert_window_start(TS_MIDDAY_NANOS).to_string(),
-            converter.convert(TS_MIDDAY_NANOS, Operator::Gt).to_string(),
+            sub_day_time_with_day_partition()
+                .convert_window_start(window_start, PartitionMark::At(ahead))
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619913600000000000, None) OR day IS NULL)",
         );
     }
 

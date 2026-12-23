@@ -1671,11 +1671,14 @@ impl RefreshTask {
                 // is bounded by a stored row's partition value, never by the mark.
                 filters.push(converter.convert_high_water_mark(mark.time, mark.partition));
             } else if let Some(period) = refresh.period {
-                filters.push(window_filter(
-                    converter,
-                    get_timestamp(SystemTime::now() - period),
-                    &refresh,
-                ));
+                // The window's start says nothing about the partition its oldest
+                // rows are in. A row already stored at or before the start does.
+                let start = get_timestamp(SystemTime::now() - period);
+                let partition = self
+                    .partition_mark(&refresh, start)
+                    .await
+                    .map_err(RetryError::permanent)?;
+                filters.push(window_filter(converter, start, partition, &refresh));
             }
         }
 
@@ -3877,16 +3880,17 @@ pub async fn read_first_refresh_batch(
 
 /// The `refresh_data_window` load filter: rows newer than `start_in_nanos`.
 ///
-/// A day-granular partition column is bounded by `start`'s day (see
-/// [`TimestampFilterConvert::convert_window_start`]). When the window stands in for
-/// `retention_period`, rows with a NULL `time_column` are kept as well, matching
-/// retention, which never deletes them.
+/// The partition column is bounded by `partition`, a stored row's value, and not at
+/// all without one (see [`TimestampFilterConvert::convert_window_start`]). When the
+/// window stands in for `retention_period`, rows with a NULL `time_column` are kept
+/// as well, matching retention, which never deletes them.
 fn window_filter(
     converter: &TimestampFilterConvert,
     start_in_nanos: i128,
+    partition: PartitionMark,
     refresh: &Refresh,
 ) -> Expr {
-    let window = converter.convert_window_start(start_in_nanos);
+    let window = converter.convert_window_start(start_in_nanos, partition);
     match (&refresh.time_column, refresh.period_keeps_null_time) {
         (Some(time_column), true) => window.or(ident(time_column).is_null()),
         _ => window,
@@ -3896,7 +3900,7 @@ fn window_filter(
 #[cfg(test)]
 mod window_filter_tests {
     use super::{Refresh, RefreshMode, window_filter};
-    use util::timestamp_filter::{TimestampFilterConvert, TimestampFormat};
+    use util::timestamp_filter::{PartitionMark, TimestampFilterConvert, TimestampFormat};
 
     fn converter() -> TimestampFilterConvert {
         TimestampFilterConvert::new("ts".to_string(), TimestampFormat::Timestamp, None, None)
@@ -3908,7 +3912,13 @@ mod window_filter_tests {
             .time_column("ts".to_string())
             .period_keeps_null_time(true);
         assert_eq!(
-            window_filter(&converter(), 1_620_000_000_000_000_000, &refresh).to_string(),
+            window_filter(
+                &converter(),
+                1_620_000_000_000_000_000,
+                PartitionMark::Unbounded,
+                &refresh
+            )
+            .to_string(),
             "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None) OR ts IS NULL",
         );
     }
@@ -3917,7 +3927,13 @@ mod window_filter_tests {
     fn an_explicit_refresh_data_window_still_drops_null_time_rows() {
         let refresh = Refresh::new(RefreshMode::Full).time_column("ts".to_string());
         assert_eq!(
-            window_filter(&converter(), 1_620_000_000_000_000_000, &refresh).to_string(),
+            window_filter(
+                &converter(),
+                1_620_000_000_000_000_000,
+                PartitionMark::Unbounded,
+                &refresh
+            )
+            .to_string(),
             "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
         );
     }

@@ -1,0 +1,99 @@
+name: refresh-window-partition-granularity
+duration: 11s
+description: >
+  A first load and a full refresh with `refresh_data_window` and a
+  `time_partition_column` load every row inside the window, whatever the
+  partition column holds for it. The partition that holds the window's first
+  rows starts before the window does, by a day, a month or a year, so the
+  start of the window is no bound for the partition column: compared with it,
+  rows inside the window never loaded, and an append refresh never brought
+  them back, because they are older than its mark (found with #15542). A NULL
+  partition value was skipped the same way. One bucket for the whole century
+  stands for every bucket that starts before the window, so this script
+  checks the same thing on every date. The bound is the partition value of a
+  row already stored at or before the start of the window, and one variant
+  narrows its window over stored rows to take it. PostgreSQL answers each
+  check.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  century: {}
+  century-epoch: { datasets: { events: { time_partition_column: century_epoch, time_partition_format: unix_seconds } } }
+  null-partition: { datasets: { events: { time_partition_column: day_nullable, time_partition_format: date } } }
+  # The century bucket again, loaded by a full refresh.
+  full: { datasets: { events: { acceleration: { refresh_mode: full } } } }
+  # A full refresh over stored rows older than the start of its window: the
+  # first load takes thirty days, then the window narrows to one day.
+  full-narrowed: { datasets: { events: { acceleration: { refresh_mode: full, refresh_data_window: 30d } } } }
+  # The window of `retention_period`, on epoch seconds as the time column.
+  retention-epoch:
+    datasets:
+      events:
+        time_column: ts_epoch
+        time_format: unix_seconds
+        acceleration: { refresh_data_window: null, retention_period: 1d, retention_check_enabled: true }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-window-partition-granularity
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      time_partition_column: century_date
+      time_partition_format: date
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_data_window: 1d
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  # Row 1 is ten days old, outside the window of one day; rows 2 and 3 are one
+  # and two hours old, inside it. `day_nullable` is the UTC day, and NULL for
+  # row 3. `ts_epoch` is `ts` in whole seconds.
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz NOT NULL, century_date date NOT NULL,
+          century_epoch bigint NOT NULL, day_nullable date, ts_epoch bigint NOT NULL);
+        INSERT INTO events SELECT i, ts, date_trunc('century', ts AT TIME ZONE 'UTC')::date,
+            extract(epoch FROM date_trunc('century', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::bigint,
+            CASE WHEN i = 3 THEN NULL ELSE (ts AT TIME ZONE 'UTC')::date END, floor(extract(epoch FROM ts))::bigint
+          FROM (VALUES (1, now() - INTERVAL '10 days'), (2, now() - INTERVAL '2 hours'),
+                       (3, now() - INTERVAL '1 hour')) AS x(i, ts);
+  - start: {}
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
+    except: full-narrowed
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '30 days' ORDER BY id
+    only: full-narrowed
+  - restart: { patch: { datasets: { events: { acceleration: { refresh_data_window: 1d } } } } }
+    only: full-narrowed
+  # A refresh with nothing new changes nothing; in `full-narrowed` it drops the
+  # row that is ten days old and keeps the two inside the window.
+  - refresh: events
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
+  # A row that arrives later, in the same partition as the rows before it.
+  - source-exec:
+      src: |
+        INSERT INTO events SELECT 4, ts, date_trunc('century', ts AT TIME ZONE 'UTC')::date,
+            extract(epoch FROM date_trunc('century', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::bigint, NULL,
+            floor(extract(epoch FROM ts))::bigint
+          FROM (VALUES (now())) AS x(ts);
+  - refresh: events
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
