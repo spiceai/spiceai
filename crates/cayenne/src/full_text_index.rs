@@ -29,6 +29,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
@@ -36,6 +37,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use parking_lot::Mutex;
 
 use crate::provider::uncommitted_files::UncommittedFiles;
+use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
 use cayenne_text_search::{EncodedRun, FullTextColumn};
 use object_store::path::Path;
 
@@ -44,19 +46,179 @@ use crate::metadata::IndexRunRecord;
 type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
 type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
 
-struct AnalyzedToken {
-    term: String,
-    position: u64,
-}
-
 /// Full-text indexing for one physical column, supplied by the table's caller.
 pub struct FullTextWrite {
     column: String,
     analyzer_id: String,
     analyze: Arc<Analyzer>,
+    search: NativeTextSearchConfig,
+}
+
+/// A nonzero `usize` known at compile time.
+const fn nonzero(value: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(value) {
+        Some(value) => value,
+        None => panic!("value must be nonzero"),
+    }
+}
+
+/// Full-text index state shared by every table on one [`CayenneContext`](crate::CayenneContext).
+#[derive(Debug)]
+pub(crate) struct FullTextIndexState {
+    run_headers: RunHeaderCache,
+}
+
+impl FullTextIndexState {
+    pub(crate) fn new(config: FullTextIndexConfig) -> Self {
+        Self {
+            run_headers: RunHeaderCache::new(config.run_header_cache_bytes),
+        }
+    }
+
+    /// Decoded run headers kept between native searches.
+    pub(crate) fn run_headers(&self) -> &RunHeaderCache {
+        &self.run_headers
+    }
+}
+
+const DEFAULT_RUN_HEADER_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(1 << 30) {
+    Some(bytes) => bytes,
+    None => panic!("the default run header cache size is nonzero"),
+};
+
+/// Sizes of the full-text index state that a [`CayenneContext`](crate::CayenneContext) holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullTextIndexConfig {
+    /// Bytes of encoded run headers kept in memory between searches.
+    pub run_header_cache_bytes: NonZeroU64,
+}
+
+impl Default for FullTextIndexConfig {
+    fn default() -> Self {
+        Self {
+            run_header_cache_bytes: DEFAULT_RUN_HEADER_CACHE_BYTES,
+        }
+    }
+}
+
+/// Tuning for the native full-text index: how runs upload, and how `text_search` and
+/// `text_match` read them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeTextSearchConfig {
+    /// Tuning passed to the run reader.
+    pub text_search: TextSearchConfig,
+    /// Data files read at the same time when matching rows are read back.
+    pub hydrate_concurrency: NonZeroUsize,
+    /// Rows per output batch when no data file is read.
+    pub output_batch_rows: NonZeroUsize,
+    /// When and how a run uploads in parts.
+    pub multipart: MultipartUpload,
+    /// Data-file rows per run that a publication stages. Bounds the memory one run takes to
+    /// encode, and lets the runs of a large write encode in parallel. A file is never split.
+    pub run_target_rows: NonZeroUsize,
+    /// Runs a publication encodes and uploads at the same time, at most the available
+    /// parallelism.
+    pub run_max_parallel: NonZeroUsize,
+}
+
+impl Default for NativeTextSearchConfig {
+    fn default() -> Self {
+        Self {
+            text_search: TextSearchConfig::default(),
+            hydrate_concurrency: nonzero(8),
+            output_batch_rows: nonzero(8192),
+            multipart: MultipartUpload::default(),
+            run_target_rows: nonzero(1_000_000),
+            run_max_parallel: nonzero(8),
+        }
+    }
+}
+
+/// Multipart upload sizes for index runs. A part is never larger than the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipartUpload {
+    threshold_bytes: NonZeroUsize,
+    part_bytes: NonZeroUsize,
+}
+
+/// A multipart part size that is larger than its threshold.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display(
+    "Multipart part size {part_bytes} bytes is larger than the multipart threshold {threshold_bytes} bytes"
+))]
+pub struct PartLargerThanThreshold {
+    part_bytes: usize,
+    threshold_bytes: usize,
+}
+
+impl MultipartUpload {
+    /// Runs larger than `threshold_bytes` upload in parts of `part_bytes`.
+    ///
+    /// # Errors
+    /// Returns an error if `part_bytes` is larger than `threshold_bytes`.
+    pub fn new(
+        threshold_bytes: NonZeroUsize,
+        part_bytes: NonZeroUsize,
+    ) -> Result<Self, PartLargerThanThreshold> {
+        if part_bytes > threshold_bytes {
+            return Err(PartLargerThanThreshold {
+                part_bytes: part_bytes.get(),
+                threshold_bytes: threshold_bytes.get(),
+            });
+        }
+        Ok(Self {
+            threshold_bytes,
+            part_bytes,
+        })
+    }
+
+    /// Runs larger than this upload in parts.
+    #[must_use]
+    pub fn threshold_bytes(self) -> NonZeroUsize {
+        self.threshold_bytes
+    }
+
+    /// Part size of a multipart run upload.
+    #[must_use]
+    pub fn part_bytes(self) -> NonZeroUsize {
+        self.part_bytes
+    }
+}
+
+impl Default for MultipartUpload {
+    fn default() -> Self {
+        Self {
+            threshold_bytes: nonzero(64 << 20),
+            part_bytes: nonzero(32 << 20),
+        }
+    }
+}
+
+pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
+
+pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
+    use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .build()
 }
 
 impl FullTextWrite {
+    /// Index text with the analyzer used by the local native search demo.
+    #[must_use]
+    pub fn for_local_search(column: String) -> Self {
+        use tantivy::tokenizer::TokenStream;
+        Self::new(column, SIMPLE_ANALYZER.to_owned(), |text, emit| {
+            let mut analyzer = demo_analyzer();
+            let mut tokens = analyzer.token_stream(text);
+            while tokens.advance() {
+                let token = tokens.token();
+                emit(&token.text, token.position as u64)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Describe the indexed column and the analyzer used for every row.
     ///
     /// An analyzer emits each normalized term and its row-relative position.
@@ -70,7 +232,19 @@ impl FullTextWrite {
             column,
             analyzer_id,
             analyze: Arc::new(analyze),
+            search: NativeTextSearchConfig::default(),
         }
+    }
+
+    /// Replace the default tuning of index uploads and native searches.
+    #[must_use]
+    pub fn with_search_config(mut self, search: NativeTextSearchConfig) -> Self {
+        self.search = search;
+        self
+    }
+
+    pub(crate) fn search_config(&self) -> NativeTextSearchConfig {
+        self.search
     }
 
     pub(crate) fn validate(
@@ -164,6 +338,13 @@ pub(crate) struct ObservedFile {
     _memory: MemoryReservation,
 }
 
+impl ObservedFile {
+    /// Physical rows captured for the file.
+    pub(crate) fn row_count(&self) -> usize {
+        self.arrays.iter().map(arrow::array::Array::len).sum()
+    }
+}
+
 pub(crate) struct WriteObserver {
     config: Arc<FullTextWrite>,
     snapshot: String,
@@ -248,82 +429,50 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
     }
 }
 
+/// Memory reserved per row while a run is built: its length in the builder and the output.
+const RUN_BYTES_PER_ROW: usize = 64;
+/// Memory reserved per token while a run is built: its position and listing share in the
+/// builder, the same again in the output, and the term's share of the dictionary.
+const RUN_BYTES_PER_TOKEN: usize = 48;
+
 pub(crate) fn encode_observed(
     config: &FullTextWrite,
     files: &[(String, Arc<ObservedFile>)],
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<(EncodedRun, MemoryReservation), String> {
-    use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
+    use cayenne_text_search::RunBuilder;
 
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
-    let mut analyzed = Vec::with_capacity(files.len());
-    for (_, file) in files {
-        let mut rows = Vec::new();
+    // Tokens go straight into the builder's posting lists; no analyzed copy of the snapshot
+    // is kept.
+    let mut builder = RunBuilder::default();
+    for (name, file) in files {
+        builder
+            .start_file(name)
+            .map_err(|error| error.to_string())?;
         for array in &file.arrays {
             for row in 0..array.len() {
                 let text = string_at(array, row)?;
-                // Account for the row, borrowed codec inputs, and index output.
-                memory.try_grow(256).map_err(|error| error.to_string())?;
-                let mut tokens = Vec::new();
+                memory
+                    .try_grow(RUN_BYTES_PER_ROW)
+                    .map_err(|error| error.to_string())?;
                 if !text.is_empty() {
                     (config.analyze)(text, &mut |term, position| {
-                        // Reserve before retaining a token. Include the codec's
-                        // dictionary entry, listing, positions and output.
-                        let retained =
-                            term.len()
-                                .checked_mul(2)
-                                .and_then(|n| n.checked_add(256))
-                                .ok_or_else(|| "Full-text run allocation overflow".to_owned())?;
                         memory
-                            .try_grow(retained)
+                            .try_grow(RUN_BYTES_PER_TOKEN.saturating_add(term.len()))
                             .map_err(|error| error.to_string())?;
-                        tokens.push(AnalyzedToken {
-                            term: term.to_owned(),
-                            position,
-                        });
-                        Ok(())
+                        builder
+                            .add_token(term, position)
+                            .map_err(|error| error.to_string())
                     })?;
                 }
-                rows.push((text.len() as u64, tokens));
+                builder
+                    .end_row(text.len() as u64)
+                    .map_err(|error| error.to_string())?;
             }
         }
-        analyzed.push(rows);
     }
-    let tokens: Vec<_> = analyzed
-        .iter()
-        .map(|rows| {
-            rows.iter()
-                .map(|(_, terms)| {
-                    terms
-                        .iter()
-                        .map(|token| Token {
-                            term: &token.term,
-                            position: token.position,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let rows: Vec<_> = analyzed
-        .iter()
-        .zip(&tokens)
-        .map(|(rows, tokens)| {
-            rows.iter()
-                .zip(tokens)
-                .map(|((byte_len, _), tokens)| IndexedRow {
-                    byte_len: *byte_len,
-                    tokens,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let inputs: Vec<_> = files
-        .iter()
-        .zip(&rows)
-        .map(|((name, _), rows)| IndexedFile { name, rows })
-        .collect();
-    let run = encode_run(&inputs).map_err(|error| error.to_string())?;
+    let run = builder.finish().map_err(|error| error.to_string())?;
     Ok((run, memory))
 }
 
@@ -348,10 +497,23 @@ pub(crate) async fn upload(
     store: &Arc<dyn object_store::ObjectStore>,
     path: &Path,
     bytes: Vec<u8>,
+    multipart: MultipartUpload,
 ) -> object_store::Result<()> {
-    use object_store::{ObjectStoreExt, PutMode, PutOptions};
+    use object_store::{ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
 
     let bytes = bytes::Bytes::from(bytes);
+    if bytes.len() > multipart.threshold_bytes().get() {
+        // A run's name is the hash of its bytes, so writing over an existing object writes
+        // the same bytes: a large run needs no create-only condition, which multipart
+        // uploads do not support.
+        let mut upload = WriteMultipart::new_with_chunk_size(
+            store.put_multipart(path).await?,
+            multipart.part_bytes().get(),
+        );
+        upload.put(bytes);
+        upload.finish().await?;
+        return Ok(());
+    }
     match store
         .put_opts(
             path,
@@ -405,6 +567,26 @@ mod tests {
     use cayenne_text_search::{IndexedFile, IndexedRow, encode_run};
 
     use super::*;
+
+    #[test]
+    fn multipart_part_cannot_exceed_threshold() {
+        let default = MultipartUpload::default();
+        assert!(default.part_bytes() <= default.threshold_bytes());
+        assert_eq!(
+            MultipartUpload::new(nonzero(10), nonzero(10)).ok(),
+            Some(MultipartUpload {
+                threshold_bytes: nonzero(10),
+                part_bytes: nonzero(10),
+            })
+        );
+        assert!(matches!(
+            MultipartUpload::new(nonzero(10), nonzero(11)),
+            Err(PartLargerThanThreshold {
+                part_bytes: 11,
+                threshold_bytes: 10,
+            })
+        ));
+    }
 
     #[test]
     fn metastore_record_names_the_encoded_run() {

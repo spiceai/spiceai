@@ -1601,7 +1601,7 @@ impl Replay {
             None => self.writer(self.attempts[index].generation).await?,
         };
         let after = self.store.held_ids().last().copied();
-        self.store.arm(Op::Cas, is_head, Fault::Hold);
+        self.store.arm(Op::Cas, is_head, Fault::Stall);
         let call = tokio::spawn(async move { log.commit(&receipt).await });
         let held = result(tokio::time::timeout(WAIT, self.store.wait_held(after)).await)?;
         Ok((Some(held), Some(call)))
