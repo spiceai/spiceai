@@ -204,6 +204,7 @@ struct InstanceState {
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Delete requests waiting at the gate.
     gated: AtomicUsize,
+    timeout_next_delete: AtomicBool,
     /// Every delete request sent, as the paths it carried.
     deletes: parking_lot::Mutex<Vec<Vec<String>>>,
     /// Requests admitted and not yet finished, counted before the death check
@@ -241,6 +242,7 @@ impl Instance {
                 steps: parking_lot::Mutex::new(Vec::new()),
                 gate: parking_lot::Mutex::new(None),
                 gated: AtomicUsize::new(0),
+                timeout_next_delete: AtomicBool::new(false),
                 deletes: parking_lot::Mutex::new(Vec::new()),
                 in_flight: AtomicUsize::new(0),
                 settled: tokio::sync::Notify::new(),
@@ -447,6 +449,18 @@ impl ObjectStore for Instance {
                     return stream::iter(failed).boxed();
                 }
             };
+            if state.timeout_next_delete.swap(false, Ordering::SeqCst) {
+                use object_store::client::{HttpError, HttpErrorKind};
+
+                return stream::iter([Err(object_store::Error::Generic {
+                    store: "Instance",
+                    source: Box::new(HttpError::new(
+                        HttpErrorKind::Timeout,
+                        std::io::Error::from(std::io::ErrorKind::TimedOut),
+                    )),
+                })])
+                .boxed();
+            }
             if let Some(gate) = gate {
                 state.gated.fetch_add(1, Ordering::SeqCst);
                 let _permit = gate.acquire().await.expect("the gate stays open");
@@ -1313,6 +1327,92 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
     process
         .assert_named_files_stored(&location, "after the sweep")
         .await;
+}
+
+async fn thousand_retired_files() -> (Location, Process) {
+    let (location, process) = Location::create("events", false, SessionConfig::new()).await;
+    let keys: Vec<_> = (0..1_000).map(|i| format!("dead_{i:04}.vortex")).collect();
+    for key in &keys {
+        let path = Path::from(format!(
+            "{}/{}/{key}",
+            location.data_prefix,
+            process.table.table_id()
+        ));
+        location
+            .probe
+            .inner
+            .put_opts(
+                &path,
+                Bytes::from_static(b"retired").into(),
+                PutOptions::default(),
+            )
+            .await
+            .expect("store the orphan");
+    }
+    let catalog = process
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog");
+    let retired = catalog
+        .retire_orphans(process.table.table_id(), &keys)
+        .await
+        .expect("retire the files");
+    assert_eq!(retired.as_ref(), Some(&keys));
+    assert_eq!(location.data_files().await.len(), keys.len());
+    process.instance.take_deletes();
+    (location, process)
+}
+
+fn data_deletes(process: &Process) -> Vec<Vec<String>> {
+    process
+        .instance
+        .take_deletes()
+        .into_iter()
+        .filter(|paths| paths.iter().any(|path| has_extension(path, "vortex")))
+        .collect()
+}
+
+#[tokio::test]
+async fn retired_delete_batches_finish_in_one_pass() {
+    let (location, process) = thousand_retired_files().await;
+    process.table.reclaim_retired_snapshots_now().await;
+
+    let batches = data_deletes(&process);
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [250; 4]);
+    assert!(location.data_files().await.is_empty());
+    assert_eq!(process.retired().await, Some(vec![]));
+}
+
+#[tokio::test]
+async fn retired_delete_batches_retry_only_the_failed_batch_next_pass() {
+    let (location, process) = thousand_retired_files().await;
+    process
+        .instance
+        .state
+        .timeout_next_delete
+        .store(true, Ordering::SeqCst);
+    process.table.reclaim_retired_snapshots_now().await;
+
+    let batches = data_deletes(&process);
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [250; 4]);
+    let failed: BTreeSet<_> = batches[0].iter().cloned().collect();
+    assert_eq!(failed.len(), 250);
+    let remaining: BTreeSet<_> = location.data_files().await.into_keys().collect();
+    assert_eq!(remaining, failed);
+    let retired = process.retired().await.expect("read the retirement record");
+    assert_eq!(retired.len(), 250);
+    assert_eq!(
+        location.files_of(process.table.table_id(), &retired).await,
+        failed
+    );
+
+    process.table.sweep_retired_files_now().await;
+    let retry = data_deletes(&process);
+    assert_eq!(retry.iter().map(Vec::len).collect::<Vec<_>>(), [250]);
+    assert_eq!(retry.into_iter().flatten().collect::<BTreeSet<_>>(), failed);
+    assert!(location.data_files().await.is_empty());
+    assert_eq!(process.retired().await, Some(vec![]));
 }
 
 /// A process stops in the middle of a sweep: some retired files are deleted,

@@ -428,19 +428,16 @@ fn is_permanent_tool_failure(err: &crate::Error) -> bool {
     let crate::Error::UnableToInitializeLlmTool { source } = err else {
         return false;
     };
-    if source.downcast_ref::<ToolFactoryNotFound>().is_some()
-        || source.downcast_ref::<ToolAccessConfigError>().is_some()
-    {
-        return true;
-    }
     #[cfg(feature = "mcp")]
-    if source
+    let is_mcp_configuration_error = source
         .downcast_ref::<runtime_tools::mcp::Error>()
-        .is_some_and(runtime_tools::mcp::Error::is_configuration_error)
-    {
-        return true;
-    }
-    false
+        .is_some_and(runtime_tools::mcp::Error::is_configuration_error);
+    #[cfg(not(feature = "mcp"))]
+    let is_mcp_configuration_error = false;
+
+    is_mcp_configuration_error
+        || source.downcast_ref::<ToolFactoryNotFound>().is_some()
+        || source.downcast_ref::<ToolAccessConfigError>().is_some()
 }
 
 #[cfg(test)]
