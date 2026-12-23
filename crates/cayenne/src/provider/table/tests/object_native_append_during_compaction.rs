@@ -3087,13 +3087,14 @@ async fn a_held_update_refused_three_times_reports_a_write_conflict() {
     );
 }
 
+/// What each reader beside a held UPDATE saw, one entry per attempt: `None`
+/// when it waited on the UPDATE instead of answering.
+type ReadsBeside = Arc<parking_lot::Mutex<Vec<Option<Vec<(i64, i64)>>>>>;
+
 /// Work for an attempt of a held UPDATE of `placed`: a reader in its own task
 /// scans the table while the attempt's legs are done and its held change is
 /// not yet handed over, and records what it saw.
-fn read_beside(
-    placed: &Placed,
-    seen: &Arc<parking_lot::Mutex<Vec<Option<Vec<(i64, i64)>>>>>,
-) -> futures::future::BoxFuture<'static, ()> {
+fn read_beside(placed: &Placed, seen: &ReadsBeside) -> futures::future::BoxFuture<'static, ()> {
     let table = placed.provider.clone_for_write();
     let seen = Arc::clone(seen);
     Box::pin(async move {

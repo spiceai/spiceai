@@ -1457,7 +1457,10 @@ write, the object-native placement did not show the file. The same test counted
     WHERE clause that calls a volatile function, such as `random()`, could
     choose different rows each time, so the UPDATE is refused before it writes.
     A volatile function in `SET` is computed once and is allowed.
-  - Not covered: an UPDATE of a partitioned table, and memory mode.
+  - Not covered: an UPDATE of a partitioned table, memory mode, and a table
+    whose data is outside the object-native location. There the insert leg
+    renames its files into the snapshot's directory, where a listing finds
+    them before the change commits, so the legs commit one after the other.
 
   Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object

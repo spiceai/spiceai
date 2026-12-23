@@ -329,10 +329,17 @@ async fn apply_held_update(
     validator: Option<&dyn UpdateValidator>,
     context: Arc<TaskContext>,
 ) -> Result<HeldAttempt, DataFusionError> {
+    // Outside the object-native location the insert leg renames its files into
+    // the snapshot's directory, where a listing finds them before the held
+    // change commits, so there the legs commit one after the other.
+    if !table.data_in_object_native_location() {
+        return Ok(HeldAttempt::NotHeld);
+    }
     let catalog = Arc::clone(table.catalog());
     // Rows a change stream holds in memory are made durable in a record of
     // their own first, which a checkpoint inside the held change cannot do.
-    // Rows that arrive after this check make the held change refuse.
+    // Change-stream writes take the write lock this UPDATE holds, so no rows
+    // arrive in memory between this checkpoint and the commit.
     if table.mem_tier_holds_rows() {
         table.checkpoint_mem_tier_for_delete().await?;
     }

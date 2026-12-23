@@ -54845,9 +54845,10 @@ impl CayenneTableProvider {
         // Inside an UPDATE's held change, a checkpoint's commit would be held
         // with the change while its rows left the tier and its source position
         // was acknowledged: an UPDATE dropped before its commit would lose the
-        // rows. The UPDATE checkpoints before its change opens, so the tier is
-        // empty here unless a change-stream write filled it since, and that
-        // UPDATE is retried.
+        // rows. The UPDATE checkpoints before its change opens and holds the
+        // write lock that change-stream writes take, so the tier is empty here;
+        // if it is not, the UPDATE fails with a write conflict rather than
+        // risk those rows.
         if crate::catalog::held_changes().is_some() {
             ensure!(
                 self.mem_tier
