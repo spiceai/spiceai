@@ -1,16 +1,24 @@
 # Known failing: a full refresh whose source repeats every primary key, on a
 # Cayenne dataset with position deletes in the object-native metastore, is
 # refused by the dataset's own state ('deletion vector id  is new'); the
-# dataset stops accepting changes until a full reload. Issue #17902.
+# dataset stops accepting changes, reloads, and then serves the rows from
+# before the refresh until the next one. Issue #17902.
 name: cayenne-full-refresh-repeated-keys
-duration: 12s
+duration: 24s
 description: >
   A Cayenne dataset with a primary key and position deletes, in an
   object-native local state location, loads 4000 distinct keys from a folder of
-  two Parquet files with a full refresh. Each file then holds every key, and
-  the dataset is refreshed: it keeps one row per key (4000 rows, 4000 distinct
-  keys). The files then hold distinct keys again, and a refresh still applies
-  them.
+  two Parquet files with a full refresh. Each file then holds every key with
+  the same new value, and the dataset is refreshed: it keeps one row per key,
+  with the new value, without the dataset refusing the change. The files then
+  hold distinct keys again, and a refresh still applies them. The one-cpu
+  variant runs the same steps with one declared CPU.
+
+variants:
+  default: {}
+  one-cpu:
+    env:
+      SPICE_CPU_REQUEST_MILLICORES: '1000'
 
 sources:
   src: { kind: files }
@@ -54,14 +62,14 @@ steps:
   - start: {}
   - query: SELECT id, val FROM items ORDER BY id
 
-  # Every key in both files.
+  # Every key in both files, both copies with the same new value.
   - source-exec:
       duck: |
         COPY (SELECT i AS id, -i AS val FROM range(0, 4000) t(i)) TO '${sources.src.path}/items/a.parquet' (FORMAT parquet);
-        COPY (SELECT i AS id, -2 * i AS val FROM range(0, 4000) t(i)) TO '${sources.src.path}/items/b.parquet' (FORMAT parquet);
+        COPY (SELECT i AS id, -i AS val FROM range(0, 4000) t(i)) TO '${sources.src.path}/items/b.parquet' (FORMAT parquet);
   - refresh: items
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS keys FROM items
-    expect: { rows: [["4000", "4000"]] }
+  - query: SELECT id, val FROM items ORDER BY id
+    oracle-sql: SELECT DISTINCT id, val FROM items ORDER BY id
   # The refresh applies without the dataset refusing its own change.
   - assert-log: { lacks: ['stopped accepting changes', 'deletion vector id .* is new'] }
 
