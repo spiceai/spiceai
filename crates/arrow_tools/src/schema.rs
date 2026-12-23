@@ -345,13 +345,11 @@ fn type_parameters_equal(a: &DataType, b: &DataType) -> bool {
         | (DataType::LargeList(a), DataType::LargeList(b))
         | (DataType::ListView(a), DataType::ListView(b))
         | (DataType::LargeListView(a), DataType::LargeListView(b))
-        | (DataType::Map(a, _), DataType::Map(b, _)) => {
+        | (DataType::Map(a, _), DataType::Map(b, _))
+        | (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) => {
             type_parameters_equal(a.data_type(), b.data_type())
         }
         (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) => type_parameters_equal(a, b),
-        (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) => {
-            type_parameters_equal(a.data_type(), b.data_type())
-        }
         (DataType::Struct(a), DataType::Struct(b)) => fields_equal(a, b),
         (DataType::Union(a, _), DataType::Union(b, _)) => {
             a.len() == b.len()
