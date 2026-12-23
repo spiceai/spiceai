@@ -194,6 +194,22 @@ impl Drop for InflightGuard {
     }
 }
 
+/// Per-clone locks held while one file's content is loaded, and never while waiting for the reader
+/// of a stream. A small file can be stored as a delta of a far larger one, which loading it reads
+/// into memory, so concurrent scans of a clone load one file at a time.
+static BLOB_LOAD_LOCKS: std::sync::LazyLock<
+    dashmap::DashMap<PathBuf, Arc<parking_lot::Mutex<()>>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn blob_load_lock_for(path: &Path) -> Arc<parking_lot::Mutex<()>> {
+    Arc::clone(
+        BLOB_LOAD_LOCKS
+            .entry(path.to_path_buf())
+            .or_default()
+            .value(),
+    )
+}
+
 fn cache_mutex_for(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     Arc::<tokio::sync::Mutex<()>>::clone(
         GIT_CACHE_MUTEXES
@@ -518,6 +534,7 @@ impl TableProvider for GitTableProvider {
             max_file_bytes: self.client.max_file_bytes,
             lfs_content_root: None,
             batch_rows: state.config().batch_size(),
+            blob_load_lock: blob_load_lock_for(&self.client.cache_path),
         };
         Ok(Arc::new(GitExec::try_new(
             &self.client,
@@ -543,6 +560,8 @@ struct ReadOptions {
     /// blobs, which hold LFS pointers.
     lfs_content_root: Option<PathBuf>,
     batch_rows: usize,
+    /// See [`BLOB_LOAD_LOCKS`].
+    blob_load_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 /// Streams the files of one commit from the local clone.
@@ -1133,6 +1152,7 @@ impl GitClient {
             // metadata instead of the actual content.
             lfs_content_root: self.enable_lfs.then(|| self.cache_path.clone()),
             batch_rows: DEFAULT_BATCH_ROWS,
+            blob_load_lock: blob_load_lock_for(&self.cache_path),
         };
 
         task::spawn_blocking(move || {
@@ -1322,6 +1342,7 @@ impl GitClient {
                         }
                     }
                 } else {
+                    let _loading = options.blob_load_lock.lock();
                     match repo.find_blob(entry.id()) {
                         Ok(blob) => decode(blob.content()),
                         Err(source) => {
@@ -2790,6 +2811,7 @@ mod tests {
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             lfs_content_root: None,
             batch_rows: DEFAULT_BATCH_ROWS,
+            blob_load_lock: Arc::default(),
         };
         let read_until = |entries: usize| {
             let checks = std::cell::Cell::new(0);

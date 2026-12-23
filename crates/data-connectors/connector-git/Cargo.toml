@@ -18,6 +18,7 @@ git2.workspace = true
 globset.workspace = true
 linkme.workspace = true
 opentelemetry.workspace = true
+parking_lot.workspace = true
 regex.workspace = true
 runtime-parameters = { path = "../../runtime-parameters" }
 tempfile.workspace = true
