@@ -52,6 +52,7 @@ use super::proven_true::FileFacts;
 use super::proven_true::ProvenByFile;
 use super::proven_true::ProvenTrue;
 use super::proven_true::proven_true;
+use super::proven_true::proven_true_by_listing;
 use super::segment_cache::SharedSegmentCache;
 use crate::ProjectionPushdown;
 use crate::ScanConcurrency;
@@ -272,6 +273,28 @@ impl VortexSource {
             base_config.limit.is_some() && self.vortex_predicate.is_none(),
             cpu_budget::cpu_budget().scan_split_concurrency(),
         )
+    }
+
+    /// For each of `files`, whether the statistics it was listed with
+    /// (`PartitionedFile::statistics`) prove every one of `conjuncts` TRUE for
+    /// all its rows, without opening it; `None` when they lack something the
+    /// proof reads, which leaves the file to [`Self::conjuncts_proven_true`].
+    ///
+    /// `conjuncts` are written as for that method. The statistics must be the
+    /// file's footer statistics laid out as this source's file schema: a minimum
+    /// or maximum proves as a bound, exact or not, while a null count or row
+    /// count that is not exact decides nothing.
+    #[must_use]
+    pub fn conjuncts_proven_by_listing(
+        &self,
+        files: &[&PartitionedFile],
+        conjuncts: &[PhysicalExprRef],
+    ) -> Vec<Option<bool>> {
+        let statistics: Vec<_> = files
+            .iter()
+            .map(|file| file.statistics.as_deref())
+            .collect();
+        proven_true_by_listing(conjuncts, self.table_schema.file_schema(), &statistics)
     }
 
     /// For each of `conjuncts`, whether `file`'s own footer statistics prove it
