@@ -162,7 +162,7 @@ fn build_export(args: &Args, start_ns: u64, first: u64, n: u64) -> ExportMetrics
             ],
             start_time_unix_nano: start_ns,
             time_unix_nano: time,
-            value: Some(if metric % 2 == 0 {
+            value: Some(if metric.is_multiple_of(2) {
                 number_data_point::Value::AsDouble(
                     f64::from(u32::try_from(value >> 40).unwrap_or(0)) / 16.0,
                 )
@@ -324,7 +324,7 @@ async fn send(
             None
         }
         Err(_) => {
-            eprintln!("export timed out after {:?}", elapsed);
+            eprintln!("export timed out after {elapsed:?}");
             shared.failed_exports.fetch_add(1, Ordering::Relaxed);
             None
         }
@@ -392,8 +392,8 @@ impl Sql {
             status.is_success(),
             "query failed ({status}): {sql}: {body}"
         );
-        Ok(serde_json::from_str::<Vec<serde_json::Value>>(&body)
-            .with_context(|| format!("parse the answer to {sql}"))?)
+        serde_json::from_str::<Vec<serde_json::Value>>(&body)
+            .with_context(|| format!("parse the answer to {sql}"))
     }
 
     async fn count(&self, dataset: &str) -> Result<u64> {

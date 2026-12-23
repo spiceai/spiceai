@@ -710,16 +710,29 @@ async fn open_composite(
     inline: bool,
     word_bits: Option<u32>,
 ) -> TestResult<Arc<cayenne::CayenneTableProvider>> {
-    open_composite_inlining(fixture, name, partitioned, inline.then_some(None), word_bits).await
+    let inline = if inline {
+        Inlining::Default
+    } else {
+        Inlining::Off
+    };
+    open_composite_inlining(fixture, name, partitioned, inline, word_bits).await
 }
 
-/// [`open_composite`], keeping inline the writes of at most `inline` rows:
-/// `None` keeps none, `Some(None)` the default number.
+/// Which writes a composite-key table keeps inline.
+#[derive(Clone, Copy)]
+enum Inlining {
+    Off,
+    Default,
+    /// Writes of at most this many rows.
+    Rows(usize),
+}
+
+/// [`open_composite`], keeping inline the writes `inline` names.
 async fn open_composite_inlining(
     fixture: &Fixture,
     name: &str,
     partitioned: bool,
-    inline: Option<Option<usize>>,
+    inline: Inlining,
     word_bits: Option<u32>,
 ) -> TestResult<Arc<cayenne::CayenneTableProvider>> {
     use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
@@ -737,13 +750,13 @@ async fn open_composite_inlining(
         ..Default::default()
     };
     match inline {
-        None => {
+        Inlining::Off => {
             config.inline_max_rows = 0;
             config.inline_max_bytes = 0;
             config.inline_max_buffer_bytes = 0;
         }
-        Some(Some(rows)) => config.inline_max_rows = rows,
-        Some(None) => {}
+        Inlining::Rows(rows) => config.inline_max_rows = rows,
+        Inlining::Default => {}
     }
     let context = CayenneContext::new(&config, Arc::clone(&fixture.runtime), name);
     let mut builder = table_builder_on_store(
@@ -932,7 +945,10 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
         assert_composite_model(&reopened, &model).await?;
     }
     let (_, first) = maintained.first().expect("a variant");
-    assert!(first.is_some(), "statistics must be maintained: {maintained:?}");
+    assert!(
+        first.is_some(),
+        "statistics must be maintained: {maintained:?}"
+    );
     assert!(
         maintained.iter().all(|(_, rows)| rows == first),
         "maintained live rows after a resurrection differ: {maintained:?}"
@@ -947,9 +963,14 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
 #[tokio::test]
 async fn indexed_upsert_file_write_replacing_inline_rows_matches_model() -> TestResult {
     let fixture = Fixture::new().await?;
-    let table =
-        open_composite_inlining(&fixture, "file_replaces_inline", false, Some(Some(8)), None)
-            .await?;
+    let table = open_composite_inlining(
+        &fixture,
+        "file_replaces_inline",
+        false,
+        Inlining::Rows(8),
+        None,
+    )
+    .await?;
     let mut model = BTreeMap::new();
     let mut payload = 0_i64;
     let mut write = |model: &mut BTreeMap<CompositeKey, i64>, keys: &[CompositeKey]| {

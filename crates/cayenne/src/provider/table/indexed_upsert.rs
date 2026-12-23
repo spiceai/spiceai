@@ -101,9 +101,11 @@ impl InlineDigestState {
 
     fn bytes(&self) -> usize {
         let digests: usize = self.entries.iter().map(|entry| entry.digests.len()).sum();
-        digests
-            .saturating_mul(size_of::<u128>())
-            .saturating_add(self.keys.capacity().saturating_mul(size_of::<(u128, u32)>() + 1))
+        digests.saturating_mul(size_of::<u128>()).saturating_add(
+            self.keys
+                .capacity()
+                .saturating_mul(size_of::<(u128, u32)>() + 1),
+        )
     }
 }
 
@@ -653,15 +655,14 @@ impl CayenneTableProvider {
                     let reused = position
                         .remove(&Arc::as_ptr(entry))
                         .and_then(|index| kept_digests[index].take());
-                    let digests = match reused {
-                        Some(digests) => digests,
-                        None => {
-                            let Some(digests) = digest_entry(entry, &columns, &converter)? else {
-                                return Ok(None);
-                            };
-                            added.push(Arc::clone(&digests));
-                            digests
-                        }
+                    let digests = if let Some(digests) = reused {
+                        digests
+                    } else {
+                        let Some(digests) = digest_entry(entry, &columns, &converter)? else {
+                            return Ok(None);
+                        };
+                        added.push(Arc::clone(&digests));
+                        digests
                     };
                     digested.push(DigestedEntry {
                         entry: Arc::downgrade(entry),
@@ -675,7 +676,11 @@ impl CayenneTableProvider {
                 let mut keys = if any_kept { kept_keys } else { Arc::default() };
                 let counts = Arc::make_mut(&mut keys);
                 if any_kept {
-                    for digest in kept_digests.iter().flatten().flat_map(|digests| digests.iter()) {
+                    for digest in kept_digests
+                        .iter()
+                        .flatten()
+                        .flat_map(|digests| digests.iter())
+                    {
                         if let Some(count) = counts.get_mut(digest) {
                             *count -= 1;
                             if *count == 0 {

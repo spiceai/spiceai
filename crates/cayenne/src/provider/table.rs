@@ -51210,7 +51210,8 @@ impl CayenneTableProvider {
         let mut view: Vec<Arc<InlinedViewEntry>> = if has_tombstone_delta {
             let mut filtered = Vec::with_capacity(base.view.len());
             for entry in base.view.iter() {
-                let refiltered = self.apply_tombstone_removal_to_entry(entry, &removal_map, None)?;
+                let refiltered =
+                    self.apply_tombstone_removal_to_entry(entry, &removal_map, None)?;
                 let rows = |batches: &[RecordBatch]| -> usize {
                     batches.iter().map(RecordBatch::num_rows).sum()
                 };

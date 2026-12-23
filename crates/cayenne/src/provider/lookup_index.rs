@@ -703,7 +703,7 @@ impl LookupIndexView {
         if columns.iter().any(|column| column.null_count() != 0) {
             return Ok(true);
         }
-        let Some(rows) = columns.first().map(|column| column.len()) else {
+        let Some(rows) = columns.first().map(arrow::array::Array::len) else {
             return Ok(true);
         };
         let bound = self.shapes[shape].encoder.bind(columns).map_err(|error| {
