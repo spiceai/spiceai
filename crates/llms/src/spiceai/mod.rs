@@ -25,5 +25,7 @@ limitations under the License.
 mod chat;
 mod list_models;
 
-pub use chat::{DEFAULT_ENDPOINT, api_base, is_cloud_platform, new_spiceai_client};
+pub use chat::{
+    DEFAULT_ENDPOINT, api_base, is_cloud_platform, new_spiceai_chat_client, new_spiceai_client,
+};
 pub use list_models::SpiceAiModelLister;

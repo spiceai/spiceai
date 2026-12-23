@@ -1,0 +1,161 @@
+name: append-refresh-replaced
+duration: 108s
+description: >
+  A refresh request that arrives while an append refresh runs loads every
+  source row exactly once. 15 times, rows are inserted at the source and two
+  refresh requests follow 300 ms to 1.7 s apart, so the second arrives while
+  the first is reading, writing, or committing to a slow S3 state location.
+  The second request replaces the first, whose commit, once started, still
+  lands; the next refresh waits for it before it reads where to resume, or it
+  would append the same rows again. The rows are checked after the rounds and
+  again after a restart.
+
+sources:
+  src: { kind: postgres }
+  # The state location; every response 300 ms late, so a commit stays in
+  # flight long enough for the second request to arrive during it.
+  slow-lake: { kind: rustfs, latency: 300ms }
+
+variants:
+  object-native-s3-latency: object-native-s3-latency
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-refresh-replaced
+  datasets:
+    - from: postgres:public.facts
+      name: facts
+      params: ${sources.src.params}
+      time_column: ts
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_check_interval: 2s
+        # Every append is written to a data file rather than held inline.
+        params: { cayenne_inline_max_rows: '0' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE facts (id integer PRIMARY KEY, ts timestamp, v bigint);
+        INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1, 1000) i;
+  - start: {}
+  - query: &rows SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS s FROM facts
+    eventually: 60s
+
+  # Round 1: the second request 300 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1001, 1100) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 300ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 2: the second request 400 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1101, 1200) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 400ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 3: the second request 500 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1201, 1300) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 500ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 4: the second request 600 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1301, 1400) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 600ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 5: the second request 700 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1401, 1500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 700ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 6: the second request 800 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1501, 1600) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 800ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 7: the second request 900 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1601, 1700) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 900ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 8: the second request 1000 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1701, 1800) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1000ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 9: the second request 1100 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1801, 1900) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1100ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 10: the second request 1200 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(1901, 2000) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1200ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 11: the second request 1300 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2001, 2100) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1300ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 12: the second request 1400 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2101, 2200) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1400ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 13: the second request 1500 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2201, 2300) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1500ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 14: the second request 1600 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2301, 2400) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1600ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  # Round 15: the second request 1700 ms after the first.
+  - source-exec: { src: "INSERT INTO facts SELECT i, TIMESTAMP '2024-01-01' + i * INTERVAL '1 second', i * 3 FROM generate_series(2401, 2500) i" }
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 1700ms
+  - refresh: { dataset: facts, wait: false }
+  - sleep: 3s
+
+  - query: *rows
+    eventually: 60s
+  - restart: {}
+  - query: *rows
+    eventually: 60s

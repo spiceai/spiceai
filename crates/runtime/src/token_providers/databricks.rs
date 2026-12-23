@@ -23,6 +23,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Duration;
 use std::{fmt, sync::Arc};
+#[cfg(feature = "databricks")]
 use token_provider::registry::TokenProviderRegistry;
 use token_provider::workload_identity::{
     Exchange, SubjectTokenSource, WorkloadIdentityError, WorkloadIdentityTokenProvider,
