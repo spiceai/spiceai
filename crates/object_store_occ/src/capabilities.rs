@@ -168,16 +168,14 @@ async fn run_probe(
     //    check still has an object to work with.
     let (first, create_supported) = match put(store, location, "probe-1", PutMode::Create).await {
         Ok(version) => (version, true),
-        Err(
-            err @ (ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }),
-        ) => {
+        Err(NotWritten::Unsupported(err)) => {
             tracing::debug!("Conditional create is unsupported at {location}: {err}");
             match put(store, location, "probe-1", PutMode::Overwrite).await {
                 Ok(version) => (version, false),
-                Err(err) => return failed_create(err),
+                Err(failure) => return failed_create(failure.into_error()),
             }
         }
-        Err(err) => return failed_create(err),
+        Err(failure) => return failed_create(failure.into_error()),
     };
 
     // Match inconclusive_reason's order when both requests fail.
@@ -192,12 +190,12 @@ async fn run_probe(
     //    accepts it has moved the object to the version it returns.
     let (create, current) = if create_supported {
         match put(store, location, "probe-2", PutMode::Create).await {
-            Err(err) if is_refusal(&err) => (Enforcement::Enforced, first),
+            Err(NotWritten::Refused(_)) => (Enforcement::Enforced, first),
             Ok(version) => (Enforcement::Ignored, version),
-            Err(
-                ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. },
-            ) => (Enforcement::Unsupported, first),
-            Err(err) => (unknown("a duplicate create failed with", err), first),
+            Err(NotWritten::Unsupported(_)) => (Enforcement::Unsupported, first),
+            Err(NotWritten::Unknown(err)) => {
+                (unknown("a duplicate create failed with", err), first)
+            }
         }
     } else {
         (Enforcement::Unsupported, first)
@@ -207,23 +205,45 @@ async fn run_probe(
     //    at a stale version, must be refused.
     let update = match put(store, location, "probe-3", PutMode::Update(current.clone())).await {
         Ok(_) => match put(store, location, "probe-4", PutMode::Update(current)).await {
-            Err(ObjectStoreError::Precondition { .. }) => Enforcement::Enforced,
+            Err(NotWritten::Refused(ObjectStoreError::Precondition { .. })) => {
+                Enforcement::Enforced
+            }
             Ok(_) => Enforcement::Ignored,
-            Err(err) => unknown("a stale update failed with", err),
+            Err(failure) => unknown("a stale update failed with", failure.into_error()),
         },
-        Err(ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }) => {
-            Enforcement::Unsupported
-        }
-        Err(err) => unknown("an update at the current version failed with", err),
+        Err(NotWritten::Unsupported(_)) => Enforcement::Unsupported,
+        Err(failure) => unknown(
+            "an update at the current version failed with",
+            failure.into_error(),
+        ),
     };
 
     (ConditionalWriteSupport { create, update }, first_error)
 }
 
 /// How many times [`put`] sends a write again after its connection was cut. Each
-/// cut takes one dead connection out of the client's pool, which can hold several
-/// when requests ran side by side.
-const RESENDS: usize = 4;
+/// cut takes one dead connection out of the client's pool, which can hold one for
+/// every request that ran side by side, as when many datasets open at once.
+const RESENDS: usize = 32;
+
+/// Why no copy of a [`put`] is known to have landed.
+enum NotWritten {
+    /// The store refused the write because its condition did not hold.
+    Refused(ObjectStoreError),
+    /// The store rejects this kind of write.
+    Unsupported(ObjectStoreError),
+    /// Whether a copy landed is unknown: the write failed, or the read that would tell
+    /// did, whose error says nothing about the write whatever its kind.
+    Unknown(ObjectStoreError),
+}
+
+impl NotWritten {
+    fn into_error(self) -> ObjectStoreError {
+        match self {
+            Self::Refused(err) | Self::Unsupported(err) | Self::Unknown(err) => err,
+        }
+    }
+}
 
 /// Writes `body` to the probe object, sending it again when the connection is cut
 /// before the store answers. Succeeds when any copy landed.
@@ -239,7 +259,7 @@ async fn put(
     location: &Path,
     body: &'static str,
     mode: PutMode,
-) -> Result<UpdateVersion, ObjectStoreError> {
+) -> Result<UpdateVersion, NotWritten> {
     let mut resends = 0;
     loop {
         let result = store
@@ -254,12 +274,26 @@ async fn put(
                 );
             }
             // An earlier copy, sent here or by the client after a server error, may have
-            // landed and moved the object on, which is what refused this one. A failed
-            // read leaves that unknown, so it is the answer.
-            Err(err) if is_refusal(&err) => {
-                return landed(store, location, body).await?.ok_or(err);
+            // landed and moved the object on, which is what refused this one.
+            Err(
+                err @ (ObjectStoreError::AlreadyExists { .. }
+                | ObjectStoreError::Precondition { .. }),
+            ) => {
+                return match landed(store, location, body).await {
+                    Ok(Some(version)) => Ok(version),
+                    Ok(None) => Err(NotWritten::Refused(err)),
+                    // With no object there, no copy landed, and nothing explains the
+                    // refusal.
+                    Err(ObjectStoreError::NotFound { .. }) => Err(NotWritten::Unknown(err)),
+                    Err(err) => Err(NotWritten::Unknown(err)),
+                };
             }
-            result => return result,
+            Err(
+                err @ (ObjectStoreError::NotSupported { .. }
+                | ObjectStoreError::NotImplemented { .. }),
+            ) => return Err(NotWritten::Unsupported(err)),
+            Err(err) => return Err(NotWritten::Unknown(err)),
+            Ok(version) => return Ok(version),
         }
     }
 }
@@ -277,14 +311,6 @@ async fn landed(
         version: object.meta.version.clone(),
     };
     Ok((object.bytes().await? == body.as_bytes()).then_some(version))
-}
-
-/// Whether the store refused a write because its condition did not hold.
-fn is_refusal(err: &ObjectStoreError) -> bool {
-    matches!(
-        err,
-        ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. }
-    )
 }
 
 /// Whether the connection was cut before the store answered, which leaves unknown
@@ -369,10 +395,13 @@ mod tests {
         ignores_conditions: bool,
         /// Refuses every update, at whatever version, as if it were stale.
         refuses_updates: bool,
+        /// Refuses every create, as if the object existed.
+        refuses_creates: bool,
         /// The put accepted whatever its condition, by its number from 1.
         ignores_condition_of: Option<usize>,
-        /// Fails every read as a store that cannot be reached does.
-        fails_reads: bool,
+        /// The read that fails, by its number from 1, and its error.
+        failing_read: Option<(usize, fn() -> ObjectStoreError)>,
+        reads: AtomicUsize,
         /// The puts whose connection is cut, by their number from 1.
         cuts: Vec<(usize, Cut)>,
         puts: AtomicUsize,
@@ -408,7 +437,9 @@ mod tests {
             if cut == Some(Cut::Lost) {
                 return Err(cut_connection());
             }
-            if self.refuses_updates && matches!(opts.mode, PutMode::Update(_)) {
+            if (self.refuses_updates && matches!(opts.mode, PutMode::Update(_)))
+                || (self.refuses_creates && opts.mode == PutMode::Create)
+            {
                 return match cut {
                     Some(_) => Err(cut_connection()),
                     None => Err(ObjectStoreError::Precondition {
@@ -449,11 +480,11 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
-            if self.fails_reads {
-                return Err(ObjectStoreError::Generic {
-                    store: "S3",
-                    source: "503 Service Unavailable".into(),
-                });
+            let number = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((failing, error)) = self.failing_read
+                && failing == number
+            {
+                return Err(error());
             }
             self.inner.get_opts(location, options).await
         }
@@ -595,25 +626,72 @@ mod tests {
         }
     }
 
-    /// When the probe cannot read back whether a write it sent again had landed, it
-    /// cannot tell, and reports the read's failure rather than the write's refusal: the
-    /// first is an outage that trying again can clear.
+    /// When the probe cannot read back whether a refused write had landed, it cannot
+    /// tell, and reports the read's failure: an outage there is one that trying again
+    /// can clear. No failure of the read, whatever its kind, says how the store treats
+    /// the write's condition, not even for a store that accepted a stale write.
     #[tokio::test]
     async fn a_failed_read_back_is_inconclusive() {
-        for put in 1..=4 {
-            let store = FaultyStore {
-                fails_reads: true,
-                cuts: vec![(put, Cut::Answered)],
-                ..FaultyStore::default()
-            };
-            let (support, error) = probe_conditional_writes_with_error(&store, &prefix()).await;
-            assert!(!support.is_conclusive(), "put {put}: {support:?}");
-            assert_eq!(support.refusal_reason(), None, "put {put}: {support:?}");
-            assert!(
-                matches!(error, Some(ObjectStoreError::Generic { .. })),
-                "put {put}: {error:?}"
-            );
+        let failures: [fn() -> ObjectStoreError; 3] = [
+            || ObjectStoreError::Generic {
+                store: "S3",
+                source: "503 Service Unavailable".into(),
+            },
+            || ObjectStoreError::Precondition {
+                path: "probe".to_string(),
+                source: "412 Precondition Failed".into(),
+            },
+            || ObjectStoreError::NotSupported {
+                source: "not supported".into(),
+            },
+        ];
+        // The refused create is read back first, so a later write's read is the second.
+        for (put, read) in [(1, 1), (2, 1), (3, 2), (4, 2)] {
+            for failure in failures {
+                for accepted in [None, Some(put)] {
+                    let store = FaultyStore {
+                        failing_read: Some((read, failure)),
+                        ignores_condition_of: accepted,
+                        cuts: vec![(put, Cut::Answered)],
+                        ..FaultyStore::default()
+                    };
+                    let (support, error) =
+                        probe_conditional_writes_with_error(&store, &prefix()).await;
+                    let case = format!("put {put}, accepted {accepted:?}: {support:?}");
+                    let probed = if put <= 2 {
+                        &support.create
+                    } else {
+                        &support.update
+                    };
+                    assert!(matches!(probed, Enforcement::Unknown(_)), "{case}");
+                    assert_eq!(support.refusal_reason(), None, "{case}");
+                    assert_eq!(
+                        error.map(|error| std::mem::discriminant(&error)),
+                        Some(std::mem::discriminant(&failure())),
+                        "{case}"
+                    );
+                }
+            }
         }
+    }
+
+    /// A store that refuses to create the probe object at all is reported with its
+    /// refusal, not with the missing object the probe then fails to read back.
+    #[tokio::test]
+    async fn a_refused_first_create_keeps_the_refusal() {
+        let store = FaultyStore {
+            refuses_creates: true,
+            ..FaultyStore::default()
+        };
+        let (support, error) = probe_conditional_writes_with_error(&store, &prefix()).await;
+        assert!(
+            matches!(support.create, Enforcement::Unknown(_)),
+            "{support:?}"
+        );
+        assert!(
+            matches!(error, Some(ObjectStoreError::Precondition { .. })),
+            "{error:?}"
+        );
     }
 
     /// A partial probe that already saw Ignored or Unsupported is enough to refuse the

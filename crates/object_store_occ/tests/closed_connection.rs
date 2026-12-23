@@ -24,10 +24,11 @@ limitations under the License.
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 use object_store::aws::AmazonS3Builder;
+use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use object_store_occ::headlog::{Error, HeadLog, HeadLogConfig, Writer};
@@ -40,8 +41,11 @@ use parking_lot::Mutex;
 struct Server {
     objects: Mutex<HashMap<String, (usize, Vec<u8>)>>,
     writes: AtomicUsize,
-    /// Requests that arrived on a connection the server had given up on.
-    cut: AtomicUsize,
+    /// Holds each refusal until this many are due, so each uses its own connection.
+    refusals: Mutex<Option<Arc<Barrier>>>,
+    /// The writes that arrived on a connection the server had given up on. The client
+    /// resends any other request by itself.
+    cut_writes: AtomicUsize,
 }
 
 impl Server {
@@ -66,6 +70,11 @@ impl Server {
             .build()
             .expect("S3 client");
         (server, Arc::new(store))
+    }
+
+    /// Answers the next `count` refused writes only once all of them have arrived.
+    fn refuse_together(&self, count: usize) {
+        *self.refusals.lock() = Some(Arc::new(Barrier::new(count)));
     }
 
     /// Answers requests until one is refused with a 412. The connection then closes
@@ -96,6 +105,15 @@ impl Server {
             reader.read_exact(&mut body).ok()?;
 
             let (status, version, answer) = self.answer(&method, &target, &headers, body);
+            let together = status
+                .starts_with("412")
+                .then(|| self.refusals.lock().clone())
+                .flatten();
+            if let Some(together) = together
+                && together.wait().is_leader()
+            {
+                *self.refusals.lock() = None;
+            }
             let etag = version.map_or_else(String::new, |version| {
                 format!("ETag: \"{version}\"\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n")
             });
@@ -107,9 +125,10 @@ impl Server {
                 .write_all(&[head.as_bytes(), &answer].concat())
                 .ok()?;
             if status.starts_with("412") {
-                let mut next = [0; 1];
-                if reader.get_ref().peek(&mut next).ok()? > 0 {
-                    self.cut.fetch_add(1, Ordering::SeqCst);
+                let mut next = [0; 4];
+                reader.get_ref().peek(&mut next).ok()?;
+                if next == *b"PUT " {
+                    self.cut_writes.fetch_add(1, Ordering::SeqCst);
                 }
                 return None;
             }
@@ -152,42 +171,66 @@ impl Server {
     }
 }
 
+/// Leaves `connections` closed connections in the client's pool, as another
+/// dataset's refused writes would: that many refused at once each hold their own.
+async fn close_connections(server: &Server, store: &Arc<dyn ObjectStore>, connections: usize) {
+    let path = Path::from("taken");
+    let create = || store.put_opts(&path, "body".into(), PutOptions::from(PutMode::Create));
+    create().await.expect("created");
+    server.refuse_together(connections);
+    for refused in futures::future::join_all((0..connections).map(|_| create())).await {
+        assert!(
+            matches!(refused, Err(object_store::Error::AlreadyExists { .. })),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(server.cut_writes.load(Ordering::SeqCst), 0);
+}
+
 /// The client reports a conditional write on a closed connection as failed, which is
 /// what the probe has to get past.
 #[tokio::test]
 async fn a_conditional_write_after_a_refusal_loses_its_connection() {
     let (server, store) = Server::start();
-    let path = Path::from("object");
-    let create = || store.put_opts(&path, "body".into(), PutOptions::from(PutMode::Create));
-    create().await.expect("created");
-    assert!(matches!(
-        create().await,
-        Err(object_store::Error::AlreadyExists { .. })
-    ));
-    let error = create().await.expect_err("the connection is closed");
+    close_connections(&server, &store, 1).await;
+    let error = store
+        .put_opts(
+            &Path::from("new"),
+            "body".into(),
+            PutOptions::from(PutMode::Create),
+        )
+        .await
+        .expect_err("the connection is closed");
     assert!(
-        matches!(error, object_store::Error::Generic { .. }),
+        std::iter::successors(Some(&error as &dyn std::error::Error), |error| error
+            .source())
+        .filter_map(|error| error.downcast_ref::<HttpError>())
+        .any(|error| error.kind() == HttpErrorKind::Interrupted),
         "{error:?}"
     );
-    assert_eq!(server.cut.load(Ordering::SeqCst), 1);
+    assert_eq!(server.cut_writes.load(Ordering::SeqCst), 1);
 }
 
+/// The probe's first write meets every closed connection in turn.
 #[tokio::test]
-async fn the_probe_gets_past_connections_closed_after_a_refusal() {
-    let (server, store) = Server::start();
-    let (support, error) =
-        probe_conditional_writes_with_error(store.as_ref(), &Path::from("state")).await;
-    assert!(support.is_enforced(), "{support:?}");
-    assert!(error.is_none(), "{error:?}");
-    // The update after the refused create met a closed connection.
-    assert!(server.cut.load(Ordering::SeqCst) >= 1);
+async fn the_probe_gets_past_closed_connections() {
+    for connections in [1, 8] {
+        let (server, store) = Server::start();
+        close_connections(&server, &store, connections).await;
+        let (support, error) =
+            probe_conditional_writes_with_error(store.as_ref(), &Path::from("state")).await;
+        assert!(support.is_enforced(), "{support:?}");
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(server.cut_writes.load(Ordering::SeqCst), connections);
+    }
 }
 
-/// Two logs in one store, opened side by side through one client, so each meets the
-/// connections the other's probe left closed in the shared pool.
+/// Two logs in one store, opened side by side through one client whose pool holds a
+/// closed connection for each.
 #[tokio::test]
 async fn logs_open_side_by_side_over_closed_connections() {
     let (server, store) = Server::start();
+    close_connections(&server, &store, 2).await;
     let config = HeadLogConfig::default();
     let open = |name: &'static str| {
         let store = Arc::clone(&store);
@@ -202,7 +245,7 @@ async fn logs_open_side_by_side_over_closed_connections() {
         }
     };
     tokio::join!(open("orders"), open("items"));
-    assert!(server.cut.load(Ordering::SeqCst) >= 4);
+    assert!(server.cut_writes.load(Ordering::SeqCst) >= 2);
     for name in ["orders", "items"] {
         store
             .get(&Path::from(format!("{name}/head")))

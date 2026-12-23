@@ -1412,10 +1412,27 @@ fn open_failure(
     match problem {
         Some((problem, cause)) => Error::StateLocationUnusable {
             message: state_location_unusable_message(location, problem, &cause),
-            source,
+            // The store answered the probe with a problem to correct, which its error
+            // does not show when it is a generic one: a caller that classifies the
+            // source would retry it as an outage.
+            source: if lost_probe(source.as_ref()) {
+                cause.into()
+            } else {
+                source
+            },
         },
         None => Error::AccelerationInitializationFailed { source },
     }
+}
+
+/// Whether `error` is a failure of a request of the probe that checks the store.
+fn lost_probe(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<object_store_occ::headlog::Error>(),
+            Some(object_store_occ::headlog::Error::UnconfirmedStore { .. })
+        )
+    })
 }
 
 fn pending_state(message: String) -> Error {
@@ -1796,6 +1813,33 @@ mod tests {
                 "{expected}"
             );
         }
+
+        // S3 answers an expired token with a 400, which the store client reports as a
+        // generic error. The answer names a setting to correct, so it is not retried.
+        let answer = "400 Bad Request: <Code>ExpiredToken</Code>";
+        let error = open_failure(
+            "s3://bucket/state/",
+            false,
+            cayenne::CatalogError::InvalidOperationCausedBy {
+                source: Box::new(HeadLogError::UnconfirmedStore {
+                    reason: format!("could not write a probe object: {answer}"),
+                    source: object_store::Error::Generic {
+                        store: "S3",
+                        source: answer.into(),
+                    },
+                }),
+            },
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the location rejected the credentials in `runtime.state.params`"),
+            "{error}"
+        );
+        assert!(
+            !runtime_acceleration::is_transient_object_store_failure(&error),
+            "{error}"
+        );
     }
 
     /// A missing bucket, rejected credentials and a denied identity each name the
