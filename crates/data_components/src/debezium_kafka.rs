@@ -485,6 +485,49 @@ mod tests {
         );
     }
 
+    /// A delete is skipped like any other event when its `before` image has a
+    /// value its column cannot hold. This is the delete a Debezium connector
+    /// sent for the row `(7, 40000)` after its source widened `version` to an
+    /// integer and made the primary key `(id, version)`, read with the table's
+    /// earlier schema, where `version` is a `smallint` and the key is `id`. By
+    /// `id` alone it names the row `(7, 1)`, which the source still has.
+    #[test]
+    fn a_delete_whose_before_image_cannot_be_read_is_skipped_with_its_cause() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("version", DataType::Int16, false),
+        ]));
+        let change: ChangeEvent = serde_json::from_value(serde_json::json!({
+            "schema": {"type": "struct", "fields": [], "optional": false, "name": "s"},
+            "payload": {
+                "before": {"id": 7, "version": 40000},
+                "after": null,
+                "source": {
+                    "version": "x", "connector": "x", "name": "x", "ts_ms": 0,
+                    "snapshot": "false", "db": "x", "table": "x"
+                },
+                "op": "d",
+                "ts_ms": 0,
+                "transaction": null
+            }
+        }))
+        .expect("valid change event");
+
+        let cause = decode_one_change(
+            &schema,
+            &["id".to_string()],
+            &change,
+            None,
+            &ColumnDefaults::new(),
+        )
+        .expect_err("a delete must not go by `id` when `version` cannot be read");
+
+        assert_eq!(
+            cause,
+            "column_type_mismatch: column 'version' is declared `Int16`, but a change event carries an integer outside the range of `Int16` for it"
+        );
+    }
+
     #[test]
     fn skipped_change_event_log_names_location_and_kind_without_payload() {
         let log = skipped_change_event_log(

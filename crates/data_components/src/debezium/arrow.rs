@@ -114,6 +114,14 @@ pub enum Error {
     ))]
     NullInRequiredColumn { column: String },
 
+    /// A delete that is applied by primary key does not carry the key.
+    #[snafu(display(
+        "column '{column}' is a primary key column, but a delete event carries no value for it in `before`. \
+        A delete is applied by its primary key, so send every primary key column in `before`. \
+        See: {INGEST_DOCS}"
+    ))]
+    DeleteKeyNotCarried { column: String },
+
     #[snafu(display(
         "Failed to ingest a change event: the value {value} of column '{column}' is outside the range of its type Timestamp({unit:?}). \
         Declare the column with a coarser time unit, such as `Timestamp(Microsecond, UTC)` for `timestamptz` or `Timestamp(Microsecond)` for `timestamp`. \
@@ -246,6 +254,7 @@ impl Error {
             Self::Decimal128BytesNot16Bytes { .. } => "decimal128_bytes_not_16_bytes",
             Self::ColumnTypeMismatch { .. } => "column_type_mismatch",
             Self::NullInRequiredColumn { .. } => "null_in_required_column",
+            Self::DeleteKeyNotCarried { .. } => "delete_key_not_carried",
             Self::TimestampOutOfRange { .. } => "timestamp_out_of_range",
             Self::InvalidTimestampValue { .. } => "invalid_timestamp_value",
             Self::NotATimestamp { .. } => "not_a_timestamp",
@@ -289,6 +298,10 @@ impl Error {
             )),
             Self::NullInRequiredColumn { column } => Cow::Owned(format!(
                 "{}: column '{column}' is declared not nullable, but a change event carries null for it",
+                self.kind()
+            )),
+            Self::DeleteKeyNotCarried { column } => Cow::Owned(format!(
+                "{}: column '{column}' is a primary key column, but a delete event carries no value for it in `before`",
                 self.kind()
             )),
             _ => Cow::Borrowed(self.kind()),
@@ -429,38 +442,112 @@ pub fn to_struct_array(values: Vec<serde_json::Value>, schema: &Schema) -> Resul
     Ok(struct_builder.finish())
 }
 
-/// The Debezium semantic type of each timestamp column in `fields`, looked up by
-/// name in an event's row schema; `None` for other columns. Debezium lists the
-/// row's fields in table order, so the same position is tried first.
-pub(crate) fn timestamp_semantic_types<'a>(
+/// What an event's row schema says about the source field of each column in
+/// `fields` whose reading depends on it, looked up by name; `None` for every
+/// other column and for a column the schema does not describe. Debezium lists
+/// the row's fields in table order, so the same position is tried first.
+///
+/// - A timestamp column: the Debezium semantic type of its source field in
+///   `row_fields`, the schema's `after` struct.
+/// - A float column, or a list of floats: the Connect type of a source field
+///   that is known to carry no float for it ([`source_type_that_is_no_float`]),
+///   so [`append_float`] reads no string of it. A float is read from either
+///   image of an event, so the field is looked up in `row_fields` and in
+///   `before_fields`, the schema's `before` struct, and either one saying so
+///   is enough.
+pub(crate) fn column_source_types<'a>(
     fields: &Fields,
     row_fields: Option<&'a [ChangeEventField]>,
+    before_fields: Option<&'a [ChangeEventField]>,
 ) -> Vec<Option<&'a str>> {
-    let Some(row_fields) = row_fields else {
+    if row_fields.is_none() && before_fields.is_none() {
         return Vec::new();
+    }
+    let source_field = |image: &'a [ChangeEventField], idx: usize, field: &Field| {
+        let name = Some(field.name().as_str());
+        image
+            .get(idx)
+            .filter(|f| f.field.as_deref() == name)
+            .or_else(|| image.iter().find(|f| f.field.as_deref() == name))
     };
     fields
         .iter()
         .enumerate()
-        .map(|(idx, field)| {
-            if !matches!(field.data_type(), DataType::Timestamp(..)) {
-                return None;
+        .map(|(idx, field)| match field.data_type() {
+            DataType::Timestamp(..) => source_field(row_fields?, idx, field)?.name.as_deref(),
+            data_type => {
+                let of_elements = reads_floats(data_type)?;
+                [row_fields, before_fields]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|image| {
+                        let source = source_field(image, idx, field)?;
+                        source_type_that_is_no_float(source, of_elements)
+                    })
             }
-            let name = Some(field.name().as_str());
-            row_fields
-                .get(idx)
-                .filter(|f| f.field.as_deref() == name)
-                .or_else(|| row_fields.iter().find(|f| f.field.as_deref() == name))?
-                .name
-                .as_deref()
         })
         .collect()
 }
 
+/// Whether a column of `data_type` reads floats: `Some(false)` for a float
+/// column, `Some(true)` for a list whose elements are floats.
+fn reads_floats(data_type: &DataType) -> Option<bool> {
+    match data_type {
+        DataType::Float32 | DataType::Float64 => Some(false),
+        DataType::List(item)
+            if matches!(item.data_type(), DataType::Float32 | DataType::Float64) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// The Connect type of `source` when a schema that gives a field that type
+/// says the field carries no float for a float column or, with `of_elements`,
+/// no floats for a list of them.
+///
+/// A list reads the elements of a source array, so the type of the elements
+/// is what counts, and an array that does not describe them says nothing. A
+/// source field of any other Connect type, `float` and `double` included, is
+/// no array and has no elements.
+fn source_type_that_is_no_float(source: &ChangeEventField, of_elements: bool) -> Option<&str> {
+    if !of_elements {
+        return connect_type_that_is_no_float(source);
+    }
+    match source.field_type.as_str() {
+        "array" => connect_type_that_is_no_float(source.items.as_deref()?),
+        scalar @ ("float" | "double") => Some(scalar),
+        _ => connect_type_that_is_no_float(source),
+    }
+}
+
+/// The Connect type of `source` when it is one of the types Kafka Connect has
+/// besides `float` and `double`. A type spelled any other way says nothing
+/// here: the column is then read as it is from an event without a schema.
+fn connect_type_that_is_no_float(source: &ChangeEventField) -> Option<&str> {
+    let connect_type = source.field_type.as_str();
+    matches!(
+        connect_type,
+        "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "boolean"
+            | "string"
+            | "bytes"
+            | "array"
+            | "map"
+            | "struct"
+    )
+    .then_some(connect_type)
+}
+
 /// The value each column takes in a change event that does not carry it, by
-/// column name: the default Debezium declares for the column in the table's
-/// event schema.
-pub type ColumnDefaults = HashMap<String, serde_json::Value>;
+/// column name: the source field of the table's event schema that declares a
+/// default for the column. The field is kept with its default because a
+/// default is read as a value of that field (see [`column_source_types`]).
+pub type ColumnDefaults = HashMap<String, ChangeEventField>;
 
 /// The declared non-null defaults of `fields`, a table's row schema.
 ///
@@ -473,15 +560,15 @@ pub fn column_defaults(fields: &[ChangeEventField]) -> ColumnDefaults {
     fields
         .iter()
         .filter_map(|field| {
-            let default = field.default.as_ref().filter(|d| !d.is_null())?;
-            Some((field.field.clone()?, default.clone()))
+            field.default.as_ref().filter(|d| !d.is_null())?;
+            Some((field.field.clone()?, field.clone()))
         })
         .collect()
 }
 
-/// Appends one row to `builder`. `semantic_types` holds the Debezium semantic
-/// type of each builder field (see [`timestamp_semantic_types`]); it is empty
-/// for an event without a schema.
+/// Appends one row to `builder`. `semantic_types` holds what the event's schema
+/// says about the source field of each builder field (see
+/// [`column_source_types`]); it is empty for an event without a schema.
 pub fn append_value_to_struct_builder(
     value: serde_json::Value,
     builder: &mut StructBuilder,
@@ -505,31 +592,110 @@ pub fn append_value_to_struct_builder_with_defaults(
 ) -> Result<()> {
     builder.append(true);
     let null_value = serde_json::Value::Null;
+    let mut columns = RowColumns::new(&value);
 
     for (idx, field) in builder.fields().iter().enumerate() {
         // A column missing from the message predates it (schema evolution):
         // a nullable one is null, and a required one takes its declared default.
-        let field_value = match value.get(field.name()) {
+        let mut declared_by = None;
+        let field_value = match columns.get(field.name()) {
             Some(v) => v,
             None if field.is_nullable() => &null_value,
-            None => match defaults.get(field.name()) {
-                Some(default) => default,
-                None => {
-                    return MissingFieldInValueSnafu {
-                        field_name: field.name().clone(),
-                        value,
+            None => {
+                declared_by = defaults.get(field.name());
+                match declared_by.and_then(|source| source.default.as_ref()) {
+                    Some(default) => default,
+                    None => {
+                        return MissingFieldInValueSnafu {
+                            field_name: field.name().clone(),
+                            value,
+                        }
+                        .fail();
                     }
-                    .fail();
                 }
-            },
+            }
         };
 
-        let semantic_type = semantic_types.get(idx).copied().flatten();
+        // A default is a value of the field that declares it, so that field
+        // says whether a float's name in it is a float, as the event's schema
+        // does for a value the event carries.
+        let semantic_type = declared_by
+            .and_then(|source| {
+                source_type_that_is_no_float(source, reads_floats(field.data_type())?)
+            })
+            .or_else(|| semantic_types.get(idx).copied().flatten());
         let field_builder = builder.field_builder_array(idx);
 
         append_field_value_to_builder(field_value, field, field_builder, semantic_type)?;
     }
 
+    Ok(())
+}
+
+/// Finds the columns of a row by name, for names asked for in the table's
+/// column order.
+///
+/// A change event carries its columns in the order of the table, so the column
+/// asked for is usually the next one the row has not given yet, which one
+/// comparison of names confirms. A column in any other place, and one the row
+/// does not carry, is found as [`serde_json::Value::get`] finds it, so every
+/// lookup returns what that would.
+struct RowColumns<'a> {
+    row: &'a Json,
+    /// The entries of the row that no lookup has passed yet.
+    unread: Option<serde_json::map::Iter<'a>>,
+}
+
+impl<'a> RowColumns<'a> {
+    fn new(row: &'a Json) -> Self {
+        Self {
+            row,
+            unread: row.as_object().map(serde_json::Map::iter),
+        }
+    }
+
+    fn get(&mut self, name: &str) -> Option<&'a Json> {
+        if let Some(unread) = &mut self.unread {
+            for (key, value) in unread {
+                if key == name {
+                    return Some(value);
+                }
+            }
+            // Every entry has been passed, so the rest are found by name.
+            self.unread = None;
+        }
+        self.row.get(name)
+    }
+}
+
+/// Checks that `before`, the image of a delete applied by primary key, gives
+/// every column of `primary_key` a value. The key is what the delete acts on,
+/// so it is never a NULL: that names no row.
+///
+/// The value is the one `before` carries. A required column that `before`
+/// does not carry takes its declared default, as it does in every other
+/// event (see [`append_value_to_struct_builder_with_defaults`]): an event from
+/// before the column was added to the table carries no value for it, and the
+/// rows of that time hold the default.
+pub(crate) fn ensure_delete_has_its_key(
+    before: &serde_json::Value,
+    columns: &Fields,
+    primary_key: &[String],
+    defaults: &ColumnDefaults,
+) -> Result<()> {
+    for key in primary_key {
+        let takes_its_default = || {
+            defaults.contains_key(key)
+                && columns
+                    .iter()
+                    .any(|column| column.name() == key && !column.is_nullable())
+        };
+        let has_a_value = match before.get(key) {
+            Some(value) => !value.is_null(),
+            None => takes_its_default(),
+        };
+        ensure!(has_a_value, DeleteKeyNotCarriedSnafu { column: key });
+    }
     Ok(())
 }
 
@@ -572,11 +738,11 @@ fn append_field_value_to_builder(
         }
         DataType::Float32 => {
             let float_builder = downcast_builder::<Float32Builder>(builder)?;
-            append_number(float_builder, field_value, f32_value).map_err(mismatch)?;
+            append_float(float_builder, field_value, f32_value, semantic_type).map_err(mismatch)?;
         }
         DataType::Float64 => {
             let float_builder = downcast_builder::<Float64Builder>(builder)?;
-            append_number(float_builder, field_value, f64_value).map_err(mismatch)?;
+            append_float(float_builder, field_value, f64_value, semantic_type).map_err(mismatch)?;
         }
         DataType::Boolean => {
             append_boolean(downcast_builder::<BooleanBuilder>(builder)?, field_value)
@@ -711,7 +877,9 @@ fn append_field_value_to_builder(
                         field,
                         item,
                         builder,
-                        |float_builder, element| append_number(float_builder, element, f32_value),
+                        |float_builder, element| {
+                            append_float(float_builder, element, f32_value, semantic_type)
+                        },
                     )?;
                 }
                 DataType::Float64 => {
@@ -720,7 +888,9 @@ fn append_field_value_to_builder(
                         field,
                         item,
                         builder,
-                        |float_builder, element| append_number(float_builder, element, f64_value),
+                        |float_builder, element| {
+                            append_float(float_builder, element, f64_value, semantic_type)
+                        },
                     )?;
                 }
                 _ => {
@@ -757,7 +927,7 @@ fn append_field_value_to_builder(
 /// The error for a value `field` cannot hold; `in_array` when the value is an
 /// element of the column's array.
 #[cold]
-fn column_mismatch(field: &Field, found: UnexpectedValue, in_array: bool) -> Error {
+pub(crate) fn column_mismatch(field: &Field, found: UnexpectedValue, in_array: bool) -> Error {
     Error::ColumnTypeMismatch {
         column: field.name().clone(),
         data_type: field.data_type().clone(),
@@ -795,6 +965,69 @@ fn append_number<T: ArrowPrimitiveType>(
     match value {
         Json::Number(number) => builder.append_value(convert(number)?),
         Json::Null => builder.append_null(),
+        other => return Err(UnexpectedValue::JsonType(json_kind(other))),
+    }
+    Ok(())
+}
+
+/// The floats that JSON has no number for, each with the string that names it.
+///
+/// Kafka Connect's JSON converter, which writes Debezium's change events,
+/// writes a `float` or `double` that is not finite as one of these strings, and
+/// the Avro path names an Avro `float` or `double` the same way
+/// ([`non_finite_float_name`]). A float column, or an array of floats, reads
+/// exactly these spellings as the value they name. This is the only string a
+/// number column reads: every other one is refused like any other mismatch.
+const NON_FINITE_FLOATS: [(&str, f32); 3] = [
+    ("NaN", f32::NAN),
+    ("Infinity", f32::INFINITY),
+    ("-Infinity", f32::NEG_INFINITY),
+];
+
+/// The float `text` names, when it is one of [`NON_FINITE_FLOATS`].
+pub(crate) fn non_finite_float(text: &str) -> Option<f32> {
+    NON_FINITE_FLOATS
+        .iter()
+        .find(|(name, _)| *name == text)
+        .map(|(_, value)| *value)
+}
+
+/// The string of [`NON_FINITE_FLOATS`] that names `value`, when `value` is not
+/// finite.
+pub(crate) fn non_finite_float_name(value: f64) -> Option<&'static str> {
+    NON_FINITE_FLOATS
+        .iter()
+        .find(|(_, named)| {
+            let named = f64::from(*named);
+            named.to_bits() == value.to_bits() || (named.is_nan() && value.is_nan())
+        })
+        .map(|(name, _)| *name)
+}
+
+/// Appends a JSON number as `convert` reads it, one of [`NON_FINITE_FLOATS`] as
+/// the float it names, or a NULL for a JSON `null`.
+///
+/// `not_a_float` is the Connect type the event's schema gives the source field
+/// when that is not a float (see [`column_source_types`]). A string from such
+/// a field is text or encoded bytes that only spell a float's name, so it is
+/// refused like every other string.
+fn append_float<T>(
+    builder: &mut PrimitiveBuilder<T>,
+    value: &Json,
+    convert: impl Fn(&serde_json::Number) -> Result<T::Native, UnexpectedValue>,
+    not_a_float: Option<&str>,
+) -> Result<(), UnexpectedValue>
+where
+    T: ArrowPrimitiveType,
+    T::Native: From<f32>,
+{
+    match value {
+        Json::Number(number) => builder.append_value(convert(number)?),
+        Json::Null => builder.append_null(),
+        Json::String(text) => match non_finite_float(text).filter(|_| not_a_float.is_none()) {
+            Some(non_finite) => builder.append_value(non_finite.into()),
+            None => return Err(UnexpectedValue::JsonType(json_kind(value))),
+        },
         other => return Err(UnexpectedValue::JsonType(json_kind(other))),
     }
     Ok(())
@@ -976,7 +1209,7 @@ fn append_timestamp<T: ArrowTimestampType>(
 }
 
 /// The kind of a JSON value, for errors that must not show the value itself.
-fn json_kind(value: &Json) -> &'static str {
+pub(crate) fn json_kind(value: &Json) -> &'static str {
     match value {
         Json::Null => "null",
         Json::Bool(_) => "a boolean",
@@ -1974,6 +2207,493 @@ mod tests {
             elements.iter().collect::<Vec<_>>(),
             [Some(1), None, Some(-3)]
         );
+    }
+
+    /// A row's columns are found whatever their order, and whichever of them
+    /// the row carries: every lookup returns the value `Value::get` returns.
+    #[test]
+    fn a_row_gives_each_column_get_would_whatever_the_order() {
+        let rows = [
+            json!({"a": 1, "b": 2, "c": 3, "d": 4}),
+            json!({"d": 4, "c": 3, "b": 2, "a": 1}),
+            json!({"b": 2, "d": 4, "a": 1, "c": 3}),
+            json!({"a": 1, "x": 9, "b": 2, "y": 8, "c": 3, "z": 7, "d": 4}),
+            json!({"a": 1, "c": 3}),
+            json!({"c": 3, "a": 1}),
+            json!({"x": 9}),
+            json!({}),
+            json!(null),
+            json!(5),
+            json!([{"a": 1}]),
+            // A key written twice keeps its last value, in its first place.
+            serde_json::from_str(r#"{"a": 1, "b": 2, "a": 10, "c": 3, "b": 20}"#)
+                .expect("an object with repeated keys"),
+        ];
+        let orders: [&[&str]; 7] = [
+            &["a", "b", "c", "d"],
+            &["d", "c", "b", "a"],
+            &["c", "a", "d", "b"],
+            &["a", "a", "b", "b"],
+            &["q", "a", "r", "d"],
+            &["d"],
+            &[],
+        ];
+        for row in &rows {
+            for order in orders {
+                let mut columns = RowColumns::new(row);
+                for name in order {
+                    let found = columns.get(name);
+                    let expected = row.get(name);
+                    assert_eq!(found, expected, "{name} of {row} asked in {order:?}");
+                    assert_eq!(
+                        found.map(std::ptr::from_ref),
+                        expected.map(std::ptr::from_ref),
+                        "{name} of {row} asked in {order:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The order of an event's columns does not change the row it decodes to,
+    /// and neither does a column the table does not declare.
+    #[test]
+    fn a_row_decodes_the_same_whatever_the_order_of_its_columns() {
+        let fields = Fields::from(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("amount", DataType::Float64, true),
+            Field::new("paid", DataType::Boolean, true),
+        ]);
+        let decode = |text: &str| {
+            let row: Json = serde_json::from_str(text).expect("a JSON row");
+            let mut builder = StructBuilder::from_fields(fields.clone(), 1);
+            append_value_to_struct_builder(row, &mut builder, &[]).expect("the row decodes");
+            RecordBatch::from(builder.finish())
+        };
+        let in_order = decode(r#"{"id": 7, "name": "n", "amount": 1.5, "paid": true}"#);
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(std::slice::from_ref(&in_order))
+                .expect("the row formats")
+                .to_string(),
+            "+----+------+--------+------+\n\
+             | id | name | amount | paid |\n\
+             +----+------+--------+------+\n\
+             | 7  | n    | 1.5    | true |\n\
+             +----+------+--------+------+"
+        );
+        for text in [
+            r#"{"paid": true, "amount": 1.5, "name": "n", "id": 7}"#,
+            r#"{"name": "n", "id": 7, "paid": true, "amount": 1.5}"#,
+            r#"{"extra": [1], "id": 7, "other": null, "name": "n", "amount": 1.5, "last": {}, "paid": true}"#,
+            r#"{"id": 1, "name": "n", "amount": 1.5, "paid": true, "id": 7}"#,
+        ] {
+            assert_eq!(decode(text), in_order, "{text}");
+        }
+        let without_two = decode(r#"{"paid": true, "id": 7}"#);
+        assert_eq!(
+            without_two,
+            decode(r#"{"id": 7, "name": null, "amount": null, "paid": true}"#)
+        );
+        assert_eq!(without_two.column(1).null_count(), 1);
+        assert_eq!(without_two.column(2).null_count(), 1);
+    }
+
+    /// The one string a number column reads: the three that name a float that
+    /// is not finite, as Kafka Connect's JSON converter writes them. Everything
+    /// about that rule is tested here.
+    mod non_finite_floats {
+        use super::*;
+        use arrow::array::{Array, AsArray};
+        use arrow::datatypes::{Float32Type, Float64Type};
+
+        /// The strings, and the bits of the `f64` and `f32` each names. A NaN
+        /// is compared as a NaN, since it has many bit patterns.
+        const NAMED: [(&str, f64, f32); 3] = [
+            ("NaN", f64::NAN, f32::NAN),
+            ("Infinity", f64::INFINITY, f32::INFINITY),
+            ("-Infinity", f64::NEG_INFINITY, f32::NEG_INFINITY),
+        ];
+
+        fn same_f64(stored: f64, expected: f64) -> bool {
+            (stored.is_nan() && expected.is_nan()) || stored.to_bits() == expected.to_bits()
+        }
+
+        fn same_f32(stored: f32, expected: f32) -> bool {
+            (stored.is_nan() && expected.is_nan()) || stored.to_bits() == expected.to_bits()
+        }
+
+        /// Regression test for #17751: a `float8` NaN arrives from a real
+        /// connector as the string `"NaN"`, and the row must be stored with the
+        /// float, never with a NULL and never refused.
+        #[test]
+        fn each_string_is_stored_as_the_float_it_names() {
+            for (name, double, float) in NAMED {
+                let batch = decode_value(&DataType::Float64, &json!(name));
+                let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+                assert!(same_f64(stored, double), "{name} stored {stored}");
+
+                let batch = decode_value(&DataType::Float32, &json!(name));
+                let stored = batch.column(0).as_primitive::<Float32Type>().value(0);
+                assert!(same_f32(stored, float), "{name} stored {stored}");
+            }
+        }
+
+        #[test]
+        fn each_string_is_the_float_it_names_inside_an_array() {
+            let batch = decode_value(
+                &list_of(DataType::Float64),
+                &json!(["NaN", 1.5, "Infinity", null, "-Infinity"]),
+            );
+            let list = batch.column(0).as_list::<i32>().value(0);
+            let stored = list.as_primitive::<Float64Type>();
+            assert_eq!(stored.len(), 5);
+            assert!(stored.value(0).is_nan() && stored.is_valid(0));
+            assert_eq!(stored.value(1).to_bits(), 1.5_f64.to_bits());
+            assert_eq!(stored.value(2).to_bits(), f64::INFINITY.to_bits());
+            assert!(stored.is_null(3));
+            assert_eq!(stored.value(4).to_bits(), f64::NEG_INFINITY.to_bits());
+
+            let batch = decode_value(
+                &list_of(DataType::Float32),
+                &json!(["-Infinity", "NaN", "Infinity"]),
+            );
+            let list = batch.column(0).as_list::<i32>().value(0);
+            let stored = list.as_primitive::<Float32Type>();
+            assert_eq!(stored.value(0).to_bits(), f32::NEG_INFINITY.to_bits());
+            assert!(stored.value(1).is_nan() && stored.is_valid(1));
+            assert_eq!(stored.value(2).to_bits(), f32::INFINITY.to_bits());
+        }
+
+        /// Only the exact spellings are read. Another spelling, a padded one or
+        /// a number in a string is a string, and is refused as one.
+        #[test]
+        fn every_other_string_is_refused() {
+            let refused = [
+                "nan",
+                "NAN",
+                "Nan",
+                "naN",
+                "+NaN",
+                "-NaN",
+                "NaN ",
+                " NaN",
+                "NaN\n",
+                "NaNQ",
+                "inf",
+                "Inf",
+                "INF",
+                "-inf",
+                "+inf",
+                "+Infinity",
+                "infinity",
+                "-infinity",
+                "INFINITY",
+                "-INFINITY",
+                "Infinity ",
+                " Infinity",
+                "- Infinity",
+                "--Infinity",
+                "Infinit",
+                "Infinityy",
+                "∞",
+                "-∞",
+                "",
+                " ",
+                "null",
+                "0",
+                "1.5",
+                "75.25",
+                "1e999",
+                "-1e999",
+                "0x7ff8000000000000",
+            ];
+            for text in refused {
+                for data_type in [DataType::Float64, DataType::Float32] {
+                    let err = decode_column(&data_type, true, &json!(text))
+                        .expect_err("a string that names no float must not decode");
+                    assert_eq!(
+                        mismatch_of(&err),
+                        Some((
+                            "Amount",
+                            &data_type,
+                            UnexpectedValue::JsonType("a string"),
+                            false
+                        )),
+                        "{text:?} into {data_type}: {err:?}"
+                    );
+                    let list = list_of(data_type);
+                    let err = decode_column(&list, true, &json!([1.5, text]))
+                        .expect_err("a string that names no float must not decode in an array");
+                    assert_eq!(
+                        mismatch_of(&err),
+                        Some(("Amount", &list, UnexpectedValue::JsonType("a string"), true)),
+                        "{text:?} into {list}: {err:?}"
+                    );
+                }
+            }
+        }
+
+        /// The strings name a float only where the column is a float. In an
+        /// integer, boolean or date column they are strings; in a string column
+        /// they are the text.
+        #[test]
+        fn the_strings_are_floats_only_in_a_float_column() {
+            for (name, _, _) in NAMED {
+                for data_type in [
+                    DataType::Int16,
+                    DataType::Int32,
+                    DataType::Int64,
+                    DataType::Boolean,
+                    DataType::Date32,
+                    list_of(DataType::Int64),
+                ] {
+                    let in_array = matches!(data_type, DataType::List(_));
+                    let value = if in_array { json!([name]) } else { json!(name) };
+                    let err = decode_column(&data_type, true, &value)
+                        .expect_err("the string must not decode into a column that is not a float");
+                    assert_eq!(
+                        mismatch_of(&err),
+                        Some((
+                            "Amount",
+                            &data_type,
+                            UnexpectedValue::JsonType("a string"),
+                            in_array
+                        )),
+                        "{name} into {data_type}: {err:?}"
+                    );
+                }
+                let batch = decode_value(&DataType::Utf8, &json!(name));
+                assert_eq!(batch.column(0).as_string::<i32>().value(0), name);
+            }
+        }
+
+        /// The column `Amount` decoded from `value` with what `source`, the
+        /// event schema's description of its source field, says about it. The
+        /// row schema is tried with the field in the column's position and
+        /// after another field, where it is found by name.
+        fn decode_described(
+            data_type: &DataType,
+            source: &Json,
+            value: &Json,
+        ) -> Result<RecordBatch> {
+            let other = json!({"field": "Other", "type": "string", "optional": true});
+            let in_place = decode_with_row_schema(data_type, &json!([source]), value);
+            let by_name = decode_with_row_schema(data_type, &json!([other, source]), value);
+            assert_eq!(
+                in_place.as_ref().map_err(ToString::to_string),
+                by_name.as_ref().map_err(ToString::to_string),
+                "{value} from {source}"
+            );
+            in_place
+        }
+
+        fn decode_with_row_schema(
+            data_type: &DataType,
+            row_schema: &Json,
+            value: &Json,
+        ) -> Result<RecordBatch> {
+            use crate::arrow::struct_builder::StructBuilder;
+
+            let row_fields: Vec<ChangeEventField> =
+                serde_json::from_value(row_schema.clone()).expect("a row schema");
+            let schema = Schema::new(vec![Field::new("Amount", data_type.clone(), true)]);
+            let source_types = column_source_types(schema.fields(), Some(&row_fields), None);
+            assert_eq!(
+                source_types,
+                column_source_types(schema.fields(), None, Some(&row_fields)),
+                "a float column is described alike by either image's struct"
+            );
+            let mut builder = StructBuilder::from_fields(schema.fields().clone(), 1);
+            append_value_to_struct_builder(
+                json!({ "Amount": value }),
+                &mut builder,
+                &source_types,
+            )?;
+            Ok(builder.finish().into())
+        }
+
+        /// An event schema that says the source field is a float leaves the
+        /// strings read. One that says it is anything else refuses them: the
+        /// source has text that spells a float's name there, or `Decimal`
+        /// bytes whose base64 form is `Infinity`, and no float.
+        #[test]
+        fn the_strings_are_floats_only_from_a_source_field_that_is_a_float() {
+            let double = json!({"field": "Amount", "type": "double", "optional": true});
+            let float = json!({"field": "Amount", "type": "float", "optional": true});
+            let doubles = json!({"field": "Amount", "type": "array", "optional": true,
+                "items": {"type": "double", "optional": true}});
+            for (name, as_double, as_float) in NAMED {
+                let batch = decode_described(&DataType::Float64, &double, &json!(name))
+                    .expect("a double source field carries the string");
+                let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+                assert!(same_f64(stored, as_double), "{name} stored {stored}");
+
+                let batch = decode_described(&DataType::Float32, &float, &json!(name))
+                    .expect("a float source field carries the string");
+                let stored = batch.column(0).as_primitive::<Float32Type>().value(0);
+                assert!(same_f32(stored, as_float), "{name} stored {stored}");
+
+                let batch = decode_described(&list_of(DataType::Float64), &doubles, &json!([name]))
+                    .expect("an array of doubles carries the string");
+                let list = batch.column(0).as_list::<i32>().value(0);
+                let stored = list.as_primitive::<Float64Type>().value(0);
+                assert!(
+                    same_f64(stored, as_double),
+                    "{name} stored {stored} in an array"
+                );
+            }
+
+            let not_floats = [
+                json!({"type": "int8", "optional": true}),
+                json!({"type": "int16", "optional": true}),
+                json!({"type": "int32", "optional": true}),
+                json!({"type": "boolean", "optional": true}),
+                json!({"type": "map", "optional": true}),
+                json!({"type": "struct", "optional": true}),
+                json!({"type": "string", "optional": true}),
+                json!({"type": "bytes", "optional": true, "version": 1,
+                    "name": "org.apache.kafka.connect.data.Decimal", "parameters": {"scale": "2"}}),
+                json!({"type": "int64", "optional": true}),
+            ];
+            for not_float in &not_floats {
+                let mut source = not_float.clone();
+                source["field"] = json!("Amount");
+                let sources = json!({"field": "Amount", "type": "array", "optional": true,
+                    "items": not_float});
+                for (name, _, _) in NAMED {
+                    for data_type in [DataType::Float64, DataType::Float32] {
+                        let err = decode_described(&data_type, &source, &json!(name))
+                            .expect_err("a source field that is not a float carries no float");
+                        assert_eq!(
+                            mismatch_of(&err),
+                            Some((
+                                "Amount",
+                                &data_type,
+                                UnexpectedValue::JsonType("a string"),
+                                false
+                            )),
+                            "{name} from {not_float} into {data_type}: {err:?}"
+                        );
+
+                        let list = list_of(data_type);
+                        let err = decode_described(&list, &sources, &json!([1.5, name]))
+                            .expect_err("an array of another type carries no float");
+                        assert_eq!(
+                            mismatch_of(&err),
+                            Some(("Amount", &list, UnexpectedValue::JsonType("a string"), true)),
+                            "{name} from an array of {not_float} into {list}: {err:?}"
+                        );
+
+                        // A source field that is no array, whatever it says of
+                        // elements it does not have.
+                        let mut contradictory = source.clone();
+                        contradictory["items"] = json!({"type": "double", "optional": true});
+                        for no_array in [&source, &contradictory] {
+                            let err = decode_described(&list, no_array, &json!([1.5, name]))
+                                .expect_err("a source field that is no array carries no floats");
+                            assert_eq!(
+                                mismatch_of(&err),
+                                Some((
+                                    "Amount",
+                                    &list,
+                                    UnexpectedValue::JsonType("a string"),
+                                    true
+                                )),
+                                "{name} in an array from {no_array} into {list}: {err:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // A scalar float is no array of floats either, whatever elements
+            // it claims to have.
+            for scalar in ["float", "double"] {
+                let source = json!({"field": "Amount", "type": scalar, "optional": true});
+                let mut with_items = source.clone();
+                with_items["items"] = json!({"type": "double", "optional": true});
+                for no_array in [&source, &with_items] {
+                    for data_type in [DataType::Float64, DataType::Float32] {
+                        let list = list_of(data_type);
+                        let err = decode_described(&list, no_array, &json!(["NaN"]))
+                            .expect_err("a scalar source field carries no array of floats");
+                        assert_eq!(
+                            mismatch_of(&err),
+                            Some(("Amount", &list, UnexpectedValue::JsonType("a string"), true)),
+                            "from {no_array} into {list}: {err:?}"
+                        );
+                    }
+                }
+            }
+
+            // An array whose elements the schema does not describe says nothing.
+            let undescribed = json!({"field": "Amount", "type": "array", "optional": true});
+            let list = list_of(DataType::Float64);
+            let batch = decode_described(&list, &undescribed, &json!(["NaN"]))
+                .expect("an array of undescribed elements is read as one without a schema");
+            let stored = batch.column(0).as_list::<i32>().value(0);
+            assert!(stored.as_primitive::<Float64Type>().value(0).is_nan());
+
+            // A number from such a field is read by the rules of a float column.
+            let integer = json!({"field": "Amount", "type": "int64", "optional": true});
+            let batch = decode_described(&DataType::Float64, &integer, &json!(3))
+                .expect("an integer the float holds exactly");
+            let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+            assert_eq!(stored.to_bits(), 3.0_f64.to_bits());
+
+            // Nor does a type Kafka Connect does not have: a producer that
+            // spells its types another way is read as one that sends none.
+            for spelling in ["float64", "float32", "number", "DOUBLE", "ARRAY", ""] {
+                let source = json!({"field": "Amount", "type": spelling, "optional": true});
+                let batch = decode_described(&DataType::Float64, &source, &json!("NaN"))
+                    .expect("a type that is not a Connect type says nothing");
+                let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+                assert!(stored.is_nan(), "{spelling}");
+
+                let list = list_of(DataType::Float64);
+                let batch = decode_described(&list, &source, &json!(["NaN"]))
+                    .expect("a type that is not a Connect type says nothing of a list");
+                let stored = batch.column(0).as_list::<i32>().value(0);
+                assert!(
+                    stored.as_primitive::<Float64Type>().value(0).is_nan(),
+                    "{spelling} for a list"
+                );
+            }
+
+            // A schema that does not describe the column says nothing about it.
+            let other = json!({"field": "Other", "type": "string", "optional": true});
+            let batch = decode_described(&DataType::Float64, &other, &json!("NaN"))
+                .expect("the schema does not describe the column");
+            assert!(
+                batch
+                    .column(0)
+                    .as_primitive::<Float64Type>()
+                    .value(0)
+                    .is_nan()
+            );
+        }
+
+        /// The Avro path writes a float that is not finite as the string a
+        /// float column reads back, and writes no string for a finite one.
+        #[test]
+        fn a_float_is_named_by_the_string_that_reads_back_as_it() {
+            for (name, double, float) in NAMED {
+                assert_eq!(non_finite_float_name(double), Some(name));
+                assert_eq!(non_finite_float_name(f64::from(float)), Some(name));
+                let read_back = non_finite_float(name).expect("a named float");
+                assert!(same_f32(read_back, float), "{name} read back {read_back}");
+            }
+            // A NaN with another sign or payload is still a NaN.
+            assert_eq!(non_finite_float_name(-f64::NAN), Some("NaN"));
+            assert_eq!(
+                non_finite_float_name(f64::from_bits(0x7ff0_0000_0000_0001)),
+                Some("NaN")
+            );
+            for finite in [0.0, -0.0, 1.5, f64::MAX, f64::MIN, f64::MIN_POSITIVE] {
+                assert_eq!(non_finite_float_name(finite), None, "{finite}");
+            }
+        }
     }
 
     /// A `null` element is a NULL only in an array whose elements are

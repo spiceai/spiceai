@@ -35,11 +35,12 @@ use apache_avro::util::{DEFAULT_MAX_ALLOCATION_BYTES, max_allocation_bytes};
 use apache_avro::{
     Schema as AvroSchema, decode_with_max_allocation, schema::Name, types::Value as AvroValue,
 };
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use parking_lot::Mutex;
 use snafu::prelude::*;
 
 use super::{
+    arrow::{UnexpectedValue, column_mismatch, json_kind, non_finite_float, non_finite_float_name},
     change_event::{ChangeEvent, Op, Payload, Source},
     decode::{self, Error as DecodeError, Result as DecodeResult},
 };
@@ -65,6 +66,11 @@ pub enum Error {
 
     #[snafu(display("Failed to decode Avro datum: {source}"))]
     DecodeDatum { source: Box<apache_avro::Error> },
+
+    /// A value that the column it is sent for is not read from. The decoder's
+    /// error is the whole message, as for the same value sent as JSON.
+    #[snafu(display("{source}"))]
+    ColumnValue { source: super::arrow::Error },
 
     #[snafu(display(
         "Failed to decode Avro datum: a {datum_bytes}-byte datum can decode to at most {limit} bytes, and this one declares more. Check that its array, map, bytes, string and fixed lengths match the data it carries. For details, visit: https://spiceai.org/docs/features/cdc"
@@ -152,9 +158,31 @@ pub struct AvroDecodeOptions {
 ///
 /// Async because resolving a Confluent wire-format schema id may fetch from
 /// the Schema Registry; cached schemas resolve without I/O.
+///
+/// No table is named here, so a float that is not finite is converted to the
+/// string that names it whatever column it is for.
+/// [`avro_body_to_change_batch`] checks each one against the column it is
+/// for.
 pub async fn parse_avro_change_events(
     body: &[u8],
     options: &AvroDecodeOptions,
+) -> Result<Vec<ChangeEvent>> {
+    parse_avro_change_events_for(body, options, None).await
+}
+
+/// The table a change event is decoded for: its columns, and the primary key
+/// its changes are applied by, empty when it has none.
+#[derive(Clone, Copy)]
+struct Table<'a> {
+    columns: &'a Schema,
+    primary_key: &'a [String],
+}
+
+/// [`parse_avro_change_events`] for `table`, when given.
+async fn parse_avro_change_events_for(
+    body: &[u8],
+    options: &AvroDecodeOptions,
+    table: Option<Table<'_>>,
 ) -> Result<Vec<ChangeEvent>> {
     ensure!(!body.is_empty(), EmptyBodySnafu);
 
@@ -187,7 +215,7 @@ pub async fn parse_avro_change_events(
                     source: Box::new(e),
                 },
             })?;
-    let event = avro_value_to_change_event(&value)?;
+    let event = avro_value_to_change_event(&value, table)?;
     Ok(vec![event])
 }
 
@@ -198,12 +226,18 @@ pub async fn avro_body_to_change_batch(
     body: &[u8],
     options: &AvroDecodeOptions,
 ) -> DecodeResult<ChangeBatch> {
-    let events =
-        parse_avro_change_events(body, options)
-            .await
-            .map_err(|e| DecodeError::Invalid {
-                message: e.to_string(),
-            })?;
+    let table = Table {
+        columns: table_schema.as_ref(),
+        primary_key: primary_keys,
+    };
+    let events = parse_avro_change_events_for(body, options, Some(table))
+        .await
+        .map_err(|e| match e {
+            Error::ColumnValue { source } => DecodeError::Convert { source },
+            other => DecodeError::Invalid {
+                message: other.to_string(),
+            },
+        })?;
     decode::change_events_to_batch(table_schema, primary_keys, &events)
 }
 
@@ -361,11 +395,11 @@ fn avro_kind(value: &AvroValue) -> apache_avro::schema::SchemaKind {
     apache_avro::schema::SchemaKind::from(value)
 }
 
-fn avro_value_to_change_event(value: &AvroValue) -> Result<ChangeEvent> {
+fn avro_value_to_change_event(value: &AvroValue, table: Option<Table<'_>>) -> Result<ChangeEvent> {
     let record = match value {
         AvroValue::Record(fields) => fields,
         AvroValue::Union(_, inner) => {
-            return avro_value_to_change_event(inner);
+            return avro_value_to_change_event(inner, table);
         }
         other => {
             return MapPayloadSnafu {
@@ -407,13 +441,23 @@ fn avro_value_to_change_event(value: &AvroValue) -> Result<ChangeEvent> {
         }
     };
 
+    // What the decoder reads of each image. A delete is applied from the
+    // whole of `before`, as it is from JSON. Every other operation is applied
+    // from `after`, and an update of a table without a primary key from both.
+    let primary_key = table.map_or(&[][..], |table| table.primary_key);
+    let before_is_read = |_: &str| match op {
+        Op::Delete => true,
+        Op::Update => primary_key.is_empty(),
+        _ => false,
+    };
+    let after_is_read = |_: &str| !matches!(op, Op::Delete);
     let before = field("before")
-        .map(avro_to_json)
+        .map(|row| avro_row_to_json(row, table, &before_is_read))
         .transpose()?
         .filter(|v| !v.is_null());
 
     let after = field("after")
-        .map(avro_to_json)
+        .map(|row| avro_row_to_json(row, table, &after_is_read))
         .transpose()?
         .unwrap_or(serde_json::Value::Null);
 
@@ -471,14 +515,161 @@ fn avro_to_i64(value: &AvroValue) -> Result<i64> {
     }
 }
 
+/// What a change event carries where a float that is not finite is sent for a
+/// column of another type, as [`UnexpectedValue::JsonType`] names it.
+const NON_FINITE_NUMBER: &str = "a number that is not finite";
+
+/// Converts a `before` or `after` row for `table`.
+///
+/// An Avro value has a type, and its JSON does not keep it: [`avro_to_json`]
+/// names a float that is not finite by a string, as it writes text and bytes.
+/// The decoder reads that string as the float in a floating-point column, and
+/// as text anywhere else. So two values are refused here, by the column's name
+/// and type, in every column that `is_read`:
+///
+/// - a float that is not finite, in a place a float is not read from. A text
+///   column would store its name where it refuses a finite float, and a
+///   decimal column would read the name as base64.
+/// - text or bytes whose JSON string names such a float, in a place a float is
+///   read from. The source sent no float.
+///
+/// In a column that is not read (see `avro_value_to_change_event`) either
+/// becomes a JSON `null`, which stores nothing and refuses nothing that the
+/// decoder reads.
+fn avro_row_to_json(
+    row: &AvroValue,
+    table: Option<Table<'_>>,
+    is_read: &impl Fn(&str) -> bool,
+) -> Result<serde_json::Value> {
+    let Some(table) = table else {
+        return avro_to_json(row);
+    };
+    match row {
+        AvroValue::Union(_, inner) => avro_row_to_json(inner, Some(table), is_read),
+        AvroValue::Record(fields) => row_columns_to_json(
+            fields.iter().map(|(name, value)| (name, value)),
+            table.columns,
+            is_read,
+        ),
+        AvroValue::Map(entries) => row_columns_to_json(entries.iter(), table.columns, is_read),
+        other => avro_to_json(other),
+    }
+}
+
+fn row_columns_to_json<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a AvroValue)>,
+    columns: &Schema,
+    is_read: &impl Fn(&str) -> bool,
+) -> Result<serde_json::Value> {
+    let mut row = serde_json::Map::new();
+    for (name, value) in entries {
+        let mut json = avro_to_json(value)?;
+        // The decoder reads the value into every column of this name.
+        let misread = columns
+            .fields()
+            .iter()
+            .filter(|column| column.name() == name)
+            .find_map(|column| misread_float(value, &json, column).map(|found| (column, found)));
+        if let Some((column, (found, in_array))) = misread {
+            if is_read(name) {
+                return Err(Error::ColumnValue {
+                    source: column_mismatch(column, UnexpectedValue::JsonType(found), in_array),
+                });
+            }
+            json = serde_json::Value::Null;
+        }
+        row.insert(name.clone(), json);
+    }
+    Ok(serde_json::Value::Object(row))
+}
+
+fn through_unions(value: &AvroValue) -> &AvroValue {
+    match value {
+        AvroValue::Union(_, inner) => through_unions(inner),
+        other => other,
+    }
+}
+
+/// Whether `value` is, or holds at any depth, a float that is not finite.
+fn holds_non_finite_float(value: &AvroValue) -> bool {
+    match value {
+        AvroValue::Float(f) => !f.is_finite(),
+        AvroValue::Double(f) => !f.is_finite(),
+        AvroValue::Union(_, inner) => holds_non_finite_float(inner),
+        AvroValue::Array(items) => items.iter().any(holds_non_finite_float),
+        AvroValue::Map(entries) => entries.values().any(holds_non_finite_float),
+        AvroValue::Record(fields) => fields
+            .iter()
+            .any(|(_, value)| holds_non_finite_float(value)),
+        _ => false,
+    }
+}
+
+/// What the decoder would misread in `json`, the JSON of the `value` sent for
+/// `column`: what the value is, as [`UnexpectedValue::JsonType`] names it, and
+/// whether it is an element of the column's array.
+///
+/// The decoder reads a float from the value of a `Float32` or `Float64`
+/// column and from each element of an array of them, and from nowhere else:
+/// not from another column type, and not from inside a record, a map or a
+/// nested array. A float that is not finite is misread in any other place, and
+/// in such a place a string that names one is misread unless a float wrote it.
+fn misread_float(
+    value: &AvroValue,
+    json: &serde_json::Value,
+    column: &Field,
+) -> Option<(&'static str, bool)> {
+    let is_float =
+        |data_type: &DataType| matches!(data_type, DataType::Float32 | DataType::Float64);
+    let misread = |value: &AvroValue, json: &serde_json::Value, read_as_float: bool| {
+        let value = through_unions(value);
+        if read_as_float && matches!(value, AvroValue::Float(_) | AvroValue::Double(_)) {
+            None
+        } else if holds_non_finite_float(value) {
+            Some(NON_FINITE_NUMBER)
+        } else if read_as_float
+            && json
+                .as_str()
+                .is_some_and(|text| non_finite_float(text).is_some())
+        {
+            Some(json_kind(json))
+        } else {
+            None
+        }
+    };
+    match (through_unions(value), json, column.data_type()) {
+        (AvroValue::Array(items), serde_json::Value::Array(jsons), DataType::List(item)) => {
+            let reads_floats = is_float(item.data_type());
+            items
+                .iter()
+                .zip(jsons)
+                .find_map(|(item, json)| misread(item, json, reads_floats))
+                .map(|found| (found, true))
+        }
+        (value, json, data_type) => {
+            misread(value, json, is_float(data_type)).map(|found| (found, false))
+        }
+    }
+}
+
 fn avro_to_json(value: &AvroValue) -> Result<serde_json::Value> {
     Ok(match value {
         AvroValue::Null => serde_json::Value::Null,
         AvroValue::Boolean(b) => serde_json::Value::Bool(*b),
         AvroValue::Int(i) => serde_json::json!(i),
         AvroValue::Long(i) => serde_json::json!(i),
-        AvroValue::Float(f) => serde_json::json!(f),
-        AvroValue::Double(f) => serde_json::json!(f),
+        // JSON has no number for a float that is not finite, so it travels as
+        // the string that names it, which a float column reads back.
+        // `avro_row_to_json` refuses one in any other place, and a string
+        // that names one where no float wrote it.
+        AvroValue::Float(f) => match non_finite_float_name(f64::from(*f)) {
+            Some(name) => serde_json::Value::String(name.to_string()),
+            None => serde_json::json!(f),
+        },
+        AvroValue::Double(f) => match non_finite_float_name(*f) {
+            Some(name) => serde_json::Value::String(name.to_string()),
+            None => serde_json::json!(f),
+        },
         AvroValue::String(s) | AvroValue::Enum(_, s) => serde_json::Value::String(s.clone()),
         AvroValue::Bytes(b) | AvroValue::Fixed(_, b) => serde_json::Value::String(
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b),
@@ -554,7 +745,7 @@ mod tests {
             ),
         )]);
         for value in [not_a_record, bad_op] {
-            let Err(err) = super::avro_value_to_change_event(&value) else {
+            let Err(err) = super::avro_value_to_change_event(&value, None) else {
                 panic!("must not map");
             };
             for rendered in [err.to_string(), format!("{err:?}")] {
@@ -617,6 +808,771 @@ mod tests {
         assert!(matches!(events[0].payload.op, Op::Create));
         assert_eq!(events[0].payload.after["id"], 7);
         assert_eq!(events[0].payload.ts_ms, 42);
+    }
+
+    /// Regression test for #17751: an Avro `double` or `float` that is not
+    /// finite is stored as the float it is, like a finite one, never as NULL.
+    #[tokio::test]
+    async fn a_float_that_is_not_finite_keeps_its_value() {
+        use arrow::array::{Array, AsArray};
+        use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Schema};
+
+        let schema = r#"{
+            "type": "record",
+            "name": "Envelope",
+            "fields": [
+                {"name": "before", "type": ["null", {
+                    "type": "record", "name": "Value",
+                    "fields": [
+                        {"name": "id", "type": "long"},
+                        {"name": "d", "type": "double"},
+                        {"name": "f", "type": "float"}
+                    ]
+                }], "default": null},
+                {"name": "after", "type": ["null", "Value"], "default": null},
+                {"name": "op", "type": "string"},
+                {"name": "ts_ms", "type": "long", "default": 0}
+            ]
+        }"#;
+        let avro_schema = AvroSchema::parse_str(schema).expect("schema");
+        let table_schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", DataType::Float64, true),
+            Field::new("f", DataType::Float32, true),
+        ]));
+        let options = AvroDecodeOptions {
+            avro_schema_json: Some(schema.to_string()),
+            ..Default::default()
+        };
+        let cases = [
+            (f64::NAN, f32::NAN),
+            (f64::INFINITY, f32::INFINITY),
+            (f64::NEG_INFINITY, f32::NEG_INFINITY),
+            (75.25, 1.5),
+        ];
+        for (double, float) in cases {
+            let mut record = Record::new(&avro_schema).expect("record");
+            record.put(
+                "after",
+                AvroValue::Union(
+                    1,
+                    Box::new(AvroValue::Record(vec![
+                        ("id".to_string(), AvroValue::Long(7)),
+                        ("d".to_string(), AvroValue::Double(double)),
+                        ("f".to_string(), AvroValue::Float(float)),
+                    ])),
+                ),
+            );
+            record.put("before", AvroValue::Union(0, Box::new(AvroValue::Null)));
+            record.put("op", AvroValue::String("c".into()));
+            record.put("ts_ms", AvroValue::Long(42));
+            let datum = to_avro_datum(&avro_schema, record).expect("datum");
+
+            let batch =
+                avro_body_to_change_batch(&table_schema, &["id".to_string()], &datum, &options)
+                    .await
+                    .unwrap_or_else(|err| panic!("{double} and {float}: {err}"));
+            let data = batch.data(0);
+            let stored_double = data.column(1).as_primitive::<Float64Type>();
+            let stored_float = data.column(2).as_primitive::<Float32Type>();
+            assert!(stored_double.is_valid(0), "{double} was stored as NULL");
+            assert!(stored_float.is_valid(0), "{float} was stored as NULL");
+            if double.is_nan() {
+                assert!(stored_double.value(0).is_nan() && stored_float.value(0).is_nan());
+            } else {
+                assert_eq!(stored_double.value(0).to_bits(), double.to_bits());
+                assert_eq!(stored_float.value(0).to_bits(), float.to_bits());
+            }
+        }
+    }
+
+    /// An Avro schema of a change event whose rows hold a `double` in `d`
+    /// and an array of them in `a`, and the datum of one event with the given
+    /// `before` and `after` rows, each `(d, a)` with the key `id` 7.
+    fn datum_with_rows(
+        op: &str,
+        before: Option<(f64, &[f64])>,
+        after: Option<(f64, &[f64])>,
+    ) -> (String, Vec<u8>) {
+        let schema = r#"{
+            "type": "record",
+            "name": "Envelope",
+            "fields": [
+                {"name": "before", "type": ["null", {
+                    "type": "record", "name": "Value",
+                    "fields": [
+                        {"name": "id", "type": "long"},
+                        {"name": "d", "type": "double"},
+                        {"name": "a", "type": {"type": "array", "items": "double"}}
+                    ]
+                }], "default": null},
+                {"name": "after", "type": ["null", "Value"], "default": null},
+                {"name": "op", "type": "string"},
+                {"name": "ts_ms", "type": "long", "default": 0}
+            ]
+        }"#;
+        let avro_schema = AvroSchema::parse_str(schema).expect("schema");
+        let row = |row: Option<(f64, &[f64])>| match row {
+            Some((d, a)) => AvroValue::Union(
+                1,
+                Box::new(AvroValue::Record(vec![
+                    ("id".to_string(), AvroValue::Long(7)),
+                    ("d".to_string(), AvroValue::Double(d)),
+                    (
+                        "a".to_string(),
+                        AvroValue::Array(a.iter().copied().map(AvroValue::Double).collect()),
+                    ),
+                ])),
+            ),
+            None => AvroValue::Union(0, Box::new(AvroValue::Null)),
+        };
+        let mut record = Record::new(&avro_schema).expect("record");
+        record.put("before", row(before));
+        record.put("after", row(after));
+        record.put("op", AvroValue::String(op.into()));
+        record.put("ts_ms", AvroValue::Long(42));
+        let datum = to_avro_datum(&avro_schema, record).expect("datum");
+        (schema.to_string(), datum)
+    }
+
+    /// The datum of a create (`after`) or a delete (`before`) of one row.
+    fn datum_with_doubles(op: &str, d: f64, a: &[f64]) -> (String, Vec<u8>) {
+        if op == "d" {
+            datum_with_rows(op, Some((d, a)), None)
+        } else {
+            datum_with_rows(op, None, Some((d, a)))
+        }
+    }
+
+    /// A float that is not finite is a float only for a floating-point
+    /// column. Sent for a column of another type it is refused by that
+    /// column's name and type, as a finite float is: read as the string that
+    /// names it, a text column would store it, and a delete would be applied
+    /// to the row whose text key is that string.
+    #[tokio::test]
+    async fn a_float_that_is_not_finite_is_refused_for_a_column_of_another_type() {
+        use super::super::arrow::Error as ColumnError;
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
+        let table = |d: DataType, a: DataType| -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("d", d, true),
+                Field::new("a", a, true),
+            ]))
+        };
+        let refused = |schema: SchemaRef,
+                       key: &'static str,
+                       op: &'static str,
+                       d: f64,
+                       a: Vec<f64>| async move {
+            let (avro_schema, datum) = datum_with_doubles(op, d, &a);
+            let options = AvroDecodeOptions {
+                avro_schema_json: Some(avro_schema),
+                ..Default::default()
+            };
+            let err = avro_body_to_change_batch(&schema, &[key.to_string()], &datum, &options)
+                .await
+                .expect_err("the event must be refused");
+            let DecodeError::Convert {
+                source:
+                    ColumnError::ColumnTypeMismatch {
+                        column,
+                        data_type,
+                        found,
+                        in_array,
+                    },
+            } = err
+            else {
+                panic!("{op} of {d} and {a:?}: not a column error: {err:?}");
+            };
+            (column, data_type, found, in_array)
+        };
+        let not_finite = UnexpectedValue::JsonType("a number that is not finite");
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for data_type in [
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Boolean,
+                DataType::Date32,
+                DataType::Decimal128(10, 2),
+                DataType::Binary,
+                list(DataType::Float64),
+            ] {
+                let schema = table(data_type.clone(), list(DataType::Float64));
+                assert_eq!(
+                    refused(schema, "id", "c", value, vec![1.5]).await,
+                    ("d".to_string(), data_type.clone(), not_finite, false),
+                    "{value} for a column declared {data_type}"
+                );
+            }
+            for item in [DataType::Utf8, DataType::Int64, DataType::Boolean] {
+                let schema = table(DataType::Float64, list(item.clone()));
+                assert_eq!(
+                    refused(schema, "id", "c", 1.5, vec![1.5, value]).await,
+                    ("a".to_string(), list(item.clone()), not_finite, true),
+                    "{value} in an array of {item}"
+                );
+            }
+            // A delete whose text key the float would name is refused too.
+            let keyed_by_text = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("d", DataType::Utf8, false),
+                Field::new("a", list(DataType::Float64), true),
+            ]));
+            assert_eq!(
+                refused(keyed_by_text, "d", "d", value, vec![]).await,
+                ("d".to_string(), DataType::Utf8, not_finite, false),
+                "a delete keyed by {value}"
+            );
+        }
+
+        // A finite float is refused for the same columns, as the number it is.
+        let schema = table(DataType::Utf8, list(DataType::Utf8));
+        assert_eq!(
+            refused(schema, "id", "c", 75.25, vec![]).await,
+            (
+                "d".to_string(),
+                DataType::Utf8,
+                UnexpectedValue::JsonType("a non-integer number"),
+                false
+            )
+        );
+
+        // And each one is stored by floating-point columns, alone and in an array.
+        let schema = table(DataType::Float64, list(DataType::Float32));
+        let (avro_schema, datum) =
+            datum_with_doubles("c", f64::NEG_INFINITY, &[f64::INFINITY, 2.5, f64::NAN]);
+        let options = AvroDecodeOptions {
+            avro_schema_json: Some(avro_schema),
+            ..Default::default()
+        };
+        let batch = avro_body_to_change_batch(&schema, &["id".to_string()], &datum, &options)
+            .await
+            .expect("floating-point columns store the values");
+        let rendered = arrow::util::pretty::pretty_format_batches(&[batch.data_batch()])
+            .expect("the row formats")
+            .to_string();
+        assert_eq!(
+            rendered,
+            "+----+------+-----------------+\n\
+             | id | d    | a               |\n\
+             +----+------+-----------------+\n\
+             | 7  | -inf | [inf, 2.5, NaN] |\n\
+             +----+------+-----------------+"
+        );
+    }
+
+    /// A change is refused only by what it reads. A delete reads the whole of
+    /// `before`, so a float that is not finite in a column of it that holds
+    /// none refuses the delete, as the same image sent as JSON does. An
+    /// update applied by primary key is applied from `after`, so the same
+    /// `before` does not refuse it. Without a primary key an update reads
+    /// `before` too, and is refused.
+    #[tokio::test]
+    async fn a_misplaced_float_in_before_refuses_only_a_change_that_reads_it() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Float64, true)));
+        let table = |d_nullable: bool| -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("d", DataType::Decimal128(10, 2), d_nullable),
+                Field::new("a", list.clone(), true),
+            ]))
+        };
+        let decode = |schema: SchemaRef,
+                      key: &'static [&'static str],
+                      op: &'static str,
+                      before: Option<(f64, &'static [f64])>,
+                      after: Option<(f64, &'static [f64])>| async move {
+            let (avro_schema, datum) = datum_with_rows(op, before, after);
+            let options = AvroDecodeOptions {
+                avro_schema_json: Some(avro_schema),
+                ..Default::default()
+            };
+            let key: Vec<String> = key.iter().map(ToString::to_string).collect();
+            avro_body_to_change_batch(&schema, &key, &datum, &options)
+                .await
+                .map(|batch| {
+                    arrow::util::pretty::pretty_format_batches(&[batch.data_batch()])
+                        .expect("the row formats")
+                        .to_string()
+                })
+                .map_err(|err| err.to_string())
+        };
+        let not_finite = "column 'd' is declared `Decimal128(10, 2)`, but a change event carries a number that is not finite for it. Send a JSON number, or a decimal as Debezium encodes it (a base64 string, or an object with `scale` and `value`), or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest";
+        let nan_row = Some((f64::NAN, &[1.5][..]));
+        let finite_row = Some((2.5, &[1.5][..]));
+
+        // A delete reads the whole of `before`, with a primary key and
+        // without one, where the column is nullable and where it is required.
+        for nullable in [true, false] {
+            for key in [&["id"][..], &[]] {
+                assert_eq!(
+                    decode(table(nullable), key, "d", nan_row, None).await,
+                    Err(not_finite.to_string()),
+                    "{nullable} {key:?}"
+                );
+            }
+        }
+        // An update by key is applied from `after`.
+        assert_eq!(
+            decode(table(false), &["id"], "u", nan_row, finite_row)
+                .await
+                .as_deref(),
+            Ok("+----+------+-------+\n\
+                | id | d    | a     |\n\
+                +----+------+-------+\n\
+                | 7  | 2.50 | [1.5] |\n\
+                +----+------+-------+")
+        );
+        // What is stored is always read: `after`, of a create, an update and
+        // a snapshot read.
+        for op in ["c", "u", "r"] {
+            assert_eq!(
+                decode(table(true), &["id"], op, finite_row, nan_row).await,
+                Err(not_finite.to_string()),
+                "{op}"
+            );
+        }
+        // A delete does not read `after`, with or without a primary key.
+        assert_eq!(
+            decode(table(true), &["id"], "d", finite_row, nan_row)
+                .await
+                .as_deref(),
+            Ok("+----+------+-------+\n\
+                | id | d    | a     |\n\
+                +----+------+-------+\n\
+                | 7  | 2.50 | [1.5] |\n\
+                +----+------+-------+")
+        );
+        assert_eq!(
+            decode(table(true), &[], "d", finite_row, nan_row)
+                .await
+                .as_deref(),
+            Ok("+----+------+-------+\n\
+                | id | d    | a     |\n\
+                +----+------+-------+\n\
+                | 7  | 2.50 | [1.5] |\n\
+                +----+------+-------+")
+        );
+        // A create does not read `before`, with or without a primary key.
+        for key in [&["id"][..], &[]] {
+            assert_eq!(
+                decode(table(true), key, "c", nan_row, finite_row)
+                    .await
+                    .as_deref(),
+                Ok("+----+------+-------+\n\
+                    | id | d    | a     |\n\
+                    +----+------+-------+\n\
+                    | 7  | 2.50 | [1.5] |\n\
+                    +----+------+-------+"),
+                "{key:?}"
+            );
+        }
+        // Without a primary key an update reads the whole of `before`.
+        assert_eq!(
+            decode(table(true), &[], "u", nan_row, finite_row).await,
+            Err(not_finite.to_string())
+        );
+    }
+
+    /// A delete is applied from the whole of `before`, as it is from JSON. So
+    /// a float that is not finite in a place of `before` that no float is read
+    /// from refuses the delete, whatever its key.
+    #[tokio::test]
+    async fn an_avro_delete_reads_its_whole_before() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        // `a` is an array of integers, so a float in it is misplaced.
+        let table: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", DataType::Float64, false),
+            Field::new(
+                "a",
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                true,
+            ),
+        ]));
+        let delete = |key: &'static str| {
+            let table = Arc::clone(&table);
+            async move {
+                let (avro_schema, datum) = datum_with_rows("d", Some((2.5, &[f64::NAN])), None);
+                let options = AvroDecodeOptions {
+                    avro_schema_json: Some(avro_schema),
+                    ..Default::default()
+                };
+                avro_body_to_change_batch(&table, &[key.to_string()], &datum, &options)
+                    .await
+                    .map(|batch| {
+                        arrow::util::pretty::pretty_format_batches(&[batch.data_batch()])
+                            .expect("the row formats")
+                            .to_string()
+                    })
+                    .map_err(|err| err.to_string())
+            }
+        };
+
+        // An integer key and a float key: `a` is read for both.
+        for key in ["id", "d"] {
+            let err = delete(key)
+                .await
+                .expect_err("the whole image of a delete is read");
+            assert!(
+                err.starts_with("column 'a' is declared `List<Int64>`, but a change event carries a number that is not finite in its array."),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    /// A float is read from a floating-point column's value and from each
+    /// element of an array of them. In any other place of a row a float that
+    /// is not finite is misplaced: in a column of another type, inside a
+    /// record, a map or a nested array, and through any depth of unions.
+    #[test]
+    fn a_non_finite_float_is_misplaced_wherever_a_float_is_not_read() {
+        use arrow::datatypes::{DataType, Field};
+
+        let nan = || AvroValue::Double(f64::NAN);
+        let inf = || AvroValue::Float(f32::INFINITY);
+        let union = |value: AvroValue| AvroValue::Union(1, Box::new(value));
+        let record = |value: AvroValue| {
+            AvroValue::Record(vec![
+                ("scale".to_string(), AvroValue::Int(0)),
+                ("value".to_string(), value),
+            ])
+        };
+        let map = |value: AvroValue| AvroValue::Map(HashMap::from([("k".to_string(), value)]));
+        let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
+        let misplaced = |value: &AvroValue, data_type: DataType| {
+            let json = super::avro_to_json(value).expect("the value has a JSON form");
+            super::misread_float(value, &json, &Field::new("c", data_type, true)).map(
+                |(found, in_array)| {
+                    assert_eq!(found, "a number that is not finite");
+                    in_array
+                },
+            )
+        };
+
+        // Read as the float it is.
+        for data_type in [DataType::Float64, DataType::Float32] {
+            assert_eq!(misplaced(&nan(), data_type.clone()), None);
+            assert_eq!(misplaced(&union(union(inf())), data_type.clone()), None);
+            let floats = AvroValue::Array(vec![nan(), union(inf()), AvroValue::Double(1.5)]);
+            assert_eq!(misplaced(&floats, list(data_type.clone())), None);
+            assert_eq!(misplaced(&union(floats), list(data_type)), None);
+        }
+        // A finite float is never misplaced, wherever it is.
+        let finite = AvroValue::Array(vec![record(AvroValue::Double(1.5)), AvroValue::Float(2.5)]);
+        assert_eq!(misplaced(&finite, list(DataType::Utf8)), None);
+        assert_eq!(misplaced(&AvroValue::Double(1.5), DataType::Utf8), None);
+
+        // Another column type.
+        for data_type in [
+            DataType::Utf8,
+            DataType::Int64,
+            DataType::Binary,
+            DataType::Decimal128(18, 0),
+            list(DataType::Float64),
+        ] {
+            assert_eq!(
+                misplaced(&nan(), data_type.clone()),
+                Some(false),
+                "{data_type}"
+            );
+            assert_eq!(misplaced(&union(union(inf())), data_type), Some(false));
+        }
+        // Inside a record or a map, which a decimal column reads `value` from
+        // as base64 (`Infinity` is valid base64), and a float column does not
+        // read at all.
+        for data_type in [
+            DataType::Decimal128(18, 0),
+            DataType::Float64,
+            DataType::Utf8,
+        ] {
+            assert_eq!(
+                misplaced(&record(inf()), data_type.clone()),
+                Some(false),
+                "{data_type}"
+            );
+            assert_eq!(
+                misplaced(&union(map(nan())), data_type.clone()),
+                Some(false)
+            );
+            assert_eq!(
+                misplaced(&map(record(union(nan()))), data_type),
+                Some(false)
+            );
+        }
+        // An element of an array whose elements are not floats, and a nested
+        // place inside an array of floats.
+        let with_nan = AvroValue::Array(vec![AvroValue::Double(1.5), union(nan())]);
+        assert_eq!(misplaced(&with_nan, list(DataType::Utf8)), Some(true));
+        assert_eq!(misplaced(&with_nan, list(DataType::Int64)), Some(true));
+        let nested = AvroValue::Array(vec![AvroValue::Array(vec![nan()])]);
+        assert_eq!(misplaced(&nested, list(DataType::Float64)), Some(true));
+        let in_record = AvroValue::Array(vec![AvroValue::Double(1.5), record(inf())]);
+        assert_eq!(misplaced(&in_record, list(DataType::Float32)), Some(true));
+        // An array for a column that is not a list.
+        assert_eq!(misplaced(&with_nan, DataType::Utf8), Some(false));
+        assert_eq!(misplaced(&with_nan, DataType::Float64), Some(false));
+    }
+
+    /// Avro text or bytes is not a float. Where the JSON of one is a string
+    /// that names a float that is not finite (the six bytes `22 77 e2 9e 2b
+    /// 72` are `Infinity` in base64), a floating-point column would read the
+    /// float from it, so it is refused as the string it is. Any other text is
+    /// left for the decoder to refuse, and nothing is refused for a column
+    /// that reads text.
+    #[test]
+    fn text_that_names_a_non_finite_float_is_not_read_as_one() {
+        use arrow::datatypes::{DataType, Field};
+
+        let infinity_in_base64 = vec![0x22, 0x77, 0xe2, 0x9e, 0x2b, 0x72];
+        let union = |value: AvroValue| AvroValue::Union(1, Box::new(value));
+        let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
+        let misread = |value: &AvroValue, data_type: DataType| {
+            let json = super::avro_to_json(value).expect("the value has a JSON form");
+            super::misread_float(value, &json, &Field::new("c", data_type, true))
+        };
+        let texts = [
+            AvroValue::String("NaN".into()),
+            AvroValue::String("Infinity".into()),
+            AvroValue::String("-Infinity".into()),
+            AvroValue::Enum(0, "NaN".into()),
+            AvroValue::Bytes(infinity_in_base64.clone()),
+            AvroValue::Fixed(6, infinity_in_base64),
+        ];
+        assert_eq!(
+            super::avro_to_json(&texts[4]).expect("bytes have a JSON form"),
+            serde_json::json!("Infinity")
+        );
+        for text in &texts {
+            for data_type in [DataType::Float64, DataType::Float32] {
+                assert_eq!(
+                    misread(text, data_type.clone()),
+                    Some(("a string", false)),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    misread(&union(text.clone()), data_type.clone()),
+                    Some(("a string", false))
+                );
+                let items = AvroValue::Array(vec![AvroValue::Double(1.5), union(text.clone())]);
+                assert_eq!(misread(&items, list(data_type)), Some(("a string", true)));
+            }
+            // A column that reads text reads this text.
+            for data_type in [DataType::Utf8, DataType::Binary] {
+                assert_eq!(misread(text, data_type.clone()), None, "{text:?}");
+                let items = AvroValue::Array(vec![text.clone()]);
+                assert_eq!(misread(&items, list(data_type)), None);
+            }
+        }
+        // Text that names no float is the decoder's to refuse, by its own rule.
+        for other in ["nan", "inf", "1.5", "", " NaN"] {
+            let text = AvroValue::String(other.into());
+            assert_eq!(misread(&text, DataType::Float64), None, "{other:?}");
+        }
+    }
+
+    /// The same on the wire, with the rows of a real Avro datum: a float
+    /// column refuses the text `NaN` and the bytes whose base64 is
+    /// `Infinity`, and stores the float that a float writes. A nested float
+    /// that is not finite is refused for a decimal column, which would read
+    /// `Infinity` as base64, and a row sent as a map is read like a record.
+    #[tokio::test]
+    async fn a_float_column_reads_a_float_only_from_an_avro_float() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        // `after` is a map, so each column's value may be of any of the types.
+        let schema = r#"{
+            "type": "record",
+            "name": "Envelope",
+            "fields": [
+                {"name": "after", "type": ["null", {"type": "map", "values": [
+                    "null", "long", "double", "string", "bytes",
+                    {"type": "record", "name": "VariableScaleDecimal", "fields": [
+                        {"name": "scale", "type": "int"},
+                        {"name": "value", "type": "double"}
+                    ]}
+                ]}], "default": null},
+                {"name": "op", "type": "string"}
+            ]
+        }"#;
+        let avro_schema = AvroSchema::parse_str(schema).expect("schema");
+        let table: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ratio", DataType::Float64, true),
+            Field::new("amount", DataType::Decimal128(18, 0), true),
+        ]));
+        let decode = |ratio: AvroValue, amount: AvroValue| {
+            let avro_schema = avro_schema.clone();
+            let table = Arc::clone(&table);
+            async move {
+                let row = AvroValue::Map(HashMap::from([
+                    (
+                        "id".to_string(),
+                        AvroValue::Union(1, Box::new(AvroValue::Long(7))),
+                    ),
+                    ("ratio".to_string(), ratio),
+                    ("amount".to_string(), amount),
+                ]));
+                let mut record = Record::new(&avro_schema).expect("record");
+                record.put("after", AvroValue::Union(1, Box::new(row)));
+                record.put("op", AvroValue::String("c".into()));
+                let datum = to_avro_datum(&avro_schema, record).expect("datum");
+                let options = AvroDecodeOptions {
+                    avro_schema_json: Some(schema.to_string()),
+                    ..Default::default()
+                };
+                avro_body_to_change_batch(&table, &["id".to_string()], &datum, &options)
+                    .await
+                    .map(|batch| {
+                        arrow::util::pretty::pretty_format_batches(&[batch.data_batch()])
+                            .expect("the row formats")
+                            .to_string()
+                    })
+                    .map_err(|err| err.to_string())
+            }
+        };
+        let null = || AvroValue::Union(0, Box::new(AvroValue::Null));
+        let double = |value: f64| AvroValue::Union(2, Box::new(AvroValue::Double(value)));
+        let string = |value: &str| AvroValue::Union(3, Box::new(AvroValue::String(value.into())));
+        let bytes = |value: &[u8]| AvroValue::Union(4, Box::new(AvroValue::Bytes(value.to_vec())));
+        let a_string = "column 'ratio' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest";
+
+        assert_eq!(
+            decode(double(f64::INFINITY), null()).await.as_deref(),
+            Ok("+----+-------+--------+\n\
+                | id | ratio | amount |\n\
+                +----+-------+--------+\n\
+                | 7  | inf   |        |\n\
+                +----+-------+--------+")
+        );
+        assert_eq!(
+            decode(string("NaN"), null()).await,
+            Err(a_string.to_string())
+        );
+        assert_eq!(
+            decode(bytes(&[0x22, 0x77, 0xe2, 0x9e, 0x2b, 0x72]), null()).await,
+            Err(a_string.to_string())
+        );
+        // The decimal `{scale: 0, value: +Infinity}`: `Infinity` is base64 of
+        // six bytes, which a decimal column would store as a number.
+        let decimal = AvroValue::Union(
+            5,
+            Box::new(AvroValue::Record(vec![
+                ("scale".to_string(), AvroValue::Int(0)),
+                ("value".to_string(), AvroValue::Double(f64::INFINITY)),
+            ])),
+        );
+        assert_eq!(
+            decode(double(1.5), decimal).await,
+            Err("column 'amount' is declared `Decimal128(18, 0)`, but a change event carries a number that is not finite for it. Send a JSON number, or a decimal as Debezium encodes it (a base64 string, or an object with `scale` and `value`), or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest".to_string())
+        );
+    }
+
+    /// A row sent as an Avro map is checked column by column like a record:
+    /// a delete whose text key the float would name is refused.
+    #[test]
+    fn a_row_sent_as_a_map_is_checked_like_a_record() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let columns = Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("ratio", DataType::Float64, true),
+        ]);
+        let key = ["id".to_string()];
+        let table = super::Table {
+            columns: &columns,
+            primary_key: &key,
+        };
+        let row = |id: AvroValue| {
+            AvroValue::Union(
+                1,
+                Box::new(AvroValue::Map(HashMap::from([
+                    ("id".to_string(), id),
+                    ("ratio".to_string(), AvroValue::Double(f64::NEG_INFINITY)),
+                ]))),
+            )
+        };
+        let err =
+            super::avro_row_to_json(&row(AvroValue::Double(f64::INFINITY)), Some(table), &|_| {
+                true
+            })
+            .expect_err("a text key is not read from a float");
+        assert!(
+            err.to_string().starts_with("column 'id' is declared `Utf8`, but a change event carries a number that is not finite for it."),
+            "{err}"
+        );
+        let json =
+            super::avro_row_to_json(&row(AvroValue::String("k".into())), Some(table), &|_| true)
+                .expect("a float column reads the float");
+        assert_eq!(json, serde_json::json!({"id": "k", "ratio": "-Infinity"}));
+        // A table with two columns of one name reads the value into both, so
+        // it is checked against both, whichever comes first.
+        for types in [
+            [DataType::Utf8, DataType::Float64],
+            [DataType::Float64, DataType::Utf8],
+        ] {
+            let [first, second] = types;
+            let columns = Schema::new(vec![
+                Field::new("ratio", first, true),
+                Field::new("ratio", second, true),
+            ]);
+            let table = super::Table {
+                columns: &columns,
+                primary_key: &[],
+            };
+            for (value, found) in [
+                (AvroValue::String("NaN".into()), "a string"),
+                (
+                    AvroValue::Double(f64::INFINITY),
+                    "a number that is not finite",
+                ),
+            ] {
+                let row = AvroValue::Record(vec![("ratio".to_string(), value)]);
+                let err = super::avro_row_to_json(&row, Some(table), &|_| true)
+                    .expect_err("one of the two columns does not read the value");
+                assert!(
+                    err.to_string().contains(&format!("carries {found} for it")),
+                    "{err}"
+                );
+            }
+        }
+        // Where the column is not read, the float is a null, never its name.
+        let json =
+            super::avro_row_to_json(&row(AvroValue::Double(f64::INFINITY)), Some(table), &|_| {
+                false
+            })
+            .expect("a column that is not read refuses nothing");
+        assert_eq!(json, serde_json::json!({"id": null, "ratio": "-Infinity"}));
+    }
+
+    /// The message of that refusal names the dataset's column and its type,
+    /// and what the event carried, never the value's place in the Avro schema.
+    #[test]
+    fn a_non_finite_float_for_another_column_type_names_the_column() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let columns = Schema::new(vec![Field::new("note", DataType::Utf8, true)]);
+        let table = super::Table {
+            columns: &columns,
+            primary_key: &[],
+        };
+        let row = AvroValue::Record(vec![(
+            "note".to_string(),
+            AvroValue::Union(1, Box::new(AvroValue::Double(f64::NAN))),
+        )]);
+        let err = super::avro_row_to_json(&row, Some(table), &|_| true)
+            .expect_err("a text column is not read from a float");
+        assert_eq!(
+            err.to_string(),
+            "column 'note' is declared `Utf8`, but a change event carries a number that is not finite for it. Send a JSON string, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+        );
     }
 
     #[test]

@@ -94,13 +94,13 @@ Example create:
 
 ### Column types and JSON values
 
-A value is stored only when it has a JSON type its declared column is read from. Spice does not convert between JSON types: it does not parse a number from a string, read `0` or `1` as a boolean, or round a number to an integer.
+A value is stored only when it has a JSON type its declared column is read from. Spice does not convert between JSON types: it does not parse a number from a string, read `0` or `1` as a boolean, or round a number to an integer. The one string a number column reads is the name of a float that is not finite, because JSON has no number for it.
 
 | Declared column type | JSON value |
 |----------------------|------------|
 | `utf8`, `text` | A string |
 | `int16`, `int32`, `int64` | An integer within the range of the type; `2.0` and `1e3` are not integers |
-| `float32`, `float64` | A number. An integer is accepted when the column holds it exactly (every integer up to 2^53 in magnitude for `float64`, 2^24 for `float32`), or when it is the digits the float prints as, such as `1234567890123456800`. An integer written beyond the 64-bit range is read as a floating-point number and takes the nearest value. The strings `"NaN"`, `"Infinity"` and `"-Infinity"` are strings, so a float column does not take them |
+| `float32`, `float64` | A number. An integer is accepted when the column holds it exactly (every integer up to 2^53 in magnitude for `float64`, 2^24 for `float32`), or when it is the digits the float prints as, such as `1234567890123456800`. An integer written beyond the 64-bit range is read as a floating-point number and takes the nearest value. The strings `"NaN"`, `"Infinity"` and `"-Infinity"`, which is how Kafka Connect's JSON converter writes a float that is not finite, are stored as those values. Every other string is refused, including other spellings such as `"nan"` or `"inf"`, and so are these three when the event carries a schema that gives the source field another Kafka Connect type, such as `string` or `bytes` |
 | `boolean` | `true` or `false` |
 | `numeric(p, s)` | A number, a base64 string of the unscaled value, or an object with `scale` and `value` |
 | `date` | An integer count of days since 1970-01-01 |
@@ -110,6 +110,8 @@ A value is stored only when it has a JSON type its declared column is read from.
 | `T[]` | An array whose elements are each a value of `T` or `null` |
 
 A JSON `null`, or a column the event does not carry, is stored as `NULL`. A column declared `nullable: false` accepts neither.
+
+A delete (`op: d`) is applied by its primary key, so each key column of `before` must carry a value its column is read from. A delete whose `before` leaves a key column out, or carries `null` for it, is refused. The rest of `before` is read too, as the row of any other event is: a value its column cannot hold, or a missing column declared `nullable: false`, refuses the delete, and the row stays. A delete never goes by its key alone: an image the dataset cannot read may be the image of another table, as when a source has changed its columns or its primary key since the dataset was declared, and the key columns of such an image can name a row the source did not delete. Debezium fills the other columns of `before` with placeholders under PostgreSQL's default replica identity, and with the deleted row's values under `REPLICA IDENTITY FULL`, so a dataset that declares each column with the type the source sends reads every delete. An update (`op: u`) is applied from `after`, and the values of its `before` are not checked against the columns.
 
 A change event with a value its column cannot hold is refused with `400`, and nothing from the request is stored, including the other events of a batch. The message names the dataset, the column, the declared type and the kind of value received, never the value:
 
@@ -123,6 +125,8 @@ Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Flo
 |------|-----|
 | Confluent wire format | Body starts with magic `0` + 4-byte schema id; set `schema_registry_url` on the dataset |
 | Raw Avro | Body is a single Avro datum; set `avro_schema` param or `X-Avro-Schema` header |
+
+An Avro value is stored by the rules of the table above, as the JSON value of the same type. An Avro `float` or `double` that is NaN or infinite is stored as that value in a `float32` or `float64` column, and is refused for a column of any other type. Avro has a float for those values, so a `float32` or `float64` column refuses the Avro strings `NaN`, `Infinity` and `-Infinity`, and Avro bytes, as it refuses every other string.
 
 ### Response
 

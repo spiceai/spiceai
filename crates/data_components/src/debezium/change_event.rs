@@ -155,14 +155,26 @@ impl ChangeEvent {
     }
 
     /// The fields of the row (`after`) struct in the embedded schema, or `None`
-    /// for a schemaless event.
+    /// for a schemaless event and for a schema that does not describe `after`.
     #[must_use]
     pub fn row_fields(&self) -> Option<&[Field]> {
+        self.image_fields("after")
+    }
+
+    /// The fields of the `before` struct in the embedded schema, or `None`
+    /// when the schema does not describe it. Debezium declares the same row
+    /// struct for both images; an envelope from another producer may not.
+    #[must_use]
+    pub fn before_fields(&self) -> Option<&[Field]> {
+        self.image_fields("before")
+    }
+
+    fn image_fields(&self, image: &str) -> Option<&[Field]> {
         self.schema
             .as_ref()?
             .fields
             .iter()
-            .find(|field| field.field.as_deref() == Some("after"))?
+            .find(|field| field.field.as_deref() == Some(image))?
             .fields
             .as_deref()
     }

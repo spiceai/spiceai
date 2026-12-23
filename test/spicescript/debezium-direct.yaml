@@ -1,5 +1,5 @@
 name: debezium-direct
-duration: 109s
+duration: 174s
 tags: [long]
 description: >
   Debezium Server reading PostgreSQL posts its change events straight to
@@ -7,7 +7,11 @@ description: >
   snapshot, inserts, updates (including the key's row moving between values)
   and deletes are applied once each, and the acceleration answers as
   PostgreSQL does, in Cayenne in file and memory mode, and in file mode
-  after spiced restarts.
+  after spiced restarts. A `float8` or `real` that is NaN, Infinity or
+  -Infinity, which Debezium sends as a string, is stored as that float from an
+  insert and an update, and a row that holds one is deleted and moved to
+  another key, under `REPLICA IDENTITY FULL` and then under the default
+  replica identity.
 
 sources:
   src: { kind: postgres }
@@ -92,7 +96,17 @@ spicepod:
         - { name: id, type: bigint }
         - { name: v, type: text }
         - { name: n, type: bigint }
+        - { name: f8, type: float64 }
+        - { name: f4, type: real }
+        - { name: r8, type: float64, nullable: false }
       acceleration: { enabled: true, refresh_mode: changes, primary_key: id }
+    # `t` read whole by the PostgreSQL connector, through a view of that name:
+    # what a full refresh stores is a second reference for what the pushed
+    # changes stored.
+    - from: postgres:public.t_refreshed
+      name: t_refreshed
+      params: ${sources.src.params}
+      acceleration: { enabled: true, refresh_mode: full }
 
 defaults:
   expect: { oracle: src }
@@ -100,8 +114,9 @@ defaults:
 steps:
   - source-exec:
       src: |
-        CREATE TABLE t (id bigint PRIMARY KEY, v text, n bigint);
+        CREATE TABLE t (id bigint PRIMARY KEY, v text, n bigint, f8 float8, f4 real, r8 float8 NOT NULL DEFAULT 0.5);
         ALTER TABLE t REPLICA IDENTITY FULL;
+        CREATE VIEW t_refreshed AS SELECT * FROM t;
         INSERT INTO t SELECT g, 'v' || g, g * 10 FROM generate_series(1, 500) g;
   - start: {}
   - source-exec:
@@ -155,10 +170,105 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM t
     expect: { rows: [['0']] }
 
+  # Floats that are not finite, one statement at a time, each followed by what
+  # PostgreSQL holds. Debezium sends each as the string "NaN", "Infinity" or
+  # "-Infinity". `t` has `REPLICA IDENTITY FULL` here, so the `before` of an
+  # update and of a delete carries those strings too.
+  # An insert of NaN, Infinity and -Infinity.
+  - source-exec:
+      src: |
+        INSERT INTO t VALUES (2001, 'nan', 1, 'NaN', 'NaN', 'NaN'), (2002, 'inf', 2, 'Infinity', '-Infinity', 'Infinity'),
+          (2003, 'finite', 3, 1.5, 2.5, 0.25), (2004, 'moved', 4, 'NaN', 'Infinity', '-Infinity'), (2005, 'kept', 5, 0.5, 0.25, 'NaN');
+  - query: SELECT * FROM t
+    eventually: 60s
+  # An update from finite values to ones that are not finite.
+  - source-exec:
+      src: |
+        UPDATE t SET f8 = '-Infinity', f4 = 'NaN', r8 = 'Infinity' WHERE id = 2003;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # An update of a row that holds them to finite values and to NULL.
+  - source-exec:
+      src: |
+        UPDATE t SET f8 = 7.25, f4 = NULL, r8 = 2 WHERE id = 2001;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # A delete of a row that holds them.
+  - source-exec:
+      src: |
+        DELETE FROM t WHERE id = 2002;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # A row that holds them moves to another key, which Debezium sends as a
+  # delete of the old key and a create of the new one.
+  - source-exec:
+      src: |
+        UPDATE t SET id = 2050 WHERE id = 2004;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # The same under the default replica identity: an update carries no `before`,
+  # and a delete's `before` carries the key, a NULL for each nullable column
+  # and 0.0 for the required `r8`.
+  - source-exec:
+      src: ALTER TABLE t REPLICA IDENTITY DEFAULT;
+  # An insert of NaN, Infinity and -Infinity.
+  - source-exec:
+      src: |
+        INSERT INTO t VALUES (2101, 'nan', 1, 'NaN', 'NaN', 'NaN'), (2102, 'inf', 2, 'Infinity', '-Infinity', 'Infinity'),
+          (2103, 'finite', 3, 1.5, 2.5, 0.25), (2104, 'moved', 4, 'NaN', 'Infinity', '-Infinity'), (2105, 'kept', 5, 0.5, 0.25, 'NaN');
+  - query: SELECT * FROM t
+    eventually: 60s
+  # An update from finite values to ones that are not finite.
+  - source-exec:
+      src: |
+        UPDATE t SET f8 = '-Infinity', f4 = 'NaN', r8 = 'Infinity' WHERE id = 2103;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # An update of a row that holds them to finite values and to NULL.
+  - source-exec:
+      src: |
+        UPDATE t SET f8 = 7.25, f4 = NULL, r8 = 2 WHERE id = 2101;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # A delete of a row that holds them.
+  - source-exec:
+      src: |
+        DELETE FROM t WHERE id = 2102;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # A row that holds them moves to another key, which Debezium sends as a
+  # delete of the old key and a create of the new one.
+  - source-exec:
+      src: |
+        UPDATE t SET id = 2150 WHERE id = 2104;
+  - query: SELECT * FROM t
+    eventually: 60s
+  # A full refresh of the same table stores the rows the pushed changes did.
+  - refresh: t_refreshed
+  - query: SELECT * FROM t_refreshed
+  # The stored values answer a filter and an aggregate as PostgreSQL's do. NaN
+  # is greater than every other value, Infinity included, and equal to itself.
+  - query: SELECT id FROM t WHERE f8 > 100
+  - query: SELECT id FROM t WHERE f4 > 100
+  - query: SELECT id FROM t WHERE r8 = 'NaN'::float8
+  - query: SELECT count(*) AS n, count(f8) AS f8s, min(f8) AS lo, max(f8) AS hi, max(f4) AS hi4, min(r8) AS lo8 FROM t WHERE id > 2000
+
   # spiced restarts; Debezium keeps posting, retrying while it is down. Only
   # a durable acceleration survives this: a push source cannot be re-read, so
   # an in-memory one restarts empty and holds only what arrives afterwards.
+  # The rows that hold a float that is not finite are among those the restarted
+  # acceleration still answers with, and among those deleted after it.
   - restart: {}
+    only: [cayenne, cayenne-object-native]
+  # Before anything else is written, the restarted acceleration answers with
+  # the rows it stored, floats that are not finite included: the rows, a filter
+  # and an aggregate, each as PostgreSQL answers.
+  - query: SELECT * FROM t
+    eventually: 60s
+    only: [cayenne, cayenne-object-native]
+  - query: SELECT id FROM t WHERE r8 = 'NaN'::float8
+    only: [cayenne, cayenne-object-native]
+  - query: SELECT count(*) AS n, count(f8) AS f8s, min(f8) AS lo, max(f8) AS hi, max(f4) AS hi4, min(r8) AS lo8 FROM t WHERE id > 2000
     only: [cayenne, cayenne-object-native]
   - source-exec:
       src: |
