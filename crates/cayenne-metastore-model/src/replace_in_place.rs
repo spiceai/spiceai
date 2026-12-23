@@ -170,8 +170,17 @@ enum Compactor {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Deleter {
-    Idle { plans: u8 },
-    Waiting { file: u8, row: u8, plans: u8 },
+    /// `row`: the row a refused delete still has to delete, planned again
+    /// against the head; `None` before the first plan.
+    Idle {
+        plans: u8,
+        row: Option<u8>,
+    },
+    Waiting {
+        file: u8,
+        row: u8,
+        plans: u8,
+    },
     Done,
 }
 
@@ -187,7 +196,10 @@ enum Reader {
         /// Accepted replaces when it captured.
         replaces_at_capture: usize,
     },
-    Done,
+    /// Finished, with the runs it had captured, now released.
+    Done {
+        runs: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -243,6 +255,7 @@ pub(crate) struct State {
     readback_landed: bool,
     read_across_replace: bool,
     run_retired: bool,
+    run_retired_after_scan: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -613,6 +626,7 @@ impl Model for Protocol {
             } else {
                 Deleter::Idle {
                     plans: DELETE_PLANS,
+                    row: None,
                 }
             },
             runs: vec![0, 1],
@@ -620,7 +634,7 @@ impl Model for Protocol {
             reader: if self.has("reader") {
                 Reader::Idle
             } else {
-                Reader::Done
+                Reader::Done { runs: Vec::new() }
             },
             reader_broken: false,
             runs_lost: false,
@@ -636,6 +650,7 @@ impl Model for Protocol {
             readback_landed: false,
             read_across_replace: false,
             run_retired: false,
+            run_retired_after_scan: false,
         }]
     }
 
@@ -652,7 +667,7 @@ impl Model for Protocol {
         match s.reader {
             Reader::Idle => actions.push(Action::ScanCapture),
             Reader::Holding { .. } => actions.push(Action::ScanRead),
-            Reader::Done => {}
+            Reader::Done { .. } => {}
         }
         if self.has("retire") && s.runs.iter().any(|run| Self::retirable(self, s, *run)) {
             actions.push(Action::RetireRuns);
@@ -690,12 +705,12 @@ impl Model for Protocol {
                 Compactor::Waiting(_) | Compactor::Idle { .. } => {}
             }
         }
-        if let Deleter::Idle { plans } = s.deleter
+        if let Deleter::Idle { plans, row: target } = s.deleter
             && plans > 0
         {
             for f in &s.files {
                 for &row in &f.rows {
-                    if !s.dvs.contains(&(f.id, row)) {
+                    if !s.dvs.contains(&(f.id, row)) && target.is_none_or(|t| t == row) {
                         actions.push(Action::PlanDelete(f.id, row));
                     }
                 }
@@ -795,13 +810,15 @@ impl Model for Protocol {
                 {
                     next.reader_broken = true;
                 }
-                if files.iter().any(|f| s.runs_deleted.contains(&f.id)) {
+                // The engine opens every run it captured, not only those of
+                // its files.
+                if runs.iter().any(|run| s.runs_deleted.contains(run)) {
                     next.runs_lost = true;
                 }
                 if s.landed.len() > *replaces_at_capture {
                     next.read_across_replace = true;
                 }
-                next.reader = Reader::Done;
+                next.reader = Reader::Done { runs: runs.clone() };
             }
             Action::RetireRuns => {
                 let retired: Vec<u8> = s
@@ -812,6 +829,11 @@ impl Model for Protocol {
                     .collect();
                 if retired.is_empty() {
                     return None;
+                }
+                if let Reader::Done { runs: read } = &s.reader
+                    && retired.iter().any(|run| read.contains(run))
+                {
+                    next.run_retired_after_scan = true;
                 }
                 next.runs.retain(|run| !retired.contains(run));
                 next.runs_deleted.extend(retired);
@@ -862,9 +884,13 @@ impl Model for Protocol {
                 next.compactors[c] = Compactor::Waiting(pass);
             }
             Action::PlanDelete(file, row) => {
-                let Deleter::Idle { plans } = s.deleter else {
+                let Deleter::Idle { plans, row: target } = s.deleter else {
                     return None;
                 };
+                // A refused delete plans the same row again.
+                if target.is_some_and(|t| t != row) {
+                    return None;
+                }
                 next.requests.push(Request {
                     record: Record::Delete { file, row },
                     outcome: None,
@@ -934,7 +960,10 @@ impl Model for Protocol {
                                 }
                                 Deleter::Done
                             } else {
-                                Deleter::Idle { plans }
+                                Deleter::Idle {
+                                    plans,
+                                    row: Some(row),
+                                }
                             };
                         }
                     }
@@ -1107,6 +1136,10 @@ impl Model for Protocol {
                 s.read_across_replace
             }),
             Property::sometimes("a run is retired", |_, s: &State| s.run_retired),
+            Property::sometimes(
+                "a run a scan captured is retired after the scan",
+                |_, s: &State| s.run_retired_after_scan,
+            ),
         ]
     }
 }

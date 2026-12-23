@@ -4519,6 +4519,9 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 run.mode.contains("reader")
             }
             ("replace-in-place", "a run is retired") => run.mode.contains("retire"),
+            ("replace-in-place", "a run a scan captured is retired after the scan") => {
+                run.mode.contains("retire-runs-after-readers")
+            }
             ("remote-maintenance", "covered clear retries and publishes") => {
                 run.mode.contains("clear-retry")
             }

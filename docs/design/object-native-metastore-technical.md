@@ -1593,7 +1593,10 @@ applies the source-live check in replay too, finds a committed log that no
 longer replays. With a scan that captures the head in one read,
 `replace-in-place-reader` holds, and so does
 `replace-in-place-reader-retire-runs-after-readers`, which retires a run only
-once no snapshot names its file and no scan holds a capture naming it.
+once no snapshot names its file and no scan holds a capture naming it, and
+retires a run a scan captured once that scan has finished. No engine path
+retires a full-text run yet: this run checks the rule that retirement must keep,
+with one scan; the change that adds retirement models it with several.
 `replace-in-place-reader-rereads-manifest` (the scan reads its files back by
 the captured snapshot id, which a replace has since changed),
 `replace-in-place-reader-no-output-runs` (a replace lands without its output's
