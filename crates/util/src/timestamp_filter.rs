@@ -120,11 +120,12 @@ fn convert_timestamp_expr(
 
 /// `col op <timestamp_in_nanos>` for an epoch column of `data_type`.
 ///
-/// The bound is converted to the column's unit, rounded toward negative
-/// infinity, and written as a literal of the column's own type: a comparison
-/// between a `bigint` column and an unsigned literal is refused by engines that
-/// do not coerce (`Comparison requires equal dtypes`). A column holds a negative
-/// count for a time before 1970, so the bound is signed.
+/// The bound is converted to the column's unit and written as a literal of the
+/// column's own type: a comparison between a `bigint` column and an unsigned
+/// literal is refused by engines that do not coerce (`Comparison requires equal
+/// dtypes`). A column holds a negative count for a time before 1970, so the
+/// bound is signed. A bound between two units selects the same rows of a
+/// whole-number column as the bound itself (`secs >= 10.25` is `secs >= 11`).
 ///
 /// A bound the column's type cannot hold is beyond every value of the column, so
 /// the comparison has one answer for every row. It keeps its `col op literal`
@@ -139,7 +140,20 @@ fn unix_comparison(
     op: Operator,
 ) -> Expr {
     let scale = i128::try_from(scale).unwrap_or(i128::MAX).max(1);
-    let units = timestamp_in_nanos.div_euclid(scale);
+    let whole_units_below = timestamp_in_nanos.div_euclid(scale);
+    // A whole-number column holds no value between two units, so a bound
+    // between two units is exact as `> the unit below` or `>= the unit above`
+    // (and `<=`, `<` the same way). A float column can hold a value between
+    // them, and is compared with the unit below: a lower bound then reads no
+    // fewer rows than the exact one, and an upper bound no more.
+    let rounds_up = timestamp_in_nanos.rem_euclid(scale) != 0
+        && !data_type.is_floating()
+        && matches!(op, Operator::GtEq | Operator::Lt);
+    let units = if rounds_up {
+        whole_units_below.saturating_add(1)
+    } else {
+        whole_units_below
+    };
     let (lowest, highest) = unix_value_range(data_type);
     let (units, op) = if units < lowest {
         let op = match op {
@@ -182,7 +196,9 @@ fn unix_value_range(data_type: &DataType) -> (i128, i128) {
 }
 
 /// `units`, which is within [`unix_value_range`] of `data_type`, as a literal of
-/// that type. Any type other than a number is compared as a 64-bit integer.
+/// that type. Any type other than a number is compared as a 64-bit integer. A
+/// count a 32-bit or 64-bit float cannot hold becomes the nearest value below
+/// it, as [`unix_comparison`] promises for a float column.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -199,8 +215,22 @@ fn unix_literal(units: i128, data_type: &DataType) -> ScalarValue {
         DataType::UInt32 => ScalarValue::UInt32(Some(units as u32)),
         DataType::UInt64 => ScalarValue::UInt64(Some(units as u64)),
         DataType::Float16 => ScalarValue::Float16(Some(F16::from_f64(units as f64))),
-        DataType::Float32 => ScalarValue::Float32(Some(units as f32)),
-        DataType::Float64 => ScalarValue::Float64(Some(units as f64)),
+        DataType::Float32 => {
+            let nearest = units as f32;
+            ScalarValue::Float32(Some(if nearest as i128 > units {
+                nearest.next_down()
+            } else {
+                nearest
+            }))
+        }
+        DataType::Float64 => {
+            let nearest = units as f64;
+            ScalarValue::Float64(Some(if nearest as i128 > units {
+                nearest.next_down()
+            } else {
+                nearest
+            }))
+        }
         _ => ScalarValue::Int64(Some(units as i64)),
     }
 }
@@ -1279,6 +1309,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_unix_bound_between_two_units_selects_the_rows_the_bound_selects() {
+        // 10.25 s on a whole-second column: the rows at or after it start at 11, and
+        // the rows before it end at 10.
+        let between = 10_250_000_000;
+        for (op, expected) in [
+            (Operator::Gt, "secs > Int64(10)"),
+            (Operator::GtEq, "secs >= Int64(11)"),
+            (Operator::Lt, "secs < Int64(11)"),
+            (Operator::LtEq, "secs <= Int64(10)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&DataType::Int64, between, op),
+                expected
+            );
+        }
+        // The same before 1970: -1.5 s is between -2 and -1.
+        let between = -1_500_000_000;
+        for (op, expected) in [
+            (Operator::Gt, "secs > Int64(-2)"),
+            (Operator::GtEq, "secs >= Int64(-1)"),
+            (Operator::Lt, "secs < Int64(-1)"),
+            (Operator::LtEq, "secs <= Int64(-2)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&DataType::Int64, between, op),
+                expected
+            );
+        }
+        // A whole bound is itself, and a bound between the last value of the type
+        // and the next unit still has one answer for every row.
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int64, 10_000_000_000, Operator::GtEq),
+            "secs >= Int64(10)"
+        );
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int8, 127_250_000_000, Operator::GtEq),
+            "secs > Int8(127)"
+        );
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int8, 127_250_000_000, Operator::Lt),
+            "secs <= Int8(127)"
+        );
+        // A float column can hold 10.5, so it is compared with the unit below.
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Float64, between, Operator::GtEq),
+            "secs >= Float64(-2)"
+        );
+    }
+
+    #[test]
+    fn test_unix_literal_of_a_float_column_never_rounds_up() {
+        // A 32-bit float holds every 128th second near 1.7e9: 1699999999 is nearer
+        // 1700000000 than 1699999872, and `secs > 1700000000` would skip a row at
+        // 1700000000 that the bound selects.
+        let format = data_type_to_timestamp_format(&DataType::Float32, Some(1_000_000_000))
+            .expect("resolves");
+        let converter = TimestampFilterConvert::new("secs".to_string(), format, None, None);
+        let above = |seconds: f32| {
+            binary_expr(
+                ident("secs"),
+                Operator::Gt,
+                Expr::Literal(ScalarValue::Float32(Some(seconds)), None),
+            )
+        };
+        assert_eq!(
+            converter.convert(1_699_999_999_000_000_000, Operator::Gt),
+            above(1_699_999_872.0)
+        );
+        assert_eq!(
+            converter.convert(1_700_000_000_000_000_000, Operator::Gt),
+            above(1_700_000_000.0)
+        );
+    }
+
     /// The comparison `convert` builds for a seconds column of `data_type`.
     fn unix_seconds_comparison(data_type: &DataType, nanos: i128, op: Operator) -> String {
         let format =
@@ -1703,7 +1808,10 @@ mod tests {
         let original: u128 = 1_706_215_421_123_456_789;
         let iso = nanos_to_iso8601_string(original);
         let parsed = parse_iso8601_to_nanos(&iso).expect("roundtrip should succeed");
-        assert_eq!(original, parsed);
+        assert_eq!(
+            i128::try_from(original).expect("the instant fits a signed value"),
+            parsed
+        );
     }
 
     /// Basic (compact) ISO 8601 spellings name the same instant as their extended

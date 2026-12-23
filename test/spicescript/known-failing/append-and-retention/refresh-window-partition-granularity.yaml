@@ -1,0 +1,71 @@
+name: refresh-window-partition-granularity
+duration: 10s
+description: >
+  Known failing (found with #15542): silent row loss on the first load and on
+  every full refresh. With `refresh_data_window` and a `time_partition_column`, the
+  filter for the window compares the partition column with the start of the
+  window itself (its UTC day for a date). A partition value that starts
+  before the window does, which is the bucket of the window's first rows
+  whenever a bucket is longer than a day, or a partition value that is NULL,
+  fails that comparison, so rows inside the window are never loaded, and an
+  append refresh never brings them back: they are older than its mark. One
+  bucket for the whole century stands for every bucket that starts before
+  the window, because a month or a year does so on all but its first days,
+  and this script must fail the same way on every date. PostgreSQL answers
+  each check.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  century: {}
+  century-epoch: { datasets: { events: { time_partition_column: century_epoch, time_partition_format: unix_seconds } } }
+  null-partition: { datasets: { events: { time_partition_column: day_nullable, time_partition_format: date } } }
+  # The century bucket again, loaded by a full refresh.
+  full: { datasets: { events: { acceleration: { refresh_mode: full } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-window-partition-granularity
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      time_partition_column: century_date
+      time_partition_format: date
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_data_window: 1d
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  # Row 1 is ten days old, outside the window of one day; rows 2 and 3 are one
+  # and two hours old, inside it. `day_nullable` is the UTC day, and NULL for
+  # row 3.
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz NOT NULL, century_date date NOT NULL,
+          century_epoch bigint NOT NULL, day_nullable date);
+        INSERT INTO events SELECT i, ts, date_trunc('century', ts AT TIME ZONE 'UTC')::date,
+            extract(epoch FROM date_trunc('century', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::bigint,
+            CASE WHEN i = 3 THEN NULL ELSE (ts AT TIME ZONE 'UTC')::date END
+          FROM (VALUES (1, now() - INTERVAL '10 days'), (2, now() - INTERVAL '2 hours'),
+                       (3, now() - INTERVAL '1 hour')) AS x(i, ts);
+  - start: {}
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
+  # A refresh with nothing new changes nothing.
+  - refresh: events
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
