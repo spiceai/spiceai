@@ -105,12 +105,12 @@ runs:
     - name: Cache testoperator binary
       if: inputs.force_rebuild != 'true' && steps.minio-download.outputs.found != 'true'
       id: cache-testoperator
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restore, not only look up: a hit skips the build below, so the binary must be on disk.
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           target/release/testoperator${{ steps.detect-os.outputs.ext }}
         key: testoperator-${{ steps.detect-os.outputs.os }}-${{ steps.commit-sha.outputs.sha }}
-        lookup-only: true
 
     - name: Setup Rust
       if: inputs.force_rebuild == 'true' || (steps.minio-download.outputs.found != 'true' && steps.cache-testoperator.outputs.cache-hit != 'true')
