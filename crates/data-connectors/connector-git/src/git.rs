@@ -32,7 +32,7 @@ use arrow::{
 use data_components::{arrow::write::MemTable, rate_limit::RateLimiter};
 use datafusion::{
     catalog::Session,
-    common::tree_node::TreeNodeRecursion,
+    common::{Statistics, stats::Precision, tree_node::TreeNodeRecursion},
     datasource::{TableProvider, TableType},
     error::DataFusionError,
     execution::TaskContext,
@@ -43,6 +43,7 @@ use datafusion::{
         SendableRecordBatchStream,
         execution_plan::{Boundedness, EmissionType},
         metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput},
+        statistics::StatisticsArgs,
         stream::RecordBatchReceiverStream,
     },
 };
@@ -512,13 +513,6 @@ impl TableProvider for GitTableProvider {
             return table.scan(state, projection, filters, limit).await;
         }
 
-        let commit = self
-            .client
-            .resolve_commit()
-            .await
-            .boxed()
-            .map_err(DataFusionError::External)?;
-
         let reads = |column: &str| {
             projection.is_none_or(|indices| {
                 indices
@@ -536,9 +530,16 @@ impl TableProvider for GitTableProvider {
             batch_rows: state.config().batch_size(),
             blob_load_lock: blob_load_lock_for(&self.client.cache_path),
         };
+        let (commit, rows) = self
+            .client
+            .resolve_commit(&options, &self.schema)
+            .await
+            .boxed()
+            .map_err(DataFusionError::External)?;
         Ok(Arc::new(GitExec::try_new(
             &self.client,
             commit,
+            rows,
             options,
             Arc::clone(&self.schema),
             projection.cloned(),
@@ -574,6 +575,12 @@ struct GitExec {
     repo_url: String,
     cache_path: PathBuf,
     commit: Oid,
+    /// The rows the scan returns. A commit never changes, so the count is exact.
+    ///
+    /// Without it, `DataFusion` spreads the stream over partitions with a `RepartitionExec`, which
+    /// gathers rows until it has a full batch of them however large they are, so it would hold the
+    /// content of every file.
+    rows: usize,
     options: ReadOptions,
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
@@ -585,6 +592,7 @@ impl GitExec {
     fn try_new(
         client: &GitClient,
         commit: Oid,
+        rows: usize,
         options: ReadOptions,
         schema: SchemaRef,
         projection: Option<Vec<usize>>,
@@ -597,6 +605,7 @@ impl GitExec {
             repo_url: sanitize_repo_url(&client.repo_url),
             cache_path: client.cache_path.clone(),
             commit,
+            rows,
             options,
             schema,
             projection,
@@ -654,6 +663,16 @@ impl ExecutionPlan for GitExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> datafusion::error::Result<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        statistics.num_rows = Precision::Exact(self.rows);
+        Ok(Arc::new(statistics))
     }
 
     fn execute(
@@ -1105,17 +1124,32 @@ impl GitClient {
         Ok(repo)
     }
 
-    /// Fetches from the remote and returns the commit the dataset's reference names.
-    async fn resolve_commit(&self) -> Result<Oid> {
+    /// Fetches from the remote, and returns the commit the dataset's reference names and the number
+    /// of rows a scan of it with `options` returns.
+    async fn resolve_commit(
+        &self,
+        options: &ReadOptions,
+        schema: &SchemaRef,
+    ) -> Result<(Oid, usize)> {
         self.rate_limiter.check_rate_limit().await.ok();
         let cache_guard = cache_mutex_for(&self.cache_path).lock_owned().await;
         let repo = self.get_repository().await?;
         let reference = self.reference.clone();
+        let count_only = ReadOptions {
+            fetch_content: false,
+            fetch_timestamps: false,
+            ..options.clone()
+        };
+        let schema = Arc::clone(schema);
         task::spawn_blocking(move || {
             let _cache_guard = cache_guard;
             let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
-            repo.find_commit(commit).context(GitSnafu)?;
-            Ok(commit)
+            let mut rows = 0;
+            Self::read_commit(&repo, commit, &count_only, &schema, &|| false, |batch| {
+                rows += batch.num_rows();
+                Ok(true)
+            })?;
+            Ok((commit, rows))
         })
         .await
         .context(SpawnBlockingSnafu)?
@@ -1523,7 +1557,14 @@ impl GitClient {
         let mut created_at_builder = TimestampMillisecondBuilder::new();
         let mut updated_at_builder = TimestampMillisecondBuilder::new();
         let mut content_builder = if schema.fields().iter().any(|f| f.name() == "content") {
-            Some(StringBuilder::new())
+            // At its final size, because growing it leaves a trail of freed buffers of up to twice
+            // the size of the content, which the allocator keeps.
+            let bytes = entries
+                .iter()
+                .filter_map(|entry| entry.content.as_ref())
+                .map(String::len)
+                .sum();
+            Some(StringBuilder::with_capacity(entries.len(), bytes))
         } else {
             None
         };
@@ -2797,11 +2838,6 @@ mod tests {
     #[tokio::test]
     async fn a_walk_whose_reader_is_gone_ends_at_the_next_file() {
         let (provider, _directories) = provider_of(&numbered_files(10)).await;
-        let commit = provider
-            .client
-            .resolve_commit()
-            .await
-            .expect("resolve the commit");
         let repo = Repository::open(&provider.client.cache_path).expect("open the clone");
         let options = ReadOptions {
             limit: None,
@@ -2813,6 +2849,12 @@ mod tests {
             batch_rows: DEFAULT_BATCH_ROWS,
             blob_load_lock: Arc::default(),
         };
+        let (commit, rows) = provider
+            .client
+            .resolve_commit(&options, &provider.schema)
+            .await
+            .expect("resolve the commit");
+        assert_eq!(rows, 12);
         let read_until = |entries: usize| {
             let checks = std::cell::Cell::new(0);
             let mut rows = 0;
@@ -2839,30 +2881,113 @@ mod tests {
         assert_eq!(read_until(usize::MAX), (14, 12));
     }
 
+    /// The row count a plan reports as exact is the number of rows it returns, whatever leaves files
+    /// out, because `DataFusion` answers `COUNT(*)` with it.
+    #[tokio::test]
+    async fn the_row_count_of_a_plan_is_exact() {
+        let mut files = numbered_files(10);
+        files.push(("large.txt".to_string(), "x".repeat(2_000)));
+        let (mut provider, _directories) = provider_of(&files).await;
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        let numbered = globset::GlobSetBuilder::new()
+            .add(globset::Glob::new("f*.txt").expect("a valid pattern"))
+            .build()
+            .expect("a valid set");
+        // (include, max_file_bytes, max_files, limit of the query, rows)
+        let cases = [
+            (None, 5_000, 100, None, 13),
+            (None, 1_000, 100, None, 12),
+            (Some(Arc::new(numbered)), 5_000, 100, None, 10),
+            (None, 5_000, 4, None, 4),
+            (None, 5_000, 100, Some(3), 3),
+            (Some(Arc::new(GlobSet::empty())), 5_000, 100, None, 0),
+        ];
+        for (include, max_file_bytes, max_files, limit, rows) in cases {
+            provider.include = include;
+            provider.client.max_file_bytes = max_file_bytes;
+            provider.max_files = max_files;
+            let plan = provider
+                .scan(&state, None, &[], limit)
+                .await
+                .expect("plan the scan");
+            let statistics = datafusion::physical_plan::statistics::StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .expect("compute the statistics");
+            assert_eq!(statistics.num_rows, Precision::Exact(rows));
+            let read = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("read the scan");
+            assert_eq!(read.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+        }
+    }
+
+    /// A query over the content of many files reads them one batch at a time. A `RepartitionExec`
+    /// would gather them all first.
+    #[tokio::test]
+    async fn an_aggregate_over_the_content_does_not_gather_every_file_first() {
+        let (provider, _directories) = provider_of(&numbered_files(10)).await;
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        ctx.register_table("files", Arc::new(provider))
+            .expect("register the table");
+        let plan = ctx
+            .sql("SELECT sum(octet_length(content)) FROM files")
+            .await
+            .expect("plan the query")
+            .create_physical_plan()
+            .await
+            .expect("plan the query's execution");
+        let plan = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan.contains("GitExec: "), "{plan}");
+        assert!(!plan.contains("RepartitionExec"), "{plan}");
+    }
+
     /// A file whose object the clone lost fails the query. It must not go missing from the rows.
     #[tokio::test]
     async fn a_file_whose_object_is_lost_fails_the_scan() {
         let (provider, _directories) = provider_of(&numbered_files(3)).await;
         let ctx = one_row_batches();
         let blob = Oid::hash_object(git2::ObjectType::Blob, b"content of file 1")
-            .expect("hash the content")
-            .to_string();
-        let object = provider
-            .client
-            .cache_path
-            .join(".git/objects")
-            .join(&blob[..2])
-            .join(&blob[2..]);
-        std::fs::remove_file(&object).expect("the clone holds the object as a loose file");
+            .expect("hash the content");
+        // The clone holds its objects in one pack. Write them again as loose objects, without `blob`.
+        let git_dir = provider.client.cache_path.join(".git");
+        let mut kept = Vec::new();
+        {
+            let repo = Repository::open(&git_dir).expect("open the clone");
+            let objects = repo.odb().expect("open the clone's objects");
+            let mut ids = Vec::new();
+            objects
+                .foreach(|id| {
+                    ids.push(*id);
+                    true
+                })
+                .expect("list the objects");
+            assert!(ids.contains(&blob), "the clone starts with the file");
+            for id in ids.into_iter().filter(|id| *id != blob) {
+                let object = objects.read(id).expect("read an object");
+                kept.push((object.kind(), object.data().to_vec()));
+            }
+        }
+        std::fs::remove_dir_all(git_dir.join("objects/pack")).expect("delete the pack");
+        std::fs::create_dir(git_dir.join("objects/pack")).expect("leave an empty pack directory");
+        let repo = Repository::open(&git_dir).expect("open the clone without its pack");
+        let objects = repo.odb().expect("open the empty object store");
+        for (kind, data) in &kept {
+            objects.write(*kind, data).expect("write a loose object");
+        }
 
-        let plan = provider
+        let err = provider
             .scan(&ctx.state(), None, &[], None)
             .await
-            .expect("plan the scan");
-        let err = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-            .await
             .expect_err("a lost file is an error");
-        assert!(err.to_string().contains(&blob), "names the object: {err}");
+        assert!(
+            err.to_string().contains(&blob.to_string()),
+            "names the object: {err}"
+        );
     }
 
     // regression test for #17769
