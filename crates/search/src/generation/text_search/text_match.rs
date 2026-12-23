@@ -688,14 +688,13 @@ impl InMemoryTextMatcher {
                 let mut tokens = analyzer.token_stream(text);
                 while tokens.advance() {
                     let word = &tokens.token().text;
-                    let id = match ids.get(word.as_str()) {
-                        Some(&id) => id,
-                        None => {
-                            let id = u32::try_from(words.len()).ok()?;
-                            ids.insert(word.clone(), id);
-                            words.push(word.clone());
-                            id
-                        }
+                    let id = if let Some(&id) = ids.get(word.as_str()) {
+                        id
+                    } else {
+                        let id = u32::try_from(words.len()).ok()?;
+                        ids.insert(word.clone(), id);
+                        words.push(word.clone());
+                        id
                     };
                     row_words.push(id);
                 }

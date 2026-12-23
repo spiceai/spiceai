@@ -310,7 +310,7 @@ impl MatchPlan {
         let loads = files
             .into_iter()
             .filter_map(|name| by_name.get(name.as_ref()).copied())
-            .map(|read| {
+            .map(move |read| {
                 let read = Arc::clone(read);
                 let path = &runs[read.run_id].path;
                 let plan = Arc::clone(plan);
@@ -327,9 +327,7 @@ impl MatchPlan {
                     }
                     let rows = if shape.by_rows {
                         load_with(store, path, read, shape, decode_rows, move |file| {
-                            Ok(match_bits(&plan.expr, &file)
-                                .map(|bits| bits.rows())
-                                .unwrap_or_default())
+                            Ok(match_bits(&plan.expr, &file).map_or_default(|bits| bits.rows()))
                         })
                         .await?
                     } else {

@@ -269,6 +269,16 @@ fn absorbed_single_file_builders_encode_like_one_build() {
     assert_eq!(run.finish().expect("encode").bytes, fixture());
 }
 
+/// Dictionary blocks where only block `.0` is loaded.
+struct Only<'a>(usize, &'a crate::ContiguousBlocks<'a>);
+impl crate::DictionaryBlocks for Only<'_> {
+    fn block(&self, index: &crate::DictionaryIndex, block: usize) -> Option<&[u8]> {
+        (block == self.0)
+            .then(|| self.1.block(index, block))
+            .flatten()
+    }
+}
+
 #[test]
 fn dictionary_lookups_cross_block_boundaries() {
     // 100 terms in 4 blocks; term i occurs in row i.
@@ -355,14 +365,6 @@ fn dictionary_lookups_cross_block_boundaries() {
     assert_eq!(seen, words[41..=70]);
 
     // With only some blocks loaded, a lookup reads its own block and nothing else.
-    struct Only<'a>(usize, &'a crate::ContiguousBlocks<'a>);
-    impl crate::DictionaryBlocks for Only<'_> {
-        fn block(&self, index: &crate::DictionaryIndex, block: usize) -> Option<&[u8]> {
-            (block == self.0)
-                .then(|| self.1.block(index, block))
-                .flatten()
-        }
-    }
     for (word, block) in [
         ("t000", 0),
         ("t031", 0),

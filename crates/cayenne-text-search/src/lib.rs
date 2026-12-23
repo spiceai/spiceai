@@ -258,17 +258,16 @@ impl RunBuilder {
                 reason: "token before any file"
             }
         );
-        let id = match self.ids.get(term) {
-            Some(&id) => id,
-            None => {
-                let id = self.terms.len();
-                self.ids.insert(term.into(), id);
-                self.terms.push(BuilderTerm {
-                    term: term.into(),
-                    lists: Vec::new(),
-                });
-                id
-            }
+        let id = if let Some(&id) = self.ids.get(term) {
+            id
+        } else {
+            let id = self.terms.len();
+            self.ids.insert(term.into(), id);
+            self.terms.push(BuilderTerm {
+                term: term.into(),
+                lists: Vec::new(),
+            });
+            id
         };
         self.row.push((id, position));
         Ok(())
@@ -377,17 +376,16 @@ impl RunBuilder {
             });
         }
         for term in other.terms {
-            let id = match self.ids.get(&term.term) {
-                Some(&id) => id,
-                None => {
-                    let id = self.terms.len();
-                    self.ids.insert(term.term.clone(), id);
-                    self.terms.push(BuilderTerm {
-                        term: term.term,
-                        lists: Vec::new(),
-                    });
-                    id
-                }
+            let id = if let Some(&id) = self.ids.get(&term.term) {
+                id
+            } else {
+                let id = self.terms.len();
+                self.ids.insert(term.term.clone(), id);
+                self.terms.push(BuilderTerm {
+                    term: term.term,
+                    lists: Vec::new(),
+                });
+                id
             };
             self.terms[id]
                 .lists
@@ -524,10 +522,11 @@ impl RunBuilder {
 
 fn write_varint(bytes: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
-        bytes.push((value as u8) | 0x80);
+        // Low seven bits, with the continuation bit set.
+        bytes.push(value.to_le_bytes()[0] | 0x80);
         value >>= 7;
     }
-    bytes.push(value as u8);
+    bytes.push(value.to_le_bytes()[0]);
 }
 
 /// Read one LEB128 varint from the front of `bytes`.

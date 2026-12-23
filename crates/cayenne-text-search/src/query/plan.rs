@@ -206,6 +206,9 @@ pub(super) struct Phrase {
     pub(super) slop: u32,
 }
 
+/// A (lower, upper) byte range of dictionary terms.
+type TermRange<'a> = (Bound<&'a [u8]>, Bound<Vec<u8>>);
+
 /// Selects dictionary terms. Bounds and elements are already analyzed.
 pub(super) enum Pattern {
     Range {
@@ -224,7 +227,7 @@ pub(super) enum Pattern {
 
 impl Pattern {
     /// The term ranges this pattern reads, as (lower, upper) byte bounds.
-    fn ranges(&self) -> Vec<(Bound<&[u8]>, Bound<Vec<u8>>)> {
+    fn ranges(&self) -> Vec<TermRange<'_>> {
         fn bound(bound: &Bound<String>) -> Bound<&[u8]> {
             bound.as_ref().map(String::as_bytes)
         }

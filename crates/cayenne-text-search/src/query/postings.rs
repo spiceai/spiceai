@@ -102,7 +102,7 @@ impl RowBits {
             u64::MAX;
             usize::try_from(row_count.div_ceil(64)).unwrap_or(0)
         ]);
-        if row_count % 64 != 0
+        if !row_count.is_multiple_of(64)
             && let Some(last) = bits.0.last_mut()
         {
             *last = (1 << (row_count % 64)) - 1;
@@ -415,7 +415,7 @@ pub(super) async fn load_with<D: 'static, T: Send + 'static>(
     path: &Path,
     read: Arc<FileRead>,
     shape: Arc<DecodeShape>,
-    decode: fn(Arc<FileRead>, &[Bytes], &DecodeShape) -> Result<D>,
+    decode: fn(&FileRead, &[Bytes], &DecodeShape) -> Result<D>,
     then: impl FnOnce(D) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let ranges = read
@@ -424,7 +424,7 @@ pub(super) async fn load_with<D: 'static, T: Send + 'static>(
         .map(|(_, range)| range.clone())
         .collect::<Vec<_>>();
     let buffers = read_ranges(store, path, &ranges).await?;
-    match tokio::task::spawn_blocking(move || then(decode(read, &buffers, &shape)?)).await {
+    match tokio::task::spawn_blocking(move || then(decode(&read, &buffers, &shape)?)).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => Err(Error::Cancelled),
@@ -462,11 +462,7 @@ pub(super) async fn read_postings(
 }
 
 /// Decode the posting lists `buffers` (one per `read.requested` entry) of one file.
-fn decode_file(
-    read: Arc<FileRead>,
-    buffers: &[Bytes],
-    shape: &DecodeShape,
-) -> Result<FilePostings> {
+fn decode_file(read: &FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result<FilePostings> {
     let mut postings = (0..shape.terms).map(|_| Vec::new()).collect::<Vec<_>>();
     let mut positions = Vec::new();
     let live_rows = read.row_count.saturating_sub(read.deleted.len() as u64);
@@ -508,7 +504,7 @@ fn decode_file(
 /// Decode a file's posting lists into [`FileRows`](super::matching::FileRows): each leaf term's rows, and each
 /// expansion's rows.
 pub(super) fn decode_rows(
-    read: Arc<FileRead>,
+    read: &FileRead,
     buffers: &[Bytes],
     shape: &DecodeShape,
 ) -> Result<FileRows> {
@@ -534,11 +530,15 @@ pub(super) fn decode_rows(
         })?;
         if shape.leaves[term] {
             let mut bits = RowBits::new(read.row_count);
-            rows.iter().for_each(|&row| bits.insert(row));
+            for &row in &rows {
+                bits.insert(row);
+            }
             terms[term] = Some(bits);
         }
         for &id in &in_expansions[term] {
-            rows.iter().for_each(|&row| expansions[id].insert(row));
+            for &row in &rows {
+                expansions[id].insert(row);
+            }
         }
     }
     Ok(FileRows {
