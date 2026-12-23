@@ -1516,9 +1516,11 @@ fn state_location_problem(
             };
             return problem.map(|problem| (problem, text));
         }
-        // The probe that checks the store keeps the store's answer only as text.
-        if let Some(object_store_occ::headlog::Error::UnsuitableStore { reason }) =
-            error.downcast_ref::<object_store_occ::headlog::Error>()
+        // The probe that checks the store puts the store's answer in its text.
+        if let Some(
+            object_store_occ::headlog::Error::UnsuitableStore { reason }
+            | object_store_occ::headlog::Error::UnconfirmedStore { reason, .. },
+        ) = error.downcast_ref::<object_store_occ::headlog::Error>()
         {
             return problem_named_in(&answer_in(reason)).map(|problem| (problem, reason.clone()));
         }
@@ -1741,6 +1743,58 @@ mod tests {
             ("gs://bucket/state/", object_store),
         ] {
             assert_eq!(checkpoint_page_uploads(location), expected, "{location}");
+        }
+    }
+
+    /// The load retries an open whose probe lost the store, and reports one whose probe
+    /// found the store unsuitable, or was refused, at once.
+    #[test]
+    fn an_open_whose_probe_lost_the_store_is_retried() {
+        use object_store_occ::headlog::Error as HeadLogError;
+
+        let reason = "could not confirm that the store enforces conditional writes: an update at the current version failed with: connection reset";
+        let unconfirmed = |source| HeadLogError::UnconfirmedStore {
+            reason: reason.to_string(),
+            source,
+        };
+        for (error, expected, retried) in [
+            (
+                unconfirmed(object_store::Error::Generic {
+                    store: "S3",
+                    source: "connection reset".into(),
+                }),
+                format!("Acceleration initialization failed: Invalid operation: {reason}"),
+                true,
+            ),
+            (
+                unconfirmed(object_store::Error::NotFound {
+                    path: "state/cayenne/v1/catalog/.probe".to_string(),
+                    source: "404 Not Found".into(),
+                }),
+                format!("Acceleration initialization failed: Invalid operation: {reason}"),
+                false,
+            ),
+            (
+                HeadLogError::UnsuitableStore {
+                    reason: "the store does not support conditional writes".to_string(),
+                },
+                "Acceleration initialization failed: Invalid operation: the store does not support conditional writes".to_string(),
+                false,
+            ),
+        ] {
+            let error = open_failure(
+                "s3://bucket/state/",
+                false,
+                cayenne::CatalogError::InvalidOperationCausedBy {
+                    source: Box::new(error),
+                },
+            );
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                runtime_acceleration::is_transient_object_store_failure(&error),
+                retried,
+                "{expected}"
+            );
         }
     }
 

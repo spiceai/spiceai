@@ -24,7 +24,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
-use crate::{Expected, conditional_put, probe_conditional_writes};
+use crate::{Expected, conditional_put, probe_conditional_writes_with_error};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
 use format::{Batch, Checkpoint, decode_record};
 pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
@@ -36,10 +36,18 @@ pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommi
 pub enum Error {
     #[snafu(display("Invalid head log: {reason}"))]
     Invalid { reason: String },
-    /// The store was not shown to enforce conditional writes, so no log is kept in it.
-    /// `reason` says what the probe found, or why it could not tell.
+    /// The store does not enforce conditional writes, so no log is kept in it.
+    /// `reason` says what the probe found.
     #[snafu(display("{reason}"))]
     UnsuitableStore { reason: String },
+    /// A request failed before the probe could tell whether the store enforces
+    /// conditional writes. `reason` says so, with the text of `source`, which tells
+    /// a caller whether trying again can help.
+    #[snafu(display("{reason}"))]
+    UnconfirmedStore {
+        reason: String,
+        source: object_store::Error,
+    },
     /// A head on a replicated copy lists an object that has not arrived yet.
     #[snafu(display("Head log object has not arrived: {source}"))]
     NotArrived { source: object_store::Error },
@@ -1363,12 +1371,16 @@ async fn load_checkpoint_root(
 }
 
 async fn ensure_store(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {
-    let support = probe_conditional_writes(store, prefix).await;
+    let (support, error) = probe_conditional_writes_with_error(store, prefix).await;
     if support.is_enforced() {
         return Ok(());
     }
-    Err(Error::UnsuitableStore {
-        reason: unsuitable_store_reason(&support),
+    let reason = unsuitable_store_reason(&support);
+    Err(match error {
+        Some(source) if support.refusal_reason().is_none() => {
+            Error::UnconfirmedStore { reason, source }
+        }
+        _ => Error::UnsuitableStore { reason },
     })
 }
 

@@ -110,7 +110,9 @@ The design needs two conditional primitives, which `object_store` and
   `PutMode::Create` remains on the guarded mutable path.
 - **Compare-and-swap on a version** for the head and leases. At open,
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
-  them.
+  them. It sends a write again when the connection is cut before the answer, and
+  reads the probe object back after a refusal to tell whether an earlier copy
+  landed; nothing else writes that object.
 
 Blobs (schemas, statistics, NDV sketches, PK-index objects, cold files'
 statistics and bloom filters) are stored under their table's directory with a

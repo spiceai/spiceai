@@ -25,6 +25,7 @@ limitations under the License.
 //! makes one throwaway object and checks that the store refuses a duplicate
 //! create and an update at a stale version.
 
+use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
 use object_store::{
     Error as ObjectStoreError, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion,
@@ -117,9 +118,10 @@ pub fn is_probe_object(path: &Path) -> bool {
 /// Probes `store` by writing, rewriting and deleting one object under
 /// `prefix`, named `.spice-conditional-write-probe-<uuid>`.
 ///
-/// Makes at most five requests. The probe object is deleted before returning;
-/// a failed delete leaves one small object behind and does not change the
-/// result.
+/// Makes seven requests to a store that enforces both kinds of conditional write:
+/// four writes, a read after each refused one, and the delete. A write whose
+/// connection is cut is sent again. The probe object is deleted before returning; a
+/// failed delete leaves one small object behind and does not change the result.
 pub async fn probe_conditional_writes(
     store: &dyn ObjectStore,
     prefix: &Path,
@@ -190,9 +192,7 @@ async fn run_probe(
     //    accepts it has moved the object to the version it returns.
     let (create, current) = if create_supported {
         match put(store, location, "probe-2", PutMode::Create).await {
-            Err(ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. }) => {
-                (Enforcement::Enforced, first)
-            }
+            Err(err) if is_refusal(&err) => (Enforcement::Enforced, first),
             Ok(version) => (Enforcement::Ignored, version),
             Err(
                 ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. },
@@ -220,16 +220,79 @@ async fn run_probe(
     (ConditionalWriteSupport { create, update }, first_error)
 }
 
+/// How many times [`put`] sends a write again after its connection was cut. Each
+/// cut takes one dead connection out of the client's pool, which can hold several
+/// when requests ran side by side.
+const RESENDS: usize = 4;
+
+/// Writes `body` to the probe object, sending it again when the connection is cut
+/// before the store answers. Succeeds when any copy landed.
+///
+/// Some stores (`MinIO`) close the connection after refusing a write without saying
+/// so, and the probe's own refused writes come right before its other writes. The
+/// client does not send a conditional write again by itself, because the lost one
+/// may have been applied. The probe can, because nothing else writes its object and
+/// each step writes its own `body`. Starting the whole probe over instead would meet
+/// the same closed connection after its next refused write.
 async fn put(
     store: &dyn ObjectStore,
     location: &Path,
     body: &'static str,
     mode: PutMode,
 ) -> Result<UpdateVersion, ObjectStoreError> {
-    store
-        .put_opts(location, body.into(), PutOptions::from(mode))
-        .await
-        .map(UpdateVersion::from)
+    let mut resends = 0;
+    loop {
+        let result = store
+            .put_opts(location, body.into(), PutOptions::from(mode.clone()))
+            .await
+            .map(UpdateVersion::from);
+        match result {
+            Err(err) if resends < RESENDS && connection_was_cut(&err) => {
+                resends += 1;
+                tracing::debug!(
+                    "Sending a conditional-write probe of {location} again ({resends} of {RESENDS}): {err}"
+                );
+            }
+            // An earlier copy, sent here or by the client after a server error, may have
+            // landed and moved the object on, which is what refused this one. A failed
+            // read leaves that unknown, so it is the answer.
+            Err(err) if is_refusal(&err) => {
+                return landed(store, location, body).await?.ok_or(err);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The version the probe object is at if it holds `body`, or `None` if it holds what
+/// another step wrote.
+async fn landed(
+    store: &dyn ObjectStore,
+    location: &Path,
+    body: &str,
+) -> Result<Option<UpdateVersion>, ObjectStoreError> {
+    let object = store.get(location).await?;
+    let version = UpdateVersion {
+        e_tag: object.meta.e_tag.clone(),
+        version: object.meta.version.clone(),
+    };
+    Ok((object.bytes().await? == body.as_bytes()).then_some(version))
+}
+
+/// Whether the store refused a write because its condition did not hold.
+fn is_refusal(err: &ObjectStoreError) -> bool {
+    matches!(
+        err,
+        ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. }
+    )
+}
+
+/// Whether the connection was cut before the store answered, which leaves unknown
+/// whether the store applied the request.
+fn connection_was_cut(err: &ObjectStoreError) -> bool {
+    std::iter::successors(Some(err as &dyn std::error::Error), |err| err.source())
+        .find_map(|err| err.downcast_ref::<HttpError>())
+        .is_some_and(|err| err.kind() == HttpErrorKind::Interrupted)
 }
 
 #[cfg(test)]
@@ -242,7 +305,7 @@ mod tests {
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PutMultipartOptions, PutPayload, PutResult, RenameOptions,
     };
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn prefix() -> Path {
         Path::from("state")
@@ -285,30 +348,92 @@ mod tests {
         assert!(!support.is_enforced());
     }
 
-    /// A store that accepts `If-None-Match`/`If-Match` and ignores them — the
-    /// S3-compatible failure the probe exists to catch.
-    #[derive(Debug)]
-    struct IgnoresConditions(Arc<InMemory>);
+    /// What happened to a put whose answer did not reach the probe.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Cut {
+        /// The store never saw it.
+        Lost,
+        /// The store answered it, and the answer was lost.
+        Answered,
+        /// The store answered it with a server error after applying it, so the client
+        /// sent it again itself and got a refusal.
+        ResentByClient,
+    }
 
-    impl std::fmt::Display for IgnoresConditions {
+    /// A store that can cut the connection under chosen puts, and that can accept
+    /// `If-None-Match`/`If-Match` and ignore them, the S3-compatible failure the
+    /// probe exists to catch.
+    #[derive(Debug, Default)]
+    struct FaultyStore {
+        inner: InMemory,
+        ignores_conditions: bool,
+        /// Refuses every update, at whatever version, as if it were stale.
+        refuses_updates: bool,
+        /// The put accepted whatever its condition, by its number from 1.
+        ignores_condition_of: Option<usize>,
+        /// Fails every read as a store that cannot be reached does.
+        fails_reads: bool,
+        /// The puts whose connection is cut, by their number from 1.
+        cuts: Vec<(usize, Cut)>,
+        puts: AtomicUsize,
+    }
+
+    impl std::fmt::Display for FaultyStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "IgnoresConditions")
+            write!(f, "FaultyStore")
+        }
+    }
+
+    fn cut_connection() -> ObjectStoreError {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        ObjectStoreError::Generic {
+            store: "S3",
+            source: Box::new(HttpError::new(HttpErrorKind::Interrupted, reset)),
         }
     }
 
     #[async_trait]
-    impl ObjectStore for IgnoresConditions {
+    impl ObjectStore for FaultyStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
-            let opts = PutOptions {
-                mode: PutMode::Overwrite,
-                ..opts
+            let number = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
+            let cut = self
+                .cuts
+                .iter()
+                .find_map(|(put, cut)| (*put == number).then_some(*cut));
+            if cut == Some(Cut::Lost) {
+                return Err(cut_connection());
+            }
+            if self.refuses_updates && matches!(opts.mode, PutMode::Update(_)) {
+                return match cut {
+                    Some(_) => Err(cut_connection()),
+                    None => Err(ObjectStoreError::Precondition {
+                        path: location.to_string(),
+                        source: "refused".into(),
+                    }),
+                };
+            }
+            let opts = if self.ignores_conditions || self.ignores_condition_of == Some(number) {
+                PutOptions {
+                    mode: PutMode::Overwrite,
+                    ..opts
+                }
+            } else {
+                opts
             };
-            self.0.put_opts(location, payload, opts).await
+            let result = self.inner.put_opts(location, payload, opts).await;
+            match cut {
+                None => result,
+                Some(Cut::ResentByClient) => Err(ObjectStoreError::Precondition {
+                    path: location.to_string(),
+                    source: "412 Precondition Failed".into(),
+                }),
+                Some(Cut::Lost | Cut::Answered) => Err(cut_connection()),
+            }
         }
 
         async fn put_multipart_opts(
@@ -316,7 +441,7 @@ mod tests {
             location: &Path,
             opts: PutMultipartOptions,
         ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.0.put_multipart_opts(location, opts).await
+            self.inner.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
@@ -324,28 +449,34 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
-            self.0.get_opts(location, options).await
+            if self.fails_reads {
+                return Err(ObjectStoreError::Generic {
+                    store: "S3",
+                    source: "503 Service Unavailable".into(),
+                });
+            }
+            self.inner.get_opts(location, options).await
         }
 
         fn delete_stream(
             &self,
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.0.delete_stream(locations)
+            self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&Path>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.0.list(prefix)
+            self.inner.list(prefix)
         }
 
         async fn list_with_delimiter(
             &self,
             prefix: Option<&Path>,
         ) -> object_store::Result<ListResult> {
-            self.0.list_with_delimiter(prefix).await
+            self.inner.list_with_delimiter(prefix).await
         }
 
         async fn copy_opts(
@@ -354,7 +485,7 @@ mod tests {
             to: &Path,
             options: CopyOptions,
         ) -> object_store::Result<()> {
-            self.0.copy_opts(from, to, options).await
+            self.inner.copy_opts(from, to, options).await
         }
 
         async fn rename_opts(
@@ -363,18 +494,126 @@ mod tests {
             to: &Path,
             options: RenameOptions,
         ) -> object_store::Result<()> {
-            self.0.rename_opts(from, to, options).await
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
     #[tokio::test]
     async fn a_store_that_ignores_conditions_is_caught() {
-        let store = IgnoresConditions(Arc::new(InMemory::new()));
+        let store = FaultyStore {
+            ignores_conditions: true,
+            ..FaultyStore::default()
+        };
         let support = probe_conditional_writes(&store, &prefix()).await;
         assert_eq!(support.create, Enforcement::Ignored, "{support:?}");
         assert_eq!(support.update, Enforcement::Ignored, "{support:?}");
         assert!(support.ignores_conditions());
         assert!(!support.is_enforced());
+    }
+
+    /// Whichever of the probe's writes loses its answer, and whether or not the store
+    /// had applied it, the probe finds what it finds when every answer arrives.
+    #[tokio::test]
+    async fn a_cut_connection_does_not_change_the_result() {
+        for ignores_conditions in [false, true] {
+            let expected = if ignores_conditions {
+                Enforcement::Ignored
+            } else {
+                Enforcement::Enforced
+            };
+            for put in 1..=4 {
+                for (cut, puts) in [(Cut::Lost, 5), (Cut::Answered, 5), (Cut::ResentByClient, 4)] {
+                    let store = FaultyStore {
+                        ignores_conditions,
+                        cuts: vec![(put, cut)],
+                        ..FaultyStore::default()
+                    };
+                    let (support, error) =
+                        probe_conditional_writes_with_error(&store, &prefix()).await;
+                    let case = format!("put {put} {cut:?}, ignores {ignores_conditions}");
+                    assert_eq!(support.create, expected, "{case}");
+                    assert_eq!(support.update, expected, "{case}");
+                    assert!(error.is_none(), "{case}: {error:?}");
+                    assert_eq!(store.puts.load(Ordering::SeqCst), puts, "{case}");
+                    assert_probe_leaves_nothing(&store).await;
+                }
+            }
+        }
+    }
+
+    /// A store that keeps cutting the connection leaves the probe unable to tell,
+    /// after a bounded number of requests and with the store's error.
+    #[tokio::test]
+    async fn a_connection_cut_every_time_is_inconclusive() {
+        let store = FaultyStore {
+            cuts: (3..=100).map(|put| (put, Cut::Lost)).collect(),
+            ..FaultyStore::default()
+        };
+        let (support, error) = probe_conditional_writes_with_error(&store, &prefix()).await;
+        assert_eq!(support.create, Enforcement::Enforced, "{support:?}");
+        assert!(
+            matches!(support.update, Enforcement::Unknown(_)),
+            "{support:?}"
+        );
+        assert!(error.as_ref().is_some_and(connection_was_cut), "{error:?}");
+        assert_eq!(store.puts.load(Ordering::SeqCst), 2 + 1 + RESENDS);
+    }
+
+    /// A refusal of a write that was sent again proves nothing when no earlier copy
+    /// landed: the store refuses updates it should accept.
+    #[tokio::test]
+    async fn a_refused_resend_that_never_landed_is_not_enforcement() {
+        let store = FaultyStore {
+            refuses_updates: true,
+            cuts: vec![(3, Cut::Lost)],
+            ..FaultyStore::default()
+        };
+        let support = probe_conditional_writes(&store, &prefix()).await;
+        assert_eq!(support.create, Enforcement::Enforced, "{support:?}");
+        assert!(
+            matches!(support.update, Enforcement::Unknown(_)),
+            "{support:?}"
+        );
+    }
+
+    /// A store that accepts one write it must refuse is caught although the answer is
+    /// lost and the write sent again is refused.
+    #[tokio::test]
+    async fn an_accepted_write_is_caught_behind_a_refused_resend() {
+        for (put, create, update) in [
+            (2, Enforcement::Ignored, Enforcement::Enforced),
+            (4, Enforcement::Enforced, Enforcement::Ignored),
+        ] {
+            let store = FaultyStore {
+                ignores_condition_of: Some(put),
+                cuts: vec![(put, Cut::Answered)],
+                ..FaultyStore::default()
+            };
+            let support = probe_conditional_writes(&store, &prefix()).await;
+            assert_eq!(support.create, create, "put {put}: {support:?}");
+            assert_eq!(support.update, update, "put {put}: {support:?}");
+        }
+    }
+
+    /// When the probe cannot read back whether a write it sent again had landed, it
+    /// cannot tell, and reports the read's failure rather than the write's refusal: the
+    /// first is an outage that trying again can clear.
+    #[tokio::test]
+    async fn a_failed_read_back_is_inconclusive() {
+        for put in 1..=4 {
+            let store = FaultyStore {
+                fails_reads: true,
+                cuts: vec![(put, Cut::Answered)],
+                ..FaultyStore::default()
+            };
+            let (support, error) = probe_conditional_writes_with_error(&store, &prefix()).await;
+            assert!(!support.is_conclusive(), "put {put}: {support:?}");
+            assert_eq!(support.refusal_reason(), None, "put {put}: {support:?}");
+            assert!(
+                matches!(error, Some(ObjectStoreError::Generic { .. })),
+                "put {put}: {error:?}"
+            );
+        }
     }
 
     /// A partial probe that already saw Ignored or Unsupported is enough to refuse the
