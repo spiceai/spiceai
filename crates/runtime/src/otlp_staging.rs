@@ -91,8 +91,9 @@ limitations under the License.
 //! table**: the file is never read back (there is no recovery from it), so a
 //! crash or restart loses every export acknowledged and not yet committed, and
 //! an export whose background commit fails is lost too (logged as a warning).
-//! Every setting is off unless its environment variable is set; see
-//! [`disk_ack`].
+//! Every setting is off unless its environment variable is set; with none
+//! set, the staged path behaves as it does without the prototype (it only
+//! reads the settings). See [`disk_ack`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -225,6 +226,7 @@ static STAGERS: LazyLock<parking_lot::Mutex<Stagers>> =
 pub(crate) fn check_settings() {
     LazyLock::force(&HOLD_SEND);
     LazyLock::force(&disk_ack::SETTINGS);
+    disk_ack::start();
 }
 
 /// The prototype that acknowledges an export once it is on local disk (see the
@@ -232,7 +234,7 @@ pub(crate) fn check_settings() {
 /// production: an acknowledged export is not yet durable in the table, the
 /// file is never read back, and a crash loses every export acknowledged and
 /// not yet committed. Each setting is an environment variable read once at
-/// startup; unset, it keeps the staged path exactly as it is without it:
+/// startup; with none set, the staged path behaves as it does without them:
 ///
 /// - `SPICE_PROBE_DISK_ACK`: `1` acknowledges an export once its rows are
 ///   appended to a local file and fsynced, then stages and commits it in the
@@ -261,7 +263,7 @@ mod disk_ack {
     use std::time::Duration;
 
     use arrow::array::RecordBatch;
-    use tokio::sync::oneshot;
+    use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
     pub(super) struct Settings {
         /// `SPICE_PROBE_DISK_ACK=1`.
@@ -317,7 +319,23 @@ mod disk_ack {
         SETTINGS.disk_ack
     }
 
-    type Job = (Vec<RecordBatch>, oneshot::Sender<Result<(), String>>);
+    /// An export's rows, its place among the exports its stager keeps (held
+    /// until the writer is done with the rows, even if the export is
+    /// cancelled meanwhile, so the rows waiting for the writer stay within
+    /// that bound), and where to answer with the place once fsynced.
+    type Job = (
+        Vec<RecordBatch>,
+        OwnedSemaphorePermit,
+        oneshot::Sender<Result<OwnedSemaphorePermit, String>>,
+    );
+
+    /// Starts the writers when `SPICE_PROBE_DISK_ACK=1`, so they start (and
+    /// their files open) at startup, not on the first export.
+    pub(super) fn start() {
+        if enabled() {
+            LazyLock::force(&WRITERS);
+        }
+    }
 
     /// One writer thread and file per `SPICE_PROBE_DISK_ACK_FILES`.
     static WRITERS: LazyLock<Vec<mpsc::Sender<Job>>> = LazyLock::new(|| {
@@ -346,7 +364,9 @@ mod disk_ack {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     /// Appends every job waiting (up to 1024) to the file, fsyncs it, then
-    /// answers them; repeats until every sender is gone.
+    /// answers them; repeats until every sender is gone. A file that has
+    /// reached `rotate` bytes is truncated before the next group is written,
+    /// so a group's rows are on disk when it is answered.
     fn run(rx: &mpsc::Receiver<Job>, path: &Path, rotate: u64) {
         let opened = std::fs::OpenOptions::new()
             .create(true)
@@ -376,7 +396,19 @@ mod disk_ack {
             }
             buffer.clear();
             let mut failed: Option<String> = None;
-            for (batches, _) in &group {
+            if written >= rotate {
+                if let Err(error) = file
+                    .set_len(0)
+                    .and_then(|()| std::io::Seek::rewind(&mut file))
+                {
+                    failed = Some(format!("failed to truncate the local file: {error}"));
+                }
+                written = 0;
+            }
+            for (batches, _, _) in &group {
+                if failed.is_some() {
+                    break;
+                }
                 let Some(first) = batches.first() else {
                     continue;
                 };
@@ -401,23 +433,20 @@ mod disk_ack {
                 failed = Some(format!("failed to write the local file: {error}"));
             }
             written = written.saturating_add(u64::try_from(buffer.len()).unwrap_or(u64::MAX));
-            if written >= rotate {
-                if let Err(error) = file
-                    .set_len(0)
-                    .and_then(|()| std::io::Seek::rewind(&mut file))
-                {
-                    failed.get_or_insert(format!("failed to truncate the local file: {error}"));
-                }
-                written = 0;
-            }
-            for (_, reply) in group {
-                let _ = reply.send(failed.clone().map_or(Ok(()), Err));
+            for (_, place, reply) in group {
+                // A failed export's place is released here; so is one whose
+                // export was cancelled (its answer is not received).
+                let _ = reply.send(failed.clone().map_or(Ok(place), Err));
             }
         }
     }
 
-    /// Appends `batches` to a file and waits for the fsync that covers them.
-    pub(super) async fn append(batches: Vec<RecordBatch>) -> Result<(), String> {
+    /// Appends `batches` to a file and waits for the fsync that covers them;
+    /// returns `place` once it has.
+    pub(super) async fn append(
+        batches: Vec<RecordBatch>,
+        place: OwnedSemaphorePermit,
+    ) -> Result<OwnedSemaphorePermit, String> {
         let stopped = || "its local disk writer stopped".to_string();
         let writers = &*WRITERS;
         let index = NEXT.fetch_add(1, Ordering::Relaxed) % writers.len().max(1);
@@ -425,7 +454,7 @@ mod disk_ack {
         writers
             .get(index)
             .ok_or_else(stopped)?
-            .send((batches, reply))
+            .send((batches, place, reply))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
@@ -558,7 +587,8 @@ impl Drop for Turn {
 
 /// Stores `batches`, one export's rows of `signal` in `schema`, the columns
 /// `table` keeps, through a staged batch, and returns once that batch is
-/// committed.
+/// committed (with `SPICE_PROBE_DISK_ACK=1`, once it is fsynced to a local
+/// file: see the module documentation).
 ///
 /// # Errors
 ///
@@ -596,7 +626,7 @@ pub(crate) async fn store_export(
     if disk_ack::enabled() {
         // Prototype (see the module documentation): acknowledge once the
         // export is on local disk, and commit it in the background.
-        disk_ack::append(batches.clone()).await.map_err(|cause| {
+        let place = disk_ack::append(batches.clone(), place).await.map_err(|cause| {
             Status::unavailable(format!(
                 "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
             ))
@@ -658,6 +688,25 @@ impl Waiting {
 }
 
 impl Stager {
+    /// When [`take`] stops holding back a batch of the exports waiting for
+    /// `SPICE_PROBE_MIN_BATCH_ROWS` ([`disk_ack`]); `None` when it does not
+    /// hold one back.
+    fn linger_until(&self) -> Option<tokio::time::Instant> {
+        let min_rows = disk_ack::SETTINGS.min_batch_rows;
+        if min_rows == 0 {
+            return None;
+        }
+        let waiting = self.waiting.lock();
+        let (_, rows, bytes) = batch_of(waiting.exports.iter());
+        if rows >= min_rows || 2 * bytes >= FLUSH_BYTES {
+            return None;
+        }
+        waiting
+            .exports
+            .front()
+            .map(|oldest| oldest.arrived + disk_ack::SETTINGS.linger)
+    }
+
     fn queue(&self, export: Export) {
         {
             let mut waiting = self.waiting.lock();
@@ -848,7 +897,14 @@ fn late_wake(stager: &Stager, lane: usize) -> Option<tokio::time::Instant> {
     if lane == 0 || stager.turns.available_permits() == 0 {
         return None;
     }
-    stager.late_at()
+    let late_at = stager.late_at()?;
+    // A lane that [`take`] holds back for `SPICE_PROBE_MIN_BATCH_ROWS` looks
+    // again once the oldest export has lingered, not at once.
+    Some(
+        stager
+            .linger_until()
+            .map_or(late_at, |until| late_at.max(until)),
+    )
 }
 
 /// Sleeps until `late_at`; never, without one.
