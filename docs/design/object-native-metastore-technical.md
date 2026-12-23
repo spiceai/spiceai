@@ -1896,7 +1896,8 @@ the cascade is not required).
   build. A lookup-index run file under `_lookup_index/` that no run is
   registered for is retired only once a data file it covers is gone, because a
   run's name derives from the files it covers and the same run built again
-  reuses it.
+  reuses it. A text index run under `_fts_index/fts-like-…/` is named for the
+  one data file it covers and follows the same rule, registered or not.
 - **Age is read against the head.** An object's age is the dataset head's
   `LastModified` minus the object's own. No machine's clock and no time in a
   name is used, and an object dated after the head counts as young. A crash's
@@ -2087,6 +2088,7 @@ Model: `window-storage*`.
       <table_id>/deletions/delete_<uuidv7>.arrow
       <table_id>/blobs/<uuidv7>            # schema, statistics, NDV sketches, PK index, cold statistics and blooms
       <table_id>/_lookup_index/…           # lookup-index runs
+      <table_id>/_fts_index/fts-like-…/<data file>.like  # text index runs, one per data file and column
 ```
 
 - **Names never repeat.** Commit numbers in names are zero-padded to 20 digits,

@@ -3770,7 +3770,10 @@ name = "cayenne-text-search"
 version = "2.5.0-unstable"
 dependencies = [
  "blake3",
+ "bytes",
+ "memchr",
  "object_store 0.13.2",
+ "roaring",
  "snafu",
  "tantivy",
  "tokio",

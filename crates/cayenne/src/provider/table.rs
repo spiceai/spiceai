@@ -4895,6 +4895,8 @@ pub struct CayenneTableProvider {
     /// runs at a time, and [`Self::sweep_orphan_files_now`] and
     /// [`Self::drain_in_flight_maintenance`] wait for a scheduled one.
     orphan_sweep_running: Arc<tokio::sync::Mutex<()>>,
+    /// The background builds of the text index ([`super::like_index`]).
+    like_index_builds: Arc<super::like_index::LikeIndexBuilds>,
     /// Staging snapshot IDs whose WALs belong to prepared appends in this
     /// process. `ensure_no_incomplete_write` ignores these WALs so CDC Stage A
     /// can continue while a previous Stage B is pending; after restart the set
@@ -12496,6 +12498,7 @@ impl CayenneTableProvider {
         // full rewrite moves the current snapshot) go to the retired ledger too.
         self.adopt_durable_retirements().await;
         self.maybe_schedule_orphan_sweep();
+        self.maybe_schedule_like_index_build();
         if self.reclaims_snapshots_from_committed_state() {
             // Every snapshot that left the live set is in the retirement record,
             // adopted into the retired ledger above, and the retirement sweep
@@ -14459,6 +14462,7 @@ impl CayenneTableProvider {
     pub(crate) async fn invalidate_retired_paths(&self, paths: HashSet<ObjectStorePath>) {
         self.file_dictionary_columns.forget(&paths);
         self.context.predicate_cache().retire(&paths);
+        self.context.like_index().retire(&paths);
         self.context.file_aggregate_cache().retire(&paths);
         self.context
             .file_format()
@@ -15696,8 +15700,9 @@ impl CayenneTableProvider {
                 allowed = batch
                     .iter()
                     .filter(|key| {
-                        key.split_once('/')
-                            .is_none_or(|(dir, _)| dir != LOOKUP_INDEX_DIR_NAME)
+                        key.split_once('/').is_none_or(|(dir, _)| {
+                            dir != LOOKUP_INDEX_DIR_NAME && dir != cayenne_text_search::INDEX_DIR
+                        })
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -18309,6 +18314,7 @@ impl CayenneTableProvider {
             last_orphan_sweep: Arc::new(ParkingMutex::new(Instant::now())),
             index_run_covers: Arc::new(ParkingMutex::new(HashMap::new())),
             orphan_sweep_running: Arc::new(tokio::sync::Mutex::new(())),
+            like_index_builds: Arc::default(),
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
             inline_flush_staging: Arc::new(ParkingMutex::new(HashSet::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
@@ -21392,6 +21398,7 @@ impl CayenneTableProvider {
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
             index_run_covers: Arc::clone(&self.index_run_covers),
             orphan_sweep_running: Arc::clone(&self.orphan_sweep_running),
+            like_index_builds: Arc::clone(&self.like_index_builds),
             inflight_staging_appends: Arc::clone(&self.inflight_staging_appends),
             inline_flush_staging: Arc::clone(&self.inline_flush_staging),
             staging_deletes_after_commit: Arc::clone(&self.staging_deletes_after_commit),
@@ -34048,7 +34055,8 @@ impl CayenneTableProvider {
     /// derived from the files it covers, so only once one is gone can the name
     /// never be registered again and its file be deleted. Covers the run files
     /// no index sync reconsiders: those of a removed index, and of a table no
-    /// longer written. Returns the keys retired.
+    /// longer written. Text index runs ([`super::like_index`]) follow the same
+    /// rule, registered or not. Returns the keys retired.
     async fn retire_unregistered_index_runs(
         &self,
         native: &crate::metastore::object_native::ObjectNativeCatalog,
@@ -34066,6 +34074,7 @@ impl CayenneTableProvider {
             .into_iter()
             .map(|run| (run.index_key, run.run_name))
             .collect();
+        let text_runs = Self::text_index_runs(table_prefix, objects, &registered);
         let config = self.require_object_store()?;
         let mut listed: HashSet<String> = HashSet::new();
         let mut retired = Vec::new();
@@ -34126,6 +34135,14 @@ impl CayenneTableProvider {
             };
             unregistered.push((key, name, files, relative));
         }
+        unregistered.extend(text_runs.iter().map(|(key, name, file, run_key)| {
+            (
+                key.as_str(),
+                name.as_str(),
+                vec![file.clone()],
+                run_key.as_str(),
+            )
+        }));
         if !unregistered.is_empty() && self.table_writes.allows() {
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
@@ -34160,7 +34177,10 @@ impl CayenneTableProvider {
         if let Some(keys) = self.catalog.retired_files(table_id).await? {
             let pending: Vec<String> = keys
                 .into_iter()
-                .filter(|key| key.starts_with(super::constants::LOOKUP_INDEX_DIR_NAME))
+                .filter(|key| {
+                    key.starts_with(super::constants::LOOKUP_INDEX_DIR_NAME)
+                        || key.starts_with(cayenne_text_search::INDEX_DIR)
+                })
                 .collect();
             if !pending.is_empty() {
                 let now = Instant::now();
@@ -34176,6 +34196,294 @@ impl CayenneTableProvider {
         }
         retired.sort();
         Ok(retired)
+    }
+
+    /// Every text index run of the table, registered or found among `objects`:
+    /// its index key, its name, the data file it covers, and its key relative to
+    /// the table's directory.
+    fn text_index_runs(
+        table_prefix: &ObjectStorePath,
+        objects: &[ObjectMeta],
+        registered: &HashSet<(String, String)>,
+    ) -> Vec<(String, String, String, String)> {
+        let listed = objects.iter().filter_map(|meta| {
+            let relative = crate::object_relative(table_prefix, &meta.location)?;
+            let mut parts = relative.split('/');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(dir), Some(key), Some(name), None)
+                    if dir == cayenne_text_search::INDEX_DIR =>
+                {
+                    Some((key.to_string(), name.to_string()))
+                }
+                _ => None,
+            }
+        });
+        let runs: std::collections::BTreeSet<(String, String)> =
+            listed.chain(registered.iter().cloned()).collect();
+        runs.into_iter()
+            .filter(|(key, _)| super::like_index::owns_index_key(key))
+            .filter_map(|(key, name)| {
+                let file = cayenne_text_search::containment::covered_file(&name)?.to_string();
+                let run_key = Self::text_index_run_key(&key, &name);
+                Some((key, name, file, run_key))
+            })
+            .collect()
+    }
+
+    /// A text index run's key relative to the table's directory.
+    fn text_index_run_key(index_key: &str, run_name: &str) -> String {
+        format!("{}/{index_key}/{run_name}", cayenne_text_search::INDEX_DIR)
+    }
+
+    /// A query scan's view of the table's text index, or `None` for a table
+    /// whose storage cannot hold one.
+    fn like_index_scan(&self) -> Option<Arc<super::like_index::LikeIndexScan>> {
+        if !self.data_in_object_native_location() {
+            return None;
+        }
+        let store = Arc::clone(&self.require_object_store().ok()?.store);
+        let table_root = ObjectStorePath::from(self.snapshot_root_key_prefix().ok()?);
+        let request_build = self.weak_self.get().cloned().map(|weak| {
+            Arc::new(move || {
+                if let Some(table) = weak.upgrade() {
+                    table.maybe_schedule_like_index_build();
+                }
+            }) as Arc<dyn Fn() + Send + Sync>
+        });
+        Some(Arc::new(super::like_index::LikeIndexScan::new(
+            Arc::clone(self.context.like_index()),
+            super::like_index::RunSource {
+                catalog: Arc::clone(&self.catalog),
+                table_id: self.table_metadata.table_id.clone(),
+                store,
+                table_root,
+                pool: Arc::clone(&self.context.runtime_env().memory_pool),
+                request_build,
+            },
+        )))
+    }
+
+    /// Whether this instance may build text index runs now.
+    fn may_build_like_index(&self) -> bool {
+        self.data_in_object_native_location()
+            && self.maintenance_still_admitted()
+            && self.table_writes.allows()
+            && self.ensure_publication_outcome_known().is_ok()
+    }
+
+    /// Index the files that have no text index run in the background, when
+    /// queries search a column and no pass runs or ran just now. Costs one lock
+    /// on a table no query searches.
+    fn maybe_schedule_like_index_build(&self) {
+        if self.context.like_index().admitted_columns().is_empty()
+            || !self.may_build_like_index()
+            || !self.like_index_builds.due()
+        {
+            return;
+        }
+        // Taken before the spawn, so a drain that starts after this returns
+        // waits for the pass.
+        let Ok(running) = Arc::clone(&self.like_index_builds.running).try_lock_owned() else {
+            return;
+        };
+        let table = self.clone_for_write();
+        let settle = *self.like_index_builds.settle.lock();
+        let _pass = super::compaction::try_spawn_compaction(
+            self.maintenance_runtime.as_ref(),
+            async move {
+                let _running = running;
+                if let Err(error) = table.build_like_index_runs(settle, true).await {
+                    tracing::debug!(
+                        table = table.table_name(),
+                        %error,
+                        "A text index pass stopped; the next one continues"
+                    );
+                }
+            },
+        );
+    }
+
+    /// Build and register the text index runs that the searched columns lack
+    /// over the live files, newest first, one at a time. A `paced` pass rests
+    /// after each run for as long as it took. Returns how many it registered.
+    /// The caller holds [`super::like_index::LikeIndexBuilds::running`].
+    async fn build_like_index_runs(&self, settle: Duration, paced: bool) -> Result<usize> {
+        use cayenne_text_search::containment;
+
+        let columns = self.context.like_index().admitted_columns();
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(0);
+        };
+        if columns.is_empty() || !self.may_build_like_index() {
+            return Ok(0);
+        }
+        let table_id = self.table_metadata.table_id.as_str();
+        let mut snapshots: Vec<String> = self.protected_snapshots.load().keys().cloned().collect();
+        snapshots.push(self.current_snapshot_id());
+        // Newest first: a data file's name starts with its creation time.
+        let mut live: std::collections::BTreeMap<String, (String, u64)> =
+            std::collections::BTreeMap::new();
+        for snapshot in &snapshots {
+            for file in self.catalog.get_snapshot_files(table_id, snapshot).await? {
+                let name = super::lookup_index::file_name(&file.file_path).to_string();
+                if Self::is_compactable_data_file(&name) {
+                    let key = self.data_file_key(snapshot, &file.file_path);
+                    let bytes = u64::try_from(file.file_size_bytes).unwrap_or(0);
+                    live.insert(name, (key, bytes));
+                }
+            }
+        }
+        let files = self.like_index_builds.start_pass(
+            live.iter()
+                .rev()
+                .map(|(name, (_, bytes))| (name.clone(), *bytes))
+                .collect(),
+            settle,
+        );
+        let registered: HashSet<(String, String)> = self
+            .catalog
+            .list_index_runs(table_id)
+            .await?
+            .into_iter()
+            .map(|run| (run.index_key, run.run_name))
+            .collect();
+        let store = Arc::clone(&self.require_object_store()?.store);
+        let table_root = ObjectStorePath::from(self.snapshot_root_key_prefix()?);
+        let mut closed = self.maintenance_close.subscribe();
+        let mut built = 0;
+        for (name, bytes) in files {
+            for column in &columns {
+                let index_key = containment::index_key(column);
+                let run_name = containment::run_name(&name);
+                if registered.contains(&(index_key.clone(), run_name.clone()))
+                    || self.like_index_builds.is_declined(&index_key, &name)
+                {
+                    continue;
+                }
+                if !self.may_build_like_index() {
+                    return Ok(built);
+                }
+                // Shutdown waits for a build it lets start.
+                let Some(tracked) = super::compaction::try_track_compaction_pass() else {
+                    return Ok(built);
+                };
+                let started = Instant::now();
+                let input = super::like_index::BuildInput {
+                    store: Arc::clone(&store),
+                    path: crate::object_child(&table_root, &live[&name].0),
+                    name: name.clone(),
+                    bytes,
+                    column: Arc::clone(column),
+                };
+                let run = super::like_index::build_run(
+                    input,
+                    &self.context.runtime_env().memory_pool,
+                    Arc::clone(&self.maintenance_closed),
+                )
+                .await;
+                match run {
+                    Ok((run, row_count)) => {
+                        if self
+                            .register_like_index_run(
+                                native,
+                                &store,
+                                &table_root,
+                                &index_key,
+                                &name,
+                                run,
+                                row_count,
+                            )
+                            .await?
+                        {
+                            built += 1;
+                            self.context.like_index().note_built();
+                        }
+                    }
+                    Err(super::like_index::NoRun::Ineligible(reason)) => {
+                        self.like_index_builds.decline(&index_key, &name);
+                        self.context.like_index().note_declined();
+                        tracing::debug!(
+                            table = self.table_name(),
+                            file = name.as_str(),
+                            column = column.as_ref(),
+                            reason,
+                            "A data file gets no text index; searches read its column"
+                        );
+                    }
+                    Err(super::like_index::NoRun::Failed(error)) => tracing::debug!(
+                        table = self.table_name(),
+                        file = name.as_str(),
+                        column = column.as_ref(),
+                        error,
+                        "Could not index a data file's text; the next pass tries again"
+                    ),
+                }
+                drop(tracked);
+                if paced {
+                    tokio::select! {
+                        biased;
+                        _ = closed.wait_for(|closed| *closed) => return Ok(built),
+                        () = tokio::time::sleep(started.elapsed()) => {}
+                    }
+                }
+            }
+        }
+        Ok(built)
+    }
+
+    /// Upload `run`, over the data file `file`, then register it. Returns
+    /// whether it was registered: not when the data file is gone by now.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one run's destination, identity and contents"
+    )]
+    async fn register_like_index_run(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        store: &Arc<dyn ObjectStore>,
+        table_root: &ObjectStorePath,
+        index_key: &str,
+        file: &str,
+        run: Vec<u8>,
+        row_count: u64,
+    ) -> Result<bool> {
+        let record = super::like_index::run_record(
+            &self.table_metadata.table_id,
+            index_key,
+            file,
+            row_count,
+            run.len(),
+        );
+        if !self.may_build_like_index() {
+            return Ok(false);
+        }
+        crate::full_text_index::upload(
+            store,
+            &crate::full_text_index::object_path(table_root, &record),
+            run,
+        )
+        .await
+        .map_err(|source| Error::ObjectStore {
+            operation: "write a text index run",
+            table: self.table_metadata.table_name.clone(),
+            source,
+        })?;
+        if !self.may_build_like_index() {
+            return Ok(false);
+        }
+        native
+            .register_index_run_covering(
+                &record,
+                &[file.to_string()],
+                &Self::text_index_run_key(index_key, &record.run_name),
+                &self.uncommitted_files.held_keys(),
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })
     }
 
     /// Run the orphan sweep in the background when it is due: after a commit or
@@ -34675,6 +34983,8 @@ impl CayenneTableProvider {
         }
         // And behind a scheduled orphan sweep.
         drop(self.orphan_sweep_running.lock().await);
+        // And behind a text index build.
+        drop(self.like_index_builds.running.lock().await);
         // And behind a snapshot-directory sweep still deleting files: its
         // detached unlinks hold the deletion fence and none of the flags above.
         drop(self.file_deletion_fence.read().await);
@@ -62079,6 +62389,43 @@ impl CayenneTableProvider {
         self.context.predicate_cache().fill_waiters(name)
     }
 
+    /// Text index accounting for this table: runs built, and conjuncts decided
+    /// from a run or left to the scan. Exposed so tests can require that a scan
+    /// used the index.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn like_index_counters(&self) -> crate::like_index::LikeIndexCounters {
+        self.context.like_index().counters()
+    }
+
+    /// Drops what this table holds in memory of its text index, so the next
+    /// search reads the runs again. For tests.
+    #[doc(hidden)]
+    pub fn drop_like_index_entries(&self) {
+        self.context.like_index().drop_entries();
+    }
+
+    /// Set how long a small file must have been live before a background text
+    /// index pass indexes it. For tests.
+    #[doc(hidden)]
+    pub fn set_like_index_settle(&self, settle: Duration) {
+        *self.like_index_builds.settle.lock() = settle;
+    }
+
+    /// Run a text index pass over every live file now, after any scheduled one
+    /// finishes, without waiting for files to settle. Returns how many runs it
+    /// registered. For tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table's state cannot be read, or a run cannot
+    /// be uploaded or registered.
+    #[doc(hidden)]
+    pub async fn build_like_index_now(&self) -> Result<usize> {
+        let _running = self.like_index_builds.running.lock().await;
+        self.build_like_index_runs(Duration::ZERO, false).await
+    }
+
     /// Per-file aggregate cache accounting for this table: aggregate runs that
     /// used the cache, files answered from it, files computed to fill it, and
     /// entries resident. Exposed so tests can require that a query answered
@@ -64043,6 +64390,7 @@ impl CayenneTableProvider {
         let predicate_scan = super::predicate_cache::PredicateCacheScan::for_filters(
             self.context.predicate_cache(),
             scan_filters,
+            || self.like_index_scan(),
         );
         let listing_scan_start = Instant::now();
         let main_plan_result = self
@@ -66586,6 +66934,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // An idle table's orphans are reclaimed on this tick as well as after
         // its commits.
         self.maybe_schedule_orphan_sweep();
+        self.maybe_schedule_like_index_build();
 
         // Observe the query-health signal — protected-snapshot runs a scan must
         // merge (read amplification, the ingest→query coupling) — and cgroup

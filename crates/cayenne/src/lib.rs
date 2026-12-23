@@ -129,6 +129,13 @@ pub mod lookup_index {
     pub use crate::provider::lookup_index::{LookupIndexCounters, LookupIndexVerification};
 }
 
+/// Text index accounting, so a check can prove a scan answered a `LIKE` from
+/// the index. Not a stable API.
+#[doc(hidden)]
+pub mod like_index {
+    pub use crate::provider::like_index::LikeIndexCounters;
+}
+
 /// Predicate cache accounting, so a check can prove a scan answered an
 /// expensive conjunct from the cache. Not a stable API.
 #[doc(hidden)]

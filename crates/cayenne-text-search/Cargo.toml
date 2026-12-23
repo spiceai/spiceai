@@ -10,7 +10,10 @@ version.workspace = true
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
+memchr = "2"
 object_store.workspace = true
+roaring.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]

@@ -376,10 +376,12 @@ pub fn set_global_memory_budget(bytes: u64) {
 /// Bound the predicate cache and the per-file aggregate cache, which together
 /// may hold `bytes`, evicting what no longer fits. The runtime sizes `bytes`
 /// from its memory and counts it in what it reserves for Cayenne. The predicate
-/// cache takes two thirds and the per-file aggregate cache one third.
+/// cache takes two thirds and the per-file aggregate cache one third. The text
+/// index borrows what it holds from the predicate cache, up to half of it.
 pub fn set_scan_cache_budget(bytes: u64) {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     super::predicate_cache::set_budget(bytes / 3 * 2);
+    super::like_index::set_budget(bytes / 3);
     super::file_aggregate_cache::set_budget(bytes / 3);
 }
 

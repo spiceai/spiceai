@@ -158,9 +158,32 @@ const WRITE_CONJUNCT_IDLE: std::time::Duration = std::time::Duration::from_mins(
 static STORE: LazyLock<Mutex<Store<EntryKey, CachedRows>>> =
     LazyLock::new(|| Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)));
 
+/// The bytes the store may hold, and those of them lent to the text index.
+struct Budget {
+    bytes: usize,
+    lent: usize,
+}
+
+static BUDGET: Mutex<Budget> = Mutex::new(Budget {
+    bytes: DEFAULT_BUDGET_BYTES,
+    lent: 0,
+});
+
 /// Bounds the store by `bytes`, evicting what no longer fits.
 pub(crate) fn set_budget(bytes: usize) {
-    STORE.lock().resize(bytes);
+    let mut budget = BUDGET.lock();
+    budget.bytes = bytes;
+    STORE.lock().resize(bytes.saturating_sub(budget.lent));
+}
+
+/// Takes the `bytes` the text index ([`super::like_index`]) holds now out of
+/// the store's budget, so the two never hold more than it together.
+pub(crate) fn lend_budget(bytes: usize) {
+    let mut budget = BUDGET.lock();
+    if budget.lent != bytes {
+        budget.lent = bytes;
+        STORE.lock().resize(budget.bytes.saturating_sub(bytes));
+    }
 }
 
 /// Distinguishes the entries of one [`PredicateCache`] (one table) from
@@ -371,7 +394,7 @@ fn file_name(path: &Path) -> &str {
 /// budget: a copy whose containers hold no spare capacity, since a bitmap
 /// built a range at a time can hold up to twice what [`entry_bytes`] counts.
 /// Computed before the store's lock is taken for a whole-file fill.
-fn stored(positions: &RoaringTreemap) -> (Arc<RoaringTreemap>, usize) {
+pub(super) fn stored(positions: &RoaringTreemap) -> (Arc<RoaringTreemap>, usize) {
     let positions = compact(positions);
     let bytes = entry_bytes(&positions);
     (positions, bytes)
@@ -1119,16 +1142,28 @@ struct AdmittedConjunct {
 pub(crate) struct PredicateCacheScan {
     cache: Arc<PredicateCache>,
     admitted: OnceLock<Arc<[AdmittedConjunct]>>,
+    /// Decides the searches the cache leaves from the table's text index.
+    like_index: Option<Arc<super::like_index::LikeIndexScan>>,
 }
 
 impl PredicateCacheScan {
     /// A scan view for a query whose filters are `filters`, or `None` when no
     /// filter can hold a conjunct worth caching, so the scan registers nothing.
-    pub(crate) fn for_filters(cache: &Arc<PredicateCache>, filters: &[Expr]) -> Option<Arc<Self>> {
+    ///
+    /// `like_index` gives the scan's view of the table's text index. It is asked
+    /// only when a filter may hold a search the index answers.
+    pub(crate) fn for_filters(
+        cache: &Arc<PredicateCache>,
+        filters: &[Expr],
+        like_index: impl FnOnce() -> Option<Arc<super::like_index::LikeIndexScan>>,
+    ) -> Option<Arc<Self>> {
         filters.iter().any(may_hold_cacheable_conjunct).then(|| {
             Arc::new(Self {
                 cache: Arc::clone(cache),
                 admitted: OnceLock::new(),
+                like_index: super::like_index::may_answer(filters)
+                    .then(like_index)
+                    .flatten(),
             })
         })
     }
@@ -1139,10 +1174,14 @@ impl PredicateCacheScan {
         self: &Arc<Self>,
         file_schema: Arc<Schema>,
     ) -> Arc<dyn VortexRuntimeAccessPlanProvider> {
-        Arc::new(PredicateCacheAccessPlanProvider {
+        let cache = Arc::new(PredicateCacheAccessPlanProvider {
             scan: Arc::clone(self),
-            file_schema,
-        })
+            file_schema: Arc::clone(&file_schema),
+        });
+        match &self.like_index {
+            Some(index) => index.provider(file_schema, cache),
+            None => cache,
+        }
     }
 }
 
@@ -1432,7 +1471,7 @@ fn is_expensive(conjunct: &PhysicalExprRef) -> bool {
     over_json
 }
 
-fn string_value(value: &ScalarValue) -> Option<&str> {
+pub(super) fn string_value(value: &ScalarValue) -> Option<&str> {
     match value {
         ScalarValue::Utf8(Some(value))
         | ScalarValue::LargeUtf8(Some(value))

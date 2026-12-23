@@ -245,7 +245,6 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     }
 
     /// Bytes the store's entries count against its budget.
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
