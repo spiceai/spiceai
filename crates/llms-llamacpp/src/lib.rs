@@ -757,12 +757,12 @@ impl LlamaCpp {
             Some(StopConfiguration::StringArray(s)) => s.clone(),
             None => Vec::new(),
         };
-        let stopped = || api_error("the llama.cpp decode thread has stopped");
+        let mut jobs = Vec::with_capacity(choices);
         let mut receivers = Vec::with_capacity(choices);
         for tools in matchers {
             let (events, rx) = mpsc::channel(STREAM_BUFFER);
             let reply = reader.clone();
-            let job = Job {
+            jobs.push(Job {
                 // A reply read by a format's markers carries its own reasoning and calls.
                 reasoning: reasoning_parser(template, prompt.markup()).filter(|_| reply.is_none()),
                 prompt: prompt.clone(),
@@ -786,11 +786,11 @@ impl LlamaCpp {
                 require_tool_call,
                 stopping: self.decoder.stopping(),
                 events,
-            };
-            if !self.decoder.decode(job) {
-                return Err(stopped());
-            }
+            });
             receivers.push(rx);
+        }
+        if !self.decoder.decode(jobs) {
+            return Err(api_error("the llama.cpp decode thread has stopped"));
         }
         Ok(receivers)
     }
@@ -4619,12 +4619,19 @@ mod tests {
         );
     }
 
-    /// The job that `work` asks the decode thread for.
-    fn decoding(work: Work) -> Job {
+    /// The jobs that `work` asks the decode thread for.
+    fn decoding_all(work: Work) -> Vec<Job> {
         match work {
-            Work::Decode(job) => *job,
+            Work::Decode(jobs) => jobs,
             Work::Stop => panic!("the engine queues a job"),
         }
+    }
+
+    /// The one job that `work` asks the decode thread for.
+    fn decoding(work: Work) -> Job {
+        let mut jobs = decoding_all(work);
+        assert_eq!(jobs.len(), 1, "a request for one choice queues one job");
+        jobs.remove(0)
     }
 
     /// A gpt-oss-style template whose generation prompt goes on from `<|start|>assistant` with
@@ -4714,6 +4721,24 @@ mod tests {
         let rx = receivers.into_iter().next().expect("one choice");
         let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
         (llama, prompt.into_text(), sampling, out, rx)
+    }
+
+    /// A request's choices reach the decode thread as one piece of work, so it never starts the
+    /// first before the others are queued.
+    #[test]
+    fn a_request_s_choices_are_queued_together() {
+        let (llama, queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let req = serde_json::json!({
+            "model": "gpt-oss",
+            "messages": [{ "role": "user", "content": "What is the capital of France?" }],
+            "n": 3,
+        });
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let receivers = submitted(&llama, &req).expect("the request is queued");
+        assert_eq!(receivers.len(), 3);
+        let work = queued.try_recv().expect("the request's work");
+        assert_eq!(decoding_all(work).len(), 3);
+        assert!(queued.try_recv().is_err(), "nothing else is queued");
     }
 
     /// A long conversation takes a while to render, in which the thread a request came in on
@@ -6579,9 +6604,8 @@ mod tests {
         }))
         .expect("a request");
         let decoder = std::thread::spawn(move || {
-            for _ in 0..n {
-                let (_, _, mut out) =
-                    Output::new(decoding(queued.recv().expect("a job per choice")));
+            for job in decoding_all(queued.recv().expect("the request's work")) {
+                let (_, _, mut out) = Output::new(job);
                 out.begin(true);
                 let finish = generate_harmony(&mut out, reply)
                     .0

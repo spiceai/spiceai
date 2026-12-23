@@ -1019,6 +1019,9 @@ pub struct VortexConfig {
     /// table's identity.
     #[serde(skip)]
     pub partition_spec: Option<std::sync::Arc<[PartitionSpecField]>>,
+    /// The running engine's spill codec. It does not affect the stored table format.
+    #[serde(skip)]
+    pub spill_compression: datafusion::config::SpillCompression,
     /// Runtime-global footer metadata cache size in MB, when explicitly configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_cache_mb: Option<usize>,
@@ -1833,6 +1836,7 @@ impl Default for VortexConfig {
     fn default() -> Self {
         Self {
             partition_spec: None,
+            spill_compression: datafusion::config::SpillCompression::default(),
             footer_cache_mb: None,
             segment_cache_mb: 256,
             // Derive intra-file decode concurrency from target partitions and the

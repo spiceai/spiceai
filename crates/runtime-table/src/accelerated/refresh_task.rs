@@ -1542,6 +1542,7 @@ impl RefreshTask {
         let write = super::sink::RefreshWrite {
             superseded: table_counts.then(|| Arc::clone(&superseded)),
             row_versions,
+            as_one_write: true,
         };
         let landed = publication.clone();
         let insert = async move {

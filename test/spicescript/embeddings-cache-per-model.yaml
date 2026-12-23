@@ -1,0 +1,101 @@
+name: embeddings-cache-per-model
+duration: 10s
+description: >
+  With the embeddings cache on, embedding models that share a provider model
+  but not their `params` each return their own vectors for the same text, over
+  `/v1/embeddings` and for the text of a vector search. Each model still
+  reads its own entries from the cache.
+
+# The expected Model2Vec vectors were worked out from the model's
+# `tokenizer.json` and `model.safetensors`, not read from Spice.
+
+sources:
+  # An OpenAI-compatible embeddings API with two endpoints that serve a model
+  # of the same name, each giving every text one fixed vector of its own.
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: embeddings-cache-per-model
+  runtime:
+    caching:
+      # Longer than the run, so no entry expires between two requests.
+      embeddings: { enabled: true, item_ttl: 10m }
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: full
+    - from: model2vec:minishlab/potion-base-2M
+      name: first_three
+      params: { embed_max_token_length: 3 }
+    - from: model2vec:minishlab/potion-base-2M
+      name: raw
+      params: { normalize: false }
+    - from: openai:mock-embedder
+      name: emb_a
+      params: { endpoint: '${sources.api.url}/a/v1', openai_api_key: test }
+    - from: openai:mock-embedder
+      name: emb_b
+      params: { endpoint: '${sources.api.url}/b/v1', openai_api_key: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs_a
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: emb_a, row_id: [id] }]
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs_b
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: emb_b, row_id: [id] }]
+
+steps:
+  # One row, so each request embeds one text and the fixed answers fit it.
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,hello world\n"
+  - source-exec:
+      api:
+        - |
+          path: /a/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}], "model": "mock-embedder", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+        - |
+          path: /b/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.0, 1.0]}], "model": "mock-embedder", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+  - start: {}
+
+  # The dataset of each endpoint holds that endpoint's vector.
+  - query: SELECT array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM docs_a
+    expect: { rows: [['1.0', '0.0']] }
+  - query: SELECT array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM docs_b
+    expect: { rows: [['0.0', '1.0']] }
+
+  # The same text to three models of one Model2Vec repository.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "full", "input": "The food was delicious"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/0, matches: '^0\.03378' }, { pointer: /data/0/embedding/1, matches: '^-0\.07906' } ] }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "first_three", "input": "The food was delicious"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/0, matches: '^0\.06034' }, { pointer: /data/0/embedding/1, matches: '^-0\.05474' } ] }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "raw", "input": "The food was delicious"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/0, matches: '^0\.8425' }, { pointer: /data/0/embedding/1, matches: '^-1\.9720' } ] }
+
+  # Each search embeds its text with its own dataset's model, so the one row
+  # scores 1. The other endpoint's vector is orthogonal and scores 0.5.
+  - query: SELECT id, _score FROM vector_search(docs_a, 'greeting', 1)
+    expect: { rows: [['1', '1.0']] }
+  - query: SELECT id, _score FROM vector_search(docs_b, 'greeting', 1)
+    expect: { rows: [['1', '1.0']] }
+
+  # A model reads its own entry again: the same answer, from the cache.
+  - mark-metrics: before
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "raw", "input": "The food was delicious"}' }
+    expect: { status: 200, json: [ { pointer: /data/0/embedding/0, matches: '^0\.8425' } ] }
+  - wait-metric: { name: embeddings_cache_hits, increased-by: 1, since: before, timeout: 30s }

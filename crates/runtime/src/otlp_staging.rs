@@ -73,13 +73,17 @@ limitations under the License.
 //! it was staging then are staged again. A batch that cannot be staged fails
 //! its exports, and the lane's next batch takes its number.
 //!
-//! Limit: a batch whose outcome was still unknown at the deadline may yet
-//! commit (a writer that received it may finish its commit later), and so
-//! may the later batches of its slice already sent then, so the exporter's
-//! retry of an export they carried can store those records twice. OTLP has
-//! no idempotency key; a direct write that fails ambiguously has the same
-//! limit. The deadline is long (minutes) so that a writer's failure and
-//! another instance's takeover resolve well within it.
+//! An export whose exporter stopped waiting while it was queued is dropped: the
+//! exporter was never told it is stored, and may send it again.
+//!
+//! Limit: an export whose exporter stops waiting once a lane took it still
+//! commits with its batch. A batch whose outcome was still unknown at the
+//! deadline may commit too (a writer that received it may finish its commit
+//! later), and so may the later batches of its slice already sent then. The
+//! exporter's retry of an export they carried can then store those records
+//! twice: OTLP has no idempotency key, and a direct write that fails
+//! ambiguously has the same limit. The deadline is long (minutes) so that a
+//! writer's failure and another instance's takeover resolve well within it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -232,6 +236,13 @@ struct Export {
     _place: OwnedSemaphorePermit,
     /// When it was queued.
     arrived: tokio::time::Instant,
+}
+
+impl Export {
+    /// Whether its exporter stopped waiting for its answer.
+    fn abandoned(&self) -> bool {
+        self.stored.is_closed()
+    }
 }
 
 /// A dataset's lanes, and the exports waiting for them: see the module
@@ -405,6 +416,17 @@ impl Waiting {
         self.rows -= export.rows;
         self.bytes -= export.bytes;
         Some(export)
+    }
+
+    fn drop_abandoned(&mut self) {
+        self.exports.retain(|export| {
+            let kept = !export.abandoned();
+            if !kept {
+                self.rows -= export.rows;
+                self.bytes -= export.bytes;
+            }
+            kept
+        });
     }
 }
 
@@ -639,8 +661,9 @@ fn may_take(lane: usize, own: bool, overdue: bool, rows: usize, bytes: usize) ->
 
 /// Lane `lane`'s next batch, with its [`Turn`]: its `own` exports (of a slice
 /// given up) first, then those waiting in `stager`, in order, as
-/// [`batch_of`] takes them. `None` when no export waits, the lane does not
-/// take the batch ([`may_take`]), or every turn is held.
+/// [`batch_of`] takes them; those queued whose exporter stopped waiting are
+/// dropped. `None` when no export waits, the lane does not take the batch
+/// ([`may_take`]), or every turn is held.
 fn take(
     stager: &Arc<Stager>,
     lane: usize,
@@ -648,6 +671,9 @@ fn take(
 ) -> Option<(Vec<Export>, Turn)> {
     let late_after = stager.late_after();
     let mut waiting = stager.waiting.lock();
+    // Their exporters may send them again, and storing these copies too would
+    // store their rows twice.
+    waiting.drop_abandoned();
     let overdue = late_after.is_some_and(|after| {
         waiting
             .exports
@@ -1100,18 +1126,50 @@ mod tests {
         take(stager, 0, own).map(|(exports, _turn)| taken(&exports))
     }
 
-    /// An export of `rows` rows (and as many bytes), whose answer is dropped.
+    /// An export of `rows` rows (and as many bytes), whose exporter waits for
+    /// its answer for good.
     fn export(stager: &Stager, rows: usize) -> Export {
-        Export {
+        let (export, answer) = awaited_export(stager, rows);
+        Box::leak(Box::new(answer));
+        export
+    }
+
+    /// An export of `rows` rows (and as many bytes), and its exporter's end.
+    fn awaited_export(
+        stager: &Stager,
+        rows: usize,
+    ) -> (Export, oneshot::Receiver<Result<(), String>>) {
+        let (stored, answer) = oneshot::channel();
+        let export = Export {
             batches: Vec::new(),
             rows,
             bytes: rows,
-            stored: oneshot::channel().0,
+            stored,
             _place: Arc::clone(&stager.places)
                 .try_acquire_owned()
                 .expect("a place"),
             arrived: tokio::time::Instant::now(),
-        }
+        };
+        (export, answer)
+    }
+
+    /// A queued export whose exporter stopped waiting is dropped and frees its
+    /// place: the exporter may send it again, and both copies would be stored. One a
+    /// lane staged before is staged again, whether or not it is awaited.
+    #[tokio::test]
+    async fn only_a_queued_export_its_exporter_gave_up_on_is_dropped() {
+        let stager = empty_stager();
+        let (staged_before, gave_up_staged) = awaited_export(&stager, 1);
+        let (queued, gave_up_queued) = awaited_export(&stager, 2);
+        let mut own = VecDeque::from([staged_before]);
+        stager.queue(queued);
+        stager.queue(export(&stager, 3));
+        drop((gave_up_staged, gave_up_queued));
+        let (batch, _turn) = take(&stager, 0, &mut own).expect("the exports left");
+        assert_eq!(taken(&batch), vec![1, 3]);
+        assert_eq!(stager.places.available_permits(), KEPT_EXPORTS - 2);
+        let waiting = stager.waiting.lock();
+        assert_eq!((waiting.rows, waiting.bytes), (0, 0));
     }
 
     /// The rows of each export a take answered.

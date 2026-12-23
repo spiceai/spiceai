@@ -311,7 +311,11 @@ async fn test_ai_udf_left_truncate() -> Result<(), anyhow::Error> {
         .await
 }
 
-#[tokio::test]
+// `multi_thread` matches `spiced`. mistral.rs warms a model up while it loads only on a
+// multi-threaded runtime. On a single-threaded one the first query compiles the Metal kernels,
+// which takes about a minute on a machine that has not compiled them before (CI builds without
+// precompiled kernels), so it runs into the query timeout instead of the longer load timeout.
+#[tokio::test(flavor = "multi_thread")]
 async fn test_ai_udf_with_local_model() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(None);
 

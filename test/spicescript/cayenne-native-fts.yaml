@@ -1,0 +1,316 @@
+name: cayenne-native-fts
+duration: 24s
+description: >
+  A Cayenne file-mode dataset with full-text search on one column, in an
+  object-native local state location, writes its full-text index as runs in
+  that location and answers `text_search` from them. The rows each query
+  matches (terms in any case, non-ASCII terms, AND, OR, NOT, groups and
+  phrases) equal DuckDB's answer over the same CSV file, and the Tantivy index
+  of a SQLite-metastore acceleration. Each matching row's BM25 score, and the
+  rows the limit argument keeps, equal BM25 computed in DuckDB from the
+  specified formula over the dataset's live rows. After full refreshes that
+  delete, change and add rows, deleted rows never match, changed and new rows
+  match at once, and scores count only live rows. A variant partitions the
+  datasets' files by key, and another declares no primary key (the native
+  index addresses rows by data file and row, so it needs none); both must
+  answer the same. `/v1/search` returns each match's key, or no
+  `primary_key` object without one. An empty table matches
+  nothing, without a coverage error. A second dataset of about 15,000 TPC-H
+  order comments checks matches and scores over realistic text. An
+  accelerated view with full-text search on one column is served by the
+  native index too, with the same matches.
+
+sources:
+  src: { kind: files }
+  # The object-native state location, which holds the data and index runs.
+  state: { kind: files }
+  # The oracle: DuckDB reads `src`'s CSV file directly.
+  duck: { kind: duckdb }
+
+variants:
+  native:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${sources.state.path}/' }
+  # The same, with each dataset's files partitioned by key.
+  partitioned:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${sources.state.path}/' }
+    datasets: { '*': { acceleration: { partition_by: ['bucket(4, "DocId")'] } } }
+  # The same, with no primary key: every row a refresh loads is kept.
+  keyless:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${sources.state.path}/' }
+    datasets:
+      '*':
+        acceleration: { primary_key: null }
+        columns: [{ name: Body, full_text_search: { enabled: true } }]
+  # The SQLite metastore keeps today's Tantivy index, an independent
+  # implementation of the same matching.
+  tantivy: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    # TPC-H order comments, copied in DuckDB to mixed-case names.
+    - from: duckdb:comments
+      name: comments
+      params: ${sources.duck.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+  views:
+    - name: docs_view
+      sql: SELECT "DocId", "Body" FROM docs
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+
+defaults:
+  expect: { oracle: duck }
+
+steps:
+  # Row 8 has no `Body`. Rows 9 and 17 test punctuation and order in phrases.
+  # No word stems to a queried term: the Tantivy index stems English words and
+  # the native index does not, so only stem-neutral rows compare the two.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,apple tart with apple sauce
+          4,Green APPLE
+          5,"orange juice, fresh"
+          6,pear tart
+          7,tart apple tart
+          8,
+          9,apple-pie recipe
+          10,café crème brûlée
+          11,version 2 of the apple
+          12,pie
+          13,the quick brown fox
+          14,apple apple apple apple
+          15,an apple a day
+          16,tatin
+          17,PIE apple
+          18,Café au lait
+  # The oracle's view reads the file on every query, so it follows each
+  # rewrite. `toks` splits as Tantivy's simple tokenizer with lower-casing;
+  # `bm25` is the specified score of one term for every row that holds it.
+  - source-exec:
+      duck: |
+        CREATE VIEW docs AS SELECT * FROM read_csv('${sources.src.path}/docs.csv', header = true, columns = {'DocId': 'BIGINT', 'Body': 'VARCHAR'});
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        CREATE MACRO phrase(s, p) AS coalesce((' ' || array_to_string(toks(s), ' ') || ' ') LIKE ('% ' || p || ' %'), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+  # TPC-H order comments as `comments`, and `bm25c`, `bm25` over them.
+  # (DuckDB's own TPC-H generator; `dbgen` steps load only database servers.)
+  - source-exec:
+      duck: |
+        CALL dbgen(sf = 0.01);
+        CREATE TABLE comments AS SELECT o_orderkey AS "DocId", o_comment AS "Body" FROM orders;
+        CREATE MACRO bm25c(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM comments),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+  # The oracle itself: 9 rows hold `apple`; `apple-pie` is the terms `apple`
+  # and `pie`, and `Café` is `café`.
+  - source-query:
+      duck: SELECT count(*) FILTER (WHERE has("Body", 'apple')), count(*) FILTER (WHERE phrase("Body", 'apple pie')), count(*) FILTER (WHERE has("Body", 'café')) FROM docs
+    expect: { rows: [['9', '2', '2']] }
+
+  - start: {}
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+  # The native index is in the state location, as runs.
+  - assert-objects: { source: state, prefix: cayenne/v1/datasets/, contains: /_fts_index/ }
+    only: [native, partitioned, keyless]
+
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+    only: [native, partitioned, keyless]
+  # `/v1/search` finds the same rows: each with its key, or with no
+  # `primary_key` object when the dataset has none.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "tart", "limit": 50}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/primary_key/DocId, matches: '^(3|6|7)$', count: 3 }
+    except: keyless
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "tart", "limit": 50, "additional_columns": ["DocId"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/primary_key, exists: false }
+        - { pointer: /results/*/data/DocId, matches: '^(3|6|7)$', count: 3 }
+    only: keyless
+  # The Tantivy index stems English words, so only the native index answers
+  # the TPC-H corpus.
+  - query: SELECT count(*) FROM comments
+    oracle-sql: SELECT count(*) FROM comments
+  - corpus: corpus/cayenne-native-fts-tpch.sql
+    only: [native, partitioned, keyless]
+  - query: SELECT "DocId" FROM text_search(docs, 'zucchini')
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'zucchini')
+    expect-empty: true
+  # The view over `docs` matches the same rows from its own acceleration,
+  # loaded once `docs` was ready.
+  - query: SELECT "DocId" FROM text_search(docs_view, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+  - query: SELECT "DocId" FROM text_search(docs_view, '"apple pie"') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE phrase("Body", 'apple pie') ORDER BY "DocId"
+  - query: SELECT "DocId" FROM text_search(docs_view, 'tart AND NOT apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'tart') AND NOT has("Body", 'apple') ORDER BY "DocId"
+  # The native index answered: not a fallback to another index.
+  - assert-log:
+      count: { 'Executed native Cayenne full-text search dataset="docs"': '>=20' }
+    only: [native, partitioned, keyless]
+  - assert-log:
+      count: { 'Executed native Cayenne full-text search dataset="docs_view"': '>=3' }
+    only: [native, partitioned, keyless]
+  - assert-log: { lacks: ['Executed native Cayenne full-text search'] }
+    only: tantivy
+
+  # Rows 1 and 3 are deleted, 4 and 7 change, 19 and 20 are new.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          2,banana bread
+          4,green pear
+          5,"orange juice, fresh"
+          6,pear tart
+          7,tart apple tart apple
+          8,
+          9,apple-pie recipe
+          10,café crème brûlée
+          11,version 2 of the apple
+          12,pie
+          13,the quick brown fox
+          14,apple apple apple apple
+          15,an apple a day
+          16,tatin
+          17,PIE apple
+          18,Café au lait
+          19,apple strudel
+          20,tart
+  - refresh: docs
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+    only: [native, partitioned, keyless]
+
+  # A refresh to no rows: every query matches nothing, and none fails.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+  - refresh: docs
+  - query: SELECT count(*) FROM docs
+    expect: { rows: [['0']] }
+  - query: SELECT "DocId" FROM text_search(docs, 'apple')
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple')
+    expect-empty: true
+  - query: SELECT "DocId" FROM text_search(docs, 'apple AND NOT pie')
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') AND NOT has("Body", 'pie')
+    expect-empty: true
+
+  # Rows again, after the empty table.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          21,apple crumble
+          22,tart apple
+          23,
+  - refresh: docs
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    oracle-sql: SELECT id, score FROM bm25('apple')
+    only: [native, partitioned, keyless]
+  - query: SELECT "DocId" FROM text_search(docs, '"tart apple"') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE phrase("Body", 'tart apple') ORDER BY "DocId"
+
+  # Key 30 twice in one refresh: the table keeps one copy, and search sees
+  # only that copy. The plain scan is the oracle for which copy that is.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          21,apple crumble
+          30,plum jam
+          30,apple jam
+  - refresh: docs
+  - query: SELECT count(*) FROM docs WHERE "DocId" = 30
+    expect: { rows: [['1']] }
+    except: keyless
+  # Without a key both copies are rows of the table.
+  - query: SELECT count(*) FROM docs WHERE "DocId" = 30
+    expect: { rows: [['2']] }
+    only: keyless
+  - query: SELECT "DocId", "Body" FROM docs WHERE "DocId" = 30
+    expect: {}
+    id: kept
+    except: keyless
+  # (Its own text, since without a key it keeps both copies.)
+  - query: SELECT "DocId", "Body" FROM docs WHERE "DocId" IN (30)
+    expect: {}
+    id: kept-both
+    only: keyless
+  - query: SELECT "DocId", "Body" FROM text_search(docs, 'jam')
+    expect: { same-as: kept }
+    except: keyless
+  - query: SELECT "DocId", "Body" FROM text_search(docs, 'jam OR jam')
+    expect: { same-as: kept-both }
+    only: keyless
+  - query: SELECT count(*) FROM text_search(docs, 'plum OR apple OR jam') WHERE "DocId" = 30
+    expect: { rows: [['1']] }
+    except: keyless
+  - query: SELECT count(*) FROM text_search(docs, 'plum OR apple OR jam') WHERE "DocId" = 30
+    expect: { rows: [['2']] }
+    only: keyless

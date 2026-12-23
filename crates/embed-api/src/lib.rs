@@ -190,6 +190,9 @@ pub fn encode_embedding(format: &EncodingFormat, array: Vec<f32>) -> EmbeddingVe
 pub trait Embed: Debug + Sync + Send {
     async fn embed(&self, input: EmbeddingInput) -> Result<Arc<Vec<Vec<f32>>>>;
 
+    /// The cache of this model's vectors. No other model may share its entries: a key names the
+    /// input and at most the provider's model ID, not the `params` or endpoint that also decide
+    /// the vector. The runtime passes each model a `cache::ScopedCache` for this.
     fn cache(&self) -> Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>> {
         None
     }

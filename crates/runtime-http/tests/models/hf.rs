@@ -144,6 +144,7 @@ mod nsql {
                             "model": "hf_model",
                             "sample_data_enabled": false,
                         }),
+                        expected_response: None,
                     },
                     // HTTP error: 500 Internal Server Error - model pipeline unexpectedly closed
                     // TestCase {
@@ -161,6 +162,7 @@ mod nsql {
                             "model": "model_not_in_spice",
                             "sample_data_enabled": false,
                         }),
+                        expected_response: None,
                     },
                     TestCase {
                         name: "hf_invalid_dataset_name",
@@ -170,6 +172,7 @@ mod nsql {
                             "datasets": ["dataset_not_in_spice"],
                             "sample_data_enabled": false,
                         }),
+                        expected_response: None,
                     },
                 ];
 

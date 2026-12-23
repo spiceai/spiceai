@@ -753,7 +753,8 @@ async fn handle_nsql_query(
                     if let Some(ref allowlist) = table_allowlist_opt {
                         builder = builder.allow_tables(allowlist.clone());
                     }
-                    builder.build().run().await
+                    // The query's `sql_query` task takes its parent and trace from the current span.
+                    builder.build().run().instrument(span.clone()).await
                 };
 
                 match query_result {

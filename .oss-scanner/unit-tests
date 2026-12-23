@@ -1,0 +1,41 @@
+#!/bin/sh
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Runs the unit tests of the small crates that sit on Spice's trust boundaries:
+# API-key authentication, TLS setup, request body limits, outbound HTTP rules,
+# secret redaction, and the Spicepod YAML and .env parsers.
+#
+# .oss-scanner/Dockerfile compiles these tests into the OSS Scanner image
+# (`unit-tests --no-run`) and then runs them, so inside the image they start in
+# seconds and need no network. The tests of any other crate
+# (`cargo test -p <crate> --lib`, from the repository root) compile offline
+# too, when asked for, which takes a long time for the large crates. Some of
+# those tests need a service or a download that an audit does not have.
+#
+# Usage: .oss-scanner/unit-tests [arguments for `cargo test`]
+
+set -eu
+
+cd "$(dirname "$0")/.."
+
+exec cargo test --locked --lib \
+    -p runtime-auth \
+    -p runtime-tls \
+    -p http-body-limit \
+    -p http-egress \
+    -p redact \
+    -p yaml \
+    -p dotenv \
+    "$@"

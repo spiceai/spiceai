@@ -657,6 +657,10 @@ pub(crate) struct UncommittedFilesObserver {
     /// each file's key is recorded in them, for the record that publishes
     /// their NDV sketches to name.
     pub(crate) sketch: Option<Arc<crate::provider::column_stats::ColumnStatsAccumulator>>,
+    /// Test-only: record no statistics for the write's files, as when their
+    /// footer statistics cannot be computed, so their commit records no rows.
+    #[cfg(test)]
+    pub(crate) test_skip_statistics: bool,
 }
 
 impl std::fmt::Debug for UncommittedFilesObserver {
@@ -708,6 +712,10 @@ impl UncommittedFilesObserver {
         file_path: &object_store::path::Path,
         footer: &Footer,
     ) -> Option<RecordedFileStatistics> {
+        #[cfg(test)]
+        if self.test_skip_statistics {
+            return None;
+        }
         let schema = self.schema.identity?;
         let statistics = match vortex_datafusion::footer_statistics(
             &self.session,

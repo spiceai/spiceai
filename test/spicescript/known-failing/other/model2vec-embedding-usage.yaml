@@ -1,0 +1,67 @@
+# Known failing: a Model2Vec embedding answer reports zero tokens used.
+name: model2vec-embedding-usage
+duration: 1s
+description: >
+  A Model2Vec embedding model's `/v1/embeddings` answer counts the input's
+  tokens in `usage`, for one text and for several, as floats and as base64, up
+  to `embed_max_token_length`. It fails today: `prompt_tokens` and
+  `total_tokens` are 0 whatever the input, because the encoder Spice uses does
+  not return its token counts.
+
+# The expected counts were worked out from the model's `tokenizer.json` with a
+# WordPiece written for the purpose, not read from Spice.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model2vec-embedding-usage
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+    # The same model files, reading at most three tokens of each text.
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion_short
+      params: { embed_max_token_length: 3 }
+
+steps:
+  - start: {}
+
+  # One token a word.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /usage/prompt_tokens, equals: 2 }
+        - { pointer: /usage/total_tokens, equals: 2 }
+
+  # The encoding of the vector does not change the count.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world", "encoding_format": "base64"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /usage/prompt_tokens, equals: 2 }
+        - { pointer: /usage/total_tokens, equals: 2 }
+
+  # Four tokens and six: each `.` is one.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": ["The food was delicious", "and the waiter..."]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /usage/prompt_tokens, equals: 10 }
+        - { pointer: /usage/total_tokens, equals: 10 }
+
+  # Word pieces count, not words.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "Unbelievably tokenizable café"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /usage/prompt_tokens, equals: 9 }
+        - { pointer: /usage/total_tokens, equals: 9 }
+
+  # Three tokens of the first text and both of the second.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion_short", "input": ["The food was delicious", "hello world"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /usage/prompt_tokens, equals: 5 }
+        - { pointer: /usage/total_tokens, equals: 5 }

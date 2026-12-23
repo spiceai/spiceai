@@ -432,9 +432,10 @@ impl CayenneDataSink {
             // A keyed conflict-policy write is one statement: validation must
             // finish before any part is visible. An unkeyed load into an empty
             // table is written as one append too (see
-            // `is_unkeyed_load_into_empty_table`), as are rows their caller
-            // holds and acknowledges together (`InsertAsOneWrite`). Other
-            // streams may publish in segments to bound latency.
+            // `is_unkeyed_load_into_empty_table`), as are a refresh's rows and
+            // rows their caller holds and acknowledges together
+            // (`InsertAsOneWrite`). Other streams may publish in segments to
+            // bound latency.
             // Append path with bounded publish latency: cut the input stream
             // into age/size-bounded segments and run a complete
             // prepare→stage→publish write per segment, so rows on a long-lived

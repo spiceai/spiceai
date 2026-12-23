@@ -31,9 +31,10 @@ use std::{
 use async_openai::{
     Client,
     config::Config,
-    error::{ApiError, OpenAIError},
+    error::{ApiError, OpenAIError, WrappedError},
     middleware::HttpRequestFactory,
 };
+use chat_api::ApiErrorKind;
 use reqwest::{Response, StatusCode};
 
 use crate::model_http::{BoundedService, Limits};
@@ -65,6 +66,48 @@ pub(crate) fn error_type(status: StatusCode) -> &'static str {
         s if s.is_client_error() => "invalid_request_error",
         _ => "api_error",
     }
+}
+
+/// Reads a refusal (HTTP 4xx) of an endpoint with the `OpenAI` API, in any shape such an endpoint
+/// sends:
+///
+/// ```text
+/// OpenAI, and most gateways:      {"error": {"message": "...", "type": "...", ...}}
+/// A Spice runtime, passing one on: {"message": "...", "type": "...", "param": "...", "code": "..."}
+/// A proxy, or a Spice runtime:    Unauthorized
+/// ```
+///
+/// A body in none of them is the message itself, so that no refusal loses its status. A server
+/// error is left for `async-openai`, which also takes the body as the message.
+pub(crate) fn read_refusal(status: StatusCode, body: &[u8]) -> Option<ApiError> {
+    if !status.is_client_error() {
+        return None;
+    }
+
+    let mut error = serde_json::from_slice::<WrappedError>(body)
+        .map(|wrapped| wrapped.error)
+        .or_else(|_| serde_json::from_slice::<ApiError>(body))
+        .unwrap_or_else(|_| {
+            let text = String::from_utf8_lossy(body);
+            let text = text.trim();
+            ApiError {
+                message: if text.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    text.to_string()
+                },
+                r#type: None,
+                param: None,
+                code: None,
+            }
+        });
+
+    // The endpoint's `code` and `type` are more specific than its status (OpenAI answers an
+    // exhausted quota with 429), so the status decides only when they name no kind of error.
+    if ApiErrorKind::of(&error).is_none() {
+        error.r#type = Some(error_type(status).to_string());
+    }
+    Some(error)
 }
 
 /// Wraps [`BoundedService`] and turns an error response that `read` understands into

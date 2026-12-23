@@ -10,12 +10,20 @@ version.workspace = true
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+moka = { workspace = true, features = ["sync"] }
 object_store.workspace = true
 snafu.workspace = true
+tantivy.workspace = true
+tantivy-fst.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tantivy.workspace = true
-tokio.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+insta.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

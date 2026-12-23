@@ -201,6 +201,10 @@ impl AccelerationSource for TestAccelerationSource {
         self.time_column.as_deref()
     }
 
+    fn native_full_text_column(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

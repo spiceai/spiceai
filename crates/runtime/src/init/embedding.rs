@@ -156,7 +156,7 @@ impl Runtime {
             tracing::info!("Embedding Model {} has been unloaded", in_embed.name);
             metrics::embeddings::COUNT.add(-1, &embedding_labels(in_embed));
         }
-        // Cached embeddings are keyed by model name or provider model id, not by configuration.
+        // No other model reads what this one cached. Clearing the cache frees the memory.
         if let Some(cache) = self.datafusion().embeddings_cache_provider() {
             cache.invalidate_all().await;
         }

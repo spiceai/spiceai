@@ -2228,3 +2228,135 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
         }
     }
 }
+
+/// The vendored `futures-util` (see `crates/vendor/futures-util/README.md`). The probe
+/// partitions of a collect-left hash join await one shared build of the hash table.
+/// A partition that starts waiting while another one polls that build, and just
+/// after the build's input was woken, must still be woken when the other one is
+/// dropped.
+#[tokio::test]
+async fn a_dropped_join_partition_does_not_strand_the_build_it_shares() {
+    use arrow::array::{Int32Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::common::{JoinType, NullEquality};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A build input that is woken during its first poll, and has `other` polled
+    /// between that wake-up and the end of the poll.
+    struct BuildInput {
+        batch: RecordBatch,
+        schema: SchemaRef,
+        other: Arc<Mutex<Option<SendableRecordBatchStream>>>,
+        other_waker: Waker,
+    }
+    impl std::fmt::Debug for BuildInput {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BuildInput")
+        }
+    }
+    impl PartitionStream for BuildInput {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let (other, other_waker) = (Arc::clone(&self.other), self.other_waker.clone());
+            let mut batch = Some(self.batch.clone());
+            let mut first_poll = true;
+            let input = futures::stream::poll_fn(move |cx| {
+                if !std::mem::take(&mut first_poll) {
+                    return Poll::Ready(batch.take().map(Ok));
+                }
+                cx.waker().wake_by_ref();
+                let mut other = other.lock().expect("lock is not poisoned");
+                let other = other.as_mut().expect("the other partition is running");
+                assert!(
+                    other
+                        .poll_next_unpin(&mut Context::from_waker(&other_waker))
+                        .is_pending(),
+                    "the other partition waits for the build"
+                );
+                Poll::Pending
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                input,
+            ))
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(0..10))],
+    )
+    .expect("batch matches its schema");
+    let waiting = Arc::new(Mutex::new(None));
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let build = StreamingTableExec::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(BuildInput {
+            batch: batch.clone(),
+            schema: Arc::clone(&schema),
+            other: Arc::clone(&waiting),
+            other_waker: Waker::from(Arc::clone(&woken)),
+        })],
+        None,
+        None,
+        false,
+        None,
+    )
+    .expect("build side builds");
+    let probe = MemorySourceConfig::try_new_exec(&[vec![batch.clone()], vec![batch]], schema, None)
+        .expect("probe side builds");
+    let join = HashJoinExec::try_new(
+        Arc::new(build),
+        probe,
+        vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .expect("join builds");
+
+    let ctx = spice_session(|_| {}).task_ctx();
+    let mut polling = join
+        .execute(0, Arc::clone(&ctx))
+        .expect("first partition runs");
+    let second = join.execute(1, ctx).expect("second partition runs");
+    *waiting.lock().expect("lock is not poisoned") = Some(second);
+    assert!(
+        futures::poll!(polling.next()).is_pending(),
+        "the build is not finished after one poll"
+    );
+    drop(polling);
+
+    assert!(
+        woken.0.load(Ordering::SeqCst),
+        "nothing wakes the second partition, so its query waits forever"
+    );
+    let second = waiting.lock().expect("lock is not poisoned").take();
+    let batches = datafusion::physical_plan::common::collect(second.expect("it is still running"))
+        .await
+        .expect("second partition finishes");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+}

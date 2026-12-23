@@ -1,0 +1,16 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q04"
+---
++---------------+------------------------------------------------------+
+| plan_type     | plan                                                 |
++---------------+------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*)              |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]  |
+|               |     TableScan: otel_logs projection=[]               |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)] |
+|               |   ProjectionExec: expr=[50798 as count(Int64(1))]    |
+|               |     BytesProcessedExec                               |
+|               |       PlaceholderRowExec                             |
+|               |                                                      |
++---------------+------------------------------------------------------+

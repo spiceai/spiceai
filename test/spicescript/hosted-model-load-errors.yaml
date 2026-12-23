@@ -21,6 +21,7 @@ spicepod:
   name: hosted-model-load-errors
   models:
     - { from: 'openai:gpt-4o-mini', name: bad_key, params: { endpoint: '${sources.api.url}/key/v1', openai_api_key: test } }
+    - { from: 'openai:gpt-4o-mini', name: proxy_bad_key, params: { endpoint: '${sources.api.url}/proxy-key/v1', openai_api_key: test } }
     - { from: 'openai:gpt-nope', name: no_such_model, params: { endpoint: '${sources.api.url}/model/v1', openai_api_key: test } }
     - { from: 'openai:gpt-4o-mini', name: no_quota, params: { endpoint: '${sources.api.url}/quota/v1', openai_api_key: test } }
     - { from: 'openai:gpt-4o-mini', name: server_error, params: { endpoint: '${sources.api.url}/server/v1', openai_api_key: test } }
@@ -42,6 +43,12 @@ steps:
           status: 401
           headers: { content-type: application/json }
           body: '{"error":{"message":"Incorrect API key provided: test.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}'
+        # A proxy in front of the endpoint answers with plain text.
+        - |
+          path: /proxy-key/v1/chat/completions
+          status: 401
+          headers: { content-type: text/plain }
+          body: 'Unauthorized'
         - |
           path: /model/v1/chat/completions
           status: 404
@@ -83,6 +90,7 @@ steps:
   - assert-log:
       contains:
         - "Failed to load model 'bad_key' \\(openai\\): the endpoint did not accept the model's credentials: invalid_request_error: Incorrect API key provided: test\\. \\(code: invalid_api_key\\)\\. Set `openai_api_key` to a key the endpoint accepts\\. See: https://spiceai\\.org/docs/components/models/openai"
+        - "Failed to load model 'proxy_bad_key' \\(openai\\): the endpoint did not accept the model's credentials: authentication_error: Unauthorized\\. Set `openai_api_key` to a key the endpoint accepts\\. See: https://spiceai\\.org/docs/components/models/openai"
         - "Failed to load model 'no_such_model' \\(openai\\): model 'gpt-nope' is not available at the endpoint: .*\\(code: model_not_found\\)\\. Set `from` to `openai:<model>`, naming a model the endpoint serves and the account can use\\. Check that `endpoint` is .*\\. See: https://spiceai\\.org/docs/components/models/openai"
         - "Failed to load model 'no_quota' \\(openai\\): the account has no quota left: insufficient_quota: You exceeded your current quota\\. \\(code: insufficient_quota\\)\\. Add credits to the account\\. Spice retries the load until the endpoint accepts it\\. See: https://spiceai\\.org/docs/components/models/openai"
         - "Failed to load model 'server_error' \\(openai\\): the endpoint returned an error: server_error: The server had an error while processing your request\\. Spice retries the load until the endpoint accepts it\\. If the error persists, check the endpoint and the model's `params`\\. See: https://spiceai\\.org/docs/components/models/openai"

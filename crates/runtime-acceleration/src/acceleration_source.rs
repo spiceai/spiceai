@@ -147,6 +147,18 @@ pub trait AccelerationSource: Send + Sync {
     /// Views always return None as they don't support time-based append mode.
     fn time_column(&self) -> Option<&str>;
 
+    /// The column whose full-text index an accelerator that keeps one beside
+    /// its data (Cayenne in the object-native location) should maintain, or
+    /// `None` when this source asks for no such index: no full-text column,
+    /// several, or an external search engine named for it. The runtime builds
+    /// no other index for a source that answers `Some` and is served that way,
+    /// so the answer must come from the same spec the runtime decides from
+    /// (`runtime_component::column::native_full_text_column`).
+    ///
+    /// Deliberately has NO default implementation: a source that silently
+    /// answered `None` would leave its full-text column with no index at all.
+    fn native_full_text_column(&self) -> Option<&str>;
+
     /// Returns a reference to `Any` for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
 

@@ -133,7 +133,7 @@ fn publication<'a>(table_id: &'a str, snapshot: &'a str, sequence: i64) -> Catal
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
-        full_text_run: None,
+        full_text_runs: &[],
         lookup_runs: &[],
     }
 }
@@ -791,7 +791,7 @@ async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() 
     faults.arm(
         Op::Cas,
         move |path: &Path| path == &orders_head_path,
-        Fault::Hold,
+        Fault::Stall,
     );
     let flight = tokio::spawn({
         let catalog = Arc::clone(&catalog);

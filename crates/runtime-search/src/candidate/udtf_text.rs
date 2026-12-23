@@ -18,9 +18,10 @@ limitations under the License.
 //! the UDTF's own index probe decide which index serves the query.
 //!
 //! Originally written for Elasticsearch BM25 search, it is also used for the compound
-//! (write-through warm Tantivy + Elasticsearch fallback) full-text index — in that case the
-//! query may be served entirely from the warm Tantivy tier without ever reaching Elasticsearch,
-//! so this candidate must not be read as "always Elasticsearch".
+//! (write-through warm Tantivy + Elasticsearch fallback) full-text index, and for Cayenne's
+//! native full-text index. For the compound index the query may be served entirely from the
+//! warm Tantivy tier without ever reaching Elasticsearch, so this candidate must not be read as
+//! "always Elasticsearch".
 
 use std::sync::Arc;
 

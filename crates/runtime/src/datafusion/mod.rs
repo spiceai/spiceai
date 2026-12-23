@@ -261,6 +261,15 @@ impl From<EnsureSchemaError> for Error {
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display(
+        "Cannot initialize disk spill in '{}'. Check runtime.query.temp_directory and its permissions. Cause: {source}",
+        path.display()
+    ))]
+    SpillDirectory {
+        path: std::path::PathBuf,
+        source: DataFusionError,
+    },
+
     #[snafu(display("When processing the acceleration registration: {source}"))]
     AccelerationRegistration {
         source: Box<dyn std::error::Error + Send + Sync>,
