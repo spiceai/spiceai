@@ -1809,7 +1809,7 @@ impl<'a> AppendMutationWriter<'a> {
         // A refused index upload must precede any durable conflict deletion.
         let files = self.table.uncommitted_files().files(new_snapshot_id);
         let staged = async {
-            let full_text_run = self
+            let full_text_runs = self
                 .table
                 .stage_full_text_run(new_snapshot_id, new_snapshot_id, &files)
                 .await?;
@@ -1817,9 +1817,9 @@ impl<'a> AppendMutationWriter<'a> {
                 .table
                 .stage_lookup_runs(new_snapshot_id, &files)
                 .await?;
-            Ok((full_text_run, lookup_runs))
+            Ok((full_text_runs, lookup_runs))
         };
-        let (full_text_run, lookup_runs) = match staged.await {
+        let (full_text_runs, lookup_runs) = match staged.await {
             Ok(runs) => runs,
             Err(error) => {
                 self.table.uncommitted_files().forget(new_snapshot_id);
@@ -1877,7 +1877,7 @@ impl<'a> AppendMutationWriter<'a> {
             .record_written_snapshot_sequence(
                 new_snapshot_id,
                 new_sequence,
-                full_text_run.as_ref(),
+                &full_text_runs,
                 &lookup_runs,
             )
             .await?;

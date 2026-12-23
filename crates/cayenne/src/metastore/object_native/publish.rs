@@ -107,10 +107,10 @@ pub(super) fn add_manifest_actions(
         manifest.files,
         upsert,
     )?);
-    if let Some(run) = manifest.full_text_run {
-        if manifest.files.is_empty() {
-            return Err(invalid("full-text run requires data files".to_owned()));
-        }
+    if !manifest.full_text_runs.is_empty() && manifest.files.is_empty() {
+        return Err(invalid("full-text run requires data files".to_owned()));
+    }
+    for run in manifest.full_text_runs {
         batch.push(full_text_run_action(table, run)?);
     }
     add_lookup_run_actions(batch, table, manifest.files, manifest.lookup_runs)
@@ -428,10 +428,10 @@ impl Inner {
                     true,
                 )?);
             }
-            if let Some(run) = publication.full_text_run {
-                if publication.files.is_empty() {
-                    return Err(invalid("full-text run requires data files".to_owned()));
-                }
+            if !publication.full_text_runs.is_empty() && publication.files.is_empty() {
+                return Err(invalid("full-text run requires data files".to_owned()));
+            }
+            for run in publication.full_text_runs {
                 batch.push(full_text_run_action(publication.table_id, run)?);
             }
             add_lookup_run_actions(

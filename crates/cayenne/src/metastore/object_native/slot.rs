@@ -86,6 +86,10 @@ pub(super) struct StateSlot {
     /// is recorded and before its lease is returned.
     #[cfg(test)]
     pub(super) in_commit_return: Mutex<Option<SlotHook>>,
+    /// Awaited by a group commit's task right after it returned the state, so
+    /// a test can hold the task there while another commit starts.
+    #[cfg(test)]
+    pub(super) after_commit_return: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 #[cfg(test)]
 pub(super) type SlotHook = Box<dyn FnOnce(&StateSlot) + Send>;
@@ -132,7 +136,8 @@ impl StateSlot {
     /// Mark the head writer lent to a commit in flight until the returned
     /// guard drops, even by a panic or a cancelled task: a writer whose
     /// lending never ended would keep every caller but the group flush
-    /// waiting for good.
+    /// waiting for good. The commit drops it while it holds the state again:
+    /// the flag does not tell one commit's lending from the next one's.
     pub(super) fn lend(self: &Arc<Self>) -> Lending {
         self.begin_lending();
         Lending(Arc::clone(self))
@@ -465,6 +470,7 @@ mod tests {
             between_role_and_state: Mutex::new(None),
             after_writer_gate_open: Mutex::new(None),
             in_commit_return: Mutex::new(None),
+            after_commit_return: Mutex::new(None),
         };
         let published = Arc::clone(&resolved);
         *slot.before_load.lock() = Some(Box::new(move |slot: &StateSlot| {

@@ -20,6 +20,36 @@ use spicepod::semantic::{Column, FullTextSearchConfig, IndexStore};
 
 use crate::dataset::FullTextSearchDatasetConfig;
 
+/// The column whose full-text index Cayenne keeps natively, beside the data in
+/// `runtime.state.location`, when a dataset or view asks for one: exactly one
+/// column with `full_text_search` enabled, and no external search engine named
+/// on any column or, for a dataset, at the dataset level (`source_engine`).
+///
+/// Whether the native index is then used also depends on where the
+/// acceleration keeps its state; see `DatasetSpec::uses_native_full_text` and
+/// `ViewSpec::uses_native_full_text`. The runtime and the Cayenne accelerator
+/// both decide from this function, so they agree on which index serves the
+/// column. The native index covers one column per table; a table with several
+/// full-text columns keeps the Tantivy index until it covers more.
+#[must_use]
+pub fn native_full_text_column<'a>(
+    columns: &'a [Column],
+    source_engine: Option<&str>,
+) -> Option<&'a str> {
+    if source_engine.is_some() {
+        return None;
+    }
+    let mut enabled = columns.iter().filter_map(|column| {
+        column
+            .full_text_search
+            .as_ref()
+            .filter(|config| config.enabled)
+            .map(|config| (column, config))
+    });
+    let (column, config) = enabled.next()?;
+    (enabled.next().is_none() && config.engine.is_none()).then_some(column.name.as_str())
+}
+
 #[expect(clippy::type_complexity)] // From a two-part `.unzip()`.
 #[must_use]
 pub fn full_text_search_config(

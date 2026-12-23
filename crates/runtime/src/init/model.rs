@@ -246,7 +246,8 @@ fn excerpt(body: &str) -> String {
 }
 
 /// The provider's own words for `api`. A server error reaches Spice as its raw body, so the
-/// message inside an `{"error": {"message": ...}}` body is read out of it.
+/// message inside an `{"error": {"message": ...}}` body is read out of it. A web page, which a
+/// gateway in front of the endpoint can answer with, is cut to an [`excerpt`].
 fn api_error_detail(api: &async_openai::error::ApiError) -> String {
     if api.r#type.is_none()
         && api.code.is_none()
@@ -254,6 +255,15 @@ fn api_error_detail(api: &async_openai::error::ApiError) -> String {
             serde_json::from_str::<async_openai::error::WrappedError>(api.message.trim())
     {
         return wrapped.error.to_string();
+    }
+    if api.message.trim_start().starts_with('<') {
+        return async_openai::error::ApiError {
+            message: excerpt(&api.message),
+            r#type: api.r#type.clone(),
+            param: api.param.clone(),
+            code: api.code.clone(),
+        }
+        .to_string();
     }
     api.to_string()
 }
@@ -1110,6 +1120,33 @@ mod hosted_load_failure_tests {
         let message = SPICEAI.load_failure_message("m", "nope", &err);
         assert_eq!(message.matches("gateway.test").count(), 2, "{message}");
         assert!(!message.contains("SECRET"), "{message}");
+    }
+
+    /// A gateway can refuse a request with a web page, which is not the provider's own words.
+    #[test]
+    fn a_refusal_with_a_web_page_is_cut_to_one_short_line() {
+        let page = format!("<html>\r\n<h1>403 Forbidden</h1>{}</html>", "x".repeat(300));
+        assert_eq!(
+            OPENAI.load_failure_message(
+                "m",
+                "gpt-4o",
+                &refused(&page, Some("permission_error"), None)
+            ),
+            format!(
+                "Failed to load model 'm' (openai): the endpoint refused access: permission_error: <html> <h1>403 Forbidden</h1>{}. Check that the account may use the endpoint and model 'gpt-4o'. Set `openai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/openai",
+                "x".repeat(200 - "<html> <h1>403 Forbidden</h1>".len())
+            )
+        );
+        let words = "Your key may not use this model. ".repeat(10);
+        let message = OPENAI.load_failure_message(
+            "m",
+            "gpt-4o",
+            &refused(&words, Some("permission_error"), None),
+        );
+        assert!(
+            message.contains(words.trim_end().trim_end_matches('.')),
+            "{message}"
+        );
     }
 
     #[test]

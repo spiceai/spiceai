@@ -190,6 +190,7 @@ impl MultiSink {
         ));
 
         // Spawn child tasks
+        let child_state = write.shared_state(&ctx.state());
         for provider in self
             .synchronized_tables
             .iter()
@@ -197,7 +198,7 @@ impl MultiSink {
         {
             join_set.spawn(Self::spawn_child_task(
                 provider,
-                ctx.state(),
+                child_state.clone(),
                 tx.subscribe(),
                 Arc::clone(&schema),
                 Arc::clone(&child_barrier),

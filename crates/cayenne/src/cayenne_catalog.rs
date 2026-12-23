@@ -3002,7 +3002,7 @@ impl MetadataCatalog for CayenneCatalog {
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<()> {
         if publications.iter().any(|publication| {
-            publication.full_text_run.is_some() || !publication.lookup_runs.is_empty()
+            !publication.full_text_runs.is_empty() || !publication.lookup_runs.is_empty()
         }) {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Index run publication requires the object-native catalog".to_owned(),
@@ -3771,7 +3771,7 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
-        if commit.full_text_run.is_some() || !commit.lookup_runs.is_empty() {
+        if !commit.full_text_runs.is_empty() || !commit.lookup_runs.is_empty() {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Index run publication requires the object-native catalog".to_owned(),
             });
@@ -4645,7 +4645,7 @@ impl MetadataCatalog for CayenneCatalog {
         new_sequence_number: i64,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
-        if manifest.is_some_and(|m| m.full_text_run.is_some() || !m.lookup_runs.is_empty()) {
+        if manifest.is_some_and(|m| !m.full_text_runs.is_empty() || !m.lookup_runs.is_empty()) {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Index run publication requires the object-native catalog".to_owned(),
             });
@@ -4739,7 +4739,7 @@ impl MetadataCatalog for CayenneCatalog {
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         if manifest.is_some_and(|manifest| {
-            manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty()
+            !manifest.full_text_runs.is_empty() || !manifest.lookup_runs.is_empty()
         }) {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Index run publication requires the object-native catalog".to_owned(),
@@ -8563,12 +8563,12 @@ mod tests {
             pending_durable_flips: &[],
             dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
             files: &[],
-            full_text_run: None,
+            full_text_runs: &[],
             lookup_runs: &runs,
         };
         let manifest = crate::catalog::SnapshotManifest {
             files: &[],
-            full_text_run: None,
+            full_text_runs: &[],
             lookup_runs: &runs,
         };
         let results = [
