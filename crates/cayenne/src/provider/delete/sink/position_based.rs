@@ -22,13 +22,13 @@ limitations under the License.
 
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
 use super::{
-    CayenneDeletionSink, CommittedManifest, DeleteScanTable, PreparedDeletionCache,
-    PreparedDeletionPublish,
+    CayenneDeletionSink, CommittedManifest, DeleteScanTable, DeletionRequestSource,
+    PreparedDeletionCache, PreparedDeletionPublish,
 };
 use crate::metadata::RecordedFileStatistics;
 use crate::provider::Error;
 use crate::provider::deletion_strategy::{PositionBitmap, PositionDeletionVector};
-use crate::provider::partition_key::{FilePartitionTags, RetentionHour, RetentionHours};
+use crate::provider::partition_key::{FilePartitionTags, RetentionPartition, RetentionPartitions};
 use crate::provider::utils::convert_to_u64_box;
 use crate::row_converter::{OwnedRow, RowConverter};
 use arrow::array::{Array, RecordBatch, RecordBatchOptions, StructArray, UInt64Array};
@@ -78,7 +78,8 @@ struct TimeRetention<'a> {
     identity: Option<u64>,
     column: usize,
     cutoff: ScalarValue,
-    hours: Option<RetentionHours>,
+    partitions: Option<RetentionPartitions>,
+    defer_partial: bool,
     deleted: Arc<PositionBitmap>,
 }
 
@@ -106,24 +107,26 @@ impl<'a> TimeRetention<'a> {
             schema: &sink.schema,
             identity: crate::stats::schema_identity(&sink.schema),
             deleted: sink.pk_deletion_strategy.position_cache().load_full(),
+            defer_partial: sink.source == DeletionRequestSource::TimeRetention,
             column,
-            hours: table
+            partitions: table
                 .partition_key()
-                .and_then(|key| key.retention_hours(&name, &cutoff)),
+                .and_then(|key| key.retention_partitions(&name, &cutoff)),
             cutoff,
         })
     }
 
-    /// Only a complete hour or exact bounds prove a whole-file decision.
+    /// Only a complete time partition or exact bounds prove a whole-file decision.
     /// A null time does not match the delete, even when the maximum does.
     fn whole_file(&self, file: &PartitionedFile) -> Option<FileDecision> {
         if let Some(tags) = file.extensions.get::<FilePartitionTags>() {
-            return match self.hours.as_ref()?.classify(tags)? {
-                RetentionHour::Expired => Some(FileDecision::Expire),
-                RetentionHour::Live => Some(FileDecision::Keep),
-                // Preserve physical deletion within the cutoff hour, even if
-                // retention is increased later and the read filter changes.
-                RetentionHour::Straddling => None,
+            return match self.partitions.as_ref()?.classify(tags)? {
+                RetentionPartition::Expired => Some(FileDecision::Expire),
+                RetentionPartition::Live => Some(FileDecision::Keep),
+                // Reads enforce the exact period even while the stored rows
+                // wait for the next closed partition. SQL still deletes now.
+                RetentionPartition::Straddling if self.defer_partial => Some(FileDecision::Keep),
+                RetentionPartition::Straddling => None,
             };
         }
         let recorded = file.extensions.get::<RecordedFileStatistics>()?;

@@ -250,27 +250,17 @@ impl PartitionKey {
             .any(|field| !matches!(field.field.expr, Expr::Column(_)))
     }
 
-    /// Plan the same hour key for the cutoff as for the written rows.
-    pub(super) fn retention_hours(
+    /// Plan the same time partition key for the cutoff as for the written rows.
+    pub(super) fn retention_partitions(
         &self,
         column: &str,
         cutoff: &ScalarValue,
-    ) -> Option<RetentionHours> {
+    ) -> Option<RetentionPartitions> {
         let keep = datafusion_expr::ident(column).gt_eq(datafusion_expr::lit(cutoff.clone()));
         self.fields.iter().enumerate().find_map(|(index, field)| {
-            let Expr::ScalarFunction(function) = &field.field.expr else {
-                return None;
-            };
-            let Expr::Literal(unit, _) = function.args.first()? else {
-                return None;
-            };
-            let unit = unit.try_as_str().flatten()?;
-            if !unit.eq_ignore_ascii_case("hour") {
-                return None;
-            }
             // key_range requires a monotone date_trunc on this very column.
             let range = field.key_range(&keep)?;
-            Some(RetentionHours {
+            Some(RetentionPartitions {
                 on_boundary: range.key_type == cutoff.data_type()
                     && range.lower == timestamp_value(cutoff),
                 range,
@@ -419,15 +409,15 @@ impl TaggedListing {
     }
 }
 
-/// How a tagged hour relates to the strict time cutoff.
+/// How a tagged partition relates to the strict time cutoff.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum RetentionHour {
+pub(super) enum RetentionPartition {
     Expired,
     Straddling,
     Live,
 }
 
-pub(super) struct RetentionHours {
+pub(super) struct RetentionPartitions {
     range: KeyRange,
     on_boundary: bool,
     index: usize,
@@ -435,20 +425,20 @@ pub(super) struct RetentionHours {
     prefix: String,
 }
 
-impl RetentionHours {
-    pub(super) fn classify(&self, tags: &FilePartitionTags) -> Option<RetentionHour> {
+impl RetentionPartitions {
+    pub(super) fn classify(&self, tags: &FilePartitionTags) -> Option<RetentionPartition> {
         if tags.0.len() != self.arity {
             return None;
         }
         let tag = tags.0.get(self.index)?;
-        let hour = self.range.timestamp(tag, tag.strip_prefix(&self.prefix)?)?;
+        let key = self.range.timestamp(tag, tag.strip_prefix(&self.prefix)?)?;
         let start = self.range.lower?;
-        Some(if hour < start {
-            RetentionHour::Expired
-        } else if hour == start && !self.on_boundary {
-            RetentionHour::Straddling
+        Some(if key < start {
+            RetentionPartition::Expired
+        } else if key == start && !self.on_boundary {
+            RetentionPartition::Straddling
         } else {
-            RetentionHour::Live
+            RetentionPartition::Live
         })
     }
 }
@@ -1395,15 +1385,21 @@ mod tests {
         let key = tenant_hour_trunc(Some("UTC"));
         let classify = |micros, hour| {
             let cutoff = ScalarValue::TimestampMicrosecond(Some(micros), Some("UTC".into()));
-            key.retention_hours("ts", &cutoff)
+            key.retention_partitions("ts", &cutoff)
                 .expect("hour key")
                 .classify(&FilePartitionTags(hour_tags(hour).into()))
         };
         let end = 5 * HOUR_MICROS;
-        assert_eq!(classify(end - 1, Some(4)), Some(RetentionHour::Straddling));
-        assert_eq!(classify(end, Some(4)), Some(RetentionHour::Expired));
-        assert_eq!(classify(end, Some(5)), Some(RetentionHour::Live));
-        assert_eq!(classify(end + 1, Some(5)), Some(RetentionHour::Straddling));
+        assert_eq!(
+            classify(end - 1, Some(4)),
+            Some(RetentionPartition::Straddling)
+        );
+        assert_eq!(classify(end, Some(4)), Some(RetentionPartition::Expired));
+        assert_eq!(classify(end, Some(5)), Some(RetentionPartition::Live));
+        assert_eq!(
+            classify(end + 1, Some(5)),
+            Some(RetentionPartition::Straddling)
+        );
         assert_eq!(classify(end, None), None);
     }
 
