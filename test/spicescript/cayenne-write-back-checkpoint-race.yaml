@@ -1,5 +1,5 @@
 name: cayenne-write-back-checkpoint-race
-duration: 75s
+duration: 40s
 description: >
   Write-back transactions on a Cayenne CDC dataset, committed while the first
   in-memory tier checkpoint runs, leave one row per primary key. The checkpoint

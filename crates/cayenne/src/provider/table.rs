@@ -114299,6 +114299,7 @@ mod tests {
     /// old row would stay live beside its replacement (#16903).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_transaction_commit_during_a_checkpoint_leaves_one_row_per_key() {
+        type CommitTask = tokio::task::JoinHandle<Result<crate::TransactionCommit>>;
         let ctx = SessionContext::new();
         let (provider, _catalog, _tmp) = create_sharded_cdc_upsert_table_with_cap(
             "txn_commit_during_checkpoint",
@@ -114346,7 +114347,6 @@ mod tests {
         // At `CkCapture` the checkpoint has read the inline corpus and its
         // tombstones. Start the commit there and give it time to publish.
         let txn = Arc::new(ParkingMutex::new(Some(txn)));
-        type CommitTask = tokio::task::JoinHandle<Result<crate::TransactionCommit>>;
         let commit_task: Arc<ParkingMutex<Option<CommitTask>>> = Arc::new(ParkingMutex::new(None));
         {
             let txn = Arc::clone(&txn);
