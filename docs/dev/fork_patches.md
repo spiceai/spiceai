@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `4877c62376d98d18a8658aa8098e42117bdc1898` | `spiceai-55` (TEMPORARY: spiceai/datafusion#347, spiceai/datafusion#348, spiceai/datafusion#349) |
+| [datafusion](#datafusion) | `b745dcf9f64d2b4a0ec81e88d164cd600a75394a` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -313,8 +313,8 @@ apache/datafusion#26836, apache/datafusion#26747 and apache/datafusion#26459 tha
 side that an outer join pads with NULLs; #348 backports five fixes for sorts around limits, offsets and
 merges (apache/datafusion#24932, apache/datafusion#25408, apache/datafusion#26654,
 apache/datafusion#27060, apache/datafusion#26763); and #349 backports apache/datafusion#25053, which stops
-a join from claiming the order of both its inputs. None changes a manifest. The pin is the merge of the
-three branches (`4877c62376d98d18a8658aa8098e42117bdc1898`).
+a join from claiming the order of both its inputs. None changes a manifest. The pin is #349's
+merge commit (`b745dcf9f64d2b4a0ec81e88d164cd600a75394a`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
