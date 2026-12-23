@@ -1114,6 +1114,12 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
+    /// Whether `runtime.params.cayenne_vnext` is `enabled`, so file
+    /// accelerations keep their state in the object-native metastore.
+    pub(crate) fn cayenne_vnext(&self) -> bool {
+        self.cayenne_vnext
+    }
+
     /// Whether this instance serves `PublisherService` on its internal port,
     /// so other instances can send it staged batches of the datasets it
     /// writes. Only with `runtime.params.cayenne_vnext: enabled`, then see

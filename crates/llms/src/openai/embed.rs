@@ -79,8 +79,17 @@ impl<C: Config + Debug + Clone> std::fmt::Debug for OpenaiEmbed<C> {
 }
 
 impl<C: Config + Clone> OpenaiEmbed<C> {
+    /// An embedding model that sends its requests as `inner` does.
+    ///
+    /// The retry policy ([`is_retriable_error`]) retries a refusal that `async-openai` cannot read,
+    /// and not one with an error code it does not list, so this leaves error bodies to
+    /// `async-openai` instead of reading them as a chat model does.
     #[must_use]
-    pub fn new(inner: Openai<C>, rate_controller: Option<Arc<RateController>>) -> Self {
+    pub fn new(mut inner: Openai<C>, rate_controller: Option<Arc<RateController>>) -> Self {
+        inner.client = crate::model_http::client(
+            inner.client.config().clone(),
+            crate::model_http::Limits::default(),
+        );
         Self {
             inner,
             chunk_sizer: None,
