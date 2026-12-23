@@ -341,7 +341,7 @@ impl NativeTextQuery {
         let table = &self.table;
         let current = table.pk_deletion_strategy.position_cache().load();
         let schema = table.table_schema();
-        let pending: Vec<(&str, &datafusion::datasource::listing::PartitionedFile)> = captured
+        let pending = captured
             .iter()
             .filter(|(files, _, _)| Arc::ptr_eq(&files.positions, &current))
             .flat_map(|(files, _, snapshot_id)| {
@@ -350,8 +350,7 @@ impl NativeTextQuery {
                     .iter()
                     .filter(|file| file.statistics.is_none())
                     .map(move |file| (*snapshot_id, file))
-            })
-            .collect();
+            });
         // Futures boxed up front: a stream whose closure borrows `table` makes the scan's
         // future fail `Send` inside `async_trait`.
         let loads: Vec<futures::future::BoxFuture<'_, _>> = pending
@@ -585,7 +584,7 @@ impl NativeTextQuery {
     }
 
     /// `live` without the files whose statistics prove that no row passes `filters`. Such a
-    /// file's rows cannot be in the result, since DataFusion applies the filters above this
+    /// file's rows cannot be in the result, since `DataFusion` applies the filters above this
     /// scan, so neither its postings nor its rows are read. Keeps files without statistics.
     fn prune_files(
         &self,
@@ -609,10 +608,10 @@ impl NativeTextQuery {
             .iter()
             .filter_map(|(name, file)| file.statistics.as_ref().map(|stats| (name, stats)))
             .collect();
-        let stats: Vec<&Arc<datafusion::common::Statistics>> =
+        let file_stats: Vec<&Arc<datafusion::common::Statistics>> =
             with_statistics.iter().map(|(_, stats)| *stats).collect();
         let may_match =
-            crate::provider::file_pruning::statistics_may_match(&stats, &schema, &physical);
+            crate::provider::file_pruning::statistics_may_match(&file_stats, &schema, &physical);
         let pruned: Vec<String> = with_statistics
             .iter()
             .zip(may_match)
@@ -622,7 +621,7 @@ impl NativeTextQuery {
         tracing::debug!(
             target: "cayenne::native_fts",
             files = live.len(),
-            with_statistics = stats.len(),
+            with_statistics = file_stats.len(),
             pruned = pruned.len(),
             "Pruned native text search files by their statistics"
         );
@@ -1143,14 +1142,14 @@ struct MatchInputs {
 
 /// `text_match` over a table's native index, run lazily: each partition matches, filters and
 /// reads back the rows of its share of the files, one file at a time, when executed. So a
-/// LIMIT above it stops it early, and a TopK above it (ORDER BY ... LIMIT) narrows the rows it
+/// LIMIT above it stops it early, and a `TopK` above it (ORDER BY ... LIMIT) narrows the rows it
 /// reads back through the dynamic filter pushed down to it.
 #[derive(Debug)]
 struct NativeMatchExec {
     inputs: Arc<MatchInputs>,
     schema: SchemaRef,
     /// The files to read, in the order they are read. A sort pushed down from above orders
-    /// them by their statistics, so that a TopK's dynamic filter is tight early.
+    /// them by their statistics, so that a `TopK`'s dynamic filter is tight early.
     files: Arc<[String]>,
     /// Filters pushed down from the plan above, on `schema`. They are applied again above,
     /// so applying them here only skips rows and files early.
@@ -1231,7 +1230,7 @@ impl NativeMatchExec {
     }
 
     /// Whether a file can hold rows that pass the pushed-down filters, by its statistics.
-    /// Checked as each file's read is due, so a TopK's dynamic filter, tightened by the
+    /// Checked as each file's read is due, so a `TopK`'s dynamic filter, tightened by the
     /// files read before, rules out later files.
     fn keep_check(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
         let table_schema = Arc::clone(&self.inputs.table_schema);
@@ -1327,7 +1326,7 @@ impl ExecutionPlan for NativeMatchExec {
         }
     }
 
-    /// Keeps the filters of the late (`Post`) pushdown phase, such as a TopK's dynamic
+    /// Keeps the filters of the late (`Post`) pushdown phase, such as a `TopK`'s dynamic
     /// filter, and reports every filter as not pushed down, so the plan above still applies it.
     fn handle_child_pushdown_result(
         &self,

@@ -327,6 +327,9 @@ pub(crate) fn validate_storage(
 
 pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
 
+/// One file being written: its analysis so far, or the error that stopped it.
+type PendingSlot = Arc<Mutex<Result<PendingFile, String>>>;
+
 /// A file being written: its rows so far, analyzed into a single-file run builder.
 struct PendingFile {
     rows: u64,
@@ -444,7 +447,7 @@ pub(crate) struct WriteObserver {
     pool: Arc<dyn MemoryPool>,
     /// Files being written. Each has its own lock, so files written in parallel analyze in
     /// parallel.
-    pending: Mutex<HashMap<String, Arc<Mutex<Result<PendingFile, String>>>>>,
+    pending: Mutex<HashMap<String, PendingSlot>>,
     /// Files staged and not yet reported written, with what was captured for them.
     staged: Mutex<HashMap<String, Observed>>,
     early: Option<EarlyRuns>,
