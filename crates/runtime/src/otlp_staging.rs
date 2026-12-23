@@ -91,6 +91,8 @@ limitations under the License.
 //! table**: the file is never read back (there is no recovery from it), so a
 //! crash or restart loses every export acknowledged and not yet committed, and
 //! an export whose background commit fails is lost too (logged as a warning).
+//! The counts of OpenTelemetry records and spans written then count exports
+//! acknowledged, not committed: measure committed throughput from the table.
 //! Every setting is off unless its environment variable is set; with none
 //! set, the staged path behaves as it does without the prototype (it only
 //! reads the settings). See [`disk_ack`].
@@ -240,8 +242,9 @@ pub(crate) fn check_settings() {
 ///   appended to a local file and fsynced, then stages and commits it in the
 ///   background. Default unset (off): an export is acknowledged once
 ///   committed.
-/// - `SPICE_PROBE_DISK_ACK_DIR`: the directory of the files. Default the
-///   system temporary directory.
+/// - `SPICE_PROBE_DISK_ACK_DIR`: the directory of the files
+///   (`spice-disk-ack-<process id>-<n>.wal`). Default the system temporary
+///   directory.
 /// - `SPICE_PROBE_DISK_ACK_FILES`: how many files, each with its own writer
 ///   thread; exports go to them in turn, so their fsyncs overlap. Default 1.
 /// - `SPICE_PROBE_DISK_ACK_ROTATE_MB`: a file is truncated to empty once this
@@ -348,7 +351,12 @@ mod disk_ack {
         (0..files)
             .map(|index| {
                 let (tx, rx) = mpsc::channel::<Job>();
-                let path = dir.join(format!("spice-disk-ack-{}-{index}.wal", std::process::id()));
+                // Named for this process, so instances sharing the directory
+                // never share a file.
+                let path = dir.join(format!(
+                    "spice-disk-ack-{}-{index}.wal",
+                    util::instance_id::process_id().simple()
+                ));
                 // A writer that does not start drops `rx`, so every export
                 // sent to it fails as retryable.
                 let spawned = std::thread::Builder::new()
