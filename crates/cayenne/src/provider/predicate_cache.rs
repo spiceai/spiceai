@@ -41,16 +41,20 @@ limitations under the License.
 //! * Concurrent scans can contribute overlapping masks in any order: union
 //!   both sets outside the store lock and publish the pair only if the
 //!   snapshot is still current. An eviction loses only reuse.
-//! * Only a top-level conjunct of the scan's predicate is cached, so the rows
-//!   it excludes fail the whole predicate. A conjunct inside an `OR` is never a
-//!   top-level conjunct.
+//! * Only a top-level conjunct of the scan's predicate is answered, so the rows
+//!   it excludes fail the whole predicate. A top-level `OR` is TRUE for exactly
+//!   the union of the rows its branches are TRUE for, whichever of the others
+//!   are NULL, so it is answered from an entry per branch. That holds only
+//!   there: an `OR` under a `NOT` is not split, and no branch alone excludes a
+//!   row.
 //! * Deleted rows are not this cache's concern: position deletes travel in the
 //!   file's planning-time access plan, which the opener intersects with the
 //!   selection returned here, and key deletes are filtered above the scan. A
 //!   row deleted after its bitmap was built therefore stays excluded.
-//! * Two different conjuncts never share an entry: the key is the conjunct's
-//!   structural `Hash`/`Eq` (not its display string) plus the name and type of
-//!   every column it reads, so a column whose type changed is a new key.
+//! * Two different conjuncts or branches never share an entry: the key is the
+//!   expression's structural `Hash`/`Eq` (not its display string) plus the name
+//!   and type of every column it reads, so a column whose type changed is a new
+//!   key.
 //!
 //! # What is cached
 //!
@@ -61,7 +65,9 @@ limitations under the License.
 //! regular-expression matches, and predicates over a `json_get*` function.
 //! Cheap comparisons (`timestamp > literal`, `severity_text = 'ERROR'`) are
 //! not: their literal usually changes from query to query, and evaluating them
-//! costs less than a selection saves.
+//! costs less than a selection saves. An `OR` is a candidate when every branch
+//! is, and its branches are then tracked, admitted and stored as if each were a
+//! conjunct, so `a OR b` shares its entries with `a`, `b` and `b OR c`.
 //!
 //! A candidate is admitted only once a second scan of the table has used it,
 //! so a one-off search stores no positions. Writes do no filter evaluation.
@@ -106,7 +112,8 @@ use object_store::path::Path;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 use vortex_datafusion::{
-    VortexAccessPlan, VortexConjunctEvaluator, VortexRuntimeAccessPlanProvider, VortexWriteObserver,
+    CachedTerm, KnownRows, VortexAccessPlan, VortexConjunctEvaluator,
+    VortexRuntimeAccessPlanProvider, VortexWriteObserver,
 };
 use vortex_scan::selection::Selection;
 
@@ -146,6 +153,9 @@ const MAX_PARKED_FILLS: usize = 16;
 
 /// Scans of a table that must have used a conjunct before it is admitted.
 const ADMIT_AFTER_SCANS: u32 = 2;
+
+/// Branches an `OR` may have and still be answered from the cache.
+const MAX_BRANCHES: usize = 8;
 
 /// Admitted conjuncts a write evaluates on its rows: the most recently used.
 const MAX_WRITE_CONJUNCTS: usize = 8;
@@ -190,7 +200,8 @@ pub(crate) fn lend_budget(bytes: usize) {
 /// another's in the shared store.
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A conjunct's identity: its structure, and the columns it reads.
+/// The identity of a conjunct, or of a branch of one that is an `OR`: its
+/// structure, and the columns it reads.
 #[derive(Clone)]
 pub(crate) struct ConjunctKey {
     conjunct: PhysicalExprRef,
@@ -262,7 +273,11 @@ impl CachedRows {
     }
 
     fn into_complete(self) -> Option<Arc<RoaringTreemap>> {
-        self.covered.is_none().then_some(self.matches)
+        self.is_complete().then_some(self.matches)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.covered.is_none()
     }
 
     fn bytes(&self) -> usize {
@@ -508,9 +523,10 @@ impl SeenConjuncts {
 pub struct PredicateCacheCounters {
     /// Scans whose predicate held at least one cacheable conjunct.
     pub scans_observed: u64,
-    /// Conjuncts admitted, summed over scans.
+    /// Conjuncts admitted, summed over scans, each branch of an `OR` counted
+    /// as one.
     pub conjuncts_admitted: u64,
-    /// Conjuncts a file open took from a cached entry.
+    /// Cached entries that decided a conjunct for a file open.
     pub hits: u64,
     /// First evaluations for a new file and conjunct.
     pub fills: u64,
@@ -528,7 +544,8 @@ pub struct PredicateCacheCounters {
     pub write_fills: u64,
     /// Newly evaluated input rows, including non-matches.
     pub rows_evaluated: u64,
-    /// Input rows answered from partial coverage.
+    /// Input rows answered from cached entries that left some evaluation to
+    /// the scan, counted once for each entry.
     pub rows_reused: u64,
     /// Entries of this table the store holds now (eviction removes them;
     /// retirement only puts them first in line for it).
@@ -767,17 +784,13 @@ impl PredicateCache {
         let Some(predicate) = predicate else {
             return Vec::new();
         };
-        let mut candidates: Vec<Arc<ConjunctKey>> = Vec::new();
+        let mut candidates: Vec<(&PhysicalExprRef, Vec<Arc<ConjunctKey>>)> = Vec::new();
         for conjunct in split_conjunction(predicate) {
-            let Some(columns) = cacheable_columns(conjunct, file_schema) else {
+            if candidates.iter().any(|(seen, _)| *seen == conjunct) {
                 continue;
-            };
-            let key = Arc::new(ConjunctKey {
-                conjunct: Arc::clone(conjunct),
-                columns,
-            });
-            if !candidates.contains(&key) {
-                candidates.push(key);
+            }
+            if let Some(branches) = cacheable_branches(conjunct, file_schema) {
+                candidates.push((conjunct, branches));
             }
         }
         if candidates.is_empty() {
@@ -785,21 +798,18 @@ impl PredicateCache {
         }
         self.counters.scans_observed.fetch_add(1, Ordering::Relaxed);
         let mut forgotten: Vec<u64> = Vec::new();
-        let admitted: Vec<AdmittedConjunct> = {
+        // One scan is one use of a key, however many of its conjuncts hold it.
+        let mut ids: HashMap<&Arc<ConjunctKey>, Option<u64>> = HashMap::new();
+        {
             let mut seen = self.seen.lock();
-            candidates
-                .into_iter()
-                .filter_map(|key| {
-                    let (scans, id, gone) = seen.record(&key, file_schema);
+            for key in candidates.iter().flat_map(|(_, branches)| branches) {
+                ids.entry(key).or_insert_with(|| {
+                    let (scans, id, gone) = seen.record(key, file_schema);
                     forgotten.extend(gone);
-                    (scans >= ADMIT_AFTER_SCANS).then(|| AdmittedConjunct {
-                        conjunct: Arc::clone(&key.conjunct),
-                        columns: key.columns.clone(),
-                        id,
-                    })
-                })
-                .collect()
-        };
+                    (scans >= ADMIT_AFTER_SCANS).then_some(id)
+                });
+            }
+        }
         if !forgotten.is_empty() {
             // No caller asks for a forgotten conjunct until it is admitted again.
             let abandoned = self
@@ -810,66 +820,111 @@ impl PredicateCache {
         }
         self.counters
             .conjuncts_admitted
-            .fetch_add(admitted.len() as u64, Ordering::Relaxed);
-        admitted
+            .fetch_add(ids.values().flatten().count() as u64, Ordering::Relaxed);
+        candidates
+            .iter()
+            .map(|(conjunct, branches)| AdmittedConjunct {
+                conjunct: Arc::clone(conjunct),
+                branches: branches
+                    .iter()
+                    .map(|key| Branch {
+                        expr: Arc::clone(&key.conjunct),
+                        columns: key.columns.clone(),
+                        id: ids.get(key).copied().flatten(),
+                    })
+                    .collect(),
+            })
+            .filter(|conjunct| conjunct.branches.iter().any(|branch| branch.id.is_some()))
+            .collect()
     }
 
-    /// The key of the entry for `admitted` in the file named `name` of `size`
-    /// bytes.
-    fn entry_key(&self, name: &Arc<str>, size: u64, admitted: &AdmittedConjunct) -> EntryKey {
+    /// The key of the entry for the conjunct or branch tracked under `id` in
+    /// the file named `name` of `size` bytes.
+    fn entry_key(&self, name: &Arc<str>, size: u64, id: u64) -> EntryKey {
         EntryKey {
             cache: self.id,
             name: Arc::clone(name),
             size,
-            conjunct: admitted.id,
+            conjunct: id,
         }
     }
 
-    /// Only a complete answer can remove a conjunct from the scan. Otherwise
-    /// let the ordinary filter reuse and extend the covered rows.
+    /// The rows of `file` where `conjunct` is TRUE, when a complete answer for
+    /// each of its branches is cached. Only that can remove the conjunct from
+    /// the scan. Otherwise let the ordinary filter reuse and extend the rows
+    /// each branch covers.
     fn observe_file(
         self: &Arc<Self>,
         file: &PartitionedFile,
-        key: EntryKey,
-        conjunct: &PhysicalExprRef,
+        name: &Arc<str>,
+        conjunct: &AdmittedConjunct,
     ) -> Option<Arc<RoaringTreemap>> {
-        let known = match self.store.lock().get(&key) {
-            Some(CachedRows {
-                covered: None,
-                matches,
-            }) => {
-                self.counters.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(matches);
-            }
-            Some(CachedRows {
-                covered: Some(covered),
-                matches,
-            }) => Some((covered, matches)),
-            None => None,
+        // A branch not admitted yet has no entry, and keeps none.
+        let entries: Vec<Option<(EntryKey, Option<CachedRows>)>> = {
+            let mut store = self.store.lock();
+            conjunct
+                .branches
+                .iter()
+                .map(|branch| {
+                    let key = self.entry_key(name, file.object_meta.size, branch.id?);
+                    let rows = store.get(&key);
+                    Some((key, rows))
+                })
+                .collect()
         };
-        self.counters.scan_fills.fetch_add(1, Ordering::Relaxed);
-        let accumulator = ScanFill {
-            cache: Arc::clone(self),
-            key,
-            pending: Mutex::default(),
-        };
-        VortexAccessPlan::cache_conjunct(
-            file,
-            conjunct,
-            known,
-            move |row_count, reused, covered, matches| {
-                let counters = &accumulator.cache.counters;
-                if reused != 0 {
-                    counters.rows_reused.fetch_add(reused, Ordering::Relaxed);
+        let complete: Option<Vec<&Arc<RoaringTreemap>>> = entries
+            .iter()
+            .map(|entry| match entry {
+                Some((_, Some(rows))) if rows.is_complete() => Some(&rows.matches),
+                _ => None,
+            })
+            .collect();
+        if let Some(branches) = complete {
+            self.counters
+                .hits
+                .fetch_add(branches.len() as u64, Ordering::Relaxed);
+            return union(&branches);
+        }
+        let terms = conjunct
+            .branches
+            .iter()
+            .zip(entries)
+            .map(|(branch, entry)| {
+                let Some((key, rows)) = entry else {
+                    return CachedTerm {
+                        term: Arc::clone(&branch.expr),
+                        known: None,
+                        record: None,
+                    };
+                };
+                self.counters.scan_fills.fetch_add(1, Ordering::Relaxed);
+                let accumulator = ScanFill {
+                    cache: Arc::clone(self),
+                    key,
+                    pending: Mutex::default(),
+                };
+                CachedTerm {
+                    term: Arc::clone(&branch.expr),
+                    known: rows.map(|rows| KnownRows {
+                        covered: rows.covered,
+                        matches: rows.matches,
+                    }),
+                    record: Some(Arc::new(move |row_count, reused, covered, matches| {
+                        let counters = &accumulator.cache.counters;
+                        if reused != 0 {
+                            counters.rows_reused.fetch_add(reused, Ordering::Relaxed);
+                        }
+                        if !covered.is_empty() {
+                            counters
+                                .rows_evaluated
+                                .fetch_add(covered.len(), Ordering::Relaxed);
+                            accumulator.add(row_count, covered, matches);
+                        }
+                    })),
                 }
-                if !covered.is_empty() {
-                    counters
-                        .rows_evaluated
-                        .fetch_add(covered.len(), Ordering::Relaxed);
-                    accumulator.add(row_count, covered, matches);
-                }
-            },
-        );
+            })
+            .collect();
+        VortexAccessPlan::cache_conjunct(file, &conjunct.conjunct, terms);
         None
     }
 
@@ -886,7 +941,7 @@ impl PredicateCache {
         positions
     }
 
-    /// The positions of `file` where `admitted` is TRUE, for a file open that
+    /// The positions of `file` where `conjunct` is TRUE, for a file open that
     /// [`Self::cached`] did not answer under `key`: one evaluation of the whole
     /// file shared by every split and query that asks while it runs, and
     /// resumed by the next one to ask if they all leave first. `None` when the
@@ -896,7 +951,7 @@ impl PredicateCache {
         &self,
         key: EntryKey,
         file: &PartitionedFile,
-        admitted: &AdmittedConjunct,
+        conjunct: &PhysicalExprRef,
         evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<RoaringTreemap>> {
         let (shared, abandoned) = {
@@ -914,7 +969,7 @@ impl PredicateCache {
                 return Some(positions);
             } else {
                 let evaluator = Arc::clone(evaluator);
-                let conjunct = Arc::clone(&admitted.conjunct);
+                let conjunct = Arc::clone(conjunct);
                 let location = file.object_meta.location.clone();
                 let evaluation = async move {
                     match evaluator.true_positions(&conjunct).await {
@@ -1130,9 +1185,17 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
 struct AdmittedConjunct {
     /// The scan's own conjunct, which it evaluates and marks decided.
     conjunct: PhysicalExprRef,
+    /// The branches of a conjunct that is an `OR`, or else the conjunct alone:
+    /// it is TRUE where any of them is. At least one is admitted.
+    branches: Vec<Branch>,
+}
+
+#[derive(Clone)]
+struct Branch {
+    expr: PhysicalExprRef,
     columns: Vec<FieldRef>,
-    /// The id the table tracks the conjunct under.
-    id: u64,
+    /// The id the table tracks the branch under, once it is admitted.
+    id: Option<u64>,
 }
 
 /// The predicate cache's view of one table scan: whether the scan's
@@ -1227,8 +1290,9 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
         for conjunct in admitted.iter() {
             // Admission is shared across branches; a selection is sound only
             // for a top-level conjunct this branch has with the same schema.
+            let mut columns = conjunct.branches.iter().flat_map(|branch| &branch.columns);
             if !conjuncts.contains(&&conjunct.conjunct)
-                || !conjunct.columns.iter().all(|field| {
+                || !columns.all(|field| {
                     self.file_schema
                         .field_with_name(field.name())
                         .is_ok_and(|current| current == field.as_ref())
@@ -1236,15 +1300,20 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
             {
                 continue;
             }
-            let key = cache.entry_key(&name, file.object_meta.size, conjunct);
             let positions = if eager {
+                // An eager fill evaluates a file for one expression, so an `OR`
+                // stays in the filter.
+                let [Branch { id: Some(id), .. }] = conjunct.branches.as_slice() else {
+                    continue;
+                };
+                let key = cache.entry_key(&name, file.object_meta.size, *id);
                 let Some(positions) = cache.cached(&key) else {
-                    missed.push((key, conjunct));
+                    missed.push((key, &conjunct.conjunct));
                     continue;
                 };
                 positions
             } else {
-                let Some(positions) = cache.observe_file(file, key, &conjunct.conjunct) else {
+                let Some(positions) = cache.observe_file(file, &name, conjunct) else {
                     continue;
                 };
                 positions
@@ -1268,7 +1337,7 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
                 continue;
             };
             selection = Some(intersect(selection.take(), &positions));
-            decided.push(Arc::clone(&conjunct.conjunct));
+            decided.push(Arc::clone(conjunct));
         }
         let selection = selection?;
         cache.counters.files_decided.fetch_add(1, Ordering::Relaxed);
@@ -1287,6 +1356,19 @@ fn intersect(selection: Option<RoaringTreemap>, positions: &RoaringTreemap) -> R
         None => positions.clone(),
         Some(selection) => selection & positions,
     }
+}
+
+/// The rows in any of `branches`, or `None` when there are none.
+fn union(branches: &[&Arc<RoaringTreemap>]) -> Option<Arc<RoaringTreemap>> {
+    let (first, rest) = branches.split_first()?;
+    if rest.is_empty() {
+        return Some(Arc::clone(first));
+    }
+    let mut rows = first.as_ref().clone();
+    for branch in rest {
+        rows |= branch.as_ref();
+    }
+    Some(Arc::new(rows))
 }
 
 /// Runs several runtime access plan providers over the same file and reads
@@ -1364,6 +1446,27 @@ fn may_hold_cacheable_conjunct(filter: &Expr) -> bool {
 
 fn is_json_get(name: &str) -> bool {
     name.starts_with("json_get")
+}
+
+/// The keys `conjunct` is cached under: its branches when it is an `OR` with
+/// at most [`MAX_BRANCHES`], or else itself. `None` unless each is worth caching.
+fn cacheable_branches(
+    conjunct: &PhysicalExprRef,
+    file_schema: &Schema,
+) -> Option<Vec<Arc<ConjunctKey>>> {
+    let branches = split_disjunction(conjunct);
+    if branches.len() > MAX_BRANCHES {
+        return None;
+    }
+    branches
+        .into_iter()
+        .map(|branch| {
+            Some(Arc::new(ConjunctKey {
+                conjunct: Arc::clone(branch),
+                columns: cacheable_columns(branch, file_schema)?,
+            }))
+        })
+        .collect()
 }
 
 /// The columns `conjunct` reads, when it is worth caching: deterministic,
@@ -1450,12 +1553,7 @@ fn is_expensive(conjunct: &PhysicalExprRef) -> bool {
         ) {
             return binary.right().is::<Literal>();
         }
-        if binary.op() == &Operator::Or {
-            // Classify the branches, but cache only the whole disjunction.
-            let branches = split_disjunction(conjunct);
-            return branches.len() <= 8 && branches.into_iter().all(is_expensive);
-        }
-        if binary.op() == &Operator::And {
+        if matches!(binary.op(), Operator::And | Operator::Or) {
             return false;
         }
     }
@@ -1592,15 +1690,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expensive_or_stops_at_eight_branches_and_never_splits_a_negation() {
+    fn an_or_is_cached_by_at_most_eight_expensive_branches_and_never_under_a_not() {
+        let schema = schema();
+        let branches = |expr: &Expr| {
+            cacheable_branches(&physical(expr), &schema).map(|branches| {
+                branches
+                    .iter()
+                    .map(|key| key.conjunct.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
         let term = |i| col("body").like(lit(format!("%term{i}%")));
         let eight = (1..8).fold(term(0), |expr, i| expr.or(term(i)));
-        assert!(is_expensive(&physical(&eight)));
-        assert!(!is_expensive(&physical(&term(8).or(eight.clone()))));
-        assert!(!is_expensive(&physical(&Expr::Not(Box::new(eight)))));
-        assert!(!is_expensive(&physical(
-            &term(1).or(term(2).or(col("body").like(lit("prefix%"))))
-        )));
+        let each: Vec<String> = (0..8).map(|i| physical(&term(i)).to_string()).collect();
+        assert_eq!(branches(&eight), Some(each));
+        assert_eq!(branches(&term(8).or(eight.clone())), None);
+        assert_eq!(branches(&Expr::Not(Box::new(eight))), None);
+        assert_eq!(
+            branches(&term(1).or(term(2).or(col("body").like(lit("prefix%"))))),
+            None
+        );
+        assert_eq!(branches(&term(1).or(term(2).and(term(3)))), None);
     }
 
     #[test]
@@ -1867,26 +1977,27 @@ pub(crate) mod tests {
         physical(&col("body").like(lit(pattern)))
     }
 
-    /// `body LIKE pattern`, scanned twice so that `cache` admits it.
-    fn admit(cache: &PredicateCache, pattern: &str) -> AdmittedConjunct {
+    /// The id of `body LIKE pattern`, scanned twice so that `cache` admits it.
+    fn admit(cache: &PredicateCache, pattern: &str) -> u64 {
         let schema = Arc::new(schema());
         assert!(cache.observe_scan(Some(&like(pattern)), &schema).is_empty());
-        let mut admitted = cache.observe_scan(Some(&like(pattern)), &schema);
+        let admitted = cache.observe_scan(Some(&like(pattern)), &schema);
         assert_eq!(admitted.len(), 1, "admitted on its second scan");
-        admitted.remove(0)
+        admitted[0].branches[0].id.expect("admitted")
     }
 
-    /// Starts the fill of `admitted` over the file `name`. The returned future
-    /// is its caller: dropping it leaves the fill parked.
+    /// Starts the fill of the conjunct tracked under `id` over the file `name`.
+    /// The returned future is its caller: dropping it leaves the fill parked.
     fn start_fill<'a>(
         cache: &'a PredicateCache,
         name: &str,
-        admitted: &'a AdmittedConjunct,
+        id: u64,
         evaluator: &'a Arc<dyn VortexConjunctEvaluator>,
     ) -> BoxFuture<'a, Option<Arc<RoaringTreemap>>> {
-        let key = cache.entry_key(&Arc::from(name), 1, admitted);
+        let key = cache.entry_key(&Arc::from(name), 1, id);
         let file = PartitionedFile::new(name.to_string(), 1);
-        let mut caller = async move { cache.fill(key, &file, admitted, evaluator).await }.boxed();
+        let mut caller =
+            async move { cache.fill(key, &file, &like("%a%"), evaluator).await }.boxed();
         assert!(
             (&mut caller).now_or_never().is_none(),
             "the fill is stalled"
@@ -1914,16 +2025,16 @@ pub(crate) mod tests {
         let cache = PredicateCache::default();
         let evaluator = stalled_evaluator();
         let admitted = admit(&cache, "%a%");
-        let oldest = start_fill(&cache, "0.vortex", &admitted, &evaluator);
+        let oldest = start_fill(&cache, "0.vortex", admitted, &evaluator);
         for file in 1..=20 {
             drop(start_fill(
                 &cache,
                 &format!("{file}.vortex"),
-                &admitted,
+                admitted,
                 &evaluator,
             ));
         }
-        let newest = start_fill(&cache, "21.vortex", &admitted, &evaluator);
+        let newest = start_fill(&cache, "21.vortex", admitted, &evaluator);
         let kept: Vec<String> = (5..=20).map(|file| format!("{file}.vortex")).collect();
         assert_eq!(parked_files(&cache), kept);
         assert_eq!(
@@ -1943,9 +2054,9 @@ pub(crate) mod tests {
         let schema = Arc::new(schema());
         let evaluator = stalled_evaluator();
         let old = admit(&cache, "%old%");
-        drop(start_fill(&cache, "1.vortex", &old, &evaluator));
+        drop(start_fill(&cache, "1.vortex", old, &evaluator));
         let new = admit(&cache, "%new%");
-        drop(start_fill(&cache, "2.vortex", &new, &evaluator));
+        drop(start_fill(&cache, "2.vortex", new, &evaluator));
         // Two tracked, so the last of these makes the table forget the oldest.
         for i in 1..MAX_TRACKED_CONJUNCTS {
             cache.observe_scan(Some(&like(&format!("%new{i}%"))), &schema);
@@ -1970,7 +2081,7 @@ pub(crate) mod tests {
         let name: Arc<str> = Arc::from("0.vortex");
         let (positions, bytes) = stored(&positions(0..4));
         assert!(cache.store.lock().insert(
-            cache.entry_key(&name, 1, &old),
+            cache.entry_key(&name, 1, old),
             CachedRows::complete(positions),
             bytes
         ));
@@ -1985,7 +2096,7 @@ pub(crate) mod tests {
 
         let again = admit(&cache, "%old%");
         assert!(
-            cache.cached(&cache.entry_key(&name, 1, &again)).is_none(),
+            cache.cached(&cache.entry_key(&name, 1, again)).is_none(),
             "a conjunct admitted again fills its files again"
         );
     }
@@ -2033,10 +2144,10 @@ pub(crate) mod tests {
 
         let cache = PredicateCache::default();
         let admitted = admit(&cache, "%a%");
-        let key = cache.entry_key(&Arc::from("0.vortex"), 1, &admitted);
+        let key = cache.entry_key(&Arc::from("0.vortex"), 1, admitted);
         let file = PartitionedFile::new("0.vortex".to_string(), 1);
         let filled = cache
-            .fill(key.clone(), &file, &admitted, &evaluator)
+            .fill(key.clone(), &file, &like("%a%"), &evaluator)
             .now_or_never()
             .expect("ready")
             .expect("filled");

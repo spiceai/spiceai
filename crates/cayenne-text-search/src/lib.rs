@@ -38,8 +38,9 @@ limitations under the License.
 #![deny(missing_docs)]
 
 pub mod containment;
+pub mod query;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use object_store::path::Path;
@@ -150,142 +151,252 @@ pub enum Error {
 /// Result of a full-text index run format operation.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-struct Document {
-    row: u64,
-    positions: Vec<u64>,
-}
-
 /// Encode the indexed column of the supplied files in canonical order.
 ///
 /// # Errors
 /// Returns an error for duplicate or invalid file paths, invalid token data,
 /// or a run whose size cannot be represented.
 pub fn encode_run(files: &[IndexedFile<'_>]) -> Result<EncodedRun> {
-    let mut files: Vec<_> = files.iter().collect();
-    files.sort_unstable_by_key(|file| file.name);
-    let mut terms: BTreeMap<&str, BTreeMap<u64, Vec<Document>>> = BTreeMap::new();
-    let mut row_count = 0;
-    let mut header_bytes = PREFIX_BYTES + 2 * WORD;
-    let mut positions_bytes = 0;
-    for (file_id, file) in files.iter().enumerate() {
-        validate_file_name(file.name)?;
+    let mut builder = RunBuilder::default();
+    for file in files {
+        builder.start_file(file.name)?;
+        for row in file.rows {
+            for token in row.tokens {
+                builder.add_token(token.term, token.position)?;
+            }
+            builder.end_row(row.byte_len)?;
+        }
+    }
+    builder.finish()
+}
+
+/// Builds a run one row at a time, so a caller never holds every token of a snapshot at once:
+/// each token is added to its term's posting list as it is analyzed. [`Self::finish`] writes
+/// the same bytes as [`encode_run`] for the same input.
+#[derive(Default)]
+pub struct RunBuilder {
+    /// Files in the order they were started.
+    files: Vec<BuilderFile>,
+    /// Each term's posting lists, one per file, in the order the files were started.
+    terms: HashMap<Box<str>, Vec<TermFile>>,
+    /// Whether the current row has a token, to reject tokens in a zero-length field.
+    row_has_tokens: bool,
+}
+
+struct BuilderFile {
+    name: String,
+    /// UTF-8 byte length of each row.
+    row_lengths: Vec<u64>,
+}
+
+/// One term's postings in one file.
+struct TermFile {
+    /// Index into [`RunBuilder::files`].
+    file: usize,
+    /// Rows with the term, ascending, each with the end of its positions in `positions`.
+    docs: Vec<(u64, usize)>,
+    positions: Vec<u64>,
+}
+
+impl RunBuilder {
+    /// Start the next file. Its rows follow, in Vortex order.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid table-relative path.
+    pub fn start_file(&mut self, name: &str) -> Result<()> {
+        validate_file_name(name)?;
+        self.files.push(BuilderFile {
+            name: name.to_owned(),
+            row_lengths: Vec::new(),
+        });
+        self.row_has_tokens = false;
+        Ok(())
+    }
+
+    /// Add a token of the current row. Positions of one term in a row must increase.
+    ///
+    /// # Errors
+    /// Returns an error for an empty term, a token before any file, or a position that does
+    /// not increase.
+    pub fn add_token(&mut self, term: &str, position: u64) -> Result<()> {
         ensure!(
-            file_id == 0 || files[file_id - 1].name != file.name,
+            !term.is_empty(),
+            InvalidRunSnafu {
+                reason: "empty term"
+            }
+        );
+        let file = self.files.len().checked_sub(1).context(InvalidRunSnafu {
+            reason: "token before any file",
+        })?;
+        let row = self.files[file].row_lengths.len() as u64;
+        let lists = match self.terms.get_mut(term) {
+            Some(lists) => lists,
+            None => self.terms.entry(term.into()).or_default(),
+        };
+        if lists.last().is_none_or(|list| list.file != file) {
+            lists.push(TermFile {
+                file,
+                docs: Vec::new(),
+                positions: Vec::new(),
+            });
+        }
+        let list = lists.last_mut().context(InvalidRunSnafu {
+            reason: "missing posting list",
+        })?;
+        match list.docs.last_mut() {
+            Some((last_row, end)) if *last_row == row => {
+                ensure!(
+                    list.positions
+                        .last()
+                        .is_none_or(|previous| *previous < position),
+                    InvalidRunSnafu {
+                        reason: "positions for a row and term must increase"
+                    }
+                );
+                list.positions.push(position);
+                *end = list.positions.len();
+            }
+            _ => {
+                list.positions.push(position);
+                list.docs.push((row, list.positions.len()));
+            }
+        }
+        self.row_has_tokens = true;
+        Ok(())
+    }
+
+    /// End the current row: `byte_len` is the UTF-8 byte length of its value, zero for null.
+    ///
+    /// # Errors
+    /// Returns an error for a row before any file, or tokens in a zero-length field.
+    pub fn end_row(&mut self, byte_len: u64) -> Result<()> {
+        ensure!(
+            byte_len > 0 || !self.row_has_tokens,
+            InvalidRunSnafu {
+                reason: "tokens in a zero-length field"
+            }
+        );
+        self.files
+            .last_mut()
+            .context(InvalidRunSnafu {
+                reason: "row before any file",
+            })?
+            .row_lengths
+            .push(byte_len);
+        self.row_has_tokens = false;
+        Ok(())
+    }
+
+    /// Encode the run, with files in canonical (path) order.
+    ///
+    /// # Errors
+    /// Returns an error for a duplicate file or a run whose size cannot be represented.
+    pub fn finish(self) -> Result<EncodedRun> {
+        let mut order: Vec<usize> = (0..self.files.len()).collect();
+        order.sort_unstable_by(|&a, &b| self.files[a].name.cmp(&self.files[b].name));
+        ensure!(
+            order
+                .windows(2)
+                .all(|pair| self.files[pair[0]].name != self.files[pair[1]].name),
             InvalidRunSnafu {
                 reason: "duplicate data file"
             }
         );
-        row_count = add(row_count, file.rows.len() as u64)?;
-        header_bytes = add(header_bytes, add(3 * WORD, file.name.len() as u64)?)?;
-        for (row, document) in file.rows.iter().enumerate() {
-            ensure!(
-                document.byte_len > 0 || document.tokens.is_empty(),
-                InvalidRunSnafu {
-                    reason: "tokens in a zero-length field"
-                }
-            );
-            for token in document.tokens {
-                ensure!(
-                    !token.term.is_empty(),
-                    InvalidRunSnafu {
-                        reason: "empty term"
-                    }
-                );
-                let documents = terms
-                    .entry(token.term)
-                    .or_default()
-                    .entry(file_id as u64)
-                    .or_default();
-                if let Some(doc) = documents.last_mut().filter(|doc| doc.row == row as u64) {
-                    ensure!(
-                        doc.positions
-                            .last()
-                            .is_none_or(|previous| *previous < token.position),
-                        InvalidRunSnafu {
-                            reason: "positions for a row and term must increase"
-                        }
-                    );
-                    doc.positions.push(token.position);
-                } else {
-                    documents.push(Document {
-                        row: row as u64,
-                        positions: vec![token.position],
-                    });
-                }
-                positions_bytes = add(positions_bytes, WORD)?;
+        // File ID in the run, by index in `self.files`.
+        let mut file_id = vec![0_u64; self.files.len()];
+        for (id, &index) in order.iter().enumerate() {
+            file_id[index] = id as u64;
+        }
+        let mut terms: Vec<(Box<str>, Vec<TermFile>)> = self.terms.into_iter().collect();
+        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (_, lists) in &mut terms {
+            lists.sort_unstable_by_key(|list| file_id[list.file]);
+        }
+
+        let mut row_count = 0;
+        let mut header_bytes = PREFIX_BYTES + 2 * WORD;
+        for file in &self.files {
+            row_count = add(row_count, file.row_lengths.len() as u64)?;
+            header_bytes = add(header_bytes, add(3 * WORD, file.name.len() as u64)?)?;
+        }
+        let mut listings_bytes = 0;
+        let mut positions_bytes = 0;
+        for (term, lists) in &terms {
+            header_bytes = add(
+                header_bytes,
+                add(
+                    add(2 * WORD, term.len() as u64)?,
+                    mul(lists.len() as u64, 3 * WORD)?,
+                )?,
+            )?;
+            for list in lists {
+                listings_bytes = add(
+                    listings_bytes,
+                    mul(list.docs.len() as u64, LISTING_ENTRY_BYTES)?,
+                )?;
+                positions_bytes = add(positions_bytes, mul(list.positions.len() as u64, WORD)?)?;
             }
         }
-    }
-
-    let mut listings_bytes = 0;
-    for (term, file_lists) in &terms {
-        let file_lists_bytes = mul(file_lists.len() as u64, 3 * WORD)?;
-        header_bytes = add(
-            header_bytes,
-            add(add(2 * WORD, term.len() as u64)?, file_lists_bytes)?,
-        )?;
-        for documents in file_lists.values() {
-            listings_bytes = add(
-                listings_bytes,
-                mul(documents.len() as u64, LISTING_ENTRY_BYTES)?,
-            )?;
+        let positions_start = add(header_bytes, listings_bytes)?;
+        let row_lengths_start = add(positions_start, positions_bytes)?;
+        let size_bytes = add(row_lengths_start, mul(row_count, WORD)?)?;
+        let capacity = usize::try_from(size_bytes)
+            .ok()
+            .context(SizeOverflowSnafu)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(capacity)
+            .ok()
+            .context(SizeOverflowSnafu)?;
+        write_word(&mut bytes, ENCODING_V1);
+        write_word(&mut bytes, header_bytes);
+        write_word(&mut bytes, self.files.len() as u64);
+        let mut row_lengths_offset = row_lengths_start;
+        for &index in &order {
+            let file = &self.files[index];
+            write_str(&mut bytes, &file.name);
+            write_word(&mut bytes, file.row_lengths.len() as u64);
+            write_word(&mut bytes, row_lengths_offset);
+            row_lengths_offset += file.row_lengths.len() as u64 * WORD;
         }
-    }
-    let positions_start = add(header_bytes, listings_bytes)?;
-    let row_lengths_start = add(positions_start, positions_bytes)?;
-    let size_bytes = add(row_lengths_start, mul(row_count, WORD)?)?;
-    let capacity = usize::try_from(size_bytes)
-        .ok()
-        .context(SizeOverflowSnafu)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .ok()
-        .context(SizeOverflowSnafu)?;
-    write_word(&mut bytes, ENCODING_V1);
-    write_word(&mut bytes, header_bytes);
-    write_word(&mut bytes, files.len() as u64);
-    let mut row_lengths_offset = row_lengths_start;
-    for file in &files {
-        write_str(&mut bytes, file.name);
-        write_word(&mut bytes, file.rows.len() as u64);
-        write_word(&mut bytes, row_lengths_offset);
-        row_lengths_offset += file.rows.len() as u64 * WORD;
-    }
-    write_word(&mut bytes, terms.len() as u64);
-    let mut listing_offset = header_bytes;
-    for (term, file_lists) in &terms {
-        write_str(&mut bytes, term);
-        write_word(&mut bytes, file_lists.len() as u64);
-        for (&file_id, documents) in file_lists {
-            let list_len = documents.len() as u64 * LISTING_ENTRY_BYTES;
-            write_word(&mut bytes, file_id);
-            write_word(&mut bytes, listing_offset);
-            write_word(&mut bytes, list_len);
-            listing_offset += list_len;
+        write_word(&mut bytes, terms.len() as u64);
+        let mut listing_offset = header_bytes;
+        for (term, lists) in &terms {
+            write_str(&mut bytes, term);
+            write_word(&mut bytes, lists.len() as u64);
+            for list in lists {
+                let list_len = list.docs.len() as u64 * LISTING_ENTRY_BYTES;
+                write_word(&mut bytes, file_id[list.file]);
+                write_word(&mut bytes, listing_offset);
+                write_word(&mut bytes, list_len);
+                listing_offset += list_len;
+            }
         }
-    }
-
-    let documents = || terms.values().flat_map(BTreeMap::values).flatten();
-    let mut positions_offset = positions_start;
-    for doc in documents() {
-        write_word(&mut bytes, doc.row);
-        write_word(&mut bytes, doc.positions.len() as u64);
-        write_word(&mut bytes, positions_offset);
-        positions_offset += doc.positions.len() as u64 * WORD;
-    }
-    for doc in documents() {
-        for &position in &doc.positions {
-            write_word(&mut bytes, position);
+        let mut positions_offset = positions_start;
+        for list in terms.iter().flat_map(|(_, lists)| lists) {
+            let mut start = 0;
+            for &(row, end) in &list.docs {
+                let count = (end - start) as u64;
+                write_word(&mut bytes, row);
+                write_word(&mut bytes, count);
+                write_word(&mut bytes, positions_offset);
+                positions_offset += count * WORD;
+                start = end;
+            }
         }
-    }
-    for file in files {
-        for row in file.rows {
-            write_word(&mut bytes, row.byte_len);
+        for list in terms.iter().flat_map(|(_, lists)| lists) {
+            for &position in &list.positions {
+                write_word(&mut bytes, position);
+            }
         }
+        for &index in &order {
+            for &length in &self.files[index].row_lengths {
+                write_word(&mut bytes, length);
+            }
+        }
+        debug_assert_eq!(bytes.len(), capacity);
+        Ok(EncodedRun { bytes, row_count })
     }
-    debug_assert_eq!(bytes.len(), capacity);
-    Ok(EncodedRun { bytes, row_count })
 }
 
 fn add(left: u64, right: u64) -> Result<u64> {

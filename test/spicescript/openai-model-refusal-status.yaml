@@ -1,0 +1,136 @@
+# A refusal from an `openai:` model's endpoint keeps its HTTP status and message.
+name: openai-model-refusal-status
+duration: 1s
+description: >
+  An `openai:` model whose `endpoint` is a gateway or another server with the
+  OpenAI API, and refuses a request with HTTP 4xx. The client must get the same
+  status with the endpoint's message, so that it backs off after a 429 and fixes
+  its key after a 401, whatever shape the body has: the error's fields at the
+  top level; an `error` object that names no kind of error Spice knows; and plain
+  text. Streamed and not. A 408 reaches the client as a retryable 500 with the
+  message. The model still answers the next request. A mock server stands in for
+  the endpoint. OpenAI's own errors are in openai-provider-failures.yaml, and a
+  `spiceai:` model's in spiceai-model-refusal-status.yaml.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: openai-model-refusal-status
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test-key }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { authorization: Bearer test-key }
+          headers: { content-type: application/json }
+          body: '{"id":"c-ok","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"healthy answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+  - start: {}
+
+  # The error's fields at the top level, not under `error`.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"code":"rate_limit_exceeded","message":"marker-flat Rate limit reached.","param":null,"type":"requests"}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "limited, flat body"}]}'
+    expect:
+      status: 429
+      body-contains: marker-flat
+
+  # The same refusal of a streamed request.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"code":"rate_limit_exceeded","message":"marker-flat Rate limit reached.","param":null,"type":"requests"}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "streamed, limited, flat body"}]}'
+    expect:
+      status: 429
+      body-contains: marker-flat
+
+  # An `error` object that names no kind of error; only the HTTP status says it is a rate limit.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-status Too many requests.","type":"requests","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "limited, status only"}]}'
+    expect:
+      status: 429
+      body-contains: marker-status
+
+  # Plain text, as a proxy in front of the endpoint refuses a key.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 401
+          headers: { content-type: text/plain }
+          body: 'marker-text Unauthorized'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "refused key"}]}'
+    expect:
+      status: 401
+      body-contains: marker-text
+
+  # A timeout is retryable, so it must not become a 400. Spice has no error kind for it: a 500.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 408
+          headers: { content-type: text/plain }
+          body: 'marker-timeout Request Timeout'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "timed out"}]}'
+    expect:
+      status: 500
+      body-contains: marker-timeout
+
+  # The model still answers.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after the refusals"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: healthy answer }
