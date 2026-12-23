@@ -644,3 +644,105 @@ async fn a_checkpoint_during_a_cold_capped_rewrite_keeps_its_vector_whole() {
     );
     assert_eq!(recovered, live, "rows after restart");
 }
+
+/// A re-insert published while a merge runs must stay visible after the sweep
+/// and a restart. Key 0 is deleted at 4. An upsert of key 0 reserves 5 for
+/// its delete and 6 for its insert, key 1 is deleted at 7, and the merge lists
+/// the vectors at 4 and 7. The upsert then publishes, as a pipelined upsert
+/// that commits its deletes with its data does: its row at 6 and a vector that
+/// deletes key 0 at 5 and re-inserts it at 6. A vector recorded at 7 that holds
+/// key 0 would outlive that re-insert: a bake keeps the snapshot at 6, so the
+/// sweep removes the vectors at or below 6, and the restart would read key 0's
+/// delete with no re-insert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reinsert_published_during_a_merge_survives_the_sweep_and_restart() {
+    let location = Location::new();
+    let table = location.create().await;
+    insert(&table, &[(0, 0), (1, 10), (2, 20), (3, 30)]).await;
+    insert(&table, &[(10, 100), (11, 110)]).await;
+    insert(&table, &[(20, 200), (21, 210)]).await;
+    delete(&table, 0).await;
+    let reserved = table
+        .reserve_sequences_local(2)
+        .await
+        .expect("reserve the upsert's sequences");
+    delete(&table, 1).await;
+    assert_eq!(reserved, 5, "precondition: the upsert holds 5 and 6");
+    assert_eq!(vectors(&table).await, [(4, 1), (7, 1)], "precondition");
+    let upserting = table.clone_for_write();
+    *table.test_key_vector_merge_pre_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            upserting
+                .seed_protected_snapshot_at_sequence(
+                    single_batch_stream(id_value_batch(schema(), &[0], &[999])),
+                    reserved + 1,
+                    1,
+                    None,
+                )
+                .await
+                .expect("publish the upsert's row");
+            let key: Box<[u8]> = 0_i64.to_be_bytes().to_vec().into_boxed_slice();
+            let written = upserting
+                .write_key_deletion_vectors(reserved, vec![key.clone()])
+                .await
+                .expect("write the upsert's vector")
+                .expect("one vector");
+            // The catalog records the vector's re-insert at the insert sequence
+            // because it names the re-inserted key.
+            upserting
+                .catalog
+                .commit_on_conflict_deletions(
+                    written
+                        .into_iter()
+                        .map(|result| result.delete_file)
+                        .collect(),
+                    &upserting.table_metadata.table_id,
+                    vec![key.to_vec()],
+                    reserved + 1,
+                    None,
+                )
+                .await
+                .expect("commit the upsert's vector");
+            upserting
+                .refresh_deletion_cache()
+                .await
+                .expect("publish the upsert's vector in memory");
+        })
+    }));
+    let merge = table.merge_key_deletion_vectors().await.expect("merge");
+    assert!(
+        table.test_key_vector_merge_pre_commit_hook.lock().is_none(),
+        "precondition: the upsert published inside the merge"
+    );
+    let vectors_after_merge = vectors(&table).await;
+    assert!(
+        table
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "precondition: the bake commits"
+    );
+    table.drain_orphan_dv_sweep(1).await;
+    let vectors_after_sweep = vectors(&table).await;
+    let expected = vec![
+        (0, 999),
+        (2, 20),
+        (3, 30),
+        (10, 100),
+        (11, 110),
+        (20, 200),
+        (21, 210),
+    ];
+    let live = rows(&table).await;
+    table.quiesce().await;
+    drop(table);
+    let reopened = location.reopen().await;
+    let recovered = rows(&reopened).await;
+    reopened.quiesce().await;
+    eprintln!(
+        "merge {merge:?}; vectors after merge {vectors_after_merge:?}, after sweep \
+         {vectors_after_sweep:?}; live {live:?}; after restart {recovered:?}"
+    );
+    assert_eq!(live, expected, "live rows");
+    assert_eq!(recovered, expected, "rows after restart");
+}

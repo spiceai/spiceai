@@ -4032,6 +4032,11 @@ pub struct CayenneTableProvider {
     /// mem-tier checkpoint there. Consumed on first fire.
     #[cfg(test)]
     test_cold_cap_read_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired by a key deletion vector merge after it wrote the
+    /// merged vector and before it commits it, so a test can land a write
+    /// there. Consumed on first fire.
+    #[cfg(test)]
+    test_key_vector_merge_pre_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
     /// has read them and before it records their statistics, so a test can
     /// land an overwrite in between. Consumed on first fire.
@@ -18212,6 +18217,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_cold_cap_read_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_key_vector_merge_pre_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_survivors_read_hook: Arc::new(ParkingMutex::new(None)),
@@ -21402,6 +21409,10 @@ impl CayenneTableProvider {
             test_cold_tombstone_clear_hook: Arc::clone(&self.test_cold_tombstone_clear_hook),
             #[cfg(test)]
             test_cold_cap_read_hook: Arc::clone(&self.test_cold_cap_read_hook),
+            #[cfg(test)]
+            test_key_vector_merge_pre_commit_hook: Arc::clone(
+                &self.test_key_vector_merge_pre_commit_hook,
+            ),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::clone(&self.test_pre_unsketched_persist_hook),
             #[cfg(test)]
@@ -30857,6 +30868,10 @@ impl CayenneTableProvider {
             .iter()
             .filter(|file| file.source_data_file_path.is_none())
             .count();
+        let listed_ids: HashSet<String> = listed
+            .iter()
+            .map(|file| file.delete_file_id.clone())
+            .collect();
         let (pure, reinserting): (Vec<_>, Vec<_>) = listed
             .into_iter()
             .filter(|file| file.source_data_file_path.is_none())
@@ -30893,7 +30908,7 @@ impl CayenneTableProvider {
         let mut remaining = listed_count;
         for inputs in groups {
             let merged = self
-                .merge_key_deletion_vector_group(&inputs, &keys_by_id, storage)
+                .merge_key_deletion_vector_group(&inputs, &keys_by_id, &listed_ids, storage)
                 .await?;
             match merged {
                 KeyDeletionVectorMerge::Committed => {
@@ -30986,10 +31001,15 @@ impl CayenneTableProvider {
 
     /// Merge one group of pure key deletion vectors into one vector and commit
     /// it in their place. `keys_by_id` holds each input's keys.
+    ///
+    /// `listed_ids` names every delete file the merge listed. The commit runs
+    /// only once [`Self::merge_inputs_still_pure`] holds under `write_lock` and
+    /// `mem_checkpoint_lock`.
     async fn merge_key_deletion_vector_group(
         &self,
         inputs: &[crate::metadata::DeleteFile],
         keys_by_id: &HashMap<String, HashMap<Box<[u8]>, i64>>,
+        listed_ids: &HashSet<String>,
         storage: &Arc<crate::dataset_storage::DatasetStorage>,
     ) -> Result<KeyDeletionVectorMerge> {
         let table_id = self.table_metadata.table_id.as_str();
@@ -31035,12 +31055,54 @@ impl CayenneTableProvider {
         {
             self.key_vector_spans.lock().insert(merged_id.clone(), span);
         }
+        #[cfg(test)]
+        self.run_test_key_vector_merge_pre_commit_hook().await;
+        // A write that reserved its sequences before the listing can publish a
+        // re-insert of an input key after it, as a pipelined upsert's deletes do.
+        // The merged vector, recorded above that re-insert's vector, would then
+        // outlive it: the sweep removes vectors by recorded sequence, and the
+        // next open would read the key's delete with no re-insert. So the commit
+        // runs under `write_lock`, once no staged write is left between reserving
+        // and publishing, and under `mem_checkpoint_lock` (after `write_lock`, the
+        // order every holder of both uses), and first checks the inputs again.
+        // A write that starts later takes sequences above every input.
+        let write_guard = self
+            .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
+            .await;
+        let checkpoint_guard = if write_guard.is_some() {
+            Some(self.mem_checkpoint_lock_for_writer().lock_owned().await)
+        } else {
+            None
+        };
+        // A drain that timed out leaves the merge to a later pass.
+        let still_pure = if write_guard.is_some() {
+            self.merge_inputs_still_pure(inputs, keys_by_id, listed_ids, storage)
+                .await
+        } else {
+            Ok(false)
+        };
         // An error leaves the merged object held: the commit's outcome is not
         // known, and the orphan sweep reclaims the object once no commit names it.
-        let committed = self
-            .catalog
-            .replace_key_delete_files(table_id, &input_ids, merged)
-            .await?;
+        let committed = match still_pure {
+            Ok(true) => {
+                self.catalog
+                    .replace_key_delete_files(table_id, &input_ids, merged)
+                    .await
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                self.key_vector_spans.lock().remove([merged_id.as_str()]);
+                super::delete::vector_io::cleanup_uncommitted_delete_paths(
+                    std::slice::from_ref(&merged_path),
+                    Some(storage.as_ref()),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        drop(checkpoint_guard);
+        drop(write_guard);
+        let committed = committed?;
         {
             let mut spans = self.key_vector_spans.lock();
             if committed {
@@ -31067,6 +31129,60 @@ impl CayenneTableProvider {
                 .map(|file| std::path::Path::new(file.path.as_str())),
         );
         Ok(KeyDeletionVectorMerge::Committed)
+    }
+
+    /// Whether a merge of `inputs` may still commit, read under `write_lock` and
+    /// `mem_checkpoint_lock` right before it does: no input is at or above a
+    /// delete still in the mem tier, and no key of an input has an insert record
+    /// or is in a re-inserting vector the merge did not list (`listed_ids`).
+    /// `false` when such a vector cannot be read.
+    async fn merge_inputs_still_pure(
+        &self,
+        inputs: &[crate::metadata::DeleteFile],
+        keys_by_id: &HashMap<String, HashMap<Box<[u8]>, i64>>,
+        listed_ids: &HashSet<String>,
+        storage: &Arc<crate::dataset_storage::DatasetStorage>,
+    ) -> Result<bool> {
+        if let Some(floor) = self.min_pending_mem_tier_delete_sequence()
+            && inputs.iter().any(|file| file.sequence_number >= floor)
+        {
+            return Ok(false);
+        }
+        let table_id = self.table_metadata.table_id.as_str();
+        let mut reinserted: HashSet<Box<[u8]>> = self
+            .catalog
+            .get_insert_records(table_id)
+            .await?
+            .into_keys()
+            .collect();
+        let unlisted_reinserting: Vec<crate::metadata::DeleteFile> = self
+            .catalog
+            .get_table_delete_files(table_id)
+            .await?
+            .into_iter()
+            .filter(|file| {
+                file.source_data_file_path.is_none()
+                    && file.reinsert_sequence.is_some()
+                    && !listed_ids.contains(&file.delete_file_id)
+            })
+            .collect();
+        if !unlisted_reinserting.is_empty() {
+            let (_, deleted, reinserted_keys, missing, _) = super::delete::read_deletion_vectors(
+                unlisted_reinserting,
+                Some(Arc::clone(storage)),
+            )
+            .await?;
+            if !missing.is_empty() {
+                return Ok(false);
+            }
+            reinserted.extend(deleted.into_keys());
+            reinserted.extend(reinserted_keys.into_keys());
+        }
+        Ok(!inputs.iter().any(|file| {
+            keys_by_id
+                .get(&file.delete_file_id)
+                .is_some_and(|keys| keys.keys().any(|key| reinserted.contains(key)))
+        }))
     }
 
     /// Each of the pure key deletion vectors `pure` with its keys, less every
@@ -47715,6 +47831,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_cold_cap_read_hook(&self) {
         let hook = self.test_cold_cap_read_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only key vector merge pre-commit hook, if
+    /// one is installed. See [`Self::test_key_vector_merge_pre_commit_hook`].
+    #[cfg(test)]
+    async fn run_test_key_vector_merge_pre_commit_hook(&self) {
+        let hook = self.test_key_vector_merge_pre_commit_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }

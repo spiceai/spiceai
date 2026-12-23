@@ -1443,7 +1443,17 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   record (an insert record, or a key of a re-inserting vector) is not merged: a
   tombstone clear at a sequence between that key's delete and the merged
   vector's recorded sequence would remove the record and keep the tombstone,
-  and hide the row. A vector that holds more deletes than all the
+  and hide the row. The sweep and the clear remove the re-inserting vector by
+  its own recorded sequence, so the same holds for them. A re-insert can
+  publish after the merge listed the table: a pipelined upsert reserves its
+  sequences, and commits its deletes with its data later. So the merge
+  commits under `write_lock`, taken once no staged write is between
+  reserving and publishing, and under `mem_checkpoint_lock` (after
+  `write_lock`). Under both, it first checks again that no input key has an
+  insert record or is in a re-inserting vector it did not list, and that no
+  input is at or above a delete still in the mem tier. If any check fails,
+  it commits nothing. A write that starts later takes sequences above every
+  input. A vector that holds more deletes than all the
   smaller inputs together stays out of the merge, so each delete is rewritten
   about log2(deletes) times. The record retires the inputs like any removal.
   - *No prune splits a key vector that spans sequences.* A bake prunes
