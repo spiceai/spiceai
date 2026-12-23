@@ -718,11 +718,22 @@ fn bitmap_row(row: u64) -> Result<u32> {
     u32::try_from(row).ok().context(OverflowSnafu)
 }
 
+/// Appends `row` to `bitmap`. Rows of one listing are strictly increasing, so a
+/// row at or below the bitmap's maximum means the run is corrupt.
+fn push_row(bitmap: &mut RoaringBitmap, row: u64) -> Result<()> {
+    bitmap
+        .try_push(bitmap_row(row)?)
+        .ok()
+        .context(InvalidSnapshotSnafu {
+            reason: "posting rows are not strictly increasing",
+        })
+}
+
 /// The live rows of `rows`, an increasing run of one listing's rows, added to `bitmap`.
 fn push_live(bitmap: &mut RoaringBitmap, rows: &[u64], live: &mut LiveRows<'_>) -> Result<()> {
     for &row in rows {
         if live.contains(row) {
-            bitmap.push(bitmap_row(row)?);
+            push_row(bitmap, row)?;
         }
     }
     Ok(())
@@ -850,7 +861,7 @@ fn decode_postings(
             let frequency = listing.frequencies[ordinal];
             if live.contains(row) {
                 uniform_frequency &= *first_frequency.get_or_insert(frequency) == frequency;
-                rows.push(bitmap_row(row)?);
+                push_row(&mut rows, row)?;
                 postings.push(Posting {
                     row,
                     frequency,

@@ -515,7 +515,7 @@ pub fn encode_files<'a>(
     let mut positions = Vec::new();
     while let Some(&Reverse((term, _, _))) = next.peek() {
         lists.clear();
-        while let Some(entry) = next.peek_mut() {
+        while let Some(mut entry) = next.peek_mut() {
             let Reverse((other, file_id, index)) = *entry;
             if other != term {
                 break;
