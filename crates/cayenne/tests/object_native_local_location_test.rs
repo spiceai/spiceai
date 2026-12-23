@@ -1214,3 +1214,151 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
         .expect("native text search");
     assert_eq!(ids(search).await, Vec::<i64>::new());
 }
+
+/// A full-text search across a compaction committed in place returns exactly
+/// the rows that match, in a local directory and in an `s3://` bucket. The
+/// compaction takes files out of the current snapshot without replacing it, so
+/// its outputs are live only through the record that names them; a search
+/// needs a run covering every live file and fails without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_after_a_compaction_in_place_finds_every_matching_row_local() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    text_search_across_a_compaction_in_place(&Location::Local(directory.path().join("state")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_after_a_compaction_in_place_finds_every_matching_row_in_a_bucket() {
+    text_search_across_a_compaction_in_place(&Location::Bucket(Arc::new(InMemory::new()))).await;
+}
+
+async fn text_search_across_a_compaction_in_place(location: &Location) {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+
+    // Each append is one data file with its own run. Row `id` holds `fizz` when
+    // `id` is a multiple of 3, `buzz` otherwise, and `every` always; NULL bodies
+    // (multiples of 10) match nothing.
+    let (before, mut seen) = snapshot_and_files(&catalog, name).await;
+    for append in 0..5_i64 {
+        let (first, last) = (append * 20 + 1, append * 20 + 20);
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO notes SELECT value AS id, CASE WHEN value % 10 = 0 THEN NULL \
+                 WHEN value % 3 = 0 THEN 'fizz every' ELSE 'buzz every' END AS body \
+                 FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+        seen.extend(snapshot_and_files(&catalog, name).await.1);
+        table.drain_in_flight_maintenance().await.expect("drain");
+    }
+    for _ in 0..40 {
+        if compacted_since(&before, &seen, &snapshot_and_files(&catalog, name).await)
+            || table
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("compact")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let after = snapshot_and_files(&catalog, name).await;
+    assert_eq!(
+        after.0, before,
+        "a table with no primary key compacts in place, keeping its snapshot"
+    );
+    assert!(
+        !seen.is_subset(&after.1),
+        "a compaction took appended files out of the snapshot: appended {seen:?}, now {:?}",
+        after.1
+    );
+
+    let ids = |provider: Arc<dyn TableProvider>| {
+        let ctx = &ctx;
+        async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run the text query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+    // Expected hits from the rule the rows were written by, not from the table.
+    let model =
+        |matches: fn(i64) -> bool| -> Vec<i64> { (1..=100).filter(|id| matches(*id)).collect() };
+    let fizz = model(|id| id % 10 != 0 && id % 3 == 0);
+    let buzz = model(|id| id % 10 != 0 && id % 3 != 0);
+    let every = model(|id| id % 10 != 0);
+    assert_eq!(
+        ids(table.local_text_match("fizz").expect("text match")).await,
+        fizz
+    );
+    assert_eq!(
+        ids(table.local_text_match("every").expect("text match")).await,
+        every
+    );
+    assert_eq!(
+        ids(table
+            .local_text_search("buzz", None, false)
+            .expect("text search"))
+        .await,
+        buzz
+    );
+    assert_eq!(
+        ids(table
+            .local_text_search("every", Some(1000), false)
+            .expect("text search"))
+        .await,
+        every
+    );
+}
