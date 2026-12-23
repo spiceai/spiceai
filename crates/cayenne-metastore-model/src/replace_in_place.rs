@@ -72,6 +72,23 @@
 //! replays); `readback-ignores-head` resolves an unknown outcome as not
 //! landed without reading the head, and deletes a live output.
 //!
+//! A scan reader (`reader`) captures the head in one read: the snapshot id, its
+//! files, their DVs and the registered full-text runs. Every file is indexed by
+//! a run registered in the record that adds the file (an append, an overwrite,
+//! or a replace's output). The reader later reads what it captured: each
+//! captured file through a captured run. The snapshot id names a logical
+//! version, so the reader never reads the files back by it. Controls:
+//! `reader-rereads-manifest` reads the files back by the captured snapshot id,
+//! and a replace that landed since names other files (the engine fails the
+//! query, or would read another file set); `reader-no-output-runs` lands a
+//! replace without its output's run (a later scan finds a live file no run
+//! covers); `reader-retire-input-runs` retires a replaced file's run once no
+//! snapshot names the file, while a scan that captured it can still reach it
+//! (its run object is gone). `reader-retire-runs-after-readers` retires such a
+//! run only once no scan holds a capture naming it, the rule a run's retirement
+//! keeps: full-text runs are never retired while a reader can reach a view that
+//! needs them. Run retirement is not in the replayed log.
+//!
 //! Not modelled: protected snapshots. A table that compacts in place has
 //! none, since the pass is picked only when the table has no protected
 //! snapshot and checks again under writers; the action's own refusal of an
@@ -158,6 +175,21 @@ enum Deleter {
     Done,
 }
 
+/// A scan: idle, holding what it captured in one read of the head, or done.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Reader {
+    Idle,
+    Holding {
+        snapshot: u8,
+        files: Vec<File>,
+        /// Registered full-text runs, by the file each indexes.
+        runs: Vec<u8>,
+        /// Accepted replaces when it captured.
+        replaces_at_capture: usize,
+    },
+    Done,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -188,6 +220,16 @@ pub(crate) struct State {
     legacy: bool,
     compactors: Vec<Compactor>,
     deleter: Deleter,
+    /// Registered full-text runs, by the file each indexes.
+    runs: Vec<u8>,
+    /// Run objects deleted by a run's retirement.
+    runs_deleted: Vec<u8>,
+    reader: Reader,
+    /// A scan read files other than those it captured, or a captured file no
+    /// captured run covers.
+    reader_broken: bool,
+    /// A scan reached a captured run whose object was deleted.
+    runs_lost: bool,
     appends: u8,
     overwrites: u8,
     switches: u8,
@@ -199,6 +241,8 @@ pub(crate) struct State {
     replace_refused_by_switch: bool,
     resend_refused: bool,
     readback_landed: bool,
+    read_across_replace: bool,
+    run_retired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +261,12 @@ pub(crate) enum Action {
     ReadBack(usize),
     /// An older build commits a deletion vector on a retired file.
     LegacyDelete(u8),
+    /// A scan captures the head.
+    ScanCapture,
+    /// The scan reads what it captured.
+    ScanRead,
+    /// Retire the full-text runs of files no snapshot names.
+    RetireRuns,
 }
 
 impl Protocol {
@@ -267,6 +317,7 @@ impl Protocol {
             rows: vec![row],
         });
         next.files.sort();
+        next.runs.push(next.next_id);
         next.next_id += 1;
         next.appends += 1;
         next.expected.push(row);
@@ -281,6 +332,7 @@ impl Protocol {
             id: next.next_id,
             rows: vec![OVERWRITE_ROW],
         }];
+        next.runs.push(next.next_id);
         next.dvs.clear();
         next.next_id += 1;
         next.overwrites += 1;
@@ -334,6 +386,14 @@ impl Protocol {
             .collect();
         rows.sort_unstable();
         rows
+    }
+    /// Whether the run indexing file `run` may be retired: no snapshot names the
+    /// file, and (unless `retire-input-runs`) no scan holds a capture naming the
+    /// run.
+    fn retirable(&self, s: &State, run: u8) -> bool {
+        let named = Self::live(s, run) || s.replaced.iter().any(|(_, ids)| ids.contains(&run));
+        let held = matches!(&s.reader, Reader::Holding { runs, .. } if runs.contains(&run));
+        !named && (self.has("retire-input-runs") || !held)
     }
     fn live(s: &State, id: u8) -> bool {
         s.files.iter().any(|f| f.id == id)
@@ -430,6 +490,11 @@ impl Protocol {
                 if !next.landed.contains(&pass.output.id) {
                     next.landed.push(pass.output.id);
                     next.landed.sort_unstable();
+                    // The output's run is an action of the same record.
+                    if !self.has("no-output-runs") {
+                        next.runs.push(pass.output.id);
+                        next.runs.sort_unstable();
+                    }
                 }
                 if next.appends > pass.appends_at_capture {
                     next.replaced_over_append = true;
@@ -499,6 +564,12 @@ impl Protocol {
         }
         writeln!(out, "COMPACTORS {:?}", state.compactors)?;
         writeln!(out, "DELETER {:?}", state.deleter)?;
+        writeln!(
+            out,
+            "RUNS {:?}  deleted run objects {:?}",
+            state.runs, state.runs_deleted
+        )?;
+        writeln!(out, "READER {:?}", state.reader)?;
         Ok(out)
     }
 }
@@ -544,6 +615,15 @@ impl Model for Protocol {
                     plans: DELETE_PLANS,
                 }
             },
+            runs: vec![0, 1],
+            runs_deleted: Vec::new(),
+            reader: if self.has("reader") {
+                Reader::Idle
+            } else {
+                Reader::Done
+            },
+            reader_broken: false,
+            runs_lost: false,
             appends: 0,
             overwrites: 0,
             switches: 0,
@@ -554,12 +634,28 @@ impl Model for Protocol {
             replace_refused_by_switch: false,
             resend_refused: false,
             readback_landed: false,
+            read_across_replace: false,
+            run_retired: false,
         }]
     }
 
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
-        if s.broken || s.stranded || s.named_deleted || s.replay_diverged {
+        if s.broken
+            || s.stranded
+            || s.named_deleted
+            || s.replay_diverged
+            || s.reader_broken
+            || s.runs_lost
+        {
             return;
+        }
+        match s.reader {
+            Reader::Idle => actions.push(Action::ScanCapture),
+            Reader::Holding { .. } => actions.push(Action::ScanRead),
+            Reader::Done => {}
+        }
+        if self.has("retire") && s.runs.iter().any(|run| Self::retirable(self, s, *run)) {
+            actions.push(Action::RetireRuns);
         }
         if s.appends < self.append_limit() {
             actions.push(Action::Append);
@@ -652,6 +748,75 @@ impl Model for Protocol {
                 next.log.push(Logged::Legacy { file, row: 0 });
                 next.legacy = true;
                 Self::check(&mut next);
+            }
+            Action::ScanCapture => {
+                if s.reader != Reader::Idle {
+                    return None;
+                }
+                next.reader = Reader::Holding {
+                    snapshot: s.snapshot,
+                    files: s
+                        .files
+                        .iter()
+                        .map(|f| File {
+                            id: f.id,
+                            rows: f
+                                .rows
+                                .iter()
+                                .filter(|row| !s.dvs.contains(&(f.id, **row)))
+                                .copied()
+                                .collect(),
+                        })
+                        .collect(),
+                    runs: s.runs.clone(),
+                    replaces_at_capture: s.landed.len(),
+                };
+            }
+            Action::ScanRead => {
+                let Reader::Holding {
+                    snapshot,
+                    files,
+                    runs,
+                    replaces_at_capture,
+                } = &s.reader
+                else {
+                    return None;
+                };
+                // The files it reads: the captured ones, or with
+                // `reader-rereads-manifest` the ones the head now names under
+                // the captured snapshot id, each needing its captured row.
+                let read: Vec<u8> = if self.has("rereads-manifest") {
+                    Self::manifest(s, *snapshot)
+                } else {
+                    files.iter().map(|f| f.id).collect()
+                };
+                if files.iter().any(|f| !read.contains(&f.id))
+                    || files.iter().any(|f| !runs.contains(&f.id))
+                {
+                    next.reader_broken = true;
+                }
+                if files.iter().any(|f| s.runs_deleted.contains(&f.id)) {
+                    next.runs_lost = true;
+                }
+                if s.landed.len() > *replaces_at_capture {
+                    next.read_across_replace = true;
+                }
+                next.reader = Reader::Done;
+            }
+            Action::RetireRuns => {
+                let retired: Vec<u8> = s
+                    .runs
+                    .iter()
+                    .copied()
+                    .filter(|run| self.retirable(s, *run))
+                    .collect();
+                if retired.is_empty() {
+                    return None;
+                }
+                next.runs.retain(|run| !retired.contains(run));
+                next.runs_deleted.extend(retired);
+                next.runs_deleted.sort_unstable();
+                next.run_retired = true;
             }
             Action::PlanPass(c, mask) => {
                 let Compactor::Idle { passes } = s.compactors[c] else {
@@ -878,6 +1043,9 @@ impl Model for Protocol {
             Action::LegacyDelete(file) => {
                 format!("an older build commits a deletion vector on retired file {file}")
             }
+            Action::ScanCapture => "a scan captures the head".into(),
+            Action::ScanRead => "the scan reads what it captured".into(),
+            Action::RetireRuns => "retire the runs of files no snapshot names".into(),
         }
     }
 
@@ -929,6 +1097,16 @@ impl Model for Protocol {
             Property::sometimes("an unknown outcome reads back as landed", |_, s: &State| {
                 s.readback_landed
             }),
+            Property::always("a scan reads the files it captured", |_, s: &State| {
+                !s.reader_broken
+            }),
+            Property::always("a scan's captured runs stay readable", |_, s: &State| {
+                !s.runs_lost
+            }),
+            Property::sometimes("a scan reads across an accepted replace", |_, s: &State| {
+                s.read_across_replace
+            }),
+            Property::sometimes("a run is retired", |_, s: &State| s.run_retired),
         ]
     }
 }

@@ -3157,6 +3157,41 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "no pass deletes a file the head names",
         ),
+        (
+            "replace-in-place-reader",
+            "replace-in-place",
+            "reader",
+            1,
+            "",
+        ),
+        (
+            "replace-in-place-reader-rereads-manifest",
+            "replace-in-place",
+            "reader-rereads-manifest",
+            1,
+            "a scan reads the files it captured",
+        ),
+        (
+            "replace-in-place-reader-no-output-runs",
+            "replace-in-place",
+            "reader-no-output-runs",
+            1,
+            "a scan reads the files it captured",
+        ),
+        (
+            "replace-in-place-reader-retire-input-runs",
+            "replace-in-place",
+            "reader-retire-input-runs",
+            1,
+            "a scan's captured runs stay readable",
+        ),
+        (
+            "replace-in-place-reader-retire-runs-after-readers",
+            "replace-in-place",
+            "reader-retire-runs-after-readers",
+            1,
+            "",
+        ),
         ("position-delete", "position-deletes", "positions", 1, ""),
         (
             "position-delete-no-position-remap-silent-drop",
@@ -4480,6 +4515,10 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             ("replace-in-place", "an unknown outcome reads back as landed") => {
                 !run.mode.contains("readback-ignores-head")
             }
+            ("replace-in-place", "a scan reads across an accepted replace") => {
+                run.mode.contains("reader")
+            }
+            ("replace-in-place", "a run is retired") => run.mode.contains("retire"),
             ("remote-maintenance", "covered clear retries and publishes") => {
                 run.mode.contains("clear-retry")
             }

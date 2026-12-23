@@ -840,27 +840,23 @@ impl ObjectNativeCatalog {
             }
         });
     }
-    /// The manifest rows of each of `snapshot_ids` (a scan's current and
-    /// protected snapshots) and the table's full-text index runs, read from one
-    /// committed view of the table's log.
-    pub(crate) async fn local_text_snapshot(
+    /// The manifest rows of `snapshot_id` and the table's index runs, read from
+    /// one committed view of the table's log, for a scan that captures both
+    /// with its files. Rows read as [`crate::catalog::MetadataCatalog::get_snapshot_files`]
+    /// reads them.
+    pub(crate) async fn snapshot_files_and_index_runs(
         &self,
         table_id: &str,
-        snapshot_ids: &[&str],
-    ) -> CatalogResult<super::LocalTextSnapshot> {
+        snapshot_id: &str,
+    ) -> CatalogResult<(
+        Vec<crate::metadata::SnapshotFile>,
+        Vec<crate::metadata::IndexRunRecord>,
+    )> {
         let reader = self.for_table(table_id).read().await?;
-        if !reader.state.tables.contains_key(table_id) {
-            return Err(crate::catalog::CatalogError::TableNotFound {
-                table_name: table_id.to_owned(),
-            });
-        }
-        Ok(super::LocalTextSnapshot {
-            files: snapshot_ids
-                .iter()
-                .flat_map(|snapshot_id| reader.get_snapshot_files(table_id, snapshot_id))
-                .collect(),
-            runs: reader.list_index_runs(table_id),
-        })
+        Ok((
+            reader.get_snapshot_files(table_id, snapshot_id),
+            reader.list_index_runs(table_id),
+        ))
     }
 
     /// Whether a transaction across datasets is prepared, and not yet resolved,

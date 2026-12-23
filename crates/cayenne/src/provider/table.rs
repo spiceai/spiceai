@@ -1607,6 +1607,21 @@ struct SnapshotScanListingRequest<'a> {
     captured_files: Option<&'a CapturedSnapshotFiles>,
 }
 
+/// What a listed file's manifest row said when the listing read it, carried on
+/// the file ([`PartitionedFile::extensions`]) so a scan that captured the file
+/// reads its row count and the table's index runs from the capture, never again
+/// by snapshot id: the snapshot id names a logical version whose file set a
+/// compaction committed in place can change.
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestCapture {
+    /// The file's row count in that manifest row.
+    pub(crate) row_count: i64,
+    /// The table's index runs, read in the same catalog read as the row. Only a
+    /// table with a full-text index in the object-native metastore reads them,
+    /// and only its files carry a capture.
+    pub(crate) index_runs: Arc<[crate::metadata::IndexRunRecord]>,
+}
+
 /// The unpruned warm file set captured with a scan's inline and deletion views.
 /// Listing generations belong to this capture, never to a later live directory.
 #[derive(Clone)]
@@ -2391,6 +2406,14 @@ struct RawScanInput {
     /// A checkpoint may add files to the same directory after capture; those files
     /// must not be unioned with this view's pre-checkpoint inline rows.
     warm_files: CapturedSnapshotFiles,
+    /// Whether [`Self::warm_files`] is one globally sorted run: the sorted-run
+    /// claim (`current_sorted_snapshot`) named [`Self::current_snapshot_id`]
+    /// when it was read, after the files were captured. The planner reads this,
+    /// never the live claim: a compaction committed in place changes the files
+    /// under the same snapshot id. A write withdraws the claim before its files
+    /// can be listed, so a claim read after the listing that still holds
+    /// describes the listed files.
+    sorted_snapshot_claim: bool,
     /// Each protected snapshot's files, keyed by the ids in
     /// [`Self::protected_map`], captured under the same fence as
     /// [`Self::warm_files`]. The protected-snapshot branches plan from these.
@@ -32961,10 +32984,44 @@ impl CayenneTableProvider {
         // that makes the outputs live also registers their runs. The inputs'
         // runs stay registered, as after a compaction that commits a new
         // snapshot: a search reads only the rows of live files.
-        let full_text_runs = self
-            .stage_compaction_full_text_runs(new_snapshot_id)
-            .await?;
+        //
+        // The runs index exactly the files the outputs' manifest rows were built
+        // from: staging fails when any of them has no full-text observation.
+        let full_text_runs = match &self.full_text_write {
+            Some(config) if !written.is_empty() => {
+                match self
+                    .stage_observed_full_text_runs(
+                        config,
+                        new_snapshot_id,
+                        new_snapshot_id,
+                        &written,
+                    )
+                    .await
+                {
+                    Ok(runs) => runs,
+                    Err(error) => {
+                        self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                            .await;
+                        return Err(error);
+                    }
+                }
+            }
+            _ => Vec::new(),
+        };
         if self.full_text_write.is_some() {
+            if written.len() != outputs.len() {
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: format!(
+                        "a compaction committed in place indexed {} files for full-text search \
+                         but recorded {}",
+                        written.len(),
+                        outputs.len()
+                    ),
+                });
+            }
             let output_rows: u64 = outputs
                 .iter()
                 .map(|row| u64::try_from(row.row_count).unwrap_or(u64::MAX))
@@ -52521,6 +52578,10 @@ impl CayenneTableProvider {
         // directory alone does not exclude files added there by a later checkpoint.
         let current_snapshot_id = self.get_current_snapshot_id();
         let warm_files = self.capture_warm_files(&current_snapshot_id).await?;
+        // Read after the listing: a write that adds files withdraws the claim
+        // before the catalog names them (`withdraw_file_set_claims_before_files_added`).
+        let sorted_snapshot_claim = self.current_sorted_snapshot.load_full().as_deref()
+            == Some(current_snapshot_id.as_str());
         // The protected snapshots' file sets too: retention unlinks files in their
         // directories, so they are listed under the fence like the current one
         // (see `snapshot_file_list`), and every branch plans from this capture.
@@ -52600,6 +52661,7 @@ impl CayenneTableProvider {
             current_snapshot_id,
             lookup_index,
             warm_files,
+            sorted_snapshot_claim,
             protected_files,
             cold_files,
             structural_epoch,
@@ -61693,6 +61755,7 @@ impl CayenneTableProvider {
         &self,
         request: &SnapshotScanListingRequest<'_>,
     ) -> DataFusionResult<Option<Vec<PartitionedFile>>> {
+        let mut index_runs = None;
         // The manifest carries no partition values; let directory listing own
         // partitioned tables (it derives the values from the object path).
         if !request.options.listing.table_partition_cols.is_empty() {
@@ -61701,10 +61764,12 @@ impl CayenneTableProvider {
         let committed_only = self.data_in_object_native_location();
 
         let manifest = match self
-            .catalog
-            .get_snapshot_files(&self.table_metadata.table_id, request.snapshot_id)
+            .snapshot_files_and_index_runs(request.snapshot_id)
             .await
-        {
+            .map(|(rows, runs)| {
+                index_runs = runs;
+                rows
+            }) {
             // A snapshot this process is still building (a compaction's input or
             // output, never the current or a protected one) is read by its own
             // writer, from the files that writer put there.
@@ -61763,10 +61828,45 @@ impl CayenneTableProvider {
             return Ok(None);
         }
 
-        Ok(Some(Self::manifest_files_as_partitioned_files(
+        Ok(Some(Self::manifest_files_as_captured_partitioned_files(
             request.table_url.prefix(),
             manifest,
+            index_runs,
         )))
+    }
+
+    /// The manifest rows of `snapshot_id` and, in the object-native metastore,
+    /// the table's index runs, read together from one committed state of the
+    /// log. A scan captures both with its files and reads only them afterwards:
+    /// a compaction committed in place changes the file set under the same
+    /// snapshot id, so a later read by that id can name other files.
+    async fn snapshot_files_and_index_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> crate::catalog::CatalogResult<(
+        Vec<SnapshotFile>,
+        Option<Arc<[crate::metadata::IndexRunRecord]>>,
+    )> {
+        let table_id = &self.table_metadata.table_id;
+        // Only native text search reads the runs back from a capture; other
+        // tables skip copying them into every listing.
+        if self.full_text_write.is_some()
+            && let Some(native) =
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            let (files, runs) = native
+                .snapshot_files_and_index_runs(table_id, snapshot_id)
+                .await?;
+            return Ok((files, Some(runs.into())));
+        }
+        Ok((
+            self.catalog
+                .get_snapshot_files(table_id, snapshot_id)
+                .await?,
+            None,
+        ))
     }
 
     /// Where the file a manifest row names is: the row's path is relative to
@@ -61794,6 +61894,17 @@ impl CayenneTableProvider {
         prefix: &object_store::path::Path,
         manifest: Vec<SnapshotFile>,
     ) -> Vec<PartitionedFile> {
+        Self::manifest_files_as_captured_partitioned_files(prefix, manifest, None)
+    }
+
+    /// [`Self::manifest_files_as_partitioned_files`], each file also carrying
+    /// what its manifest row said and the index runs read with it
+    /// ([`ManifestCapture`]).
+    pub(crate) fn manifest_files_as_captured_partitioned_files(
+        prefix: &object_store::path::Path,
+        manifest: Vec<SnapshotFile>,
+        index_runs: Option<Arc<[crate::metadata::IndexRunRecord]>>,
+    ) -> Vec<PartitionedFile> {
         manifest
             .into_iter()
             .filter(|file| file.file_size_bytes > 0)
@@ -61810,6 +61921,14 @@ impl CayenneTableProvider {
                 // Same conversion `pruned_partition_list` uses for the
                 // unpartitioned case (`object_meta.into()`).
                 let mut partitioned = PartitionedFile::from(object_meta);
+                // Only native text search reads the capture, so only a listing
+                // that read the runs (a table with a full-text index) carries it.
+                if let Some(index_runs) = &index_runs {
+                    partitioned.extensions.insert(ManifestCapture {
+                        row_count: file.row_count,
+                        index_runs: Arc::clone(index_runs),
+                    });
+                }
                 if let Some(recorded) = file.recorded_statistics {
                     partitioned.extensions.insert(recorded);
                 }
@@ -64438,6 +64557,7 @@ impl CayenneTableProvider {
         // The inline rows are filtered against the file-side deletions captured with them.
         let captured_deletions = scan_view.raw.deletion_snapshot.clone();
         let current_snapshot_id = scan_view.raw.current_snapshot_id.clone();
+        let sorted_snapshot_claim = scan_view.raw.sorted_snapshot_claim;
         let pinned_lookup_index = scan_view.raw.lookup_index.clone();
         // The cold file set captured in the SAME fenced instant as
         // `current_snapshot_id`, so the cross-tier union cannot straddle a promotion.
@@ -64649,16 +64769,14 @@ impl CayenneTableProvider {
         // by the sorted compaction rewrite (attestation id matches) AND this scan
         // has no unsorted branches — no in-RAM mem-tier rows, no inline-corpus
         // rows, no protected snapshots (each would union an unsorted stream, and a
-        // UnionExec drops ordering anyway). `current_sorted_snapshot` is compared to
-        // the CAPTURED (pinned) `current_snapshot_id`: a compaction that flips the
-        // attestation after the capture points it at a NEWER snapshot id, so the
-        // comparison then fails and ordering is conservatively NOT advertised —
-        // never advertised for a snapshot this scan does not read. The deletion
-        // filter and `CayenneAccelerationExec` preserve ordering; round-robin
-        // repartition is gated off for ordered plans.
+        // UnionExec drops ordering anyway). The claim is the one the view
+        // captured with its files (`RawScanInput::sorted_snapshot_claim`), never
+        // the live one: a snapshot id names a logical version whose files a
+        // compaction committed in place changes. The deletion filter and
+        // `CayenneAccelerationExec` preserve ordering; round-robin repartition is
+        // gated off for ordered plans.
         let allow_sorted_ordering = self.context.has_sort_columns()
-            && self.current_sorted_snapshot.load_full().as_deref()
-                == Some(current_snapshot_id.as_str())
+            && sorted_snapshot_claim
             && !mem_tier_any_rows
             && protected_map.is_empty()
             && inlined_batches.is_empty();

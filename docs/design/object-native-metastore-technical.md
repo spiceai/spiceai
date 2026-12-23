@@ -1537,17 +1537,36 @@ outputs, which the head does not name. Anything else (outputs and inputs both
 gone, as when a later replace by another writer retired the outputs) leaves
 the table reloading from its catalog, with the outputs kept.
 
-**Index runs.** A full-text search reads every registered run of its index and
-fails when a live file has no run covering it, so the record that makes the
-outputs live also registers their runs: the outputs' full-text and lookup-index
-runs, uploaded during the encode, are `AddIndexRun` actions in the same record
-as `ReplaceFiles`, and land or are lost with it. The writer refuses to buffer the
-record unless the full-text runs index exactly the rows the outputs hold. The
-inputs' full-text runs stay registered, as after a compaction that commits a new
-snapshot; a search reads only the rows of live files, so they cost storage, not
-results. Retiring a full-text run needs every file it covers gone from the
-current and every protected snapshot, and a reader retention on the run object;
-that rule is the same for both compaction paths and is not part of this record.
+**Index runs.** A full-text search reads every run its scan captured and fails
+when a live file has no run covering it, so the record that makes the outputs
+live also registers their runs: the outputs' full-text and lookup-index runs,
+uploaded during the encode, are `AddIndexRun` actions in the same record as
+`ReplaceFiles`, and land or are lost with it. The writer stages the full-text
+runs over exactly the files the outputs' manifest rows were built from, so the
+pass fails when any of them has no full-text observation, and it refuses to
+buffer the record unless the runs index as many rows as those manifest rows
+hold. The inputs' full-text runs stay registered, as after a compaction that
+commits a new snapshot; a search reads only the rows of live files, so they
+cost storage, not results. Full-text runs are never retired while a reader can
+reach a view that needs them: retiring one needs every file it covers gone from
+the current and every protected snapshot, and no reachable scan view that
+captured it. That rule is the same for both compaction paths and is not part of
+this record.
+
+**Readers capture their version.** A snapshot id names a logical version of the
+table, not a file set: a compaction in place changes the files under the same
+id. A scan's consistency comes from the state it captured. Its listing reads
+each snapshot's manifest rows, and for a table with a full-text index the
+table's index runs, from one committed state of the log, and the scan view
+carries them with each file. The view also captures whether those files are
+one sorted run: it reads the sorted-run claim after the listing, and a write
+that adds files withdraws the claim before the catalog names them, so a claim
+still naming the snapshot then describes the listed files. Everything the scan
+reads afterwards (row counts, runs, statistics, deletes, the sorted-run claim)
+comes from that capture, never from a second read by snapshot id, which can
+name other files. Caches that outlive a view are keyed
+by immutable objects (a data file, a run) or by the listing generation an
+in-place commit bumps.
 
 Model: `replace-in-place`, `replace-in-place-overwrite`,
 `replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
@@ -1571,7 +1590,16 @@ holds: a resent record's inputs were retired by its first copy.
 `replace-in-place-legacy-log` holds with an older build's deletion vector on a
 retired file in the log; `replace-in-place-legacy-log-check-in-replay`, which
 applies the source-live check in replay too, finds a committed log that no
-longer replays.
+longer replays. With a scan that captures the head in one read,
+`replace-in-place-reader` holds, and so does
+`replace-in-place-reader-retire-runs-after-readers`, which retires a run only
+once no snapshot names its file and no scan holds a capture naming it.
+`replace-in-place-reader-rereads-manifest` (the scan reads its files back by
+the captured snapshot id, which a replace has since changed),
+`replace-in-place-reader-no-output-runs` (a replace lands without its output's
+run, and a later scan finds a live file no run covers) and
+`replace-in-place-reader-retire-input-runs` (a replaced file's run is retired
+while a scan that captured it can still reach it) each find a violation.
 
 ### Deletion vectors under CDC
 

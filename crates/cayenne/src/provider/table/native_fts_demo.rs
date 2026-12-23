@@ -17,7 +17,7 @@ limitations under the License.
 //! `text_search` and `text_match` over a Cayenne table's native full-text index runs,
 //! reading the rows an ordinary scan of the table reads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, RecordBatchOptions};
@@ -250,11 +250,11 @@ impl NativeTextQuery {
     /// They come from the same scan view an ordinary scan plans from: the
     /// current snapshot and every protected snapshot, captured together with
     /// their position deletes and the key tombstones, and pinned by the view.
-    /// Also returns the table's index runs, read with the manifests.
+    /// Also returns the table's index runs, as the listings read them with
+    /// these files' manifest rows (see [`super::ManifestCapture`]).
     async fn live_files(
         &self,
         view: &super::ScanView,
-        catalog: &crate::metastore::object_native::ObjectNativeCatalog,
         store: &Arc<dyn ObjectStore>,
     ) -> Result<(
         BTreeMap<String, LiveFile>,
@@ -286,28 +286,34 @@ impl NativeTextQuery {
             captured.push((files, (InsertRecordHandling::Ignore, Some(*sequence))));
         }
 
-        let mut snapshot_ids = Vec::with_capacity(raw.protected_map.len() + 1);
-        snapshot_ids.push(raw.current_snapshot_id.as_str());
-        snapshot_ids.extend(raw.protected_map.keys().map(String::as_str));
-        let manifest = catalog
-            .local_text_snapshot(table.table_id(), &snapshot_ids)
-            .await
-            .map_err(external)?;
-        let row_counts: HashMap<String, i64> = manifest
-            .files
-            .into_iter()
-            .map(|file| (file.file_path, file.row_count))
-            .collect();
+        // Row counts and index runs come from what the listing read with each
+        // file, never from a second read by snapshot id: a compaction committed
+        // in place changes the files under the same id after this view.
+        let mut runs: Vec<crate::metadata::IndexRunRecord> = Vec::new();
+        let mut run_names: HashSet<(String, String)> = HashSet::new();
+        let mut run_sets: Vec<&Arc<[crate::metadata::IndexRunRecord]>> = Vec::new();
 
         let mut live = BTreeMap::new();
         for (files, rule) in captured {
             for file in files.files.iter() {
                 let location = file.object_meta.location.clone();
                 let name = relative_name(&root, &location)?;
-                let row_count = row_counts.get(&name).ok_or_else(|| {
-                    invalid("Native text search found a data file its manifest does not name")
-                })?;
-                let row_count = u64::try_from(*row_count).map_err(external)?;
+                let capture = file
+                    .extensions
+                    .get::<super::ManifestCapture>()
+                    .ok_or_else(|| {
+                        invalid("Native text search found a data file its manifest does not name")
+                    })?;
+                let captured_runs = &capture.index_runs;
+                if !run_sets.iter().any(|seen| Arc::ptr_eq(seen, captured_runs)) {
+                    run_sets.push(captured_runs);
+                    for run in captured_runs.iter() {
+                        if run_names.insert((run.index_key.clone(), run.run_name.clone())) {
+                            runs.push(run.clone());
+                        }
+                    }
+                }
+                let row_count = u64::try_from(capture.row_count).map_err(external)?;
                 let mut deleted: Vec<u64> = files
                     .positions
                     .get(&location.to_string())
@@ -329,7 +335,7 @@ impl NativeTextQuery {
                 }
             }
         }
-        Ok((live, manifest.runs))
+        Ok((live, runs))
     }
 
     async fn batches(
@@ -339,18 +345,23 @@ impl NativeTextQuery {
         filters: &[Expr],
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
-        let catalog = table
+        if table
             .catalog()
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-            .ok_or_else(|| invalid("Native text search needs the object-native catalog"))?;
+            .is_none()
+        {
+            return Err(invalid(
+                "Native text search needs the object-native catalog",
+            ));
+        }
         let store = &table.require_object_store().map_err(external)?.store;
         // The view pins the files it captured until it is dropped, after the
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
         table.text_query_gate.pass().await;
-        let (live, runs) = self.live_files(&view, catalog, store).await?;
+        let (live, runs) = self.live_files(&view, store).await?;
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
