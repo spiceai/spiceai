@@ -160,6 +160,50 @@ fn container_user(rootless: bool, uid: u32, gid: u32) -> String {
 /// An HTTP response: its status, its headers (names lowercased) and its body.
 pub type HttpResponse = (u16, Vec<(String, String)>, String);
 
+/// An HTTP response with its body both as text and as the bytes received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    /// The headers, their names lowercased.
+    pub headers: Vec<(String, String)>,
+    /// The body as text: decoded in the charset its `content-type` names, UTF-8 when it
+    /// names none, without a byte-order mark, and with a byte that is not text as U+FFFD.
+    pub text: String,
+    /// The body as received.
+    pub bytes: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    /// The response of `status` and `headers` whose body is `bytes`, sent as
+    /// `content_type`.
+    ///
+    /// A response reads its body once, as text or as bytes. The text is read from a
+    /// response rebuilt around the bytes, so it is the text the one received gives.
+    pub(crate) async fn received(
+        status: u16,
+        headers: Vec<(String, String)>,
+        content_type: Option<reqwest::header::HeaderValue>,
+        bytes: bytes::Bytes,
+    ) -> Result<Self> {
+        let mut rebuilt = http::Response::new(bytes.clone());
+        if let Some(content_type) = content_type {
+            rebuilt
+                .headers_mut()
+                .insert(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let text = reqwest::Response::from(rebuilt)
+            .text()
+            .await
+            .context("failed to read the response body as text")?;
+        Ok(Self {
+            status,
+            headers,
+            text,
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
 /// Which API key a request presents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -1217,10 +1261,11 @@ impl Spiced {
         method: &str,
         path: &str,
         headers: &[(String, String)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
         key: &Key,
     ) -> Result<HttpResponse> {
-        self.http_request(method, path, headers, body, key)?.await
+        let response = self.http_request(method, path, headers, body, key)?.await?;
+        Ok((response.status, response.headers, response.text))
     }
 
     /// [`Self::http`]'s request, owning everything it needs, so it can be
@@ -1230,9 +1275,9 @@ impl Spiced {
         method: &str,
         path: &str,
         headers: &[(String, String)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
         key: &Key,
-    ) -> Result<impl std::future::Future<Output = Result<HttpResponse>> + Send + 'static> {
+    ) -> Result<impl std::future::Future<Output = Result<RawHttpResponse>> + Send + 'static> {
         let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.http);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("'{method}' is not an HTTP method"))?;
@@ -1245,7 +1290,7 @@ impl Spiced {
             request = request.header(name, value);
         }
         if let Some(body) = body {
-            request = request.body(body.to_string());
+            request = request.body(body.to_vec());
         }
         Ok(async move {
             let response = request.send().await?;
@@ -1260,11 +1305,15 @@ impl Spiced {
                     )
                 })
                 .collect();
-            let body = response
-                .text()
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .cloned();
+            let bytes = response
+                .bytes()
                 .await
                 .context("connection lost while reading the response body")?;
-            Ok((status, headers, body))
+            RawHttpResponse::received(status, headers, content_type, bytes).await
         })
     }
 

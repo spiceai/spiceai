@@ -127,6 +127,7 @@ mod metrics_server;
 pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
+pub mod opentelemetry_profiles;
 pub mod opentelemetry_store;
 pub mod opentelemetry_traces;
 pub mod otlp_datasets;
