@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `b745dcf9f64d2b4a0ec81e88d164cd600a75394a` | `spiceai-55` |
+| [datafusion](#datafusion) | `77a297bacc898258fa82af3cb18c60a82daf5e65` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -313,8 +313,9 @@ apache/datafusion#26836, apache/datafusion#26747 and apache/datafusion#26459 tha
 side that an outer join pads with NULLs; #348 backports five fixes for sorts around limits, offsets and
 merges (apache/datafusion#24932, apache/datafusion#25408, apache/datafusion#26654,
 apache/datafusion#27060, apache/datafusion#26763); and #349 backports apache/datafusion#25053, which stops
-a join from claiming the order of both its inputs. None changes a manifest. The pin is #349's
-merge commit (`b745dcf9f64d2b4a0ec81e88d164cd600a75394a`).
+a join from claiming the order of both its inputs. On top of #349, #350 rounds a timestamp literal by
+operator when a comparison is rewritten to the column's unit. None changes a manifest. The pin is
+#350's merge commit (`77a297bacc898258fa82af3cb18c60a82daf5e65`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -502,6 +503,7 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | A side that a `LEFT`, `RIGHT` or `FULL` join pads with NULLs loses its constants, literals and computed equalities in the join's output (`EquivalenceClass::null_pad` in `physical-expr/src/equivalence/class.rs`), and `CrossJoinExec` describes itself as an `INNER` join; partial backport of apache/datafusion#26836, apache/datafusion#26747 and apache/datafusion#26459, spiceai/datafusion#347 | `ORDER BY` a column that is constant before an outer join (a literal, or `WHERE v = 10`) returns the rows in the order of the other keys, and with a `LIMIT` the wrong rows (#17855) | silent (wrong data) | `test/spicescript/nested-order-by-semantics.yaml`, steps on outer joins; in the fork, `order.slt` |
 | A limit, an offset and a merge keep the sorts they depend on: a fetch is not handed below an operator that cannot pass it on, a sort is not pushed below a `SortPreservingMergeExec`, nor below a limit or an offset unless it refines the sort directly below it, a merge of several partitions keeps only the order of its keys, and a sort below an offset stays when a projection hides its key (`enforce_sorting/sort_pushdown.rs` and `enforce_sorting/mod.rs` in `physical-optimizer`, `sorts/sort_preserving_merge.rs` in `physical-plan`; backports of apache/datafusion#24932, apache/datafusion#25408, apache/datafusion#26654, apache/datafusion#27060 and apache/datafusion#26763, spiceai/datafusion#348) | A query around a subquery with `ORDER BY` and `LIMIT` or `OFFSET` returns rows that should have been skipped, too few rows, or rows in the order of the subquery (#17859, #17860, #17865, #17868) | silent (wrong data) | `test/spicescript/nested-order-by-semantics.yaml`, steps on subqueries; in the fork, `limit.slt` and `order.slt` |
 | A join claims only the order of the input that it keeps, not that order followed by the other input's (`join_equivalence_properties` in `physical-expr/src/equivalence/properties/joins.rs`, `calculate_join_output_ordering` in `physical-plan/src/joins/utils.rs`; backport of apache/datafusion#25053, spiceai/datafusion#349) | `ORDER BY` columns of both sides of a join of two sorted inputs returns the rows of duplicate keys out of order, and with a `LIMIT` the wrong rows (#17861) | silent (wrong data) | `test/spicescript/nested-order-by-semantics.yaml`, steps on joins of sorted inputs; in the fork, `joins.slt` |
+| A comparison between a time column and a literal of finer precision rounds the literal to the column's unit by operator, up for `<` and `>=`, down for `<=` and `>`, and keeps the cast for the others when no value of that unit fits (`try_cast_comparison_literal_to_type` in `expr-common/src/casts.rs`, used by `simplify_expressions/unwrap_cast.rs` in `optimizer` and `simplifier/unwrap_cast.rs` in `physical-expr`; a fix of our own, spiceai/datafusion#350, which apache/datafusion#22906 replaces in DataFusion 56) | `ts < TIMESTAMP '… 00:00:01.0016'` on a millisecond column drops the rows at `00:00:01.001`; `>=`, `=`, `<>` and `IN` return wrong rows too (#17873) | silent (wrong data) | `test/spicescript/timestamp-literal-precision.yaml`; in the fork, `datetime/timestamps.slt` |
 
 ## arrow-rs
 
