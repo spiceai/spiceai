@@ -1,4 +1,54 @@
 {
+  "append-all-null-time": [
+    {
+      "run": "append-all-null-time",
+      "who": "as-written",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-all-null-time",
+      "who": "as-written",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 8 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-all-null-time",
+      "who": "as-written",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"4\\\"\", actual: \"\\\"12\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-all-null-time",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-all-null-time",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 8 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-all-null-time",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"4\\\"\", actual: \"\\\"12\\\"\" }",
+      "group": "append-and-retention"
+    }
+  ],
   "append-iso-day": [
     {
       "run": "append-iso-day",
@@ -68,6 +118,30 @@
     },
     {
       "run": "append-negative-epoch",
+      "who": "as-written",
+      "key": "query: SELECT * FROM late #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-epoch",
+      "who": "as-written",
+      "key": "query: SELECT * FROM late_ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-epoch",
+      "who": "as-written",
+      "key": "query: SELECT id FROM kept ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-epoch",
       "who": "object-native",
       "key": "refresh: old",
       "kind": "other",
@@ -80,6 +154,64 @@
       "key": "query: SELECT * FROM old #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-epoch",
+      "who": "object-native",
+      "key": "query: SELECT * FROM late #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-epoch",
+      "who": "object-native",
+      "key": "query: SELECT * FROM late_ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-epoch",
+      "who": "object-native",
+      "key": "query: SELECT id FROM kept ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "append-and-retention"
+    }
+  ],
+  "append-negative-float-epoch": [
+    {
+      "run": "append-negative-float-epoch",
+      "who": "as-written",
+      "key": "refresh: old",
+      "kind": "other",
+      "signature": "refresh of 'old' failed: Float time column value -133200.25 is negative, not finite or out of range and cannot be used as a timestamp.",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-float-epoch",
+      "who": "as-written",
+      "key": "query: SELECT * FROM old #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-float-epoch",
+      "who": "object-native",
+      "key": "refresh: old",
+      "kind": "other",
+      "signature": "refresh of 'old' failed: Float time column value -133200.25 is negative, not finite or out of range and cannot be used as a timestamp.",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-negative-float-epoch",
+      "who": "object-native",
+      "key": "query: SELECT * FROM old #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
       "group": "append-and-retention"
     }
   ],
@@ -101,6 +233,168 @@
       "group": "append-and-retention"
     }
   ],
+  "append-partition-granularity": [
+    {
+      "run": "append-partition-granularity",
+      "who": "hour",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "hour",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 6 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "hour",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"6\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "month",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "month",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "month",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"3\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "local-day",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 6 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "local-day",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"6\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "epoch-day",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "epoch-day",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "epoch-day",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"4\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "null-partition",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "null-partition",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 5 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "null-partition",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"5\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "overlap",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "overlap",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 6 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "overlap",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"6\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 4 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 7, actual: 6 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-partition-granularity",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"7\\\"\", actual: \"\\\"6\\\"\" }",
+      "group": "append-and-retention"
+    }
+  ],
   "append-same-time": [
     {
       "run": "append-same-time",
@@ -108,6 +402,46 @@
       "key": "query: SELECT * FROM events #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "secs",
+      "key": "query: SELECT * FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "secs",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "secs",
+      "key": "query: SELECT * FROM events_by_ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "secs",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "secs",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
       "group": "append-and-retention"
     },
     {
@@ -120,10 +454,114 @@
     },
     {
       "run": "append-same-time",
+      "who": "tz",
+      "key": "query: SELECT * FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "tz",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "tz",
+      "key": "query: SELECT * FROM events_by_ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "tz",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "tz",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "iso",
+      "key": "query: SELECT * FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "iso",
+      "key": "query: SELECT * FROM events_by_ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "iso",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
       "who": "object-native",
       "key": "query: SELECT * FROM events #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "object-native",
+      "key": "query: SELECT * FROM events_by_ts #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 3 }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "append-same-time",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events_by_ts",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"3\\\"\" }",
       "group": "append-and-retention"
     }
   ],
@@ -137,22 +575,6 @@
       "group": "append-and-retention"
     },
     {
-      "run": "retention-epoch-formats[format=unix_millis]",
-      "who": "as-written",
-      "key": "start: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.validation\",\"type\":\"validation\"},\"error_message\":\"Failed to setup the dataset ret (postgres). Unable to create dataset acceleration: Acceleration creation failed: Acceleration creatio",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "retention-epoch-formats[format=unix_nanos]",
-      "who": "as-written",
-      "key": "start: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.validation\",\"type\":\"validation\"},\"error_message\":\"Failed to setup the dataset ret (postgres). Unable to create dataset acceleration: Acceleration creation failed: Acceleration creatio",
-      "group": "append-and-retention"
-    },
-    {
       "run": "retention-epoch-formats[format=unix_seconds]",
       "who": "object-native",
       "key": "start: {}",
@@ -162,7 +584,23 @@
     },
     {
       "run": "retention-epoch-formats[format=unix_millis]",
+      "who": "as-written",
+      "key": "start: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.validation\",\"type\":\"validation\"},\"error_message\":\"Failed to setup the dataset ret (postgres). Unable to create dataset acceleration: Acceleration creation failed: Acceleration creatio",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "retention-epoch-formats[format=unix_millis]",
       "who": "object-native",
+      "key": "start: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.validation\",\"type\":\"validation\"},\"error_message\":\"Failed to setup the dataset ret (postgres). Unable to create dataset acceleration: Acceleration creation failed: Acceleration creatio",
+      "group": "append-and-retention"
+    },
+    {
+      "run": "retention-epoch-formats[format=unix_nanos]",
+      "who": "as-written",
       "key": "start: {}",
       "kind": "error",
       "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.validation\",\"type\":\"validation\"},\"error_message\":\"Failed to setup the dataset ret (postgres). Unable to create dataset acceleration: Acceleration creation failed: Acceleration creatio",
