@@ -108,7 +108,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | Fork | Pinned revision | Branch |
 |---|---|---|
 | [arrow-adbc](#arrow-adbc) | `7caad4ccc7050b0721778a426eef38f0f151fef9` | `spiceai-25` |
-| [arrow-rs](#arrow-rs) | `3589bd968b455ae57c93db7cec556f8cf6514606` | `spiceai-59.3.2` (TEMPORARY: spiceai/arrow-rs#40) |
+| [arrow-rs](#arrow-rs) | `4118f701321f088eca0caac910856211e09d20b3` | `spiceai-59.3.2` |
 | [async-openai](#async-openai) | `652040f216286ae8dff15c128fdcc58388a83ed3` | `spiceai` |
 | [candle](#candle-and-its-kernel-crates) | `829b57522e601ea169b04e2d4a375c3abe3ed58c` | `spiceai` |
 | [candle-cublaslt](#candle-and-its-kernel-crates) | `c41bf9c6e87195749c2262d16ca320af2bbebbfe` | `main` |
