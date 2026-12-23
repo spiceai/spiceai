@@ -1808,6 +1808,12 @@ impl GraphQLClient {
             .as_ref()
             .map_or((None, None), |pages| pages.next_page(response, cursor));
 
+        // An endpoint that repeats the cursor may have ignored it and sent the same page again,
+        // so this page's rows are not used: a `LIMIT` they filled would return duplicates.
+        if stall == Some(PaginationStall::RepeatedCursor) {
+            return self.empty_page(schema, None, stall);
+        }
+
         // Handle null data explicitly
         if extracted_data.is_null() {
             tracing::debug!("Extracted data at pointer '{json_pointer}' is null");
@@ -3603,10 +3609,11 @@ mod tests {
             assert_eq!(result.schema, schema);
         }
 
-        /// A page that says more rows follow, but gives no usable cursor for them, keeps its own
-        /// rows and reports the stall. Dropping either would end the scan short as a success.
+        /// A page that says more rows follow, but gives no usable cursor for them, reports the
+        /// stall, or the scan would end short as a success. Its rows count, unless it repeats the
+        /// cursor it was requested with: it may then be the previous page again.
         #[test]
-        fn a_page_without_a_usable_next_cursor_keeps_its_rows_and_reports_the_stall() {
+        fn a_page_without_a_usable_next_cursor_reports_the_stall() {
             let schema = configured_schema();
             let client = client_with_schema(Some(Arc::clone(&schema)));
             let page = |page_info: serde_json::Value, nodes: serde_json::Value| {
@@ -3629,7 +3636,7 @@ mod tests {
                 (
                     json!({"hasNextPage": true, "endCursor": "cursor-1"}),
                     one(),
-                    (1, None, Some(PaginationStall::RepeatedCursor)),
+                    (0, None, Some(PaginationStall::RepeatedCursor)),
                 ),
                 (
                     json!({"hasNextPage": true, "endCursor": null}),
