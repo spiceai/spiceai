@@ -43,16 +43,22 @@ use tei_core::{
 use tokenizers::{Tokenizer, TruncationDirection};
 
 use super::util::{
-    LoadedTokenization, PoolConfig, download_hf_artifacts, inputs_from_openai, load_tokenization,
-    pool_from_str,
+    EncoderConfig, LoadedTokenization, PoolConfig, download_hf_artifacts, inputs_from_openai,
+    load_tokenization, pool_from_str,
 };
 use crate::hf::HubParams;
 
 const DOCS_URL: &str = "https://spiceai.org/docs/components/embeddings/huggingface";
 
 #[derive(Debug)]
+enum Encoder {
+    Tei(Infer),
+    Gemma(super::gemma2::Encoder),
+}
+
+#[derive(Debug)]
 pub struct TeiEmbed {
-    pub infer: Infer,
+    infer: Encoder,
     pub model_size: i32,     // Used for `size` method.
     pub tok: Arc<Tokenizer>, // Used for `chunker` method.
 
@@ -164,7 +170,29 @@ impl TeiEmbed {
             tokenizer,
             config,
             tokenization: token,
+            max_input_length,
         } = load_tokenization(root, max_seq_length_overwrite).await?;
+
+        let config = match config {
+            EncoderConfig::Gemma(config) => {
+                if pooling_overwrite.is_some_and(|pool| pool != Pool::Mean) {
+                    return Err(Error::FailedToInstantiateEmbeddingModel {
+                        source: "EmbeddingGemma 2 requires mean pooling. Remove `pooling` or set it to `mean`.".into(),
+                    });
+                }
+                let (encoder, model_size) =
+                    super::gemma2::Encoder::load(root, *config, token, max_input_length).await?;
+                return Ok(Self {
+                    infer: Encoder::Gemma(encoder),
+                    model_size,
+                    tok: Arc::new(tokenizer),
+                    truncation,
+                    cache: None,
+                    cache_model_id: None,
+                });
+            }
+            EncoderConfig::Tei(config) => config,
+        };
 
         // Load [`Backend`]
         // `params.pooling` wins, then the model's `1_Pooling/config.json` (as
@@ -212,7 +240,7 @@ impl TeiEmbed {
         let infer = Infer::new(token, queue, max_concurrent_requests, backend);
 
         Ok(Self {
-            infer,
+            infer: Encoder::Tei(infer),
             model_size: config.hidden_size,
             tok: Arc::new(tokenizer),
             truncation,
@@ -240,6 +268,16 @@ impl TeiEmbed {
         &self,
         inputs: Vec<EncodingInput>,
     ) -> std::result::Result<Vec<PooledEmbeddingsInferResponse>, TextEmbeddingsError> {
+        let infer = match &self.infer {
+            Encoder::Tei(infer) => infer,
+            Encoder::Gemma(encoder) => {
+                let mut responses = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    responses.push(encoder.embed(input, self.truncation).await?);
+                }
+                return Ok(responses);
+            }
+        };
         let batch_size = inputs.len();
         tracing::trace!("Embedding {batch_size} batches");
 
@@ -249,7 +287,7 @@ impl TeiEmbed {
         let truncation_direction = self.truncation.unwrap_or_default();
         let mut futures = Vec::with_capacity(batch_size);
         for input in inputs {
-            let local_infer = self.infer.clone();
+            let local_infer = infer.clone();
             futures.push(async move {
                 let permit = local_infer.acquire_permit().await;
                 local_infer

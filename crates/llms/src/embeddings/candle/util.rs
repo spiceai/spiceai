@@ -34,7 +34,7 @@ use tei_core::{
 };
 
 use tempfile::tempdir;
-use tokenizers::Tokenizer;
+use tokenizers::{PostProcessor, Tokenizer};
 
 pub(crate) fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     tracing::trace!(
@@ -54,7 +54,18 @@ pub(crate) fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     Ok(tokenizer)
 }
 
-pub(crate) fn load_config(model_root: &Path) -> Result<ModelConfig> {
+#[derive(Debug)]
+pub(super) enum EncoderConfig {
+    Tei(ModelConfig),
+    Gemma(Box<super::gemma2::Config>),
+}
+
+fn load_config(model_root: &Path) -> Result<EncoderConfig> {
+    #[derive(Deserialize)]
+    struct Kind {
+        model_type: String,
+    }
+
     tracing::trace!(
         "Loading model config from {:?}",
         model_root.join("config.json")
@@ -65,20 +76,31 @@ pub(crate) fn load_config(model_root: &Path) -> Result<ModelConfig> {
 
     tracing::trace!("Model config loaded.");
 
+    let kind: Kind = serde_json::from_str(&config_str)
+        .boxed()
+        .context(FailedToInstantiateEmbeddingModelSnafu)?;
+    if kind.model_type == "embedding_gemma2" {
+        return serde_json::from_str(&config_str)
+            .map(EncoderConfig::Gemma)
+            .boxed()
+            .context(FailedToInstantiateEmbeddingModelSnafu);
+    }
+
     let config: ModelConfig = serde_json::from_str(&config_str)
         .boxed()
         .context(FailedToInstantiateEmbeddingModelSnafu)?;
 
     tracing::trace!("Model config parsed: {:?}", config);
 
-    Ok(config)
+    Ok(EncoderConfig::Tei(config))
 }
 
 /// Result of [`load_tokenization`]: the parsed tokenizer, the model config, and
 /// the derived [`Tokenization`] settings needed to build a TEI `Infer` pipeline.
 pub(crate) struct LoadedTokenization {
     pub tokenizer: Tokenizer,
-    pub config: ModelConfig,
+    pub(super) config: EncoderConfig,
+    pub(super) max_input_length: usize,
     pub tokenization: Tokenization,
 }
 
@@ -101,23 +123,43 @@ pub(crate) async fn load_tokenization(
     tokio::task::spawn_blocking(move || {
         let tokenizer = load_tokenizer(&root)?;
         let config = load_config(&root)?;
-        let position_offset = position_offset(&config);
+        let (position_offset, max_input_length) = match &config {
+            EncoderConfig::Gemma(cfg) => {
+                let max = cfg.max_tokens();
+                let limit = max_seq_length_overwrite.unwrap_or(max);
+                // Leave room for content after the tokenizer adds BOS/EOS.
+                let min = 1 + tokenizer
+                    .get_post_processor()
+                    .map_or(0, |p| p.added_tokens(false));
+                if !(min..=max).contains(&limit) {
+                    return Err(Error::FailedToInstantiateEmbeddingModel {
+                        source: format!(
+                            "Set `max_seq_length` between {min} and {max} for EmbeddingGemma 2."
+                        )
+                        .into(),
+                    });
+                }
+                (0, limit)
+            }
+            EncoderConfig::Tei(config) => {
+                let position_offset = position_offset(config);
+                let max_input_length = if let Some(max_seq_length) = max_seq_length_overwrite {
+                    max_seq_length
+                } else {
+                    // Some models will have `sentence_*_config.json` file defining a specific `max_seq_length`.
+                    match max_seq_length_from_st_config(&root) {
+                        Ok(max_seq_length_opt) => max_seq_length_opt
+                            .unwrap_or(config.max_position_embeddings - position_offset),
+                        Err(e) => {
+                            tracing::warn!("Failed to load max_seq_length from ST config: {e}");
+                            config.max_position_embeddings - position_offset
+                        }
+                    }
+                };
 
-        let max_input_length = if let Some(max_seq_length) = max_seq_length_overwrite {
-            max_seq_length
-        } else {
-            // Some models will have `sentence_*_config.json` file defining a specific `max_seq_length`.
-            match max_seq_length_from_st_config(&root) {
-                Ok(max_seq_length_opt) => {
-                    max_seq_length_opt.unwrap_or(config.max_position_embeddings - position_offset)
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to load max_seq_length from ST config: {e}");
-                    config.max_position_embeddings - position_offset
-                }
+                (position_offset, max_input_length)
             }
         };
-
         let tokenization = Tokenization::new(
             1,
             tokenizer.clone(),
@@ -130,6 +172,7 @@ pub(crate) async fn load_tokenization(
         Ok(LoadedTokenization {
             tokenizer,
             config,
+            max_input_length,
             tokenization,
         })
     })
