@@ -98,7 +98,8 @@ steps:
         DROP TABLE appended;
         CREATE TABLE appended (id INTEGER, seen TIMESTAMP, v DECIMAL(18,6));
         INSERT INTO appended VALUES (2, '2026-01-02 00:00:00', 2.5);
-  - start: { ready: false }
+  # Waits for every dataset: a refresh of one still being rebuilt is refused.
+  - start: {}
   - refresh: { dataset: vec, wait: false }
   - refresh: { dataset: narrowed, wait: false }
   - refresh: { dataset: scaled, wait: false }
