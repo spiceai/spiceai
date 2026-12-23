@@ -58,16 +58,16 @@ steps:
         - '{ path: /back, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
         - '{ path: /back, times: 1, body: ''{"data":{"items":{"nodes":[{"id":3},{"id":4}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
   - query: SELECT id FROM fwd ORDER BY id
-    expect-error: "Failed to read every row of dataset 'fwd' \\(graphql\\): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent\\. Check the `pageInfo` the endpoint returns for this query\\. See: https://spiceai\\.org/docs/components/data-connectors/graphql"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent. Check the `pageInfo` the endpoint returns for this query."
   - query: SELECT id FROM back ORDER BY id
-    expect-error: "Failed to read every row of dataset 'back' \\(graphql\\): after 2 rows .* returned the cursor it had just been sent"
+    expect-error: "Failed to read every row of dataset 'back' (graphql): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent. Check the `pageInfo` the endpoint returns for this query."
 
   # An endpoint that ignores the cursor sends its first page again. The repeated rows
   # never fill a limit.
   - source-exec:
       api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
   - query: SELECT id FROM fwd LIMIT 4
-    expect-error: "after 2 rows .* returned the cursor it had just been sent"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent. Check the `pageInfo` the endpoint returns for this query."
   - query: SELECT id FROM fwd LIMIT 2
     expect: { rows: [[1], [2]] }
 
@@ -75,26 +75,26 @@ steps:
   - source-exec:
       api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":null}}}}'' }'
   - query: SELECT id FROM fwd
-    expect-error: "dataset 'fwd' \\(graphql\\): after 2 rows .* returned no cursor to request them with"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
   - query: SELECT count(*) AS n FROM fwd
-    expect-error: "dataset 'fwd' \\(graphql\\): after 2 rows .* returned no cursor to request them with"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
   # Rows that satisfy the limit are the whole answer.
   - query: SELECT id FROM fwd LIMIT 2
     expect: { rows: [[1], [2]] }
   - query: SELECT id FROM fwd LIMIT 3
-    expect-error: "after 2 rows .* returned no cursor to request them with"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
   - source-exec:
       api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":""}}}}'' }'
   - query: SELECT id FROM fwd
-    expect-error: "after 2 rows .* returned no cursor to request them with"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
   - source-exec:
       api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":7}}}}'' }'
   - query: SELECT id FROM fwd
-    expect-error: "after 2 rows .* returned no cursor to request them with"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
   - source-exec:
       api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":null,"pageInfo":{"hasNextPage":true}}}}'' }'
   - query: SELECT id FROM fwd
-    expect-error: "after 0 rows .* returned no cursor to request them with"
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 0 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
 
   # A refresh cut short fails, and the last one's rows stay.
   - query: SELECT id FROM acc ORDER BY id
