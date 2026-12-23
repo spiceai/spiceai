@@ -2285,6 +2285,77 @@ async fn a_batch_and_its_position_commit_together() {
     );
 }
 
+/// A head write the store never answers delays its round by one resend: the
+/// batch commits once, the round behind it follows, and the stalled write,
+/// arriving after both, changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_head_write_delays_a_round_by_one_resend() {
+    use object_store_sim::{
+        Op,
+        fault::{Fault, FaultStore},
+    };
+
+    let ctx = SessionContext::new();
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_stalled_head",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let a1 = stage_as(provider, &[10, 11], "a", 1).await.encode();
+    let a2 = stage_as(provider, &[12], "a", 2).await.encode();
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    faults.arm(
+        Op::Cas,
+        |path: &ObjectStorePath| path.filename() == Some("head"),
+        Fault::Hold,
+    );
+    let rounds = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        [
+            commit_encoded(provider, &a1).await.expect("commit a/1"),
+            commit_encoded(provider, &a2).await.expect("commit a/2"),
+        ]
+    })
+    .await
+    .expect("the rounds do not wait for the stalled write's answer");
+    assert_eq!(
+        rounds,
+        [
+            StagedCommit::Committed { rows: 2 },
+            StagedCommit::Committed { rows: 1 }
+        ]
+    );
+    faults
+        .deliver(faults.wait_held(None).await)
+        .await
+        .expect_err("the stalled write's condition no longer holds");
+    let expected = rows_of([1, 10, 11, 12]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        expected
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
+        expected
+    );
+    assert_eq!(
+        slice_positions(&restarted).await,
+        vec![slice_position("a", 2)]
+    );
+}
+
 /// Every object under the table's directory, `<data path>/<table id>/`, by
 /// key.
 async fn table_objects(fixture: &Fixture) -> Vec<String> {
