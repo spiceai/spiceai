@@ -274,7 +274,7 @@ fn tei_files(has: impl Fn(&str) -> bool) -> Result<(Vec<&'static str>, TeiWeight
 
 /// For a local repo of model artifacts, attempt to find a relevant `sentence_transformers` config file, and extract the `max_seq_length` from it.
 ///
-/// If no config file is found, or config files don't containt `max_seq_length`, return `None`.
+/// If no config file is found, or config files don't contain `max_seq_length`, return `None`.
 pub(crate) fn max_seq_length_from_st_config(
     model_root: &Path,
 ) -> Result<Option<usize>, serde_json::Error> {
@@ -283,11 +283,13 @@ pub(crate) fn max_seq_length_from_st_config(
         max_seq_length: Option<usize>,
     }
     for name in ST_CONFIG_NAMES {
-        let config_path = model_root.join(name);
-        if let Ok(config) = fs::read_to_string(config_path) {
-            let st_config: STConfig = serde_json::from_str(config.as_str())?;
-            return Ok(st_config.max_seq_length);
-        }
+        let config = match fs::read(model_root.join(name)) {
+            Ok(config) => config,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(serde_json::Error::io(e)),
+        };
+        let st_config: STConfig = serde_json::from_slice(&config)?;
+        return Ok(st_config.max_seq_length);
     }
     Ok(None)
 }
