@@ -283,15 +283,15 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
 /// The vectors of one response, in the order of the texts they embed.
 ///
 /// `index` is the position of a vector's text in the request, and an endpoint may answer in any
-/// order. Some servers with the `OpenAI` API leave `index` at 0 on every vector; that says nothing
-/// about the order, so such a response is read in the order it arrived.
+/// order. Some servers with the `OpenAI` API give every vector the same `index`, such as 0; that
+/// says nothing about the order, so such a response is read in the order it arrived.
 ///
 /// # Errors
 ///
 /// Returns an error when the indexes do not give each vector a text of its own, because a vector
 /// stored beside another row's text is a wrong result.
 fn vectors_in_input_order(data: Vec<Embedding>) -> EmbedResult<Vec<Vec<f32>>> {
-    if data.iter().all(|d| d.index == 0) {
+    if data.windows(2).all(|pair| pair[0].index == pair[1].index) {
         return Ok(data.into_iter().map(|d| d.embedding.into()).collect());
     }
 
@@ -410,7 +410,7 @@ mod tests {
     use async_openai::error::ApiError;
     use async_openai::types::embeddings::EmbeddingVector;
 
-    /// Vectors with the given indexes, where the vector of text `i` is `[i]`.
+    /// Vectors with the given indexes, each `[index, position it arrived in]`.
     fn response(indexes: &[u32]) -> Vec<Embedding> {
         indexes
             .iter()
@@ -444,6 +444,8 @@ mod tests {
             vectors,
             vec![vec![0.0, 0.0], vec![0.0, 1.0], vec![0.0, 2.0]]
         );
+        let vectors = vectors_in_input_order(response(&[1])).expect("one vector has one place");
+        assert_eq!(vectors, vec![vec![1.0, 0.0]]);
     }
 
     #[test]
