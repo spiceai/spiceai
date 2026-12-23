@@ -31,6 +31,7 @@ pub mod compound;
 pub mod elasticsearch;
 #[cfg(feature = "llms")]
 pub mod memory;
+pub mod native_text;
 pub mod native_vector;
 #[cfg(feature = "s3_vectors")]
 pub mod s3_vectors;

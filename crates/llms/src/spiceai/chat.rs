@@ -54,7 +54,7 @@ pub fn is_cloud_platform(endpoint: Option<&str>) -> bool {
 
 /// Creates a chat client for a model served by the Spice.ai Cloud Platform, or by another Spice
 /// runtime. An error the endpoint answers with keeps its HTTP status and message, in every shape
-/// [`super::error`] lists.
+/// [`crate::error_body::read_refusal`] lists.
 #[must_use]
 pub fn new_spiceai_chat_client(
     model: String,
@@ -64,7 +64,7 @@ pub fn new_spiceai_chat_client(
     let config = HostedModelConfig::from_url(&api_base(endpoint)).with_api_key(api_key);
     openai_with_client(
         model,
-        crate::error_body::client(config, super::error::read_error),
+        crate::error_body::client(config, crate::error_body::read_refusal),
     )
 }
 
