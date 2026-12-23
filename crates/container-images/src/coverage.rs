@@ -35,7 +35,9 @@ use super::{Reference, pins};
 
 /// Image references in the scanned sources that nothing pulls from a
 /// registry: fixtures of the registry-login and pull tests, which run against
-/// a fake Docker daemon. Each is excused only in the file named.
+/// a fake Docker daemon, and the `field:value` queries of the text search
+/// corpus, which read like a name and a version. Each is excused only in the
+/// file named.
 const NOT_PULLED: &[(&str, &str)] = &[
     (
         "crates/runtime/tests/docker/tests.rs",
@@ -47,7 +49,27 @@ const NOT_PULLED: &[(&str, &str)] = &[
         "tools/spicescript/src/docker.rs",
         "docker.io/library/mongo:8.0",
     ),
+    (TEXT_SEARCH_CORPUS, "abc:1.1"),
+    (TEXT_SEARCH_CORPUS, "body:1"),
+    (TEXT_SEARCH_CORPUS, "body:1.0"),
+    (TEXT_SEARCH_CORPUS, "body:1.1"),
+    (TEXT_SEARCH_CORPUS, "body:1.8a"),
+    (TEXT_SEARCH_CORPUS, "body:18a"),
+    (TEXT_SEARCH_CORPUS, "body:18b"),
+    (TEXT_SEARCH_CORPUS, "body:192.168.0.80"),
+    (TEXT_SEARCH_CORPUS, "body:2.5"),
+    (TEXT_SEARCH_CORPUS, "body:5"),
+    (TEXT_SEARCH_CORPUS, "date:18a"),
+    (TEXT_SEARCH_CORPUS, "float:1.8a"),
+    (TEXT_SEARCH_CORPUS, "float:2.5"),
+    (TEXT_SEARCH_CORPUS, "ip:192.168.0.80"),
+    (TEXT_SEARCH_CORPUS, "signed:18b"),
+    (TEXT_SEARCH_CORPUS, "unsigned:18a"),
 ];
+
+/// Queries for the text search engines, each with the place in Tantivy's
+/// source it is taken from.
+const TEXT_SEARCH_CORPUS: &str = "crates/cayenne-text-search/tests/differential/data.rs";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -186,7 +208,7 @@ fn is_image_reference(text: &str) -> bool {
         return false;
     }
     if name.contains('/') {
-        return true;
+        return !is_source_location(text, repository, tag);
     }
     // A bare name is an image when it reads like one, `postgres:18` or
     // `python:3.12-alpine`, and not like a host and port (`db:5432`,
@@ -208,6 +230,20 @@ fn is_image_reference(text: &str) -> bool {
         && !repository.contains('.')
         && repository != "localhost"
         && ((version && !port) || super::is_moving(tag))
+}
+
+/// Whether a path's last component, split at its `:` into `file` and `line`,
+/// makes `text` a place in a Rust source, such as
+/// `tantivy-0.26.1/src/lib.rs:12`: a file named `<stem>.rs`, a line number as
+/// a compiler prints it, and no digest. An image whose repository ends in
+/// `.rs` and whose tag is such a number reads the same and is not reported
+/// here; the harness that starts it still refuses it.
+fn is_source_location(text: &str, file: &str, line: &str) -> bool {
+    file.ends_with(".rs")
+        && !line.starts_with('0')
+        && !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+        && !text.contains('@')
 }
 
 /// The images `literal` names: itself, or, for a Dockerfile, the images of
@@ -394,6 +430,38 @@ fn every_image_the_tests_name_is_pinned_and_every_pin_is_used() {
         problems.len(),
         problems.into_iter().collect::<Vec<_>>().join("\n")
     );
+}
+
+#[test]
+fn a_source_location_is_not_an_image_and_an_image_is_not_a_source_location() {
+    for location in [
+        "tantivy-0.26.1/src/lib.rs:12",
+        "tantivy-0.26.1/examples/basic_search.rs:195",
+        "vendor/tantivy-query-grammar/src/lib.rs:38",
+        "src/main.rs:1",
+    ] {
+        assert!(images_in_literal(location).is_empty(), "{location}");
+    }
+    let digest = "a".repeat(64);
+    for image in [
+        // A numeric tag alone does not make a line number of it.
+        "registry/name:1234",
+        "ghcr.io/org/name:1234",
+        "ghcr.io/org/name.rs2:1234",
+        "ghcr.io/org/rs:12",
+        // Nor does a repository that ends in `.rs`: a version, a moving tag,
+        // a number no compiler prints, and a digest are an image's.
+        "ghcr.io/org/tool.rs:1.2",
+        "ghcr.io/org/tool.rs:latest",
+        "ghcr.io/org/tool.rs:12a",
+        "ghcr.io/org/tool.rs:012",
+        "ghcr.io/org/tool.rs:0",
+        &format!("ghcr.io/org/tool.rs:12@sha256:{digest}"),
+        // The `.rs` is the last component's, not a directory's.
+        "ghcr.io/org/lib.rs/name:12",
+    ] {
+        assert_eq!(images_in_literal(image), [image], "{image}");
+    }
 }
 
 #[test]
