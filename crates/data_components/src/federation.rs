@@ -1604,6 +1604,18 @@ mod tests {
                     .expect("build"),
             ),
             (
+                // The projection's `a.id` names a relation inside the derived table,
+                // so it binds only once it is requalified onto that table's alias.
+                "id AS k over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .project(vec![col("a.id").alias("k")])
+                    .expect("projection")
+                    .build()
+                    .expect("build"),
+            ),
+            (
                 "UNION ALL of (a LIMIT 1) and b",
                 LogicalPlanBuilder::from(
                     sorted()
@@ -3117,6 +3129,78 @@ mod tests {
                      did and the query answers with rows the SELECT list never saw: {sql}"
                 );
             }
+        }
+    }
+
+    /// An engine that flattens a derived table draws a volatile output again for each
+    /// reference to it. `MySQL` keeps the table whole while a row limit is inside the
+    /// parentheses, and `SQLite` only when the enclosing query has one too. With the
+    /// limit on the enclosing query alone, rows came back whose two references to one
+    /// `uuid()` differed.
+    ///
+    /// So the bounds have to be in both places. Statements of this form were run on
+    /// `MySQL` 8.4 and `SQLite` 3.54 over 1,000 rows: both references agreed on every
+    /// row, and the rows were the first by `a`. A key computed from the volatile output
+    /// draws it once more wherever it is written, so that plan is refused.
+    #[test]
+    fn a_limited_volatile_output_is_not_read_outside_its_limit() {
+        let volatile =
+            Expr::ScalarFunction(ScalarFunction::new_udf(volatile_udf("random"), vec![]));
+        let limited_over = |key: Expr| {
+            LogicalPlanBuilder::scan("t", two_column_source(), None)
+                .expect("scan t")
+                .project(vec![col("t.a"), volatile.clone().alias("r")])
+                .expect("inner projection")
+                .sort(vec![key.sort(true, true)])
+                .expect("sort")
+                .limit(0, Some(3))
+                .expect("limit")
+                .project(vec![col("r").alias("s"), col("r").alias("u")])
+                .expect("outer projection")
+                .build()
+                .expect("build")
+        };
+        let by_column = limited_over(col("t.a"));
+        let by_computed_volatile = limited_over(col("r") + lit(1));
+
+        let flattening: Vec<_> = federation_dialects()
+            .into_iter()
+            .filter(|(_, dialect)| !dialect.derived_table_evaluates_volatile_outputs_once())
+            .collect();
+        let statements: Vec<_> = flattening
+            .iter()
+            .map(|(name, dialect)| (*name, unparse_with(name, dialect.as_ref(), &by_column)))
+            .collect();
+        assert_eq!(
+            statements,
+            [
+                (
+                    "mysql",
+                    "SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM \
+                     (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC LIMIT 3) \
+                     AS `derived_limit` ORDER BY `derived_limit`.`a` ASC LIMIT 3"
+                        .to_string()
+                ),
+                (
+                    "sqlite",
+                    "SELECT `derived_limit`.`r` AS `s`, `derived_limit`.`r` AS `u` FROM \
+                     (SELECT `t`.`a`, random() AS `r` FROM `t` ORDER BY `t`.`a` ASC NULLS FIRST LIMIT 3) \
+                     AS `derived_limit` ORDER BY `derived_limit`.`a` ASC NULLS FIRST LIMIT 3"
+                        .to_string()
+                ),
+            ],
+        );
+
+        for (dialect_name, dialect) in &flattening {
+            let error = Unparser::new(dialect.as_ref())
+                .plan_to_sql(&by_computed_volatile)
+                .expect_err("a key computed from a volatile output draws it again");
+            assert!(
+                error
+                    .to_string()
+                    .contains("a sort key reading a projection output that cannot be repeated"),
+                "{dialect_name}: refused for another reason: {error}"
+            );
         }
     }
 

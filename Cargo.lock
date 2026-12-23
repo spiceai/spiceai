@@ -5000,6 +5000,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "arrow",
  "arrow-odbc",
+ "arrow_tools",
  "async-stream",
  "async-trait",
  "data-accelerator-api",
@@ -7418,7 +7419,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=d16a4c825c011b1e4bb96f997a2f1cf27e8faa64#d16a4c825c011b1e4bb96f997a2f1cf27e8faa64"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=79416d039d80e310b74c6cdccd9fc325a3bb328a#79416d039d80e310b74c6cdccd9fc325a3bb328a"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",

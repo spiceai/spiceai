@@ -83,6 +83,12 @@ impl DatasetCheckpointer for DelayedMockCheckpointer {
         Ok(())
     }
 
+    async fn get_type_mapping_revision(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<u32>> {
+        Ok(None)
+    }
+
     async fn get_schema(
         &self,
     ) -> runtime_acceleration::dataset_checkpoint::Result<Option<arrow::datatypes::SchemaRef>> {

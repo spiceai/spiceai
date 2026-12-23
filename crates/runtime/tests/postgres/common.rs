@@ -16,6 +16,10 @@ limitations under the License.
 
 use std::{collections::HashMap, time::Duration};
 
+use arrow::{
+    array::{Array, Int64Array},
+    record_batch::RecordBatch,
+};
 use bollard::secret::HealthConfig;
 use datafusion_table_providers::{
     UnsupportedTypeAction, sql::db_connection_pool::postgrespool::PostgresConnectionPool,
@@ -107,6 +111,49 @@ pub async fn start_postgres_docker_container() -> Result<RunningContainer, anyho
     Ok(running_container)
 }
 
+/// Like [`start_postgres_docker_container`], but the server has exactly
+/// `max_connections` slots, none of them reserved for superusers.
+#[instrument]
+pub async fn start_postgres_docker_container_with_max_connections(
+    max_connections: usize,
+) -> Result<RunningContainer, anyhow::Error> {
+    let running_container = ContainerRunnerBuilder::new(&format!("{PG_DOCKER_CONTAINER}-slots"))
+        .image(source_image(Source::Postgres)?)
+        .publish_port(5432)
+        .add_env_var("POSTGRES_PASSWORD", PG_PASSWORD)
+        .command([
+            "postgres".to_string(),
+            "-c".to_string(),
+            format!("max_connections={max_connections}"),
+            "-c".to_string(),
+            "superuser_reserved_connections=0".to_string(),
+        ])
+        .healthcheck(HealthConfig {
+            // `pg_isready` takes a connection slot, so it must not run again once the
+            // server is up: it could lose a slot the test counts on, or be refused.
+            test: Some(vec![
+                "CMD-SHELL".to_string(),
+                format!("test -e /tmp/ready || ({PG_READY_PROBE} && touch /tmp/ready)"),
+            ]),
+            interval: Some(1_000_000_000),
+            timeout: Some(5_000_000_000),
+            retries: Some(60),
+            start_period: Some(10_000_000_000),
+            start_interval: None,
+        })
+        .build()?
+        .run(Some(PG_CONTAINER_START_TIMEOUT))
+        .await?;
+
+    wait_for_tcp_port(
+        "127.0.0.1",
+        running_container.host_port(5432)?,
+        PG_HOST_PORT_READY_TIMEOUT,
+    )
+    .await?;
+    Ok(running_container)
+}
+
 /// Like [`start_postgres_docker_container`] but launches Postgres with
 /// `wal_level=logical` and generous slot/sender limits so that the
 /// postgres replication tests can create multiple replication slots.
@@ -145,6 +192,24 @@ pub async fn start_postgres_docker_container_with_logical_wal()
     )
     .await?;
     Ok(running_container)
+}
+
+/// The value of a one-row, one-column `count(*)` result.
+pub fn single_count(batches: &[RecordBatch]) -> Result<i64, anyhow::Error> {
+    let batch = batches
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .ok_or_else(|| anyhow::anyhow!("no rows"))?;
+    let counts = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| anyhow::anyhow!("count(*) is not Int64"))?;
+    anyhow::ensure!(
+        counts.len() == 1 && !counts.is_null(0),
+        "expected one count"
+    );
+    Ok(counts.value(0))
 }
 
 #[instrument]

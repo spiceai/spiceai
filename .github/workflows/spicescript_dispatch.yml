@@ -238,6 +238,9 @@ jobs:
       - name: Install SQLite CLI and ADBC driver
         uses: $/.github/actions/setup-sqlite-adbc
 
+      - name: Install the MySQL ADBC driver
+        uses: $/.github/actions/setup-mysql-adbc
+
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth
         with:

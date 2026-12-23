@@ -431,6 +431,53 @@ pub enum Error {
     ))]
     WriteConflict { table: String },
 
+    /// A write arrived while an overwrite replaced the table's rows and stored
+    /// schema together. Nothing changed; retryable once that overwrite ends.
+    #[snafu(display(
+        "Table '{table}' is replacing its rows and schema, so this write changed nothing; retry it once the replacement has finished"
+    ))]
+    TableSchemaChanging { table: String },
+
+    /// An overwrite that replaces the table's rows and stored schema together
+    /// found the schema changed between its check and the point where it ran
+    /// alone. Nothing changed; retryable with rows read again.
+    #[snafu(display(
+        "Table '{table}' changed its schema while a replacement of its rows and schema waited for earlier writes, so the replacement changed nothing; load the rows again"
+    ))]
+    SchemaChangedBeforeRetyping { table: String },
+
+    /// An overwrite that replaces the table's rows and stored schema together
+    /// waited past its limit for the writes admitted before it to end. Nothing
+    /// changed; retryable once they have ended.
+    #[snafu(display(
+        "Table '{table}' still had writes running after {waited_secs} s, so a replacement of its rows and schema changed nothing; retry it once they have finished"
+    ))]
+    WritesStillRunning { table: String, waited_secs: u64 },
+
+    /// A delete, update or overwrite waited past its limit for the change-stream
+    /// writes staged before it to commit. Nothing changed; retryable once they
+    /// have committed.
+    #[snafu(display(
+        "Internal error in table '{table}': A change-stream write did not commit within {waited_secs} s, so {write} was not applied; retry it"
+    ))]
+    StagedWritesNotCommitted {
+        table: String,
+        write: &'static str,
+        waited_secs: u64,
+    },
+
+    /// A write planned at a schema the table no longer has, other than one its
+    /// current schema widens. Nothing changed; retryable once planned again.
+    #[snafu(display(
+        "Table '{table}' changed column '{column}' from {planned} to {current} after this write was planned, so the write changed nothing; plan it again"
+    ))]
+    PlannedAtReplacedSchema {
+        table: String,
+        column: String,
+        planned: arrow_schema::DataType,
+        current: arrow_schema::DataType,
+    },
+
     /// Invalid number of children provided to an execution plan.
     #[snafu(display(
         "Invalid number of children for CayenneAccelerationExec: expected 1, got {children_count}"

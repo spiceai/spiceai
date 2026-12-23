@@ -1,9 +1,11 @@
 name: adbc-sqlite
-duration: 2s
+duration: 5s
 description: >
   File-backed SQLite through ADBC agrees with sqlite3 for reads, predicates,
   projections and limits, preserves NULL and empty text, discovers populated
-  and empty schemas, and serves with explicit connection pool options.
+  and empty schemas, and serves with explicit connection pool options. A
+  volatile call such as random() is computed in Spice, as DataFusion defines
+  it, while a filter that can be repeated is still sent.
 sources:
   src: { kind: sqlite }
 matrix:
@@ -31,6 +33,14 @@ spicepod:
         $merge: ${sources.src.adbc_params}
         connection_pool_size: '3'
         connection_pool_min_idle: '1'
+    - from: adbc:vol
+      name: vol
+      params: ${sources.src.adbc_params}
+    # The same rows in memory, where DataFusion computes every call.
+    - from: adbc:vol
+      name: vol_memory
+      params: ${sources.src.adbc_params}
+      acceleration: { enabled: true, engine: cayenne, mode: memory }
 defaults:
   expect: { oracle: src }
 steps:
@@ -50,6 +60,8 @@ steps:
         CREATE TABLE empty_table (id INTEGER, name TEXT, value REAL);
         CREATE TABLE options_test (id INTEGER);
         INSERT INTO options_test VALUES (7), (11);
+        CREATE TABLE vol (id INTEGER PRIMARY KEY);
+        INSERT INTO vol WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n FROM s;
   - source-query:
       src: SELECT key AS k, key + 1 AS k FROM rw_table ORDER BY key
     expect: { rows: [[1, 2], [2, 3]] }
@@ -81,6 +93,48 @@ steps:
   - explain: SELECT id FROM test_table WHERE id > 1
     contains: [VirtualExecutionPlan]
     omits: [FilterExec]
+  # A subquery computes a volatile output once per row, so both reads of `r`
+  # agree. SQLite merges the subquery and draws again for each read.
+  - query: SELECT r - r AS d FROM (SELECT id, random() AS r FROM test_table ORDER BY id LIMIT 3)
+    expect: { rows: [['0'], ['0'], ['0']] }
+  - query: SELECT r - r AS d FROM (SELECT id, random() AS r FROM test_table LIMIT 3)
+    expect: { rows: [['0'], ['0'], ['0']] }
+  - query: SELECT r - r AS d FROM (SELECT id, random() AS r FROM test_table) LIMIT 3
+    expect: { rows: [['0'], ['0'], ['0']] }
+  # Without a limit too. The oracle is SQLite with the derived table
+  # materialized, which it otherwise flattens, drawing `random()` once for each
+  # of `s` and `u`.
+  - query: >-
+      SELECT count(*) AS n, sum(CASE WHEN s <> u THEN 1 ELSE 0 END) AS differ
+      FROM (SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM vol) y) z
+    oracle-sql: >-
+      WITH y AS MATERIALIZED (SELECT id, random() AS r FROM vol)
+      SELECT count(*) AS n, sum(CASE WHEN s <> u THEN 1 ELSE 0 END) AS differ FROM (SELECT r AS s, r AS u FROM y) z
+    sent:
+      - { place: [], fragment: 'random', sent: false }
+  # `random()` is a float in [0, 1), as on the copy in memory. SQLite's own is a
+  # 64-bit integer, so sent to it, the range check is false and the filter keeps
+  # about half of the 1,000 rows instead of a tenth.
+  - query: SELECT min(r) >= 0 AND max(r) < 1 AS in_unit_interval FROM (SELECT random() AS r FROM vol_memory) x
+    id: unit-interval-in-memory
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: SELECT min(r) >= 0 AND max(r) < 1 AS in_unit_interval FROM (SELECT random() AS r FROM vol) x
+    expect: { same-as: unit-interval-in-memory }
+    sent:
+      - { place: [], fragment: 'random', sent: false }
+  - query: SELECT count(*) BETWEEN 30 AND 250 AS about_a_tenth FROM vol_memory WHERE random() * 10 < 1
+    id: a-tenth-in-memory
+    expect: { rows: [['true']] }
+  - query: SELECT count(*) BETWEEN 30 AND 250 AS about_a_tenth FROM vol WHERE random() * 10 < 1
+    expect: { same-as: a-tenth-in-memory }
+    sent:
+      - { place: [], fragment: 'random', sent: false }
+  # A filter that can be repeated is still sent beside a volatile output.
+  - query: SELECT count(*) AS n, count(DISTINCT r) AS distinct_r FROM (SELECT id, random() AS r FROM vol WHERE id <= 100) x
+    sent:
+      - { place: [], fragment: '<= 100', sent: true }
+      - { place: [], fragment: 'random', sent: false }
   # Arrow type names from the ADBC SQLite driver's value-based inference;
   # empty columns fall back to Int64. These pin the wire schema separately
   # from the CLI oracle, whose text is typed using Spice's result schema.

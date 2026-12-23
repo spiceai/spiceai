@@ -1,0 +1,77 @@
+name: postgres-round
+duration: 5s
+description: >
+  round() through the PostgreSQL connector answers as DataFusion does. A round
+  of a double stays in Spice, where it breaks a tie, rounds a double just
+  below one and reads text out of a double's range as DataFusion does; a round
+  of a cast to a decimal is sent and rounds the cast's value; a round of a
+  REAL stays in Spice. Expected rows are DataFusion's for the same values as
+  literals, and each step checks whether round() reaches PostgreSQL.
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-round
+  datasets:
+    - { from: 'postgres:public.rn', name: rn, params: '${sources.src.params}' }
+    - { from: 'postgres:public.rc', name: rc, params: '${sources.src.params}' }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE rn (id int PRIMARY KEY, x double precision NOT NULL, s text NOT NULL);
+        INSERT INTO rn VALUES (1, 0.49999999999999994, '10e-400'), (2, 2.4999999999999996, '1.5'),
+          (3, 1.005, '2.5'), (4, 0.5, '-0.5'), (5, 3.5, '10e400');
+        CREATE TABLE rc (id int PRIMARY KEY, x double precision NOT NULL);
+        INSERT INTO rc VALUES (1, 0.45), (2, 1.45), (3, 2.45), (4, 0.25), (5, 1.5), (6, 2.5);
+  - start: {}
+
+  # A round of a double stays in Spice. PostgreSQL rounds a numeric cast of it,
+  # and converts a double to numeric with 15 significant digits, so a double
+  # just below a tie would round as the tie. The rows are DataFusion's for the
+  # same values as literals.
+  - query: >-
+      SELECT id, round(x) AS a, round(x, 2) AS b FROM (VALUES (1, CAST(0.49999999999999994 AS DOUBLE)),
+      (2, CAST(2.4999999999999996 AS DOUBLE)), (3, CAST(1.005 AS DOUBLE)), (4, CAST(0.5 AS DOUBLE)),
+      (5, CAST(3.5 AS DOUBLE))) t(id, x) ORDER BY id
+    expect: { rows: [["1", "0.0", "0.5"], ["2", "2.0", "2.5"], ["3", "1.0", "1.0"], ["4", "1.0", "0.5"], ["5", "4.0", "3.5"]] }
+  - query: SELECT id, round(x) AS a, round(x, 2) AS b FROM rn ORDER BY id
+    expect: { rows: [["1", "0.0", "0.5"], ["2", "2.0", "2.5"], ["3", "1.0", "1.0"], ["4", "1.0", "0.5"], ["5", "4.0", "3.5"]] }
+    sent:
+      - { place: [], fragment: 'round(', sent: false }
+  - query: SELECT id FROM rn WHERE round(x) = 1 ORDER BY id
+    expect: { rows: [["3"], ["4"]] }
+    sent:
+      - { place: [], fragment: 'round(', sent: false }
+  # Text out of a double's range, which DataFusion reads as 0 and infinity and
+  # PostgreSQL's cast refuses.
+  - query: >-
+      SELECT id, round(CAST(s AS DOUBLE), 0) AS r FROM (VALUES (1, '10e-400'), (2, '1.5'), (3, '2.5'),
+      (4, '-0.5'), (5, '10e400')) t(id, s) ORDER BY id
+    expect: { rows: [["1", "0.0"], ["2", "2.0"], ["3", "3.0"], ["4", "-1.0"], ["5", "inf"]] }
+  - query: SELECT id, round(CAST(s AS DOUBLE), 0) AS r FROM rn ORDER BY id
+    expect: { rows: [["1", "0.0"], ["2", "2.0"], ["3", "3.0"], ["4", "-1.0"], ["5", "inf"]] }
+    sent:
+      - { place: [], fragment: 'round(', sent: false }
+  # A round of a cast to a decimal is sent and rounds the cast's value: 0.45 is
+  # 0.5 at one place, so 1 at none, and 1.45 is 1.5, so 2.
+  - query: >-
+      SELECT id FROM (VALUES (1, CAST(0.45 AS DOUBLE)), (2, CAST(1.45 AS DOUBLE)), (3, CAST(2.45 AS DOUBLE)),
+      (4, CAST(0.25 AS DOUBLE)), (5, CAST(1.5 AS DOUBLE)), (6, CAST(2.5 AS DOUBLE))) t(id, x)
+      WHERE round(CAST(x AS DECIMAL(10,1)), 0) = 1 ORDER BY id
+    expect: { rows: [["1"]] }
+  - query: SELECT id FROM rc WHERE round(CAST(x AS DECIMAL(10,1)), 0) = 1 ORDER BY id
+    expect: { rows: [["1"]] }
+    sent:
+      - { place: [], fragment: 'round(', sent: true }
+  # A round of a REAL stays in Spice: the dialect writes REAL as FLOAT, which
+  # PostgreSQL reads as a double.
+  - query: >-
+      SELECT id FROM (VALUES (1, CAST(0.45 AS DOUBLE)), (2, CAST(1.45 AS DOUBLE)), (3, CAST(2.45 AS DOUBLE)),
+      (4, CAST(0.25 AS DOUBLE)), (5, CAST(1.5 AS DOUBLE)), (6, CAST(2.5 AS DOUBLE))) t(id, x)
+      WHERE round(CAST(x AS REAL)) = 2 ORDER BY id
+    expect: { rows: [["3"], ["5"]] }
+  - query: SELECT id FROM rc WHERE round(CAST(x AS REAL)) = 2 ORDER BY id
+    expect: { rows: [["3"], ["5"]] }
+    sent:
+      - { place: [], fragment: 'round(', sent: false }

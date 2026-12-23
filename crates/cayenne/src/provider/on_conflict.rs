@@ -513,6 +513,9 @@ pub(crate) struct RowCountExactnessTaintingDeletionSink {
 pub(crate) struct AdmittedDeletionSink {
     pub(crate) table: CayenneTableProvider,
     pub(crate) inner: Arc<dyn DeletionSink>,
+    /// The table's schema when the delete was planned, which its filters are
+    /// typed in.
+    pub(crate) planned: SchemaRef,
 }
 
 #[async_trait]
@@ -522,6 +525,7 @@ impl DeletionSink for AdmittedDeletionSink {
         context: Arc<TaskContext>,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let permit = self.table.admit_write()?;
+        self.table.ensure_planned_at_current_schema(&self.planned)?;
         permit.within(self.inner.delete_from(context)).await
     }
 }

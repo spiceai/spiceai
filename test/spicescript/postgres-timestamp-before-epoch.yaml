@@ -1,13 +1,13 @@
-# Known failing (#15545).
+# Regression test for #15545.
 name: postgres-timestamp-before-epoch
-duration: 131s
+duration: 4s
 description: >
   A PostgreSQL `timestamp` (without time zone) before 1970-01-01 reads as
-  itself, as the same instant does in a `timestamptz` column. It fails today:
-  the row conversion appends nothing for a time before the epoch, so the
-  column comes up short and the read fails with "all columns in a record batch
-  must have the specified row count", which takes the whole table with it,
-  and every acceleration of it never loads.
+  itself, federated and through each Cayenne acceleration, as the same instant
+  does in a `timestamptz` column. A row reader that appended nothing for a time
+  before the epoch would leave the column short of rows, fail the whole read
+  with "all columns in a record batch must have the specified row count", and
+  leave every acceleration of the table unloaded.
 
 sources:
   src: { kind: postgres }

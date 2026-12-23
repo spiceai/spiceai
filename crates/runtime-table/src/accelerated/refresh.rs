@@ -999,6 +999,8 @@ pub struct Refresher {
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the refresh sink.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// The columns the next full refresh loads again at their new types.
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// Per-dataset `cdc_*` parameter overrides drawn from `dataset.acceleration.params`.
     cdc_param_overrides: Option<Arc<HashMap<String, String>>>,
     /// The status an existing acceleration starts with, applied by [`Self::start`] once the
@@ -1080,6 +1082,7 @@ impl Refresher {
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            reload_retypes: Arc::from([]),
             cdc_param_overrides: None,
             data_update_publisher: None,
             initial_status: None,
@@ -1275,6 +1278,15 @@ impl Refresher {
         self
     }
 
+    /// Declare the columns the next full refresh loads again at their new types.
+    pub fn with_reload_retypes(
+        &mut self,
+        retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
+    ) -> &mut Self {
+        self.reload_retypes = retypes;
+        self
+    }
+
     /// Forward each committed append refresh to the dataset's `DoExchange`
     /// subscribers.
     pub fn with_data_update_publisher(
@@ -1402,9 +1414,10 @@ impl Refresher {
     }
 
     /// Whether the source provider is still deferred, so indexes layered over it
-    /// have not attached yet.
+    /// have not attached yet. A dataset that serves its acceleration with refreshes
+    /// paused has its indexes attached, though its source never resolves.
     pub(crate) fn source_pending(&self) -> bool {
-        self.federated.try_table_provider_sync().is_none()
+        self.federated.index_provider_sync_ref().is_none()
     }
 
     /// Waits for a source provider that was deferred at the replica's first look
@@ -1724,6 +1737,8 @@ impl Refresher {
 
         refresh_task_runner =
             refresh_task_runner.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresh_task_runner =
+            refresh_task_runner.with_reload_retypes(Arc::clone(&self.reload_retypes));
 
         refresh_task_runner =
             refresh_task_runner.with_source_schema_evolution(self.source_schema_evolution.clone());
@@ -2223,8 +2238,13 @@ pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
         .as_nanos()
 }
 
+/// Whether a refresh may have changed the acceleration, so cached results and plans
+/// over it are dropped: a completed refresh, or one shutdown stopped part way.
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(result, Ok(RefreshOutcome::Refreshed))
+    matches!(
+        result,
+        Ok(RefreshOutcome::Refreshed) | Err(super::Error::RefreshStoppedByShutdown { .. })
+    )
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -2734,6 +2754,12 @@ mod tests {
             Ok(())
         }
 
+        async fn get_type_mapping_revision(
+            &self,
+        ) -> Result<Option<u32>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+
         async fn get_schema(
             &self,
         ) -> Result<Option<SchemaRef>, Box<dyn std::error::Error + Send + Sync>> {
@@ -2997,6 +3023,13 @@ mod tests {
                 source: datafusion::error::DataFusionError::Execution(
                     "source refresh failed before write".to_string(),
                 ),
+            }
+        )));
+
+        // A refresh shutdown stopped may have written part of its rows.
+        assert!(refresh_result_changed_accelerator(&Err(
+            super::super::Error::RefreshStoppedByShutdown {
+                dataset_name: "t".to_string(),
             }
         )));
     }

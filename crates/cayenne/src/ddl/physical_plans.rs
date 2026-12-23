@@ -481,6 +481,9 @@ pub struct CayenneMergeExec {
     session_state: SessionState,
     /// Target-side ON key column names, used to build deletion filters.
     target_key_columns: Vec<String>,
+    /// A Cayenne target's stored schema when the merge was planned: the types
+    /// its join reads the target's rows in.
+    planned: Option<SchemaRef>,
     /// Output properties.
     properties: Arc<PlanProperties>,
 }
@@ -501,11 +504,15 @@ impl CayenneMergeExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
+        let planned = target_provider
+            .downcast_ref::<CayenneTableProvider>()
+            .map(CayenneTableProvider::table_schema);
         Self {
             join_plan,
             target_provider,
             session_state,
             target_key_columns,
+            planned,
             properties,
         }
     }
@@ -559,12 +566,16 @@ impl ExecutionPlan for CayenneMergeExec {
                 children.len()
             )));
         }
-        Ok(Arc::new(Self::new(
+        // The new child reads the target as the old one did: keep the schema
+        // the merge was planned at.
+        let mut merge = Self::new(
             Arc::clone(&children[0]),
             Arc::clone(&self.target_provider),
             self.session_state.clone(),
             self.target_key_columns.clone(),
-        )))
+        );
+        merge.planned.clone_from(&self.planned);
+        Ok(Arc::new(merge))
     }
 
     fn execute(
@@ -582,6 +593,7 @@ impl ExecutionPlan for CayenneMergeExec {
         let target_provider = Arc::clone(&self.target_provider);
         let session_state = self.session_state.clone();
         let target_key_columns = self.target_key_columns.clone();
+        let planned = self.planned.clone();
         let schema = merge_count_schema();
         let stream = futures::stream::once(async move {
             execute_merge(
@@ -589,6 +601,7 @@ impl ExecutionPlan for CayenneMergeExec {
                 target_provider,
                 session_state,
                 target_key_columns,
+                planned,
                 context,
             )
             .await
@@ -603,6 +616,7 @@ async fn execute_merge(
     target_provider: Arc<dyn TableProvider>,
     session_state: SessionState,
     target_key_columns: Vec<String>,
+    planned: Option<SchemaRef>,
     context: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
     use futures::TryStreamExt;
@@ -709,6 +723,19 @@ async fn execute_merge(
         .map(CayenneTableProvider::admit_write)
         .transpose()
         .map_err(DataFusionError::from)?;
+    // The join read the target's rows in the types the merge was planned at. A
+    // retyping of a Cayenne target since then replaced those types, and the
+    // joined rows cast to the new ones would not be the source's values, so
+    // such a merge changes nothing. Once admitted, no change of schema
+    // overtakes it.
+    if let (Some(table), Some(planned)) = (
+        target_provider.downcast_ref::<CayenneTableProvider>(),
+        planned.as_ref(),
+    ) {
+        table
+            .ensure_planned_at_current_schema(planned)
+            .map_err(DataFusionError::from)?;
+    }
     match &permit {
         Some(permit) => permit.within(legs).await?,
         None => legs.await?,

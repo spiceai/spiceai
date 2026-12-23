@@ -130,7 +130,7 @@ async fn register_fixture(
     .with_join_push_down(JoinPushDown::AllowedFor(identity.join_context))
     .build()
     .expect("offline ADBC pool");
-    let provider = AdbcTableFactoryWithPolicy::new(Arc::new(pool), true, "bigquery")
+    let provider = AdbcTableFactoryWithPolicy::new(Arc::new(pool), true, "bigquery", None)
         .table_provider(remote_table, dialect_for_driver("bigquery"))
         .await
         .expect("production ADBC factory with saved metadata");

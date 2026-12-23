@@ -29,6 +29,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 
 use super::Error;
@@ -89,6 +90,12 @@ pub struct CayenneStagedUpsert {
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
     superseded: usize,
+    /// The schema the caller's rows came in. The staged files hold them cast
+    /// to the table's schema when they were written.
+    rows: SchemaRef,
+    /// The table's live schema when the rows were checked, before they were
+    /// written: the commit refuses the upsert unless it is still live.
+    checked_at: Arc<super::table::LiveSchema>,
 }
 
 impl std::fmt::Debug for CayenneStagedUpsert {
@@ -103,12 +110,35 @@ impl std::fmt::Debug for CayenneStagedUpsert {
 }
 
 impl CayenneStagedUpsert {
+    /// Refuse the commit of rows staged in types a retyping overwrite of the
+    /// table has since replaced ([`CayenneTableProvider::ensure_rows_not_in_replaced_types`]),
+    /// and, with [`Error::WriteConflict`], of any upsert whose table changed
+    /// its schema after the rows were checked: their writer cast them to the
+    /// schema live when it began, which a retyping since may have replaced
+    /// however the schema reads now. Called once the commit is admitted.
+    pub(crate) fn ensure_rows_readable(&self) -> Result<()> {
+        let now = self.table.live_schema();
+        self.table
+            .ensure_rows_not_in_types_replaced_in(&now, &self.rows)?;
+        if Arc::ptr_eq(&self.checked_at, &now) {
+            Ok(())
+        } else {
+            Err(Error::WriteConflict {
+                table: self.table.table_name().to_string(),
+            })
+        }
+    }
+
     fn new(
         table: CayenneTableProvider,
         token: TransactionWriteToken,
         staged: StagedAppend,
+        rows: SchemaRef,
+        checked_at: Arc<super::table::LiveSchema>,
     ) -> Self {
         Self {
+            rows,
+            checked_at,
             table,
             token,
             new_snapshot_id: staged.new_snapshot_id,
@@ -149,11 +179,21 @@ impl CayenneStagedUpsert {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table needs the non-composable inline-tombstone or
-    /// position-deletion publish path (rejected for multi-table), if the staged
+    /// Returns [`Error::PlannedAtReplacedSchema`] for rows staged in a type a
+    /// retyping overwrite has since replaced, [`Error::WriteConflict`] when the
+    /// table's schema changed after the rows were checked, and an error if the
+    /// table needs the non-composable inline-tombstone or position-deletion
+    /// publish path (rejected for multi-table), if the staged
     /// snapshot directory cannot be synced, or if reserving sequences / writing
     /// deletion vectors fails.
     pub async fn prepare_commit(mut self) -> Result<PreparedTxnCommit> {
+        // Refused, before anything changes, as a commit on its own is: the
+        // caller holds the write lock, under which no retyping installs a
+        // schema.
+        if let Err(refusal) = self.ensure_rows_readable() {
+            cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
+            return Err(refusal);
+        }
         let prepared = async {
             // Directory barrier for the staged rows, before the shared transaction
             // makes them visible. The non-transactional publish takes this barrier
@@ -266,9 +306,12 @@ impl CayenneStagedUpsert {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::WriteConflict`] on a lost OCC race (retryable), or an
-    /// error if applying the deletions, reserving the sequence, or the durable
-    /// snapshot-sequence write fails. Uncommitted staged files are removed on error.
+    /// Returns [`Error::WriteConflict`] on a lost OCC race or when the table's
+    /// schema changed after the rows were checked (retryable),
+    /// [`Error::PlannedAtReplacedSchema`] for rows staged in a type a retyping
+    /// overwrite has since replaced, or an error if applying the deletions,
+    /// reserving the sequence, or the durable snapshot-sequence write fails.
+    /// Uncommitted staged files are removed on error.
     pub async fn commit(
         self,
         footprint: std::collections::HashSet<u128>,
@@ -282,7 +325,11 @@ impl CayenneStagedUpsert {
         let write_guard = self.table.write_lock_arc().lock_owned().await;
         // The commit runs until this drops (`super::hand_over`); refused, the
         // staged files go as on a conflict.
-        let permit = match self.table.admit_write() {
+        let permit = match self
+            .table
+            .admit_write()
+            .and_then(|permit| self.ensure_rows_readable().map(|()| permit))
+        {
             Ok(permit) => permit,
             Err(error) => {
                 drop(write_guard);
@@ -572,19 +619,32 @@ impl CayenneTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table is partitioned (unsupported for the MVP) or
-    /// if writing the staged data fails.
+    /// Returns [`Error::PlannedAtReplacedSchema`], before anything is written,
+    /// for rows in a type a retyping overwrite of the table replaced; an error
+    /// if the table is partitioned (unsupported for the MVP); or an error if
+    /// writing the staged data fails.
     pub async fn begin_staged_upsert_occ(
         &self,
         token: TransactionWriteToken,
         data: SendableRecordBatchStream,
         target_partitions: usize,
     ) -> Result<CayenneStagedUpsert> {
+        let rows = data.schema();
+        // The writer casts the rows to the schema live when it begins, which
+        // no admission holds still: the commit refuses the upsert unless the
+        // schema checked here is still live
+        // ([`CayenneStagedUpsert::ensure_rows_readable`]).
+        let checked_at = self.live_schema();
+        self.ensure_rows_not_in_types_replaced_in(&checked_at, &rows)?;
+        #[cfg(test)]
+        self.run_test_staged_upsert_checked_hook().await;
         let staged = self.stage_upsert_data(data, target_partitions).await?;
         Ok(CayenneStagedUpsert::new(
             self.clone_for_write(),
             token,
             staged,
+            rows,
+            checked_at,
         ))
     }
 

@@ -116,6 +116,48 @@ use util::{RetryError, retry};
 
 pub mod append_cursor;
 pub mod changes;
+
+/// The store a full refresh replaces together with its stored schema, and that schema
+/// ([`RefreshTask::retyping_target`]).
+type RetypingTarget = (Arc<dyn data_accelerator_api::AcceleratedStore>, SchemaRef);
+
+/// Replaces every row of `store` with `data`, read at `target`, which the table stores
+/// from the same commit on: a full refresh that loads columns again at new types. A
+/// refusal the store marks retriable changed nothing, and the refresh is retried with the
+/// rows read again.
+async fn retype_into(
+    store: &Arc<dyn data_accelerator_api::AcceleratedStore>,
+    data: std::pin::Pin<Box<dyn datafusion::physical_plan::RecordBatchStream + Send>>,
+    target: SchemaRef,
+    write: &super::sink::RefreshWrite,
+) -> Result<(), RetryError<super::Error>> {
+    let cast_to = Arc::clone(&target);
+    let conformed = data.map(move |batch| {
+        batch.and_then(|batch| {
+            try_cast_to(batch, Arc::clone(&cast_to)).map_err(DataFusionError::from)
+        })
+    });
+    let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            Arc::clone(&target),
+            conformed,
+        ),
+    );
+    let state = write.state(&util::session_state::session_context().state());
+    store
+        .overwrite_with_schema(&state, stream, &target)
+        .await
+        .map(|_| ())
+        .map_err(|source| {
+            let source = DataFusionError::External(source);
+            if is_retriable_error(&source) {
+                RetryError::transient(super::Error::FailedToWriteData { source })
+            } else {
+                RetryError::permanent(super::Error::FailedToWriteData { source })
+            }
+        })
+}
+
 #[cfg(test)]
 mod deletion;
 mod latest_by_time;
@@ -204,15 +246,18 @@ pub(crate) fn collect_indexes_from_provider(
 /// inside them are not silently missed. These indexes receive write lifecycle hooks alongside
 /// accelerator refreshes.
 ///
-/// Uses `try_table_provider_sync` to avoid blocking when the federated provider is deferred
-/// (e.g. during schema evolution). If the provider is not yet available, returns an empty list.
+/// Does not wait for a deferred federated provider (e.g. during schema evolution): until it
+/// resolves, the list is empty, unless the dataset serves its acceleration with refreshes
+/// paused, whose indexes are kept on the source's provider
+/// ([`FederatedTable::index_provider_sync_ref`]) and are rebuilt from the acceleration and
+/// kept in step with it like any other.
 pub(crate) fn indexes_from_federated(
     federated: &FederatedTable,
 ) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
-    let Some(root) = federated.try_table_provider_sync() else {
+    let Some(root) = federated.index_provider_sync_ref() else {
         return Vec::new();
     };
-    collect_indexes_from_provider(&root)
+    collect_indexes_from_provider(root)
 }
 
 /// Collects every index attached to this dataset, from both sides of the accelerated table.
@@ -279,6 +324,8 @@ pub struct RefreshTaskBuilder {
     /// The acceleration engine's own type rewrites, forwarded to the sink so an
     /// engine-imposed type is not reported as a stale acceleration schema.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// The columns the next full refresh loads again at their new types.
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// State for `refresh_mode: snapshot`. Required when the refresh mode is
     /// [`RefreshMode::Snapshot`]; ignored otherwise.
     snapshot_refresh_state: Option<crate::accelerated::snapshots::SnapshotRefreshState>,
@@ -335,6 +382,7 @@ impl RefreshTaskBuilder {
             initial_load_completed: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            reload_retypes: Arc::from([]),
             snapshot_refresh_state: None,
             cdc_param_overrides: None,
             reload_requests: None,
@@ -471,6 +519,18 @@ impl RefreshTaskBuilder {
         self
     }
 
+    /// Declare the columns this build reads as a type the stored table does not widen
+    /// to: the next full refresh replaces the stored rows and schema together, loading
+    /// them at their new types.
+    #[must_use]
+    pub fn with_reload_retypes(
+        mut self,
+        retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
+    ) -> RefreshTaskBuilder {
+        self.reload_retypes = retypes;
+        self
+    }
+
     /// Provide the snapshot-refresh state required for `RefreshMode::Snapshot`.
     #[must_use]
     pub fn with_snapshot_refresh_state(
@@ -589,6 +649,7 @@ impl RefreshTaskBuilder {
             initial_load_completed: self.initial_load_completed,
             is_s3_express_acceleration: self.is_s3_express_acceleration,
             engine_type_rewrites: self.engine_type_rewrites,
+            reload_retypes: self.reload_retypes,
             snapshot_refresh_state: self.snapshot_refresh_state,
             change_sink: tokio::sync::OnceCell::new_with(self.change_sink),
             cache_write_sender: self.cache_write_sender,
@@ -681,6 +742,10 @@ pub struct RefreshTask {
     /// engine-imposed type is not classified as drift.
     pub(crate) engine_type_rewrites:
         &'static [&'static dyn arrow_tools::type_rewrite::TypeRewriteRule],
+    /// The columns this build reads as a type the stored table does not widen to; the
+    /// next full refresh replaces the stored rows and schema together
+    /// ([`Self::retyping_target`]).
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// Per-dataset state required for `RefreshMode::Snapshot`. `None` for all
     /// other refresh modes.
     snapshot_refresh_state: Option<crate::accelerated::snapshots::SnapshotRefreshState>,
@@ -853,8 +918,17 @@ impl RefreshTask {
         // Source-consuming refreshes wait before taking a refresh slot: an accelerated
         // view's source is the tables it reads, whose refreshes also need a slot.
         // Snapshot refreshes read their store independently of the federated source.
-        if refresh.mode != RefreshMode::Snapshot {
-            let _ = self.federated.try_wait_table_provider().await;
+        if refresh.mode != RefreshMode::Snapshot
+            && self.federated.try_wait_table_provider().await.is_err()
+            && self.runtime_status.is_shutdown()
+        {
+            // Shutdown ended the wait for the source, so the refresh read and wrote
+            // nothing. It ends without reporting a refresh: a reported refresh records a
+            // checkpoint, which would say this build loaded rows it never read, and for a
+            // dataset paused because this build reads a column as another type, that the
+            // stored column has that type. `run_once` ends a refresh that shutdown stops
+            // reading or writing the same way.
+            return Err(self.stopped_by_shutdown());
         }
 
         let max_retries = if refresh.retry_enabled {
@@ -915,6 +989,16 @@ impl RefreshTask {
         }
 
         result
+    }
+
+    /// The end of a refresh that shutdown stopped before it finished. It is no
+    /// completed refresh: a completed one records a checkpoint, which would say this
+    /// build loaded rows the refresh may not have read or written. Cached results are
+    /// still dropped, since the refresh may have written part of its rows.
+    fn stopped_by_shutdown(&self) -> super::Error {
+        super::Error::RefreshStoppedByShutdown {
+            dataset_name: self.dataset_name.to_string(),
+        }
     }
 
     async fn run_once(
@@ -1113,9 +1197,8 @@ impl RefreshTask {
             Err(e) => {
                 // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
                 // This is expected and should not be logged as an error.
-                // Report `Refreshed` so a canceled refresh never keeps cached results.
                 if self.runtime_status.is_shutdown() {
-                    return Ok(RefreshOutcome::Refreshed);
+                    return Err(RetryError::permanent(self.stopped_by_shutdown()));
                 }
                 self.log_refresh_error(
                     inner_err_from_retry_ref(&e),
@@ -1158,9 +1241,8 @@ impl RefreshTask {
         {
             // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
             // This is expected and should not be logged as an error.
-            // Report `Refreshed` so a canceled refresh never keeps cached results.
             if self.runtime_status.is_shutdown() {
-                return Ok(RefreshOutcome::Refreshed);
+                return Err(RetryError::permanent(self.stopped_by_shutdown()));
             }
             tracing::warn!(
                 "Failed to load data for {} {}: {}",
@@ -1312,6 +1394,66 @@ impl RefreshTask {
         }
     }
 
+    /// The table a full refresh replaces together with its stored schema, and that
+    /// schema: the stored one with each column this build reads as a type the stored one
+    /// does not widen to ([`Self::reload_retypes`]) at its new type. `None` when there is
+    /// no such column, or the table already stores the new types.
+    ///
+    /// # Errors
+    ///
+    /// When the table cannot be replaced together with its schema: it is not one engine
+    /// table, or accelerations that follow this one would be written at the old types.
+    fn retyping_target(
+        &self,
+        sink: &AccelerationSink,
+    ) -> Result<Option<RetypingTarget>, super::Error> {
+        if self.reload_retypes.is_empty() {
+            return Ok(None);
+        }
+        let refuse = |reason: &str| super::Error::FailedToWriteData {
+            source: DataFusionError::Execution(format!(
+                "Failed to load dataset '{}' at the types this Spice version reads its source as, so it keeps serving the rows its acceleration holds: {reason}. Delete the acceleration's files and restart to load it again. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change",
+                self.dataset_name
+            )),
+        };
+        let Some(store) =
+            data_accelerator_api::find_engine_store(self.accelerator.as_ref(), LayerWalk::Write)
+        else {
+            return Err(refuse("its acceleration is not a single table"));
+        };
+        let stored = store.table_schema();
+        let mut retyped = false;
+        let fields: Vec<_> = stored
+            .fields()
+            .iter()
+            .map(|field| {
+                match self
+                    .reload_retypes
+                    .iter()
+                    .find(|retype| retype.column == *field.name())
+                {
+                    Some(retype) if *field.data_type() == retype.stored => {
+                        retyped = true;
+                        Arc::new(field.as_ref().clone().with_data_type(retype.source.clone()))
+                    }
+                    _ => Arc::clone(field),
+                }
+            })
+            .collect();
+        if !retyped {
+            return Ok(None);
+        }
+        if !sink.synchronized_tables().is_empty() {
+            return Err(refuse(
+                "accelerations that follow it store the types it has now",
+            ));
+        }
+        Ok(Some((
+            store,
+            Arc::new(Schema::new_with_metadata(fields, stored.metadata().clone())),
+        )))
+    }
+
     async fn write_streaming_data_update(
         &self,
         start_time: Option<SystemTime>,
@@ -1455,10 +1597,35 @@ impl RefreshTask {
             row_versions,
             as_one_write: true,
         };
+        // A column this build reads as a type the stored table does not widen to is
+        // loaded again by the next full refresh, which replaces the stored rows and
+        // schema together.
+        let retyping = if overwrite == InsertOp::Overwrite {
+            match self.retyping_target(&sink_lock) {
+                Ok(retyping) => retyping,
+                Err(e) => {
+                    self.set_refresh_status(
+                        sql,
+                        status::ComponentStatus::error_with_message(e.to_string()),
+                    )
+                    .await;
+                    return Err(RetryError::permanent(e));
+                }
+            }
+        } else {
+            None
+        };
         let insert = async move {
-            sink_lock
-                .insert_into(record_batch_stream, overwrite, &write)
-                .await
+            match retyping {
+                Some((store, target)) => {
+                    retype_into(&store, record_batch_stream, target, &write).await
+                }
+                None => {
+                    sink_lock
+                        .insert_into(record_batch_stream, overwrite, &write)
+                        .await
+                }
+            }
         };
         // The write is CPU-heavy (sort, encode): run it on the dedicated refresh runtime, when
         // provided, to keep it off the main runtime, which serves queries.
@@ -5435,6 +5602,196 @@ mod tests {
             generation_count.abs() < f64::EPSILON,
             "a non-generation connector failure must not be labeled object_generation_changed (got {generation_count})"
         );
+    }
+
+    /// A source that is never reached.
+    #[derive(Debug)]
+    struct UnreachableSource;
+
+    #[async_trait::async_trait]
+    impl crate::refresh_source::RefreshSource for UnreachableSource {
+        fn resolve_refresh_mode(&self, requested: Option<RefreshMode>) -> RefreshMode {
+            requested.unwrap_or(RefreshMode::Full)
+        }
+        async fn read_provider(
+            &self,
+        ) -> Result<Arc<dyn TableProvider>, crate::refresh_source::RefreshSourceError> {
+            Err("the source is down".into())
+        }
+        async fn checkpointer(
+            &self,
+        ) -> Option<Arc<dyn runtime_acceleration::dataset_checkpoint::DatasetCheckpointer>>
+        {
+            None
+        }
+        async fn retyped_columns(
+            &self,
+        ) -> Result<
+            Vec<arrow_tools::type_mapping::RetypedColumn>,
+            crate::refresh_source::RefreshSourceError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A refresh waiting for a source that shutdown stops it waiting for read and wrote
+    /// nothing, so it ends without reporting a refresh, which would record a checkpoint
+    /// for rows it never loaded.
+    #[tokio::test]
+    async fn a_refresh_whose_source_wait_ends_at_shutdown_reports_no_refresh() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let status = runtime_status::RuntimeStatus::new();
+        let federated = Arc::new(FederatedTable::new_deferred(
+            Arc::new(runtime_component::dataset::DatasetSpec::new(
+                "test:t",
+                TableReference::bare("t"),
+            )),
+            Arc::new(UnreachableSource),
+            Arc::clone(&schema),
+            status.shutdown_token(),
+            &[],
+            None,
+        ));
+        let accelerator = Arc::new(
+            MemTable::try_new(schema, vec![vec![]])
+                .expect("accelerator mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        let task = RefreshTaskBuilder::new(
+            Arc::clone(&status),
+            TableReference::bare("t"),
+            federated,
+            None,
+            accelerator,
+            Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        )
+        .build();
+
+        let refresh = tokio::spawn(async move { task.run(Refresh::new(RefreshMode::Full)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!refresh.is_finished(), "the refresh waits for its source");
+        status.mark_shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), refresh)
+            .await
+            .expect("the refresh ends once the runtime shuts down")
+            .expect("the refresh task does not panic");
+        match result {
+            Err(error @ super::super::Error::RefreshStoppedByShutdown { .. }) => assert_eq!(
+                error.to_string(),
+                "Failed to refresh dataset 't': Spice shut down before the refresh finished."
+            ),
+            other => panic!("a refresh that never reached its source reported {other:?}"),
+        }
+    }
+
+    /// An empty acceleration whose writes fail.
+    #[derive(Debug)]
+    struct FailingWrites {
+        schema: SchemaRef,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for FailingWrites {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            _state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                datafusion::common::project_schema(&self.schema, projection)?,
+            )))
+        }
+
+        async fn insert_into(
+            &self,
+            _state: &dyn Session,
+            _input: Arc<dyn ExecutionPlan>,
+            _insert_op: InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            Err(DataFusionError::Execution(
+                "the acceleration's disk went away".to_string(),
+            ))
+        }
+    }
+
+    /// A refresh that shutdown stops while it reads its source or writes the
+    /// acceleration did not finish, so it ends without reporting a refresh, which
+    /// would record a checkpoint for rows it may not have written.
+    #[tokio::test]
+    async fn a_refresh_that_shutdown_stops_reading_or_writing_reports_no_refresh() {
+        // What shutdown stops, the source, and the acceleration.
+        type Case = (&'static str, Arc<dyn TableProvider>, Arc<dyn TableProvider>);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let one_row = || {
+            Arc::new(
+                MemTable::try_new(
+                    Arc::clone(&schema),
+                    vec![vec![
+                        RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![Arc::new(Int32Array::from(vec![1]))],
+                        )
+                        .expect("one-row batch should be created"),
+                    ]],
+                )
+                .expect("mem table should be created"),
+            ) as Arc<dyn TableProvider>
+        };
+        let empty = || {
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("accelerator mem table should be created"),
+            ) as Arc<dyn TableProvider>
+        };
+        let cases: [Case; 2] = [
+            (
+                "reading the source",
+                Arc::new(AlwaysFailingScan {
+                    schema: Arc::clone(&schema),
+                    attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                }),
+                empty(),
+            ),
+            (
+                "writing the acceleration",
+                one_row(),
+                Arc::new(FailingWrites {
+                    schema: Arc::clone(&schema),
+                }),
+            ),
+        ];
+        for (stopped, source, accelerator) in cases {
+            let status = runtime_status::RuntimeStatus::new();
+            let task = RefreshTaskBuilder::new(
+                Arc::clone(&status),
+                TableReference::bare("t"),
+                Arc::new(FederatedTable::new_unchecked(source)),
+                None,
+                accelerator,
+                Handle::current(),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+            )
+            .build();
+            status.mark_shutdown();
+            match task.run(Refresh::new(RefreshMode::Full)).await {
+                Err(error @ super::super::Error::RefreshStoppedByShutdown { .. }) => assert_eq!(
+                    error.to_string(),
+                    "Failed to refresh dataset 't': Spice shut down before the refresh finished.",
+                    "{stopped}"
+                ),
+                other => panic!("a refresh that shutdown stopped {stopped} reported {other:?}"),
+            }
+        }
     }
 
     /// A snapshot poll that cannot advance names its reason on

@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use data_components::cdc::{AccelerationContents, ChangesStream};
 use datafusion::datasource::TableProvider;
@@ -205,6 +205,21 @@ pub trait DataConnectorFactory: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>>;
 
     fn supports_unsupported_type_action(&self) -> bool {
+        false
+    }
+
+    /// Whether an acceleration checkpointed with `schema` at type-mapping revision
+    /// `revision` ([`TYPE_MAPPING_REVISION`](arrow_tools::type_mapping::TYPE_MAPPING_REVISION);
+    /// 0 for one recorded before any) can hold a column this connector has since begun to
+    /// read as another Arrow type ([`DataConnector::retyped_columns`]). Such a dataset waits
+    /// for its source when it starts, rather than serve its acceleration first, so that the
+    /// change is recognized as Spice's own before any refresh reads the column. False for a
+    /// connector that never retyped a column.
+    ///
+    /// Never true at a revision when false at an older one: the runtime asks at revision 0
+    /// before it reads the revision a checkpoint records.
+    fn may_hold_retyped_columns(&self, schema: &Schema, revision: u32) -> bool {
+        let _ = (schema, revision);
         false
     }
 
@@ -493,6 +508,25 @@ pub trait DataConnector: Debug + Send + Sync + 'static {
         _runtime_env: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     ) -> DataConnectorResult<()> {
         Ok(())
+    }
+
+    /// The columns of `dataset` this build reads as a different Arrow type from the one
+    /// earlier builds read them as, so an acceleration an earlier build stored can tell
+    /// Spice's own change of a column's type from a change at the source
+    /// ([`arrow_tools::type_mapping::own_retypings`]). Asked only when a stored
+    /// acceleration's schema differs from the source's.
+    ///
+    /// Defaults to none, for a connector that has not changed how it reads any type.
+    ///
+    /// **Wrappers must forward this.** Inheriting the default would take Spice's own change
+    /// of a wrapped dataset's column for a change at its source, so the dataset would stop
+    /// loading under `on_schema_change: block` instead of adopting the new type.
+    async fn retyped_columns(
+        &self,
+        _context: &dyn ConnectorContext,
+        _dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Vec<arrow_tools::type_mapping::RetypedColumn>> {
+        Ok(Vec::new())
     }
 
     /// The objects this connector reads for `dataset` from an object store: the store URL with

@@ -1,0 +1,170 @@
+name: postgres-zoned-timestamps
+duration: 73s
+description: >
+  Rollups by local day and hour in a named time zone, and bounds written with
+  an offset, on a timestamptz column of a PostgreSQL database whose sessions
+  default to Asia/Seoul. Federated, the whole rollup is written into
+  PostgreSQL's SQL, with the offsets of the IANA rules Spice bundles;
+  accelerated into Cayenne, DataFusion evaluates it. Both give what psql gives
+  for the same zone, on that server. For a zone whose rules changed in 2026 the
+  expected days are those the IANA release announces, whichever rules the
+  server's own tz database has. The rows are half past each hour, over the two
+  2026 daylight-saving changes of New York, the end of November 2026, the hour
+  in 1883 when New York left local mean time, and the last microsecond of 1969.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-zoned-timestamps
+  datasets:
+    - from: postgres:public.ev
+      name: ev
+      params: ${sources.src.params}
+
+defaults:
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Seoul');
+        END $$;
+  # Each statement is a session of its own, so this one has the new default.
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          IF current_setting('TimeZone') <> 'Asia/Seoul' THEN
+            RAISE EXCEPTION 'sessions default to %, not Asia/Seoul', current_setting('TimeZone');
+          END IF;
+        END $$;
+        CREATE TABLE ev (id int PRIMARY KEY, ts timestamptz NOT NULL);
+        INSERT INTO ev
+          SELECT row_number() OVER (ORDER BY t), t FROM (
+            SELECT generate_series(TIMESTAMPTZ '2026-03-07 00:30:00+00', '2026-03-09 23:30:00+00', '1 hour')
+            UNION ALL
+            SELECT generate_series(TIMESTAMPTZ '2026-10-31 00:30:00+00', '2026-11-02 23:30:00+00', '1 hour')
+            UNION ALL
+            SELECT generate_series(TIMESTAMPTZ '2026-11-30 00:30:00+00', '2026-12-01 23:30:00+00', '1 hour')
+            UNION ALL
+            SELECT generate_series(TIMESTAMPTZ '1883-11-18 15:30:00+00', '1883-11-18 18:30:00+00', '1 hour')
+            UNION ALL
+            SELECT TIMESTAMPTZ '1969-12-31 23:59:59.999999+00'
+          ) s(t);
+  - start: {}
+
+  # 197 rows: three days, three days, two days, four hours and one instant.
+  - query: SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM ev
+    expect:
+      rows:
+        - ["197", "1", "197"]
+
+  # A day in New York has 23 hours on 2026-03-08 and 25 on 2026-11-01. Before
+  # 1883-11-18 17:00 UTC its clock was 4:56:02 behind UTC, then 5 hours.
+  - query: >-
+      SELECT CAST(date_trunc('day', ts AT TIME ZONE 'America/New_York') AS DATE) AS d, count(*) AS n
+      FROM ev GROUP BY 1
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [federated], fragment: 'America/New_York', sent: false }
+  - query: >-
+      SELECT CAST(date_trunc('hour', ts AT TIME ZONE 'America/New_York') AS DATE) AS d,
+             date_part('hour', ts AT TIME ZONE 'America/New_York') AS h,
+             date_part('minute', ts AT TIME ZONE 'America/New_York') AS m,
+             count(*) AS n
+      FROM ev GROUP BY 1, 2, 3
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [federated], fragment: 'America/New_York', sent: false }
+      # From 1883-11-18 17:00 UTC every offset of New York is a whole number of
+      # hours, so the hour starts there without a lookup; the rows of 1883 fall on
+      # both sides of that instant.
+      - { place: [federated], fragment: "CAST('1883-11-18 17:00:00' AS TIMESTAMP)", sent: true }
+
+  # The zone the server's sessions default to, which has no daylight saving time.
+  - query: >-
+      SELECT CAST(date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') AS DATE) AS d, count(*) AS n
+      FROM ev GROUP BY 1
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [federated], fragment: 'Asia/Seoul', sent: false }
+  - query: >-
+      SELECT date_part('hour', ts AT TIME ZONE 'Asia/Seoul') AS h, count(*) AS n
+      FROM ev GROUP BY 1
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [federated], fragment: 'Asia/Seoul', sent: false }
+
+  # tzdata 2026b: British Columbia stays on -07 after 2026-11-01, where it went
+  # back to -08 before. The 48 rows from 2026-11-30 00:30 UTC split at 07:00 UTC,
+  # not at 08:00.
+  - query: >-
+      SELECT CAST(date_trunc('day', ts AT TIME ZONE 'America/Vancouver') AS DATE) AS d, count(*) AS n
+      FROM ev
+      WHERE ts >= TIMESTAMPTZ '2026-11-30 00:00:00+00:00' AND ts < TIMESTAMPTZ '2026-12-02 00:00:00+00:00'
+      GROUP BY 1
+    expect:
+      rows:
+        - ["2026-11-29", "7"]
+        - ["2026-11-30", "24"]
+        - ["2026-12-01", "17"]
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [federated], fragment: 'America/Vancouver', sent: false }
+  # The days above are in the SQL the source runs, as offsets looked up by the
+  # instant; the server never sees the zone's name, so its own rules for the zone
+  # cannot decide them.
+  - explain: >-
+      SELECT CAST(date_trunc('day', ts AT TIME ZONE 'America/Vancouver') AS DATE) AS d, count(*) AS n
+      FROM ev
+      WHERE ts >= TIMESTAMPTZ '2026-11-30 00:00:00+00:00' AND ts < TIMESTAMPTZ '2026-12-02 00:00:00+00:00'
+      GROUP BY 1
+    contains: ['timezone(make_interval(', 'width_bucket(']
+    only: federated
+
+  # A bound with an offset names an instant, whatever zone the session is in.
+  - query: >-
+      SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM ev
+      WHERE ts >= TIMESTAMPTZ '2026-11-01 00:00:00+09:00' AND ts < TIMESTAMPTZ '2026-11-02 00:00:00+09:00'
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+  - query: >-
+      SELECT id FROM ev
+      WHERE ts BETWEEN TIMESTAMPTZ '2026-03-08 01:30:00-05:00' AND TIMESTAMPTZ '2026-03-08 03:30:00-04:00'
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [cayenne], evaluation: cayenne, fragment: '', sent: true }
+
+  # DataFusion types TIMESTAMPTZ '...' as a time without a zone, so AT TIME ZONE
+  # reads it as a local time of that zone: 2026-11-01 00:00 in Seoul, which is
+  # 2026-10-31 15:00 UTC. Below it are the 4 rows of 1883, the row of 1969, the
+  # 72 of March and 15 of October 31. PostgreSQL reads the statement another way
+  # (2026-11-01 09:00 in the zone of its session), so the rows are given here.
+  - query: >-
+      SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM ev
+      WHERE ts < TIMESTAMPTZ '2026-11-01T00:00:00Z' AT TIME ZONE 'Asia/Seoul'
+    expect:
+      rows:
+        - ["92", "1", "92"]
+
+  # The rollup is in the SQL the source runs: the offsets go as an interval
+  # looked up by the instant.
+  - explain: >-
+      SELECT CAST(date_trunc('day', ts AT TIME ZONE 'America/New_York') AS DATE) AS d, count(*) AS n
+      FROM ev GROUP BY 1
+    contains: ['timezone(make_interval(', 'width_bucket(']
+    only: federated

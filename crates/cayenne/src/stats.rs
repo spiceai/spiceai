@@ -897,6 +897,96 @@ fn aggregate_stats_from_stats_set(stats: &StatsSet, dtype: &DType) -> AggregateS
     )
 }
 
+/// `blob`, an aggregate recorded at `from`, restated at `to`, the schema an in-place
+/// change sets (`MetadataCatalog::update_table_schema`): a blob decodes only at the
+/// types it was recorded at, so the commit that sets `to` carries the aggregate
+/// restated at it.
+///
+/// A column `to` shares with `from` keeps each statistic whose value converts to
+/// its type at `to` and back unchanged, so a widening keeps every bound; any other
+/// statistic is left out, as is a retyped column's byte size, which counts the
+/// values at their stored width. A column `to` adds has none. A blob that does
+/// not decode at `from`, such as one an earlier build left at a narrower width,
+/// restates as one with no column statistics: bounds it cannot read are unknown,
+/// never another write's. `None` only when no aggregate encodes at `to`.
+pub(crate) fn restate_serialized_stats(blob: &[u8], from: &Schema, to: &Schema) -> Option<Vec<u8>> {
+    let Ok(recorded) = deserialize_file_statistics(blob, from) else {
+        return serialized_stats_without_bounds(to);
+    };
+    let recorded = column_stats_sets(&recorded, from);
+    let to_dtype = vortex_struct_dtype_from_schema(to).ok()?;
+    let to_fields = to_dtype.as_struct_fields_opt()?;
+    let restated: Vec<StatsSet> = to
+        .fields()
+        .iter()
+        .zip(to_fields.fields())
+        .map(|(field, to_dtype)| {
+            from.index_of(field.name())
+                .ok()
+                .and_then(|index| recorded.get(index))
+                .map_or_else(StatsSet::default, |(stats, from_dtype)| {
+                    restate_stats_set(stats, from_dtype, &to_dtype)
+                })
+        })
+        .collect();
+    serialize_file_statistics(&build_file_statistics(&restated, to).ok()?).ok()
+}
+
+/// An aggregate over `schema` that records no column statistics: what a table's
+/// statistics hold for columns whose bounds over some stored rows are unknown.
+pub(crate) fn serialized_stats_without_bounds(schema: &Schema) -> Option<Vec<u8>> {
+    let unknown: Vec<StatsSet> = schema
+        .fields()
+        .iter()
+        .map(|_| StatsSet::default())
+        .collect();
+    serialize_file_statistics(&build_file_statistics(&unknown, schema).ok()?).ok()
+}
+
+/// The warning a table logs when a write's statistics cannot be merged into its
+/// aggregate, which it then replaces with one that holds no column bounds.
+pub(crate) fn unmergeable_statistics_warning(table: &str) -> String {
+    format!(
+        "Failed to merge a write's column statistics into table '{table}', so query planning has no column bounds for it until its rows are replaced. Cause: the table's stored statistics do not decode at its column types. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// `stats`, recorded over a column of `from`, at `to`; see [`restate_serialized_stats`].
+fn restate_stats_set(stats: &StatsSet, from: &DType, to: &DType) -> StatsSet {
+    if from == to {
+        return stats.clone();
+    }
+    let mut restated = StatsSet::default();
+    for (stat, value) in stats.iter() {
+        if matches!(stat, Stat::UncompressedSizeInBytes) {
+            continue;
+        }
+        let (Some(from_stat), Some(to_stat)) = (stat.dtype(from), stat.dtype(to)) else {
+            continue;
+        };
+        // Kept only when it converts back unchanged: a narrowing or a rounding
+        // would leave a bound that no longer bounds the stored values.
+        let value = value.clone().map(|value| {
+            let recorded = Scalar::try_new(from_stat.clone(), Some(value)).ok()?;
+            let converted = recorded.cast(&to_stat).ok()?;
+            let back = converted.cast(&from_stat).ok()?;
+            (back == recorded).then(|| converted.into_value()).flatten()
+        });
+        match value {
+            VortexPrecision::Exact(Some(value)) => {
+                restated.set(*stat, VortexPrecision::Exact(value));
+            }
+            VortexPrecision::Inexact(Some(value)) => {
+                restated.set(*stat, VortexPrecision::Inexact(value));
+            }
+            VortexPrecision::Exact(None)
+            | VortexPrecision::Inexact(None)
+            | VortexPrecision::Absent => {}
+        }
+    }
+    restated
+}
+
 /// Merge an existing serialized [`FileStatistics`] blob with new per-column
 /// [`StatsSet`]s and return the merged, serialized blob.
 ///
@@ -1162,6 +1252,146 @@ mod tests {
     /// A stored blob merges with a write's statistics when both describe the table's columns,
     /// and is not merged when it was written for other columns, here before one was added:
     /// it does not deserialize against the current schema, so the caller falls back.
+    /// A restated aggregate keeps a bound only where the new type holds the same value: a
+    /// widening keeps every one, a narrowing leaves out the bound it would change, an added
+    /// column has none, and an aggregate that does not decode at the old schema (one an
+    /// earlier build left at a column's old type) keeps no column bounds. The expected
+    /// values are the ones the input records.
+    #[test]
+    fn a_restated_aggregate_keeps_only_the_bounds_the_new_types_hold_unchanged() {
+        use DataType::{Float32, Float64, Int32, Int64, Utf8};
+        let bounds = |min: ScalarValue, max: ScalarValue| ColumnStatistics {
+            null_count: DfPrecision::Exact(1),
+            min_value: DfPrecision::Exact(min),
+            max_value: DfPrecision::Exact(max),
+            sum_value: DfPrecision::Absent,
+            distinct_count: DfPrecision::Absent,
+            byte_size: DfPrecision::Absent,
+        };
+        let schema = |fields: &[(&str, DataType)]| {
+            Schema::new(
+                fields
+                    .iter()
+                    .map(|(name, data_type)| Field::new(*name, data_type.clone(), true))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let restored = |blob: &[u8], schema: &Schema| {
+            restore_persisted_statistics(blob, schema, 3)
+                .expect("restore")
+                .statistics
+                .column_statistics
+                .clone()
+        };
+        let recorded = schema(&[("x", Float32), ("n", Int64)]);
+        let blob = statistics_to_persisted_blob(
+            &Statistics {
+                num_rows: DfPrecision::Exact(3),
+                total_byte_size: DfPrecision::Absent,
+                column_statistics: vec![
+                    bounds(
+                        ScalarValue::Float32(Some(-7.5)),
+                        ScalarValue::Float32(Some(100.25)),
+                    ),
+                    bounds(
+                        ScalarValue::Int64(Some(1)),
+                        ScalarValue::Int64(Some(3_000_000_000)),
+                    ),
+                ],
+            },
+            &recorded,
+        )
+        .expect("stored blob");
+
+        let widened = schema(&[("x", Float64), ("n", Int64), ("c", Utf8)]);
+        let restated = restate_serialized_stats(&blob, &recorded, &widened).expect("restated");
+        let [x, n, c] = restored(&restated, &widened)
+            .try_into()
+            .expect("three columns");
+        assert_eq!(
+            (x.min_value, x.max_value, x.null_count),
+            (
+                DfPrecision::Exact(ScalarValue::Float64(Some(-7.5))),
+                DfPrecision::Exact(ScalarValue::Float64(Some(100.25))),
+                DfPrecision::Exact(1)
+            )
+        );
+        assert_eq!(
+            (n.min_value, n.max_value),
+            (
+                DfPrecision::Exact(ScalarValue::Int64(Some(1))),
+                DfPrecision::Exact(ScalarValue::Int64(Some(3_000_000_000)))
+            )
+        );
+        assert_eq!(
+            (c.min_value, c.max_value),
+            (DfPrecision::Absent, DfPrecision::Absent),
+            "an added column"
+        );
+
+        let narrowed = schema(&[("x", Float32), ("n", Int32)]);
+        let restated = restate_serialized_stats(&blob, &recorded, &narrowed).expect("restated");
+        let [_, n] = restored(&restated, &narrowed)
+            .try_into()
+            .expect("two columns");
+        assert_eq!(
+            (n.min_value, n.max_value),
+            (
+                DfPrecision::Exact(ScalarValue::Int32(Some(1))),
+                DfPrecision::Absent
+            ),
+            "a bound an Int32 cannot hold"
+        );
+
+        // Converted, but not to the same value: 0.1 has no Float32.
+        let rounded_from = schema(&[("f", Float64)]);
+        let rounded_blob = statistics_to_persisted_blob(
+            &Statistics {
+                num_rows: DfPrecision::Exact(3),
+                total_byte_size: DfPrecision::Absent,
+                column_statistics: vec![bounds(
+                    ScalarValue::Float64(Some(0.1)),
+                    ScalarValue::Float64(Some(2.5)),
+                )],
+            },
+            &rounded_from,
+        )
+        .expect("stored blob");
+        let rounded_to = schema(&[("f", Float32)]);
+        let restated =
+            restate_serialized_stats(&rounded_blob, &rounded_from, &rounded_to).expect("restated");
+        let [f] = restored(&restated, &rounded_to)
+            .try_into()
+            .expect("one column");
+        assert_eq!(
+            (f.min_value, f.max_value),
+            (
+                DfPrecision::Absent,
+                DfPrecision::Exact(ScalarValue::Float32(Some(2.5)))
+            ),
+            "a bound a Float32 rounds"
+        );
+
+        let read_as_widened = schema(&[("x", Float64), ("n", Int64)]);
+        let restated =
+            restate_serialized_stats(&blob, &read_as_widened, &widened).expect("restated");
+        for column in restored(&restated, &widened) {
+            assert_eq!(
+                (column.min_value, column.max_value),
+                (DfPrecision::Absent, DfPrecision::Absent),
+                "an aggregate that does not decode at the schema it is said to be recorded at"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unmergeable_statistics_warning_names_the_table_its_impact_and_cause() {
+        assert_eq!(
+            unmergeable_statistics_warning("sales.orders"),
+            "Failed to merge a write's column statistics into table 'sales.orders', so query planning has no column bounds for it until its rows are replaced. Cause: the table's stored statistics do not decode at its column types. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
     #[test]
     fn a_stored_blob_merges_only_against_the_columns_it_was_written_for() {
         let column = |min: i64, max: i64, nulls: usize| ColumnStatistics {

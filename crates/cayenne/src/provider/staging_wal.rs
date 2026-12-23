@@ -1672,6 +1672,7 @@ impl CayenneTableProvider {
         }
         // Held by the returned append until it commits or is dropped.
         let permit = self.admit_write()?;
+        self.ensure_rows_not_in_replaced_types(&data.schema())?;
 
         self.ensure_no_incomplete_write().await?;
 
@@ -1833,6 +1834,7 @@ impl CayenneTableProvider {
         let write_guard = self.write_lock_arc().lock_owned().await;
         // Held by the returned append until it is published or dropped.
         let permit = self.admit_write()?;
+        self.ensure_rows_not_in_replaced_types(&data.schema())?;
         self.ensure_no_incomplete_write().await?;
 
         let current_snapshot_id = self.get_current_snapshot_id();

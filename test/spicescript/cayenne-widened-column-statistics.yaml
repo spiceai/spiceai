@@ -1,0 +1,95 @@
+name: cayenne-widened-column-statistics
+duration: 10s
+description: >
+  A Cayenne file acceleration under append refresh, with `on_schema_change:
+  sync_all_columns`, widens a `real` column to `double precision` in place at
+  the next start. No start logs table statistics it cannot read or merge.
+  Appends after the widening hold values below, between and above the stored
+  ones, each larger than Cayenne inlines so it lands in a file. Filters and
+  aggregates on the column answer as PostgreSQL does after each append and
+  after a restart, on both metastores. No SQL reads the table's statistics
+  aggregate itself; `crates/cayenne/tests/incremental_stats_test.rs` checks
+  its bounds.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  # The prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-widened-column-statistics
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.r
+      name: r
+      params: ${sources.src.params}
+      time_column: at
+      on_schema_change: sync_all_columns
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  # 2,000 rows: 1.5 and 2.5, and one 100.25.
+  - source-exec:
+      src: |
+        CREATE TABLE r (id int PRIMARY KEY, at timestamp NOT NULL, x real);
+        INSERT INTO r SELECT i, '2026-01-01'::timestamp + i * interval '1 second',
+          CASE WHEN i = 1 THEN 100.25 ELSE 1.5 + i % 2 END
+        FROM generate_series(1, 2000) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM r
+    eventually: 30s
+
+  # Widened in place at the next start.
+  - source-exec: { src: ALTER TABLE r ALTER COLUMN x TYPE double precision }
+  - restart: {}
+  - query: SELECT DISTINCT arrow_typeof(x) AS ty FROM r
+    expect: { rows: [['Float64']] }
+  - &aggregates
+    query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+
+  # 2,000 rows appended after the widening: 3, and one -7.
+  - source-exec:
+      src: |
+        INSERT INTO r SELECT i, '2026-01-01'::timestamp + i * interval '1 second',
+          CASE WHEN i = 2001 THEN -7 ELSE 3 END
+        FROM generate_series(2001, 4000) i;
+  - refresh: r
+  - query: SELECT count(*) AS n FROM r
+    eventually: 30s
+  - *aggregates
+  - &above
+    query: SELECT id, x FROM r WHERE x > 50
+  - &below
+    query: SELECT id, x FROM r WHERE x < 0
+  - &between
+    query: SELECT count(*) AS n FROM r WHERE x BETWEEN 2 AND 200
+
+  # 2,000 more after a restart: 4, and one 50.5.
+  - restart: {}
+  - source-exec:
+      src: |
+        INSERT INTO r SELECT i, '2026-01-01'::timestamp + i * interval '1 second',
+          CASE WHEN i = 4001 THEN 50.5 ELSE 4 END
+        FROM generate_series(4001, 6000) i;
+  - refresh: r
+  - query: SELECT count(*) AS n FROM r
+    eventually: 30s
+  - *aggregates
+  - *above
+  - *below
+  - *between
+  - assert-log:
+      lacks:
+        - 'expected F32 dtype'
+        - 'Failed to deserialize'
+        - 'Failed to merge'
+        - "statistics do not decode"

@@ -71,6 +71,7 @@ pub struct RefreshTaskRunnerBuilder {
     /// Whether the acceleration uses S3 Express One Zone storage.
     is_s3_express_acceleration: bool,
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     snapshot_refresh_state: Option<crate::accelerated::snapshots::SnapshotRefreshState>,
     /// Forwarded to the refresh task so the caching stale-row refresh claims
     /// the keys it replaces.
@@ -119,6 +120,7 @@ impl RefreshTaskRunnerBuilder {
             initial_load_completed: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            reload_retypes: Arc::from([]),
             snapshot_refresh_state: None,
             in_flight_revalidations: None,
             append_cursor_store: None,
@@ -236,6 +238,16 @@ impl RefreshTaskRunnerBuilder {
         self
     }
 
+    /// Declare the columns the next full refresh loads again at their new types.
+    #[must_use]
+    pub fn with_reload_retypes(
+        mut self,
+        retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
+    ) -> Self {
+        self.reload_retypes = retypes;
+        self
+    }
+
     /// Provide the snapshot-refresh state required for `RefreshMode::Snapshot`.
     #[must_use]
     pub fn with_snapshot_refresh_state(
@@ -302,6 +314,8 @@ impl RefreshTaskRunnerBuilder {
 
         refresh_task_builder =
             refresh_task_builder.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresh_task_builder =
+            refresh_task_builder.with_reload_retypes(Arc::clone(&self.reload_retypes));
 
         refresh_task_builder =
             refresh_task_builder.with_snapshot_refresh_state(self.snapshot_refresh_state);

@@ -4779,6 +4779,18 @@ mod tests {
             !crate::datafusion::plan_matches_current_scans(&masked, Some(&engine)),
             "native storage now binds Float64"
         );
+        // The planner's check refuses the stale plan in the same words, and with the
+        // same type, as a scan that finds the change.
+        let refused = crate::datafusion::check_scanned_schemas(&direct, Some(&engine))
+            .expect_err("the plan binds the narrow column");
+        assert_eq!(
+            runtime_datafusion::error::schema_changed_while_planning(&refused)
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(
+                "Failed to run the query on dataset 'w', so it returned no rows. Cause: column 'k' changed from `Int32` to `Float64` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+            )
+        );
         let fresh = state
             .create_logical_plan("SELECT k FROM w")
             .await

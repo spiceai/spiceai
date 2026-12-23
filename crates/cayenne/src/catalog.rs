@@ -1886,8 +1886,11 @@ pub trait MetadataCatalog: Send + Sync {
     /// Callers are responsible for ensuring the new schema is a lossless
     /// widening of the stored one (added nullable columns / widened types) —
     /// existing data files are NOT rewritten; scans adapt old files to the
-    /// evolved schema at read time. Idempotent: re-applying the same schema is
-    /// a plain single-row UPDATE to the same value.
+    /// evolved schema at read time. The table's statistics aggregate is
+    /// restated at `schema` in the same commit
+    /// ([`crate::stats::restate_serialized_stats`]), since it decodes only at
+    /// the types it was recorded at. Idempotent: re-applying the same schema
+    /// changes neither.
     async fn update_table_schema(&self, table_id: &str, schema: &SchemaRef) -> CatalogResult<()>;
 
     /// Persist `schema` and drop every persisted statistics blob for this table
@@ -2380,6 +2383,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// `table_statistics` describes the new rows and is recorded after the
     /// clear, in the same commit, so no statistics record of the replaced rows
     /// can follow the flip; `None` leaves the table with no record.
+    ///
+    /// `schema`, when set, becomes the table's stored schema in the same commit:
+    /// the schema the new snapshot's files were written under. It is the one
+    /// way a table takes a schema that does not widen its stored one, because
+    /// the commit that sets it also retires every row written under the old
+    /// one, so no reader of the committed state finds a file its schema cannot
+    /// read. `None` keeps the stored schema.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the single record an overwrite commits"
+    )]
     async fn commit_overwrite(
         &self,
         table_id: &str,
@@ -2388,6 +2402,7 @@ pub trait MetadataCatalog: Send + Sync {
         delete_files: &[crate::metadata::DeleteFile],
         manifest: Option<SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
+        schema: Option<&SchemaRef>,
     ) -> CatalogResult<()>;
 
     /// Add a partition to a table.

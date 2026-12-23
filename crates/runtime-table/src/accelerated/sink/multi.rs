@@ -78,6 +78,41 @@ impl MultiSink {
         &self.synchronized_tables
     }
 
+    /// Refuses, before any table is written, rows whose timestamps gained or lost a time
+    /// zone against those the parent's or any child's acceleration stores: the cast
+    /// between the two would keep each number and change what it means. A child keeps the
+    /// types it was built with, so it can differ from its parent.
+    fn refuse_zone_changes(
+        &self,
+        incoming: &SchemaRef,
+    ) -> Result<(), RetryError<crate::accelerated::Error>> {
+        let parent = self
+            .synchronized_tables
+            .first()
+            .map_or_default(|table| table.parent_dataset_name().to_string());
+        let targets = std::iter::once((parent, Arc::clone(&self.original_table_provider))).chain(
+            self.synchronized_tables.iter().map(|table| {
+                (
+                    table.child_dataset_name().to_string(),
+                    table.child_accelerator(),
+                )
+            }),
+        );
+        for (dataset, provider) in targets {
+            let changes = arrow_tools::schema::zone_presence_changes(&provider.schema(), incoming);
+            if !changes.is_empty() {
+                return Err(RetryError::permanent(
+                    crate::accelerated::Error::FailedToWriteData {
+                        source: DataFusionError::Execution(super::table::zone_change_refusal(
+                            &dataset, &changes,
+                        )),
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn spawn_base_task(
         provider: Arc<dyn TableProvider>,
         ctx_state: SessionState,
@@ -156,6 +191,7 @@ impl MultiSink {
             ));
         }
         let schema = record_batch_stream.schema();
+        self.refuse_zone_changes(&schema)?;
         let (tx, _) = broadcast::channel::<RecordBatch>(32);
         let mut join_set = JoinSet::new();
 

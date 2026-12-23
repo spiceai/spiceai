@@ -38,7 +38,7 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use data_components::update::{PreparableUpdate, UpdateValidator};
 use datafusion::execution::SessionState;
@@ -72,6 +72,9 @@ pub(crate) struct CayenneUpdateExec {
     /// or partition column: the insert leg alone supersedes every matched row
     /// in one commit, so the separate delete leg is skipped.
     upsert_only: bool,
+    /// The table's schema when the statement was planned, which its filters,
+    /// assignments and source plan are typed in.
+    planned: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
@@ -83,6 +86,7 @@ impl CayenneUpdateExec {
         filters: Vec<Expr>,
         validator: Option<Arc<dyn UpdateValidator>>,
         upsert_only: bool,
+        planned: SchemaRef,
     ) -> Self {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
@@ -102,6 +106,7 @@ impl CayenneUpdateExec {
             filters,
             validator,
             upsert_only,
+            planned,
             properties,
         }
     }
@@ -196,6 +201,7 @@ impl ExecutionPlan for CayenneUpdateExec {
         let filters = self.filters.clone();
         let validator = self.validator.clone();
         let upsert_only = self.upsert_only;
+        let planned = Arc::clone(&self.planned);
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
             DataType::UInt64,
@@ -220,6 +226,9 @@ impl ExecutionPlan for CayenneUpdateExec {
             // Its delete and insert halves are one write: the insert half is
             // part of it, so a take-over waits for both (`super::hand_over`).
             let permit = table.admit_write().map_err(DataFusionError::from)?;
+            table
+                .ensure_planned_at_current_schema(&planned)
+                .map_err(DataFusionError::from)?;
             permit
                 .within(async {
                     #[cfg(test)]

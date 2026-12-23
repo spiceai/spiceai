@@ -1,0 +1,21 @@
+name: Set up the PostgreSQL ADBC driver for spicescript
+description: Install the pinned PostgreSQL ADBC driver that spicescript's `postgres` source offers as `adbc_params`.
+runs:
+  using: composite
+  steps:
+    - name: Install the PostgreSQL ADBC driver
+      shell: bash
+      env:
+        # The x86_64 Linux wheel of `adbc-driver-postgresql` 1.12.0 on PyPI. `spiced` loads
+        # its library, so the hash refuses any other bytes under the same name; `--no-deps`
+        # leaves out the Python driver manager, which nothing here uses.
+        POSTGRES_DRIVER_WHEEL_SHA256: 2c2dc9c29db07ba3e0caf293c57a7ab1259dd772d3725ff1f1aeedb7a1895dd4
+      run: |
+        set -euo pipefail
+        target="$RUNNER_TEMP/spicescript-postgres-adbc"
+        python3 -m venv "$target"
+        echo "adbc-driver-postgresql==1.12.0 --hash=sha256:$POSTGRES_DRIVER_WHEEL_SHA256" > "$target/requirements.txt"
+        "$target/bin/pip" install --no-deps --only-binary :all: --require-hashes -r "$target/requirements.txt"
+        driver="$("$target/bin/python" -I -c 'import pathlib, adbc_driver_postgresql; print(pathlib.Path(adbc_driver_postgresql.__file__).parent / "libadbc_driver_postgresql.so")')"
+        test -f "$driver"
+        echo "SPICESCRIPT_POSTGRES_ADBC_DRIVER=$driver" >> "$GITHUB_ENV"

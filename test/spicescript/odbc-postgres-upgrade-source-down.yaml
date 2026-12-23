@@ -1,0 +1,144 @@
+name: odbc-postgres-upgrade-source-down
+duration: 7s
+description: >
+  Cayenne accelerations of PostgreSQL through ODBC, stored by an earlier Spice
+  that read a timestamptz as the wall-clock time of the server's zone
+  (Asia/Seoul) without a zone and a double precision as a Float32, upgraded to
+  this one while the source is down. The first start serves the rows and
+  types the accelerations hold. The next start that reaches the source loads
+  the new types: a UTC instant and a Float64, each answering as psql does,
+  with readers across the reload seeing the stored rows or the loaded ones,
+  never a mix. A script of its own, because stopping the source stops it for
+  every instance of a run. Start it on the earlier binary with
+  `--from <spiced>`; needs the PostgreSQL ODBC driver named in
+  SPICESCRIPT_POSTGRES_ODBC_DRIVER.
+requires-env: [SPICESCRIPT_POSTGRES_ODBC_DRIVER]
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: odbc-postgres-upgrade-source-down
+  datasets:
+    - from: 'odbc:ev'
+      name: ev
+      params: '${sources.src.odbc_params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: 'odbc:r'
+      name: r
+      params: '${sources.src.odbc_params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: note
+          full_text_search: { enabled: true, row_id: [id] }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Seoul');
+        END $$;
+  # Each statement is a session of its own, so this one has the new default.
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          IF current_setting('TimeZone') <> 'Asia/Seoul' THEN
+            RAISE EXCEPTION 'sessions default to %, not Asia/Seoul', current_setting('TimeZone');
+          END IF;
+        END $$;
+        CREATE TABLE ev (id int PRIMARY KEY, ts timestamptz);
+        INSERT INTO ev VALUES
+          (1, '2026-01-01 00:15:00+00'), (2, '2026-01-01 15:45:00+00'),
+          (3, '1969-12-31 23:59:59.999999+00'), (4, NULL);
+        CREATE TABLE r (id int PRIMARY KEY, x double precision, note text, at timestamp NOT NULL);
+        INSERT INTO r VALUES
+          (1, 0.1, 'alpha one', '2026-01-01 00:00:00'), (2, 1.005, 'beta two', '2026-01-01 00:00:01'),
+          (3, 123456789.123, 'gamma three', '2026-01-01 00:00:02'), (4, NULL, 'delta four', '2026-01-01 00:00:03');
+
+  # The earlier Spice, started with --from.
+  - start: {}
+  - query: SELECT id, ts FROM ev
+    oracle-sql: SELECT id, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev
+    eventually: 30s
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float32' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r
+    eventually: 30s
+  # The source is down at the first start on this version: the datasets serve
+  # the rows and types their accelerations hold. The next start that reaches it
+  # loads the new types.
+  - stop-source: src
+  - upgrade: {}
+  - query: SELECT id, arrow_typeof(ts) AS ty, CAST(ts AS VARCHAR) AS ts FROM ev ORDER BY id
+    expect:
+      rows:
+        - ['1', 'Timestamp(µs)', '2026-01-01T09:15:00']
+        - ['2', 'Timestamp(µs)', '2026-01-02T00:45:00']
+        - ['3', 'Timestamp(µs)', '1970-01-01T08:59:59.999999']
+        - ['4', 'Timestamp(µs)', null]
+    eventually: 60s
+  - start-source: src
+  - restart: {}
+  # Widened in place, each stored value kept until a refresh loads the doubles.
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float64' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r
+  # Aggregates of the widened column, which the acceleration may answer from the
+  # statistics it kept for the stored values.
+  - query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    oracle-sql: >-
+      SELECT min(v) AS lo, max(v) AS hi, sum(v) AS total, count(v) AS n, count(*) AS n_rows
+      FROM (SELECT CAST(CAST(x AS real) AS double precision) AS v FROM r) s
+  - query: SELECT id FROM text_search(r, 'gamma', note)
+    expect: { rows: [['3']] }
+  # The stored wall-clock times until a refresh loads the instants.
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs)' AS ty, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev
+
+  - source-exec:
+      src: INSERT INTO ev VALUES (5, '2026-06-01 12:00:00+00'); INSERT INTO r VALUES (5, 2.5, 'epsilon five', '2026-01-01 00:00:04')
+  # Readers across the load see the four stored rows, 2026-01-01 00:15 UTC read as
+  # 09:15 without a zone (1767258900 s), or the five loaded ones, the same row as the
+  # instant 1767226500 s; never a mix, and never a value cast from one type to the
+  # other. A query planned before the load commits may be refused instead, with
+  # 409 Conflict, which a client retries.
+  - background:
+      id: readers
+      query: >-
+        SELECT (count(*) = 4 AND max(CASE WHEN id = 1 THEN to_unixtime(ts) END) = 1767258900)
+            OR (count(*) = 5 AND max(CASE WHEN id = 1 THEN to_unixtime(ts) END) = 1767226500) AS ok
+        FROM ev
+      concurrency: 8
+      expect: { ok: true }
+  - refresh: ev
+  - refresh: r
+
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs, "UTC")' AS ty, ts AT TIME ZONE 'UTC' AS ts FROM ev
+    eventually: 30s
+  - stop-background: { id: readers, allow: ['409 Conflict: Failed to run the query on dataset ''ev'', so it returned no rows\. Cause: column ''ts'' changed from `Timestamp\(µs\)` to `Timestamp\(µs, "UTC"\)` while the query was planned\. Retry the query'] }
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float64' AS ty, x FROM r
+    eventually: 30s
+  - query: SELECT id FROM text_search(r, 'epsilon', note)
+    expect: { rows: [['5']] }
+    eventually: 30s
+
+  - assert-log:
+      lacks: ['schema mismatch', 'Schema mismatch', 'spice\.type_mapping_revision', 'expected F32 dtype']
+
+  # A second start on this version changes nothing: the paused dataset still says why once.
+  - restart: {}
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs, "UTC")' AS ty, ts AT TIME ZONE 'UTC' AS ts FROM ev
+  - query: SELECT id, arrow_typeof(x) AS ty FROM r
+    oracle-sql: SELECT id, 'Float64' AS ty FROM r
+  - query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    oracle-sql: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'r' ORDER BY column_name
+    expect: { rows: [['at', 'Timestamp(µs)'], ['id', 'Int32'], ['note', 'Utf8'], ['x', 'Float64']] }
+  - assert-log:
+      lacks: ['schema mismatch', 'Schema mismatch', 'spice\.type_mapping_revision', 'expected F32 dtype']

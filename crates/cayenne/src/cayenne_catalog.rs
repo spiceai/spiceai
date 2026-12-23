@@ -468,7 +468,10 @@ impl CayenneCatalog {
     /// Persist `schema` for `table_id`. When `drop_statistics` is true, also
     /// drop table, snapshot-file, and cold-tier statistics in the same
     /// transaction so a decimal scale change cannot decode leftover unscaled
-    /// min/max with the new scale.
+    /// min/max with the new scale. Otherwise the table's statistics aggregate is
+    /// restated at `schema` in the same transaction
+    /// ([`crate::stats::restate_serialized_stats`]), since it decodes only at the
+    /// types it was recorded at; one that cannot be restated is dropped as above.
     async fn persist_table_schema(
         &self,
         table_id: &str,
@@ -480,22 +483,18 @@ impl CayenneCatalog {
             message: format!("Failed to update schema for table {table_id}"),
             source: Box::new(source),
         };
-        if !drop_statistics {
-            return self
-                .metastore
-                .execute_helper(ExecuteParams {
-                    sql: "UPDATE cayenne_table SET schema_json = ?1 WHERE table_id = ?2",
-                    params: vec![
-                        MetastoreValue::Text(schema_json),
-                        MetastoreValue::Text(table_id.to_string()),
-                    ],
-                })
-                .await
-                .map_err(schema_err);
-        }
-
         let txn = self.begin_transaction().await?;
         let table_id_owned = table_id.to_string();
+        let stored = if drop_statistics {
+            Vec::new()
+        } else {
+            txn.query_row_values(QueryRowParams {
+                sql: "SELECT (SELECT schema_json FROM cayenne_table WHERE table_id = ?1), \
+                      (SELECT statistics_blob FROM cayenne_table_statistics WHERE table_id = ?1)",
+                params: vec![MetastoreValue::Text(table_id_owned.clone())],
+            })
+            .await?
+        };
         txn.execute(ExecuteParams {
             sql: "UPDATE cayenne_table SET schema_json = ?1 WHERE table_id = ?2",
             params: vec![
@@ -505,6 +504,33 @@ impl CayenneCatalog {
         })
         .await
         .map_err(schema_err)?;
+        // `Some(None)`: a record that cannot be restated, which is dropped rather
+        // than kept at types it no longer decodes at. Unchanged fields leave it.
+        let restated = match stored.as_slice() {
+            [] | [_, MetastoreValue::Null] => None,
+            [
+                MetastoreValue::Text(stored_schema),
+                MetastoreValue::Blob(blob),
+            ] => {
+                let stored_schema = deserialize_schema_ipc_base64(stored_schema)?;
+                (stored_schema.fields() != schema.fields())
+                    .then(|| crate::stats::restate_serialized_stats(blob, &stored_schema, schema))
+            }
+            _ => Some(None),
+        };
+        if !(drop_statistics || matches!(restated, Some(None))) {
+            if let Some(Some(restated)) = restated {
+                txn.execute(ExecuteParams {
+                    sql: "UPDATE cayenne_table_statistics SET statistics_blob = ?1 WHERE table_id = ?2",
+                    params: vec![
+                        MetastoreValue::Blob(restated),
+                        MetastoreValue::Text(table_id_owned),
+                    ],
+                })
+                .await?;
+            }
+            return txn.commit().await;
+        }
         txn.execute(ExecuteParams {
             sql: "DELETE FROM cayenne_table_statistics WHERE table_id = ?1",
             params: vec![MetastoreValue::Text(table_id_owned.clone())],
@@ -4721,6 +4747,7 @@ impl MetadataCatalog for CayenneCatalog {
         delete_files: &[crate::metadata::DeleteFile],
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
+        schema: Option<&arrow_schema::SchemaRef>,
     ) -> CatalogResult<()> {
         if manifest.is_some_and(|manifest| {
             !manifest.full_text_runs.is_empty() || !manifest.lookup_runs.is_empty()
@@ -4730,6 +4757,9 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
         let files = manifest.map(|manifest| manifest.files);
+        let schema_json = schema
+            .map(|schema| serialize_schema_ipc_base64(schema.as_ref()))
+            .transpose()?;
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
         // commit_overwrite_in_txn below. Retrying is safe with an inline payload:
@@ -4768,6 +4798,18 @@ impl MetadataCatalog for CayenneCatalog {
                     delete_files,
                 )
                 .await?;
+                // The schema the new snapshot's files were written under, set in
+                // the transaction that retires every row written under the old one.
+                if let Some(schema_json) = &schema_json {
+                    tx.execute(ExecuteParams {
+                        sql: "UPDATE cayenne_table SET schema_json = ?1 WHERE table_id = ?2",
+                        params: vec![
+                            MetastoreValue::Text(schema_json.clone()),
+                            MetastoreValue::Text(table_id.to_string()),
+                        ],
+                    })
+                    .await?;
+                }
                 // After the clear, which deletes the replaced rows' record.
                 if let Some(stats) = table_statistics {
                     tx.execute(ExecuteParams {
@@ -8549,7 +8591,7 @@ mod tests {
                 })
                 .await,
             catalog
-                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None)
+                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None, None)
                 .await,
         ];
         let messages = results.map(

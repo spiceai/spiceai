@@ -753,6 +753,7 @@ impl MetadataCatalog for Domain {
         delete_files: &[crate::metadata::DeleteFile],
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
+        schema: Option<&SchemaRef>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
@@ -784,7 +785,37 @@ impl MetadataCatalog for Domain {
             Some(staged) => Some(staged.action(&inner).await?),
             None => None,
         };
+        // The schema the new snapshot's files were written under, set by the
+        // record that retires every file written under the old one.
+        let set_schema = match schema {
+            Some(schema) => {
+                let name = inner
+                    .reader
+                    .state
+                    .tables
+                    .get(table_id)
+                    .map(|t| t.name.clone());
+                let Some(name) = name else {
+                    return Err(invalid(format!(
+                        "Overwrite of table '{table_id}' with a new schema found no such table"
+                    )));
+                };
+                super::domain::refuse_stored_column_name(
+                    &inner.reader.get_table(&name).await?,
+                    schema,
+                )?;
+                let encoded = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
+                let reference = inner.blob(table_id, encoded.as_bytes()).await?;
+                Some(Action::new(Kind::SetSchema(proto::SetSchema {
+                    table_id: table_id.to_string(),
+                    schema: Some(reference),
+                })))
+            }
+            None => None,
+        };
         let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
+        // After the clear, whose table-statistics clear the new schema needs.
+        batch.extend(set_schema);
         // After the flip, so the record checks the new snapshot's files against
         // the files it retires.
         batch.extend(manifest_actions);

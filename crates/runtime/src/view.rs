@@ -557,6 +557,16 @@ impl RefreshSource for ViewRefreshSource {
         .await
         .ok()
     }
+
+    /// None: a view's columns take the types of the tables it reads as this build
+    /// registers them. A view whose plan no longer matches its acceleration is
+    /// registered again from its definition (see [`Self::read_provider`]).
+    async fn retyped_columns(
+        &self,
+    ) -> std::result::Result<Vec<arrow_tools::type_mapping::RetypedColumn>, RefreshSourceError>
+    {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]

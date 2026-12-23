@@ -33,6 +33,72 @@ pub(crate) use data_accelerator_api::snapshots::validate_snapshot_paths;
 // `data_accelerator_api::register_data_accelerator!` by the engine modules.)
 pub(crate) use data_accelerator_api::*;
 
+use runtime_table::federated::retyping::{ReloadRefused, StoredAcceleration};
+
+/// What `ds`'s stored acceleration can do with a column this build reads as another type
+/// than the build that stored it ([`runtime_table::federated::retyping`]): widen it in
+/// place, when the engine can and the dataset is not cached; and load it again at the new
+/// type, only by a full refresh of a file-accelerated, unpartitioned Cayenne table that no
+/// other instance serves, no snapshot records, and no search index or index is kept over.
+pub(crate) async fn stored_acceleration(
+    registry: &AcceleratorEngineRegistry,
+    ds: &crate::component::dataset::Dataset,
+    refresh_mode: crate::component::dataset::acceleration::RefreshMode,
+    engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+) -> StoredAcceleration {
+    use crate::component::dataset::acceleration::{Engine, Mode, RefreshMode};
+    use runtime_acceleration::snapshot::SnapshotBehavior;
+    let Some(acceleration) = ds.acceleration.as_ref() else {
+        return StoredAcceleration::unchangeable(engine_type_rewrites, ReloadRefused::Engine);
+    };
+    // A refresh writes the same rows into the accelerations of the `localpod` datasets that
+    // follow this one, which keep the types they store: neither a widening nor a load at
+    // the new types may reach them through a cast.
+    if crate::init::dataset::followed_by_localpod(ds) {
+        return StoredAcceleration::unchangeable(engine_type_rewrites, ReloadRefused::Followed);
+    }
+    let widens_in_place = refresh_mode != RefreshMode::Caching
+        && runtime_component::schema_evolution::engine_supports_in_place_evolution(
+            acceleration.engine,
+        );
+    let mut reload_refused = match refresh_mode {
+        RefreshMode::Full => None,
+        RefreshMode::Append => Some(ReloadRefused::Append),
+        RefreshMode::Changes => Some(ReloadRefused::Changes),
+        RefreshMode::Disabled | RefreshMode::Caching | RefreshMode::Snapshot => {
+            Some(ReloadRefused::NotFullRefresh)
+        }
+    }
+    .or_else(|| {
+        (acceleration.engine != Engine::Cayenne
+            || acceleration.mode != Mode::File
+            || !acceleration.partition_by.is_empty())
+        .then_some(ReloadRefused::Engine)
+    })
+    .or_else(|| {
+        (acceleration.snapshot_behavior != SnapshotBehavior::Disabled)
+            .then_some(ReloadRefused::Snapshots)
+    })
+    .or_else(|| {
+        (!acceleration.indexes.is_empty() || ds.has_embeddings() || ds.has_full_text_column())
+            .then_some(ReloadRefused::Index)
+    });
+    if reload_refused.is_none() {
+        let shared = match registry.get_accelerator_engine(acceleration.engine).await {
+            Some(accelerator) => accelerator.stored_data_is_shared(ds).await.unwrap_or(true),
+            None => true,
+        };
+        if shared {
+            reload_refused = Some(ReloadRefused::SharedCopy);
+        }
+    }
+    StoredAcceleration {
+        engine_type_rewrites,
+        widens_in_place,
+        reload_refused,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use ::arrow::datatypes::{DataType, Field, Schema};

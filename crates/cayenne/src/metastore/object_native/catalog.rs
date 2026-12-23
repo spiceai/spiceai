@@ -576,6 +576,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         delete_files: &[crate::metadata::DeleteFile],
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
+        schema: Option<&SchemaRef>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_overwrite(
@@ -585,6 +586,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 delete_files,
                 manifest,
                 table_statistics,
+                schema,
             )
             .await
     }

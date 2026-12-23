@@ -1,0 +1,301 @@
+name: odbc-postgres-upgrade
+duration: 28s
+description: >
+  Cayenne accelerations of PostgreSQL through ODBC, stored by an earlier Spice
+  that read a timestamptz as the wall-clock time of the server's zone
+  (Asia/Seoul) without a zone and a double precision as a Float32, upgraded to
+  this one, which reads them as a UTC instant and a Float64. Spice's own change
+  is not the source's, so `on_schema_change: block` does not hold it. A double
+  widens in place at once, each stored value kept. A full refresh of a file
+  acceleration no other instance serves loads the timestamps again as
+  instants, serving the stored ones until it commits. An append acceleration,
+  and one in the shared state location, keep serving the timestamps they hold,
+  load no new rows, and say why at each start. So do accelerations that
+  `localpod` datasets read through, whose own accelerations keep the types
+  they store. So does an acceleration whose primary key is a double, since a
+  key keeps the type it stores. `odbc-postgres-upgrade-source-down`
+  covers a first start with the source down. A full-text search
+  over the dataset still answers after the widening. The oracle is psql. Start it on the earlier
+  binary with `--from <spiced>`; needs the PostgreSQL ODBC driver named in
+  SPICESCRIPT_POSTGRES_ODBC_DRIVER.
+requires-env: [SPICESCRIPT_POSTGRES_ODBC_DRIVER]
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  full: {}
+  append:
+    datasets:
+      ev: { time_column: ts, acceleration: { refresh_mode: append } }
+      r: { time_column: at, acceleration: { refresh_mode: append } }
+  object-native: object-native
+  localpod:
+    spicepod:
+      datasets:
+        - from: 'odbc:ev'
+          name: ev
+          params: '${sources.src.odbc_params}'
+          acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+        - from: 'odbc:r'
+          name: r
+          params: '${sources.src.odbc_params}'
+          acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+          columns:
+            - name: note
+              full_text_search: { enabled: true, row_id: [id] }
+        - from: 'localpod:ev'
+          name: evc
+          acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+        - from: 'localpod:r'
+          name: rc
+          acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: odbc-postgres-upgrade
+  datasets:
+    - from: 'odbc:ev'
+      name: ev
+      params: '${sources.src.odbc_params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: 'odbc:r'
+      name: r
+      params: '${sources.src.odbc_params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: note
+          full_text_search: { enabled: true, row_id: [id] }
+    - from: 'odbc:kd'
+      name: kd
+      params: '${sources.src.odbc_params}'
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Seoul');
+        END $$;
+  # Each statement is a session of its own, so this one has the new default.
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          IF current_setting('TimeZone') <> 'Asia/Seoul' THEN
+            RAISE EXCEPTION 'sessions default to %, not Asia/Seoul', current_setting('TimeZone');
+          END IF;
+        END $$;
+        CREATE TABLE ev (id int PRIMARY KEY, ts timestamptz);
+        INSERT INTO ev VALUES
+          (1, '2026-01-01 00:15:00+00'), (2, '2026-01-01 15:45:00+00'),
+          (3, '1969-12-31 23:59:59.999999+00'), (4, NULL);
+        CREATE TABLE r (id int PRIMARY KEY, x double precision, note text, at timestamp NOT NULL);
+        INSERT INTO r VALUES
+          (1, 0.1, 'alpha one', '2026-01-01 00:00:00'), (2, 1.005, 'beta two', '2026-01-01 00:00:01'),
+          (3, 123456789.123, 'gamma three', '2026-01-01 00:00:02'), (4, NULL, 'delta four', '2026-01-01 00:00:03');
+        CREATE TABLE kd (id double precision PRIMARY KEY, note text);
+        INSERT INTO kd VALUES (0.1, 'one'), (2.5, 'two'), (123456789.123, NULL);
+
+  # The earlier Spice, started with --from.
+  - start: {}
+  - query: SELECT id, ts FROM ev
+    oracle-sql: SELECT id, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev
+    eventually: 30s
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float32' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r
+    eventually: 30s
+  - query: SELECT id, ts FROM evc
+    oracle-sql: SELECT id, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev
+    eventually: 30s
+    only: [localpod]
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM rc
+    oracle-sql: SELECT id, 'Float32' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r
+    eventually: 30s
+    only: [localpod]
+  - query: SELECT id, arrow_typeof(id) AS ty, note FROM kd
+    oracle-sql: SELECT CAST(CAST(id AS real) AS double precision) AS id, 'Float32' AS ty, note FROM kd
+    eventually: 30s
+    except: [localpod]
+
+  - upgrade: {}
+  # Widened in place, each stored value kept until a refresh loads the doubles.
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float64' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r
+    except: [localpod]
+  # Followed by `localpod` datasets: kept at the stored type, as are its followers.
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float32' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r
+    only: [localpod]
+  # Aggregates of the widened column, which the acceleration may answer from the
+  # statistics it kept for the stored values.
+  - query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    oracle-sql: >-
+      SELECT min(v) AS lo, max(v) AS hi, sum(v) AS total, count(v) AS n, count(*) AS n_rows
+      FROM (SELECT CAST(CAST(x AS real) AS double precision) AS v FROM r) s
+    except: [localpod]
+  - query: SELECT id FROM text_search(r, 'gamma', note)
+    expect: { rows: [['3']] }
+  # A key keeps the type it stores: it is not widened in place.
+  - query: SELECT id, arrow_typeof(id) AS ty, note FROM kd
+    oracle-sql: SELECT CAST(CAST(id AS real) AS double precision) AS id, 'Float32' AS ty, note FROM kd
+    except: [localpod]
+  # The stored wall-clock times until a refresh loads the instants.
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs)' AS ty, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev
+
+  - source-exec:
+      src: >-
+        INSERT INTO ev VALUES (5, '2026-06-01 12:00:00+00'); INSERT INTO r VALUES (5, 2.5, 'epsilon five', '2026-01-01 00:00:04');
+        INSERT INTO kd VALUES (7.25, 'new')
+  # Readers across the load see the four stored rows, 2026-01-01 00:15 UTC read as
+  # 09:15 without a zone (1767258900 s), or the five loaded ones, the same row as the
+  # instant 1767226500 s; never a mix, and never a value cast from one type to the
+  # other. A query planned before the load commits may be refused instead, with
+  # 409 Conflict, which a client retries.
+  - background:
+      id: readers
+      query: >-
+        SELECT (count(*) = 4 AND max(CASE WHEN id = 1 THEN to_unixtime(ts) END) = 1767258900)
+            OR (count(*) = 5 AND max(CASE WHEN id = 1 THEN to_unixtime(ts) END) = 1767226500) AS ok
+        FROM ev
+      concurrency: 8
+      expect: { ok: true }
+    only: [full]
+  - refresh: ev
+    only: [full]
+  - refresh: r
+    except: [object-native, localpod]
+
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs, "UTC")' AS ty, ts AT TIME ZONE 'UTC' AS ts FROM ev
+    eventually: 30s
+    only: [full]
+  - stop-background: { id: readers, allow: ['409 Conflict: Failed to run the query on dataset ''ev'', so it returned no rows\. Cause: column ''ts'' changed from `Timestamp\(µs\)` to `Timestamp\(µs, "UTC"\)` while the query was planned\. Retry the query'] }
+    only: [full]
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: SELECT id, 'Float64' AS ty, x FROM r
+    eventually: 30s
+    only: [full]
+  # An append load adds the new row, read as a double; the stored rows keep their values.
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
+    oracle-sql: >-
+      SELECT id, 'Float64' AS ty, CASE WHEN id < 5 THEN CAST(CAST(x AS real) AS double precision) ELSE x END AS x FROM r
+    eventually: 30s
+    only: [append]
+  # The statistics describe the stored rows and the loaded one alike.
+  - query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    oracle-sql: >-
+      SELECT min(v) AS lo, max(v) AS hi, sum(v) AS total, count(v) AS n, count(*) AS n_rows
+      FROM (SELECT CASE WHEN id < 5 THEN CAST(CAST(x AS real) AS double precision) ELSE x END AS v FROM r) s
+    only: [append]
+  - query: SELECT id FROM text_search(r, 'epsilon', note)
+    expect: { rows: [['5']] }
+    eventually: 30s
+    except: [object-native, localpod]
+
+  # Refreshes paused: the stored rows, without the new one.
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs)' AS ty, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev WHERE id < 5
+    consistently: 5s
+    except: [full]
+  - assert-log:
+      contains: ["Failed to refresh dataset 'ev', so it serves the rows its acceleration holds and loads no new ones\\. Cause: this Spice version reads column 'ts' \\(PostgreSQL timestamptz\\) as Timestamp\\(µs, \"UTC\"\\), not as the Timestamp\\(µs\\) the acceleration stores, and an append acceleration holds rows its source may no longer have"]
+      count: { "Failed to refresh dataset 'ev'": 1 }
+    only: [append]
+  - assert-log:
+      contains: ["Failed to refresh dataset 'ev', so it serves the rows its acceleration holds and loads no new ones\\. Cause: this Spice version reads column 'ts' \\(PostgreSQL timestamptz\\) as Timestamp\\(µs, \"UTC\"\\), not as the Timestamp\\(µs\\) the acceleration stores, and other Spice instances serve the acceleration's files"]
+      count: { "Failed to refresh dataset 'ev'": 1 }
+    only: [object-native]
+  - assert-log:
+      contains:
+        - "Failed to refresh dataset 'ev', so it serves the rows its acceleration holds and loads no new ones\\. Cause: this Spice version reads column 'ts' \\(PostgreSQL timestamptz\\) as Timestamp\\(µs, \"UTC\"\\), not as the Timestamp\\(µs\\) the acceleration stores, and `localpod` datasets load from its refreshes into accelerations that keep the types they store\\. To keep serving the rows the acceleration holds, leave it as it is\\. To load the new types, delete the acceleration's files, and those of the `localpod` datasets that read through it, and restart"
+        - "Failed to refresh dataset 'r', so it serves the rows its acceleration holds and loads no new ones\\. Cause: this Spice version reads column 'x' \\(PostgreSQL double precision\\) as Float64, not as the Float32 the acceleration stores, and `localpod` datasets load"
+      count: { "Failed to refresh dataset 'ev'": 1, "Failed to refresh dataset 'r'": 1 }
+    only: [localpod]
+  # Paused: asked to refresh, it serves the stored rows, without the new one, and
+  # says why, once. The refresh waits on the source the pause never resolves, so
+  # none runs, where a refresh of r asked for at the same time is recorded after
+  # the marker query.
+  - query: SELECT 'kd-refresh-marker' AS marker
+    expect: { rows: [[kd-refresh-marker]] }
+    except: [localpod]
+  - refresh: { dataset: r, wait: false }
+    only: [full, append, object-native]
+  - refresh: { dataset: kd, wait: false }
+    except: [localpod]
+  - query: SELECT id, arrow_typeof(id) AS ty, note FROM kd
+    oracle-sql: SELECT CAST(CAST(id AS real) AS double precision) AS id, 'Float32' AS ty, note FROM kd WHERE id <> 7.25
+    consistently: 5s
+    except: [localpod]
+  - query: >-
+      SELECT count(*) > 0 AS ran FROM runtime.task_history
+      WHERE task = 'acceleration_refresh' AND input = 'r' AND start_time > (
+        SELECT max(start_time) FROM runtime.task_history
+        WHERE task = 'sql_query' AND input = 'SELECT ''kd-refresh-marker'' AS marker')
+    expect: { rows: [['true']] }
+    eventually: 30s
+    only: [full, append, object-native]
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'acceleration_refresh' AND input = 'kd'
+    expect: { rows: [['0']] }
+    consistently: 5s
+    except: [localpod]
+  - assert-log:
+      contains: ["Failed to refresh dataset 'kd', so it serves the rows its acceleration holds and loads no new ones\\. Cause: this Spice version reads column 'id' \\(PostgreSQL double precision\\) as Float64, not as the Float32 the acceleration stores, and a column it reads as another type is in the acceleration's primary key, an index or its `partition_by`, which keep the types the acceleration stores"]
+      count: { "Failed to refresh dataset 'kd'": 1 }
+      lacks: ['Failed to load dataset', "is part of the table's key or partition spec"]
+    only: [full, append]
+  # The followers keep serving what they stored.
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM evc
+    oracle-sql: SELECT id, 'Timestamp(µs)' AS ty, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev WHERE id < 5
+    only: [localpod]
+  - query: SELECT id, arrow_typeof(x) AS ty, x FROM rc
+    oracle-sql: SELECT id, 'Float32' AS ty, CAST(CAST(x AS real) AS double precision) AS x FROM r WHERE id < 5
+    only: [localpod]
+  - assert-log:
+      lacks: ['schema mismatch', 'Schema mismatch', 'spice\.type_mapping_revision', 'expected F32 dtype']
+
+  # A second start on this version changes nothing: the paused dataset still says why once.
+  - restart: {}
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs, "UTC")' AS ty, ts AT TIME ZONE 'UTC' AS ts FROM ev
+    only: [full]
+  - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
+    oracle-sql: SELECT id, 'Timestamp(µs)' AS ty, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM ev WHERE id < 5
+    except: [full]
+  - query: SELECT id, arrow_typeof(x) AS ty FROM r
+    oracle-sql: SELECT id, 'Float64' AS ty FROM r
+    except: [object-native, localpod]
+  - query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    oracle-sql: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    only: [full]
+  - query: SELECT min(x) AS lo, max(x) AS hi, sum(x) AS total, count(x) AS n, count(*) AS n_rows FROM r
+    oracle-sql: >-
+      SELECT min(v) AS lo, max(v) AS hi, sum(v) AS total, count(v) AS n, count(*) AS n_rows
+      FROM (SELECT CASE WHEN id < 5 THEN CAST(CAST(x AS real) AS double precision) ELSE x END AS v FROM r) s
+    only: [append]
+  # Each start that keeps the stored timestamps says why.
+  - assert-log:
+      count: { "Failed to refresh dataset 'ev'": 2 }
+    only: [append, object-native]
+  - query: SELECT id, arrow_typeof(id) AS ty, note FROM kd
+    oracle-sql: SELECT CAST(CAST(id AS real) AS double precision) AS id, 'Float32' AS ty, note FROM kd WHERE id <> 7.25
+    except: [localpod]
+  - assert-log:
+      count: { "Failed to refresh dataset 'kd'": 2 }
+    except: [localpod]
+  - assert-log:
+      count: { "Failed to refresh dataset 'ev'": 2, "Failed to refresh dataset 'r'": 2 }
+    only: [localpod]
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'r' ORDER BY column_name
+    expect: { rows: [['at', 'Timestamp(µs)'], ['id', 'Int32'], ['note', 'Utf8'], ['x', 'Float64']] }
+    except: [localpod]
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'r' ORDER BY column_name
+    expect: { rows: [['at', 'Timestamp(µs)'], ['id', 'Int32'], ['note', 'Utf8'], ['x', 'Float32']] }
+    only: [localpod]
+  - assert-log:
+      lacks: ['schema mismatch', 'Schema mismatch', 'spice\.type_mapping_revision', 'expected F32 dtype']

@@ -1022,6 +1022,14 @@ where
 }
 
 fn handle_query_error(e: query::Error) -> Status {
+    if let query::Error::BindingParameters { source }
+    | query::Error::UnableToExecuteQuery { source }
+    | query::Error::UnableToCreateMemoryStream { source }
+    | query::Error::UnableToCollectResults { source } = &e
+        && let Some(changed) = runtime_datafusion::error::schema_changed_while_planning(source)
+    {
+        return Status::aborted(changed.to_string());
+    }
     match e {
         query::Error::BindingParameters { source }
         | query::Error::UnableToExecuteQuery { source } => handle_datafusion_error(&source),
@@ -1060,6 +1068,12 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
     }
     if query::is_timeout_error(e) {
         return Status::deadline_exceeded(e.to_string());
+    }
+    // A table the query reads changed schema while it was planned: nothing ran, and the
+    // query planned again can succeed, so a client retries on the code, as on another
+    // optimistic-concurrency conflict.
+    if let Some(changed) = runtime_datafusion::error::schema_changed_while_planning(e) {
+        return Status::aborted(changed.to_string());
     }
     match e {
         DataFusionError::Plan(err_msg) | DataFusionError::Execution(err_msg) => {
@@ -2354,6 +2368,64 @@ mod tests {
             "{}",
             status.message()
         );
+    }
+
+    /// A table that changed schema while the query was planned is `Aborted` with the
+    /// refusal's own message, as another optimistic-concurrency conflict, whether the
+    /// planner's check or a scan found the change and whatever wraps it, so a client
+    /// retries on the code.
+    #[test]
+    fn a_schema_change_while_planning_is_aborted_with_its_own_message() {
+        use arrow_schema::{DataType, TimeUnit};
+        use runtime_datafusion::error::{
+            PlannedColumnChange, PlannedSchemaChanged, ScanSchemaChanged,
+        };
+        let expected = "Failed to run the query on dataset 'ev', so it returned no rows. Cause: column 'ts' changed from `Timestamp(µs)` to `Timestamp(µs, \"UTC\")` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change";
+        let naive = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let planned = || {
+            DataFusionError::Context(
+                "physical planning".to_string(),
+                Box::new(DataFusionError::External(Box::new(PlannedSchemaChanged {
+                    table: "ev".to_string(),
+                    column: "ts".to_string(),
+                    change: PlannedColumnChange::Retyped {
+                        old_type: naive.clone(),
+                        old_nullable: true,
+                        new_type: utc.clone(),
+                        new_nullable: true,
+                    },
+                }))),
+            )
+        };
+        let scanned = || {
+            DataFusionError::External(Box::new(ScanSchemaChanged {
+                table: "ev".to_string(),
+                column: "ts".to_string(),
+                old_type: naive.clone(),
+                new_type: utc.clone(),
+                old_nullable: true,
+                new_nullable: true,
+                planned: Arc::new(arrow_schema::Schema::empty()),
+                captured: Arc::new(arrow_schema::Schema::empty()),
+                origin: None,
+            }))
+        };
+        for error in [planned(), scanned()] {
+            let status = handle_datafusion_error(&error);
+            assert_eq!(
+                (status.code(), status.message()),
+                (tonic::Code::Aborted, expected)
+            );
+            let status = handle_query_error(query::Error::UnableToCollectResults { source: error });
+            assert_eq!(
+                (status.code(), status.message()),
+                (tonic::Code::Aborted, expected)
+            );
+        }
+        // Its text alone is no refusal: only the typed error is `Aborted`.
+        let status = handle_datafusion_error(&DataFusionError::Plan(expected.to_string()));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     /// A query a cluster scheduler cannot route yet is `Unavailable`, which

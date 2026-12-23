@@ -50,6 +50,22 @@ impl AcceleratorEngineRegistry {
         }
     }
 
+    /// The rewrites `engine` applies to a source type it stores differently
+    /// ([`DataAccelerator::type_rewrite_rules`]); none when the dataset is not
+    /// accelerated or the engine is not registered.
+    pub async fn type_rewrite_rules(
+        &self,
+        engine: Option<Engine>,
+    ) -> arrow_tools::type_rewrite::TypeRewriteRules {
+        match engine {
+            Some(engine) => self
+                .get_accelerator_engine(engine)
+                .await
+                .map_or(&[], |accelerator| accelerator.type_rewrite_rules()),
+            None => &[],
+        }
+    }
+
     /// Hand every acceleration this instance writes for others on a shared
     /// location back to them ([`DataAccelerator::release_writer_leases`]).
     pub async fn release_writer_leases(&self) {

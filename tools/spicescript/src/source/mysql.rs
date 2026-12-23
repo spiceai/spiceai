@@ -146,6 +146,25 @@ impl Source for Mysql {
             Some(proxy) => proxy.port(),
             None => self.container.host_port(3306)?,
         };
+        // `adbc:<table>` datasets reach the same database through the MySQL ADBC
+        // driver, when one is installed. An empty value is no driver, as it is for
+        // `requires-env`.
+        let driver = std::env::var("SPICESCRIPT_MYSQL_ADBC_DRIVER")
+            .ok()
+            .filter(|driver| !driver.is_empty());
+        if let Some(driver) = driver {
+            let driver = tokio::fs::canonicalize(&driver).await.context(
+                "SPICESCRIPT_MYSQL_ADBC_DRIVER must name an existing MySQL ADBC shared library",
+            )?;
+            extra.insert(
+                "adbc_params".into(),
+                json!({
+                    "adbc_driver": "mysql",
+                    "adbc_uri": format!("mysql://root:{PASSWORD}@127.0.0.1:{connector_port}/{namespace}"),
+                    "adbc_driver_path": driver,
+                }),
+            );
+        }
         Ok(super::Namespace {
             params: json!({
                 "mysql_host": "127.0.0.1",

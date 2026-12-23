@@ -339,6 +339,128 @@ pub fn schema_difference(expected: &Schema, actual: &Schema) -> Option<String> {
     }
 }
 
+/// Returns a string describing how the schema an acceleration stores differs from the
+/// source's, if it does.
+///
+/// [`schema_difference`] compares types with `DataFusion`'s semantic equality, which takes
+/// any two timestamps as equal. A write into the stored schema casts each column to its
+/// stored type, and a cast between a timestamp with a time zone and one without, or between
+/// two units, changes or drops what the values mean. So a timestamp whose unit changed, or
+/// that gained or lost a time zone, here is also a difference, nested ones included. A
+/// change from one time zone to another keeps the same instants, and a cast between them
+/// loses nothing, so it is none.
+///
+/// `engine_rewrites` are the acceleration engine's own rewrites of a source type it stores
+/// differently, such as a nanosecond timestamp a table created by an older Cayenne keeps
+/// in microseconds. A stored type that is the source's, or the engine's rewrite of it, is
+/// no change of the source.
+#[must_use]
+pub fn stored_schema_difference(
+    stored: &Schema,
+    source: &Schema,
+    engine_rewrites: crate::type_rewrite::TypeRewriteRules,
+) -> Option<String> {
+    let mut differences: Vec<String> = schema_difference(stored, source).into_iter().collect();
+    for stored_field in stored.fields() {
+        if let Some(source_field) = source
+            .fields()
+            .iter()
+            .find(|f| f.name() == stored_field.name())
+            && DFSchema::datatype_is_semantically_equal(
+                stored_field.data_type(),
+                source_field.data_type(),
+            )
+            && timestamps_differ(stored_field.data_type(), source_field.data_type())
+            && timestamps_differ(
+                stored_field.data_type(),
+                &crate::type_rewrite::rewrite_data_type(source_field.data_type(), engine_rewrites),
+            )
+        {
+            differences.push(format!(
+                "The type of `{column_name}` changed from `{stored_type}` to `{source_type}`",
+                column_name = stored_field.name(),
+                stored_type = stored_field.data_type(),
+                source_type = source_field.data_type()
+            ));
+        }
+    }
+    if differences.is_empty() {
+        None
+    } else {
+        Some(differences.join(". "))
+    }
+}
+
+/// Whether two types `DataFusion` takes as semantically equal hold a timestamp, at the
+/// same place, whose unit differs or that has a time zone in one and none in the other.
+fn timestamps_differ(left: &DataType, right: &DataType) -> bool {
+    timestamps_differ_in(left, right, TimestampPart::UnitOrZonePresence)
+}
+
+/// What [`timestamps_differ_in`] compares of two timestamps.
+#[derive(Clone, Copy)]
+enum TimestampPart {
+    UnitOrZonePresence,
+    ZonePresence,
+}
+
+fn timestamps_differ_in(left: &DataType, right: &DataType, part: TimestampPart) -> bool {
+    match (left, right) {
+        (
+            DataType::Timestamp(left_unit, left_zone),
+            DataType::Timestamp(right_unit, right_zone),
+        ) => {
+            (matches!(part, TimestampPart::UnitOrZonePresence) && left_unit != right_unit)
+                || left_zone.is_some() != right_zone.is_some()
+        }
+        (DataType::Dictionary(_, left), DataType::Dictionary(_, right)) => {
+            timestamps_differ_in(left, right, part)
+        }
+        (DataType::RunEndEncoded(_, left), DataType::RunEndEncoded(_, right))
+        | (DataType::List(left), DataType::List(right))
+        | (DataType::LargeList(left), DataType::LargeList(right))
+        | (DataType::ListView(left), DataType::ListView(right))
+        | (DataType::LargeListView(left), DataType::LargeListView(right))
+        | (DataType::FixedSizeList(left, _), DataType::FixedSizeList(right, _))
+        | (DataType::Map(left, _), DataType::Map(right, _)) => {
+            timestamps_differ_in(left.data_type(), right.data_type(), part)
+        }
+        (DataType::Struct(left), DataType::Struct(right)) => left
+            .iter()
+            .zip(right.iter())
+            .any(|(left, right)| timestamps_differ_in(left.data_type(), right.data_type(), part)),
+        (DataType::Union(left, _), DataType::Union(right, _)) => {
+            left.iter()
+                .zip(right.iter())
+                .any(|((_, left), (_, right))| {
+                    timestamps_differ_in(left.data_type(), right.data_type(), part)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The columns of `incoming` holding a timestamp, at any depth, with a time zone where the
+/// same column of `stored` holds one without, or the other way round. A cast between the
+/// two keeps the stored number and changes what it means: a wall-clock time becomes an
+/// instant, or an instant a wall-clock time.
+#[must_use]
+pub fn zone_presence_changes(stored: &Schema, incoming: &Schema) -> Vec<String> {
+    incoming
+        .fields()
+        .iter()
+        .filter_map(|incoming_field| {
+            let stored_field = stored.field_with_name(incoming_field.name()).ok()?;
+            timestamps_differ_in(
+                stored_field.data_type(),
+                incoming_field.data_type(),
+                TimestampPart::ZonePresence,
+            )
+            .then(|| incoming_field.name().clone())
+        })
+        .collect()
+}
+
 /// Returns associated `DataFusion` SQL type name for provided Arrow `DataType`.
 /// `<https://datafusion.apache.org/user-guide/sql/data_types.html>`
 #[must_use]
@@ -535,6 +657,226 @@ mod tests {
 
         let diff = schema_difference(&schema, &schema);
         assert!(diff.is_none());
+    }
+
+    /// A stored timestamp and the source's differ when one has a time zone and the other
+    /// none, or their units differ, at the top level or nested; a change of zone alone,
+    /// `UTC` against `+00:00` or `Etc/UTC` against `Asia/Seoul`, keeps the instants and is no
+    /// difference. `schema_difference` takes every pair as equal.
+    #[test]
+    fn a_stored_timestamp_differs_by_its_unit_or_by_having_a_zone() {
+        use arrow_schema::TimeUnit;
+        let ts = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let listed = |data_type| DataType::List(Arc::new(Field::new("item", data_type, true)));
+        let one = |data_type| Schema::new(vec![Field::new("ts", data_type, true)]);
+        let cases = [
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                true,
+            ),
+            (
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                ts(TimeUnit::Microsecond, None),
+                true,
+            ),
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Nanosecond, None),
+                true,
+            ),
+            (
+                ts(TimeUnit::Second, Some("UTC")),
+                ts(TimeUnit::Millisecond, Some("UTC")),
+                true,
+            ),
+            (
+                listed(ts(TimeUnit::Microsecond, None)),
+                listed(ts(TimeUnit::Microsecond, Some("UTC"))),
+                true,
+            ),
+            (
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                ts(TimeUnit::Microsecond, Some("+00:00")),
+                false,
+            ),
+            (
+                ts(TimeUnit::Nanosecond, Some("Etc/UTC")),
+                ts(TimeUnit::Nanosecond, Some("Asia/Seoul")),
+                false,
+            ),
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Microsecond, None),
+                false,
+            ),
+            (
+                listed(ts(TimeUnit::Microsecond, Some("UTC"))),
+                listed(ts(TimeUnit::Microsecond, Some("+00:00"))),
+                false,
+            ),
+        ];
+        for (stored, source, differs) in cases {
+            let (stored, source) = (one(stored), one(source));
+            assert!(
+                schema_difference(&stored, &source).is_none(),
+                "{stored:?} against {source:?}"
+            );
+            let difference = stored_schema_difference(&stored, &source, &[]);
+            assert_eq!(
+                difference.is_some(),
+                differs,
+                "{stored:?} against {source:?}: {difference:?}"
+            );
+            if differs {
+                assert_eq!(
+                    difference.as_deref(),
+                    Some(
+                        format!(
+                            "The type of `ts` changed from `{}` to `{}`",
+                            stored.field(0).data_type(),
+                            source.field(0).data_type()
+                        )
+                        .as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    /// A table an older Cayenne created keeps a nanosecond source timestamp in microseconds,
+    /// and its checkpoint records the stored type: that is the engine's rewrite, not a change
+    /// of the source, so it is no difference under the engine's rules, zoned or not, nested
+    /// too. A zone gained or lost is still one.
+    /// Only a zone gained or lost, at any depth, changes what a stored timestamp means;
+    /// a unit or a zone's name does not.
+    #[test]
+    fn a_zone_gained_or_lost_is_a_change_of_meaning() {
+        use arrow_schema::TimeUnit;
+        let ts = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let listed = |data_type| DataType::List(Arc::new(Field::new("item", data_type, true)));
+        let stored = Schema::new(vec![
+            Field::new("naive", ts(TimeUnit::Microsecond, None), true),
+            Field::new("zoned", ts(TimeUnit::Microsecond, Some("UTC")), true),
+            Field::new("nested", listed(ts(TimeUnit::Microsecond, None)), true),
+            Field::new("unit", ts(TimeUnit::Microsecond, None), true),
+            Field::new("renamed", ts(TimeUnit::Microsecond, Some("UTC")), true),
+            Field::new("v", DataType::Float32, true),
+        ]);
+        let incoming = Schema::new(vec![
+            Field::new("naive", ts(TimeUnit::Microsecond, Some("UTC")), true),
+            Field::new("zoned", ts(TimeUnit::Microsecond, None), true),
+            Field::new(
+                "nested",
+                listed(ts(TimeUnit::Microsecond, Some("+09:00"))),
+                true,
+            ),
+            Field::new("unit", ts(TimeUnit::Nanosecond, None), true),
+            Field::new("renamed", ts(TimeUnit::Microsecond, Some("+00:00")), true),
+            Field::new("v", DataType::Float64, true),
+            Field::new("added", ts(TimeUnit::Microsecond, Some("UTC")), true),
+        ]);
+        assert_eq!(
+            zone_presence_changes(&stored, &incoming),
+            vec![
+                "naive".to_string(),
+                "zoned".to_string(),
+                "nested".to_string()
+            ]
+        );
+        assert_eq!(
+            zone_presence_changes(&stored, &stored),
+            [] as [std::string::String; 0]
+        );
+    }
+
+    #[test]
+    fn a_stored_timestamp_the_engine_rewrote_is_no_difference() {
+        use crate::type_rewrite::{TimestampToMicrosecond, TypeRewriteRules};
+        use arrow_schema::TimeUnit;
+        static RULES: TypeRewriteRules = &[&TimestampToMicrosecond];
+        let ts = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let listed = |data_type| DataType::List(Arc::new(Field::new("item", data_type, true)));
+        let one = |data_type| Schema::new(vec![Field::new("ts", data_type, true)]);
+        let cases = [
+            (
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                false,
+            ),
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            (
+                listed(ts(TimeUnit::Microsecond, Some("UTC"))),
+                listed(ts(TimeUnit::Nanosecond, Some("UTC"))),
+                false,
+            ),
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                true,
+            ),
+            (
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                ts(TimeUnit::Nanosecond, None),
+                true,
+            ),
+        ];
+        for (stored, source, differs) in cases {
+            let (stored, source) = (one(stored), one(source));
+            assert_eq!(
+                stored_schema_difference(&stored, &source, RULES).is_some(),
+                differs,
+                "{stored:?} against {source:?}"
+            );
+            assert!(
+                stored_schema_difference(&stored, &source, &[]).is_some(),
+                "without the rules every pair differs: {stored:?} against {source:?}"
+            );
+        }
+        // A table that keeps the unit its source reports, as one created now does,
+        // stores the source's own type, which the rules would rewrite: no change. A
+        // source whose unit changed from the stored one is one, rules or none.
+        for (stored, source, differs) in [
+            (
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                false,
+            ),
+            (
+                ts(TimeUnit::Nanosecond, None),
+                ts(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            (
+                listed(ts(TimeUnit::Nanosecond, Some("UTC"))),
+                listed(ts(TimeUnit::Nanosecond, Some("UTC"))),
+                false,
+            ),
+            (
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                true,
+            ),
+            (
+                ts(TimeUnit::Millisecond, None),
+                ts(TimeUnit::Second, None),
+                true,
+            ),
+        ] {
+            let (stored, source) = (one(stored), one(source));
+            for rules in [RULES, &[]] {
+                assert_eq!(
+                    stored_schema_difference(&stored, &source, rules).is_some(),
+                    differs,
+                    "{stored:?} against {source:?}, {} rules",
+                    rules.len()
+                );
+            }
+        }
     }
 
     #[test]

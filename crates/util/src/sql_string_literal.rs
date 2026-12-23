@@ -20,7 +20,7 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::datatypes::TimeUnit;
+use arrow::datatypes::{DataType, TimeUnit};
 use chrono::DateTime;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{Expr, SortExpr};
@@ -98,6 +98,7 @@ impl<D: Dialect> BackslashEscapedStrings<D> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
     fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
         Some(backslash_escaped_string_literal(s, self.quote))
@@ -233,7 +234,7 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
     fn timestamp_at_time_zone_to_sql_with_input_type(
         &self,
         input: ast::Expr,
-        input_type: Option<&arrow_schema::DataType>,
+        input_type: Option<&DataType>,
         tz: &str,
     ) -> Option<ast::Expr> {
         self.inner

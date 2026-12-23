@@ -41,6 +41,13 @@ limitations under the License.
 //! boundary values. The tables live in a database whose sessions default to a
 //! time zone west of UTC, so a literal rendered as a `timestamptz` changes the
 //! rows a statement writes.
+//!
+//! Statements that convert a `timestamptz` to a named time zone, `Asia/Seoul` and
+//! `America/New_York` across its change to daylight saving time on 2024-03-10,
+//! are compared in full: the SQL Spice writes carries the zone's offsets, where
+//! the server would otherwise use the hours and days of its session's zone. A
+//! statement that Spice cannot write exactly in that SQL is refused, and the
+//! refusal is checked as the others are.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -79,26 +86,33 @@ const ORACLE: &str = "dml_oracle";
 
 /// The columns of the fixture, as `CREATE TABLE` declares them.
 const COLUMNS: &str = "id integer PRIMARY KEY, grp integer, qty bigint, name text, \
-     price numeric(10, 2), flag boolean, d date, ts timestamp";
+     price numeric(10, 2), flag boolean, d date, ts timestamp, instant timestamptz, mark integer";
 
-/// The rows every table starts from.
+/// The rows every table starts from. `instant` holds hours and days that differ
+/// between UTC, the session's zone and Asia/Seoul; `mark` is written only by the
+/// statements that select on `instant`, so they change nothing a later one reads.
 const SEED_ROWS: &str = r"
-   (1, 1, 10, 'apple', 1.50, true, '2024-01-01', '2024-01-01 00:00:00'),
-   (2, 1, -5, 'Apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00.5'),
-   (3, 2, NULL, 'banana', NULL, NULL, NULL, NULL),
-   (4, NULL, 0, NULL, 0.00, true, '1999-12-31', '1999-12-31 23:59:59.999999'),
-   (5, 2, 9223372036854775807, 'a_b', 99999999.99, false, '2024-03-01', '2024-03-01 08:00:00'),
-   (6, 3, -9223372036854775808, 'a%b', -0.01, true, '2023-12-31', '2023-12-31 23:59:59'),
-   (7, 3, 7, '', 3.33, NULL, '2024-02-01', '2024-02-01 00:00:00.000001'),
-   (8, NULL, NULL, ' padded ', -3.33, false, NULL, '2024-06-15 18:45:00'),
-   (9, 2, 42, 'ümlaut', 10.00, true, '2024-02-15', NULL),
-   (10, 4, 3, 'O''Brien', 0.10, NULL, '2000-01-01', '2000-01-01 00:00:00'),
-   (11, 4, 3, 'aB', 1.50, true, '2024-01-31', '2024-01-31 23:59:59.5'),
-   (12, 1, 100, 'apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00'),
-   (13, 5, -1, 'zeta', NULL, true, '1970-01-01', '1970-01-01 00:00:00'),
-   (14, 5, 2147483648, 'Zeta', 7.77, false, '2038-01-19', '2038-01-19 03:14:08'),
-   (15, NULL, 15, 'back\slash', 15.15, NULL, '2024-12-31', '2024-12-31 23:59:59'),
-   (16, 6, -2147483649, 'a\%b', -99999999.99, false, '2024-07-04', '2024-07-04 12:00:00')";
+   (1, 1, 10, 'apple', 1.50, true, '2024-01-01', '2024-01-01 00:00:00', '2024-03-04 15:30:00+00', NULL),
+   (2, 1, -5, 'Apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00.5', '2024-03-05 00:30:00+00', NULL),
+   (3, 2, NULL, 'banana', NULL, NULL, NULL, NULL, NULL, NULL),
+   (4, NULL, 0, NULL, 0.00, true, '1999-12-31', '1999-12-31 23:59:59.999999', '2024-03-05 14:59:59.999999+00', NULL),
+   (5, 2, 9223372036854775807, 'a_b', 99999999.99, false, '2024-03-01', '2024-03-01 08:00:00', '2024-03-05 15:00:00+00', NULL),
+   (6, 3, -9223372036854775808, 'a%b', -0.01, true, '2023-12-31', '2023-12-31 23:59:59', '2024-03-04 14:59:59+00', NULL),
+   (7, 3, 7, '', 3.33, NULL, '2024-02-01', '2024-02-01 00:00:00.000001', '2024-03-04 10:30:00-10', NULL),
+   (8, NULL, NULL, ' padded ', -3.33, false, NULL, '2024-06-15 18:45:00', '2024-03-05 10:00:00+00', NULL),
+   (9, 2, 42, 'ümlaut', 10.00, true, '2024-02-15', NULL, '1969-12-31 23:59:59.999999+00', NULL),
+   (10, 4, 3, 'O''Brien', 0.10, NULL, '2000-01-01', '2000-01-01 00:00:00', NULL, NULL),
+   (11, 4, 3, 'aB', 1.50, true, '2024-01-31', '2024-01-31 23:59:59.5', '2024-03-06 00:00:00+00', NULL),
+   (12, 1, 100, 'apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00', '2024-03-05 03:30:00+00', NULL),
+   (13, 5, -1, 'zeta', NULL, true, '1970-01-01', '1970-01-01 00:00:00', '1970-01-01 00:00:00+00', NULL),
+   (14, 5, 2147483648, 'Zeta', 7.77, false, '2038-01-19', '2038-01-19 03:14:08', '2038-01-19 03:14:08+00', NULL),
+   (15, NULL, 15, 'back\slash', 15.15, NULL, '2024-12-31', '2024-12-31 23:59:59', '2024-12-31 23:59:59+00', NULL),
+   (16, 6, -2147483649, 'a\%b', -99999999.99, false, '2024-07-04', '2024-07-04 12:00:00', '2024-07-04 12:00:00+00', NULL),
+   (20, 20, 20, 'twenty', 20.00, true, '2024-03-10', '2024-03-10 00:00:00', '2024-03-09 18:20:00+00', NULL),
+   (21, 20, 21, 'twenty-one', 21.00, false, '2024-03-10', '2024-03-10 00:00:00', '2024-03-09 18:40:00+00', NULL),
+   (22, 22, 22, 'twenty-two', 22.00, true, '2024-03-10', '2024-03-10 01:30:00', '2024-03-10 06:30:00+00', NULL),
+   (23, 22, 23, 'twenty-three', 23.00, false, '2024-03-10', '2024-03-10 03:30:00', '2024-03-10 07:30:00+00', NULL),
+   (24, 22, 24, 'twenty-four', 24.00, true, '2024-03-10', '2024-03-10 22:30:00', '2024-03-11 02:30:00+00', NULL)";
 
 /// One statement of the history, with `{t}` standing for the table.
 struct Step {
@@ -107,14 +121,17 @@ struct Step {
     /// change rows in the oracle table, so a statement that matched nothing on
     /// every side cannot pass for agreement.
     none: bool,
-    /// Whether Spice refuses the statement today, because its `PostgreSQL`
-    /// writer cannot render one of the expressions in it. A refusal is an
-    /// error, not a wrong answer: the error must be that one
-    /// ([`UNSUPPORTED_EXPRESSION`]), the table must be left as it was, and the
+    /// The error Spice refuses the statement with today, because its
+    /// `PostgreSQL` writer cannot render one of the expressions in it
+    /// ([`UNSUPPORTED_EXPRESSION`]), cannot write a conversion to the time zone
+    /// it names exactly ([`TIME_ZONE_IN_WRITE`]), or would have `PostgreSQL`
+    /// round a time beside one ([`PART_OF_A_MICROSECOND`]). A refusal is an
+    /// error, not a wrong answer: the
+    /// error must be that one, the table must be left as it was, and the
     /// statement then runs on the table directly so the next step starts from
     /// the oracle's rows. A step marked here that Spice starts to run fails
     /// too, so the mark comes off and the step is compared in full.
-    refused: bool,
+    refused: Option<&'static str>,
 }
 
 /// The error of the `datafusion-table-providers` SQL writer for an expression
@@ -122,11 +139,21 @@ struct Step {
 /// connection error cannot pass for a known refusal.
 const UNSUPPORTED_EXPRESSION: &str = "Expression not supported";
 
+/// The error of the same writer for a statement that converts a timestamp to a
+/// named time zone in a way it has no exact SQL for: text of the converted
+/// time, or a `SET` value. Written without the zone, the statement would change
+/// the rows of another hour or day.
+const TIME_ZONE_IN_WRITE: &str = "it converts a timestamp to the time zone 'Asia/Seoul'";
+
+/// The error of the same writer for a filter that holds, beside a timestamp in a
+/// time zone, a time with a part of a microsecond, which `PostgreSQL` rounds.
+const PART_OF_A_MICROSECOND: &str = "holds a time with a part of a microsecond";
+
 const fn changes(sql: &'static str) -> Step {
     Step {
         sql,
         none: false,
-        refused: false,
+        refused: None,
     }
 }
 
@@ -134,14 +161,28 @@ const fn no_change(sql: &'static str) -> Step {
     Step {
         sql,
         none: true,
-        refused: false,
+        refused: None,
     }
 }
 
 impl Step {
     const fn refused(self) -> Self {
         Self {
-            refused: true,
+            refused: Some(UNSUPPORTED_EXPRESSION),
+            ..self
+        }
+    }
+
+    const fn refused_for_its_time_zone(self) -> Self {
+        Self {
+            refused: Some(TIME_ZONE_IN_WRITE),
+            ..self
+        }
+    }
+
+    const fn refused_for_a_part_of_a_microsecond(self) -> Self {
+        Self {
+            refused: Some(PART_OF_A_MICROSECOND),
             ..self
         }
     }
@@ -150,6 +191,53 @@ impl Step {
 /// The statements, applied in order to every table. Each one is valid, and
 /// means the same, in `PostgreSQL` and in Spice's SQL dialect.
 const HISTORY: &[Step] = &[
+    // A timestamptz in a named zone. Rows 1 and 5 are in the hour after midnight
+    // in Seoul; rows 2, 11 and 13 are in that hour in UTC, and row 8 in the
+    // session's zone.
+    changes(
+        "UPDATE {t} SET mark = 1 WHERE extract(hour FROM instant AT TIME ZONE 'Asia/Seoul') = 0",
+    ),
+    // 2024-03-05 in Seoul is rows 1, 2, 4, 7, 8 and 12; in UTC it is rows 2, 4, 5,
+    // 8 and 12.
+    changes(
+        "UPDATE {t} SET mark = 2 WHERE date_trunc('day', instant AT TIME ZONE 'Asia/Seoul') = TIMESTAMP '2024-03-05 00:00:00'",
+    ),
+    // The same day by its instants, which need no zone.
+    changes(
+        "UPDATE {t} SET mark = 3 WHERE instant >= TIMESTAMPTZ '2024-03-05T00:00:00+09:00' AND instant < TIMESTAMPTZ '2024-03-06T00:00:00+09:00'",
+    ),
+    // Rows 20 and 21 are in the hour after 03:00 in Seoul; rows 12 and 14 are in
+    // that hour in UTC.
+    changes("DELETE FROM {t} WHERE extract(hour FROM instant AT TIME ZONE 'Asia/Seoul') = 3"),
+    // 2024-03-10 in New York has 23 hours, from 05:00 UTC to 04:00 UTC the next
+    // day: rows 22, 23 and 24. The UTC day holds rows 22 and 23, the session's
+    // day row 24.
+    changes(
+        "UPDATE {t} SET mark = 4 WHERE date_trunc('day', instant AT TIME ZONE 'America/New_York') = TIMESTAMP '2024-03-10 00:00:00'",
+    ),
+    // At 07:00 UTC that day New York's clocks went from 02:00 to 03:00, so row 23,
+    // at 07:30 UTC, is the one row in its hour 3. Rows 12 and 14 are in hour 3 of
+    // UTC.
+    changes(
+        "DELETE FROM {t} WHERE extract(hour FROM instant AT TIME ZONE 'America/New_York') = 3",
+    ),
+    // Row 22, at 06:30 UTC, is at 01:30 in New York, the hour before the change;
+    // no row is in that hour of UTC or of the session's zone.
+    changes(
+        "UPDATE {t} SET mark = 5 WHERE date_trunc('hour', instant AT TIME ZONE 'America/New_York') = TIMESTAMP '2024-03-10 01:00:00'",
+    ),
+    // What Spice cannot write exactly is refused: text of a time in a named zone,
+    // a SET value in one, and a time with a part of a microsecond beside one.
+    changes(
+        "UPDATE {t} SET mark = 6 WHERE CAST(instant AT TIME ZONE 'Asia/Seoul' AS VARCHAR) LIKE '2024-03-05%'",
+    )
+    .refused_for_its_time_zone(),
+    changes("UPDATE {t} SET mark = extract(day FROM instant AT TIME ZONE 'Asia/Seoul') WHERE id = 1")
+        .refused_for_its_time_zone(),
+    changes(
+        "UPDATE {t} SET mark = 7 WHERE extract(hour FROM instant AT TIME ZONE 'Asia/Seoul') = 9 OR instant <= TIMESTAMPTZ '1970-01-01T00:00:00.0000007Z'",
+    )
+    .refused_for_a_part_of_a_microsecond(),
     // Predicates whose NULL semantics a translation can lose.
     no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)").refused(),
     no_change("UPDATE {t} SET qty = 0 WHERE NOT (grp = 1 OR grp IS NULL) AND grp IS NULL")
@@ -183,7 +271,7 @@ const HISTORY: &[Step] = &[
         "UPDATE {t} SET qty = 1 WHERE ts > TIMESTAMP '1999-12-31 23:59:59.999998' AND ts < TIMESTAMP '2000-01-01 00:00:00'",
     ),
     // Inserts: NULLs, boundaries, a quote, an empty string, an explicit column list.
-    changes("INSERT INTO {t} VALUES (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+    changes("INSERT INTO {t} VALUES (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
     changes(
         "INSERT INTO {t} (id, name, price, qty) VALUES \
          (18, 'x''y', 12.34, -9223372036854775808), (19, '', -0.01, 9223372036854775807)",
@@ -455,7 +543,7 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
             let seeded = postgres_rows(&client, &format!("SELECT count(*) FROM {ORACLE}"))
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
-            assert_eq!(seeded, vec![vec![Some("16".to_string())]]);
+            assert_eq!(seeded, vec![vec![Some("21".to_string())]]);
 
             let mut changed_rows = 0_u64;
             let mut refused = Vec::new();
@@ -478,7 +566,7 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                         .await
                         .map_err(|e| anyhow::anyhow!(e))?;
                     match spice_changed(&rt, &sql).await {
-                        Ok(_) if step.refused => failures.push(format!(
+                        Ok(_) if step.refused.is_some() => failures.push(format!(
                             "{} after {label}\n    Spice now runs this statement: remove its `.refused()` mark so it is compared",
                             subject.name
                         )),
@@ -500,16 +588,16 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                                     subject.name
                                 ));
                             }
-                            if !step.refused {
-                                failures.push(format!(
+                            match step.refused {
+                                None => failures.push(format!(
                                     "{} after {label}\n    failed: {e}",
                                     subject.name
-                                ));
-                            } else if !e.contains(UNSUPPORTED_EXPRESSION) {
-                                failures.push(format!(
-                                    "{} after {label}\n    failed with an error that is not `{UNSUPPORTED_EXPRESSION}`: {e}",
+                                )),
+                                Some(expected) if !e.contains(expected) => failures.push(format!(
+                                    "{} after {label}\n    failed with an error that is not `{expected}`: {e}",
                                     subject.name
-                                ));
+                                )),
+                                Some(_) => {}
                             }
                             refused.push(format!("{} step {}: {e}", subject.name, i + 1));
                             postgres_changed(&client, &sql)

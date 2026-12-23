@@ -118,6 +118,24 @@ fn narrowing_schema_cast_changes(
     changes
 }
 
+/// Why a write whose timestamps gained or lost a time zone against the stored ones writes
+/// nothing: a cast between the two keeps each stored number and changes what it means.
+pub(super) fn zone_change_refusal(dataset: &str, columns: &[String]) -> String {
+    let noun = if columns.len() == 1 {
+        "column"
+    } else {
+        "columns"
+    };
+    let columns = columns
+        .iter()
+        .map(|column| format!("'{column}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Failed to refresh dataset '{dataset}', so it serves the rows its acceleration holds. Cause: the source's timestamps in {noun} {columns} have a time zone where the acceleration's have none, or the other way round, and converting one into the other changes what each value means. To load the source's timestamps, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+    )
+}
+
 /// Plan-level check (once per insert, not per batch) for silent narrowing through
 /// [`SchemaCastScanExec`]: warns unconditionally - for every `on_schema_change`
 /// policy - when the cast target drops columns present in the input plan schema or
@@ -249,6 +267,20 @@ impl TableSink {
         let ctx = util::session_state::session_context();
         let state = write.state(&ctx.state());
         let target_schema = self.table_provider.schema();
+        let zone_changes = arrow_tools::schema::zone_presence_changes(
+            &target_schema,
+            &record_batch_stream.schema(),
+        );
+        if !zone_changes.is_empty() {
+            return Err(RetryError::permanent(
+                crate::accelerated::Error::FailedToWriteData {
+                    source: datafusion::error::DataFusionError::Execution(zone_change_refusal(
+                        &self.dataset_name,
+                        &zone_changes,
+                    )),
+                },
+            ));
+        }
         warn_on_narrowing_schema_cast(
             &self.dataset_name,
             &record_batch_stream.schema(),
@@ -408,6 +440,14 @@ mod tests {
     use super::*;
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use cayenne::CAYENNE_TYPE_REWRITE_RULES;
+
+    #[test]
+    fn the_zone_change_refusal_names_the_dataset_the_columns_and_the_fix() {
+        assert_eq!(
+            zone_change_refusal("odbc_seoul", &["ts".to_string(), "seen_at".to_string()]),
+            "Failed to refresh dataset 'odbc_seoul', so it serves the rows its acceleration holds. Cause: the source's timestamps in columns 'ts', 'seen_at' have a time zone where the acceleration's have none, or the other way round, and converting one into the other changes what each value means. To load the source's timestamps, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+        );
+    }
 
     /// A layer that changes nothing, as the layers a dataset stacks over its
     /// accelerator do for writes.

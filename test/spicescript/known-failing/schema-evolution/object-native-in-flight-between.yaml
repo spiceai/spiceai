@@ -1,9 +1,9 @@
 # Known failing (#17494): while a change-capture dataset's schema changes, a
-# query in flight on the instance that writes it can fail with HTTP 400 "Table
-# 't' changed schema while planning the query, so no result rows were
-# returned." Spice plans such a query again only when every expression in it is
-# on a short list, and `BETWEEN` is not; the same query with `>=` and `<=` is
-# planned again and succeeds. Once this is fixed, use `BETWEEN` in the
+# query in flight on the instance that writes it can fail with HTTP 409 "Failed
+# to run the query on dataset 't', so it returned no rows. Cause: column ...
+# while the query was planned." Spice plans such a query again only when every
+# expression in it is on a short list, and `BETWEEN` is not; the same query
+# with `>=` and `<=` is planned again and succeeds. Once this is fixed, use `BETWEEN` in the
 # in-flight query of `object-native-schema-changes.yaml`, which found the
 # failure, and delete this script and its ledger entry.
 name: object-native-in-flight-between
@@ -73,7 +73,7 @@ steps:
   # answer or any other error fails here rather than hiding behind it.
   - stop-background:
       id: in-flight
-      allow: ["Table 't' changed schema while planning the query, so no result rows were returned"]
+      allow: ["409 Conflict: Failed to run the query on dataset 't', so it returned no rows\\. Cause: column '[a-z0-9_]+' .* while the query was planned\\. Retry the query"]
 
   # The known failure: a query failed because the schema changed while it was
   # planned. The marker query runs after every in-flight query has returned,
@@ -84,5 +84,5 @@ steps:
   - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT ''in-flight-between-marker'' AS marker'
     expect: { rows: [['1']] }
     eventually: 30s
-  - query: SELECT count(*) > 0 AS planning_errors FROM runtime.task_history WHERE task = 'sql_query' AND error_message LIKE '%changed schema while planning the query%'
+  - query: SELECT count(*) > 0 AS planning_errors FROM runtime.task_history WHERE task = 'sql_query' AND error_message LIKE '%while the query was planned. Retry the query%'
     expect: { rows: [['false']] }

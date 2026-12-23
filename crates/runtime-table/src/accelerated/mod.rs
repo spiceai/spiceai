@@ -158,6 +158,14 @@ pub enum Error {
     #[snafu(display("{message}"))]
     RefreshNotApplied { message: String },
 
+    /// The runtime shut down before the refresh finished: while it waited for its
+    /// source, read it, or wrote to the acceleration. It is no completed refresh, so
+    /// no checkpoint records it.
+    #[snafu(display(
+        "Failed to refresh dataset '{dataset_name}': Spice shut down before the refresh finished."
+    ))]
+    RefreshStoppedByShutdown { dataset_name: String },
+
     /// `refresh_mode: snapshot`: no snapshot of the dataset is published at the location.
     #[snafu(display(
         "No snapshot of the dataset is published at '{location}'. Ensure the location is correct and that a dataset with `acceleration.snapshots` enabled has published one. See: https://spiceai.org/docs/features/data-acceleration/snapshots"
@@ -906,6 +914,9 @@ pub struct Builder {
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the refresh sink.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// The columns this build reads as a type the stored table does not widen to, which
+    /// the next full refresh loads again at their new types.
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// Lets a full refresh take a source schema change the dataset's
     /// `on_schema_change` policy evolves.
     source_schema_evolution: Option<refresh_task::SourceSchemaEvolution>,
@@ -986,6 +997,7 @@ impl Builder {
             acceleration_layout: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            reload_retypes: std::sync::Arc::from([]),
             source_schema_evolution: None,
             cluster_role: None,
             shared: None,
@@ -1420,6 +1432,17 @@ impl Builder {
         self
     }
 
+    /// Declare the columns this build reads as a type the stored table does not widen
+    /// to: the next full refresh replaces the stored rows and schema together, loading
+    /// them at their new types ([`crate::federated::retyping`]).
+    pub fn reload_retypes(
+        &mut self,
+        retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
+    ) -> &mut Self {
+        self.reload_retypes = retypes;
+        self
+    }
+
     /// Lets each full refresh read the source's schema again and take a change the
     /// dataset's `on_schema_change` policy evolves, as a restart would.
     pub fn source_schema_evolution(
@@ -1724,6 +1747,7 @@ impl Builder {
 
         refresher.with_s3_express_acceleration(self.is_s3_express_acceleration);
         refresher.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresher.with_reload_retypes(std::sync::Arc::clone(&self.reload_retypes));
         refresher.with_source_schema_evolution(self.source_schema_evolution);
         refresher.with_cdc_param_overrides(self.cdc_param_overrides);
         refresher.with_data_update_publisher(self.data_update_publisher);
@@ -3424,7 +3448,7 @@ impl TableLayer for AcceleratedTable {
     ) -> Option<&'a Arc<dyn TableProvider>> {
         // Exhaustive on purpose: see `route`.
         match walk {
-            LayerWalk::Index => self.federated.try_table_provider_sync_ref(),
+            LayerWalk::Index => self.federated.index_provider_sync_ref(),
             LayerWalk::Read
             | LayerWalk::Source
             | LayerWalk::CdcDetection

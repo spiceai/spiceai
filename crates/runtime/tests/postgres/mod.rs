@@ -38,6 +38,10 @@ pub mod catalog_changes;
 pub mod comments;
 pub mod common;
 #[cfg(feature = "postgres")]
+pub mod connection_slots;
+#[cfg(feature = "postgres")]
+pub mod derived_table_pushdown;
+#[cfg(feature = "postgres")]
 pub mod dml;
 #[cfg(feature = "postgres")]
 pub mod dml_differential;
@@ -55,6 +59,10 @@ pub mod replication_tpch;
 pub mod replication_type_change;
 #[cfg(feature = "postgres")]
 pub mod schema_inference;
+#[cfg(feature = "postgres")]
+pub mod source_stopped;
+#[cfg(feature = "postgres")]
+pub mod timestamptz_pushdown;
 #[cfg(feature = "postgres")]
 pub mod write_back;
 #[cfg(feature = "postgres")]

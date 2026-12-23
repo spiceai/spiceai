@@ -35,8 +35,9 @@ use std::time::{Duration, Instant};
 
 use crate::table_provider_with_spicepod_metadata;
 use arrow::datatypes::SchemaRef;
-use arrow_tools::schema::schema_difference;
+use arrow_tools::schema::stored_schema_difference;
 use arrow_tools::schema_evolution::{self, EvolutionContext, SchemaEvolution};
+use arrow_tools::type_rewrite::TypeRewriteRules;
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Constraints, DataFusionError};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
@@ -45,8 +46,14 @@ use util::fibonacci_backoff::{Backoff, FibonacciBackoffBuilder};
 
 use crate::refresh_source::RefreshSource;
 use async_trait::async_trait;
+
+#[cfg(test)]
+mod registration_tests;
+pub mod retyping;
+
 use data_connector_api::DataConnectorError;
 use data_connector_api::federated::FederatedTableProvider;
+use retyping::{OwnRetyping, StoredAcceleration};
 use runtime_component::dataset::{DatasetSpec, OnSchemaChange, acceleration::RefreshMode};
 use runtime_component::schema_evolution::{
     SCHEMA_EVOLUTION_DETECTED, SCHEMA_EVOLUTION_FAILED, dataset_constraint_columns,
@@ -169,6 +176,12 @@ pub struct DeferredTableProvider {
     failed_attempts: watch::Receiver<FailedAttempts>,
     /// Wakes the background task from its backoff to try the source again now.
     retry_now: Arc<Notify>,
+    /// The source's provider, for a dataset registered to keep serving the rows its
+    /// acceleration holds with refreshes paused because this Spice version reads a column
+    /// as another type. Its search indexes are kept with the connector's provider: they
+    /// are filled from the acceleration as it starts, and searches find them here.
+    /// Nothing scans or refreshes from it. See [`FederatedTable::index_provider_sync_ref`].
+    index_side: Arc<OnceLock<Arc<dyn TableProvider>>>,
 }
 
 /// The failed attempts of a [`DeferredTableProvider`]'s background task to get a
@@ -259,13 +272,20 @@ impl FederatedTable {
     }
 
     /// Creates a federated table, and first checks if the schema matches the existing acceleration checkpoint.
+    ///
+    /// `stored` says what the acceleration can do with a column this build reads as another
+    /// type than the build that stored it ([`retyping`]), and carries the engine's own
+    /// rewrites of a source type it stores differently: a checkpointed type that is the
+    /// engine's rewrite of the source's is not a schema change.
     pub async fn new(
         dataset: Arc<DatasetSpec>,
         table_provider: Arc<dyn TableProvider>,
         source: Arc<dyn RefreshSource>,
         shutdown_token: CancellationToken,
         allow_schema_mismatch: bool,
+        stored: StoredAcceleration,
     ) -> Self {
+        let engine_type_rewrites = stored.engine_type_rewrites;
         let table_provider = table_provider_with_spicepod_metadata(
             table_provider,
             &dataset.metadata,
@@ -295,12 +315,61 @@ impl FederatedTable {
 
         let federated_schema = table_provider.schema();
 
+        if let Some(retyping) = Self::own_retyping(
+            &dataset,
+            &table_provider,
+            source.as_ref(),
+            checkpoint.as_ref(),
+            &accelerated_schema,
+            stored,
+        )
+        .await
+        {
+            match retyping {
+                OwnRetyping::Adopt(retypes) => {
+                    tracing::info!(
+                        dataset = %dataset.name,
+                        "Dataset '{}' registers with the types this Spice version reads its source as ({}); its acceleration takes them at its next load",
+                        dataset.name,
+                        describe_retypes(&retypes),
+                    );
+                    return Self::new_unchecked(table_provider);
+                }
+                OwnRetyping::Pause { retypes, refused } => {
+                    tracing::warn!(
+                        dataset = %dataset.name,
+                        "{}",
+                        retyping::paused_warning(&dataset.name.to_string(), &retypes, refused)
+                    );
+                    let deferred = Self::new_deferred_reporting(
+                        Arc::clone(&dataset),
+                        source,
+                        accelerated_schema,
+                        shutdown_token,
+                        engine_type_rewrites,
+                        false,
+                        None,
+                    );
+                    // Paused, it serves what it held, search indexes included.
+                    let _ = deferred.index_side.set(table_provider);
+                    return Self::Deferred(deferred);
+                }
+            }
+        }
+
         if dataset.on_schema_change == OnSchemaChange::Block {
-            // `on_schema_change: block` (default): today's behavior verbatim.
-            // `schema_difference` is nullability-insensitive, so a no-op (or a
-            // nullability-only change) registers immediately and any other
-            // difference defers on the checkpoint schema, retrying the source.
-            if schema_difference(&accelerated_schema, &federated_schema).is_none() {
+            // `on_schema_change: block` (default). `stored_schema_difference` is
+            // nullability-insensitive, so a no-op (or a nullability-only change)
+            // registers immediately and any other difference, a timestamp that
+            // gained or lost its time zone included, defers on the checkpoint
+            // schema, retrying the source.
+            if stored_schema_difference(
+                &accelerated_schema,
+                &federated_schema,
+                engine_type_rewrites,
+            )
+            .is_none()
+            {
                 return Self::new_unchecked(table_provider);
             }
             return Self::Deferred(Self::new_deferred_with_schema(
@@ -308,6 +377,7 @@ impl FederatedTable {
                 source,
                 accelerated_schema,
                 shutdown_token,
+                engine_type_rewrites,
             ));
         }
 
@@ -321,7 +391,55 @@ impl FederatedTable {
             source,
             shutdown_token,
             accelerated_schema,
+            engine_type_rewrites,
         )
+    }
+
+    /// What the dataset does with the columns this build reads as another type than the
+    /// build that stored its acceleration, when those are its only difference from the
+    /// source ([`retyping::recognize`]). `None` when the schemas match, or differ in
+    /// anything else.
+    async fn own_retyping(
+        dataset: &DatasetSpec,
+        table_provider: &Arc<dyn TableProvider>,
+        source: &dyn RefreshSource,
+        checkpoint: &dyn runtime_acceleration::dataset_checkpoint::DatasetCheckpointer,
+        accelerated_schema: &SchemaRef,
+        stored: StoredAcceleration,
+    ) -> Option<OwnRetyping> {
+        let federated_schema = table_provider.schema();
+        let constraint_columns =
+            dataset_constraint_columns(dataset, table_provider.constraints(), &federated_schema);
+        let differs = stored_schema_difference(
+            accelerated_schema,
+            &federated_schema,
+            stored.engine_type_rewrites,
+        )
+        .is_some()
+            || (dataset.on_schema_change != OnSchemaChange::Block
+                && !matches!(
+                    schema_evolution::classify(
+                        accelerated_schema,
+                        &federated_schema,
+                        &EvolutionContext {
+                            constraint_columns: &constraint_columns
+                        }
+                    ),
+                    SchemaEvolution::Identical
+                ));
+        if !differs {
+            return None;
+        }
+        retyping::recognize(
+            dataset.on_schema_change,
+            source,
+            checkpoint,
+            accelerated_schema,
+            &federated_schema,
+            &constraint_columns,
+            stored,
+        )
+        .await
     }
 
     /// Applies the dataset's non-`block` `on_schema_change` policy to a detected
@@ -340,6 +458,7 @@ impl FederatedTable {
         source: Arc<dyn RefreshSource>,
         shutdown_token: CancellationToken,
         accelerated_schema: SchemaRef,
+        engine_type_rewrites: TypeRewriteRules,
     ) -> Self {
         let policy = dataset.on_schema_change;
         let federated_schema = table_provider.schema();
@@ -365,6 +484,7 @@ impl FederatedTable {
                             source,
                             accelerated_schema,
                             shutdown_token,
+                            engine_type_rewrites,
                             kind,
                             &change,
                         );
@@ -384,6 +504,7 @@ impl FederatedTable {
                         source,
                         accelerated_schema,
                         shutdown_token,
+                        engine_type_rewrites,
                     ));
                 }
                 if refresh_mode == RefreshMode::Caching {
@@ -402,6 +523,7 @@ impl FederatedTable {
                         source,
                         accelerated_schema,
                         shutdown_token,
+                        engine_type_rewrites,
                     ));
                 }
                 if !engine.is_some_and(engine_supports_in_place_evolution) {
@@ -421,6 +543,7 @@ impl FederatedTable {
                         source,
                         accelerated_schema,
                         shutdown_token,
+                        engine_type_rewrites,
                     ));
                 }
                 // Detection + applied metrics for this path are emitted by
@@ -439,6 +562,7 @@ impl FederatedTable {
                         source,
                         accelerated_schema,
                         shutdown_token,
+                        engine_type_rewrites,
                         "incompatible",
                         &reason,
                     );
@@ -460,6 +584,7 @@ impl FederatedTable {
                     source,
                     accelerated_schema,
                     shutdown_token,
+                    engine_type_rewrites,
                 ))
             }
         }
@@ -473,6 +598,7 @@ impl FederatedTable {
         source: Arc<dyn RefreshSource>,
         accelerated_schema: SchemaRef,
         shutdown_token: CancellationToken,
+        engine_type_rewrites: TypeRewriteRules,
         kind: &'static str,
         change: &str,
     ) -> Self {
@@ -486,8 +612,13 @@ impl FederatedTable {
             "A schema change was detected for {dataset_name} ({change}), and `on_schema_change: fail` is set. The existing acceleration continues to serve the previous schema. Revert the source schema change to recover, or set `on_schema_change` to `append_new_columns` or `sync_all_columns` to evolve the schema."
         );
         tracing::error!(dataset = %dataset.name, "{message}");
-        let mut deferred =
-            Self::new_deferred_with_schema(dataset, source, accelerated_schema, shutdown_token);
+        let mut deferred = Self::new_deferred_with_schema(
+            dataset,
+            source,
+            accelerated_schema,
+            shutdown_token,
+            engine_type_rewrites,
+        );
         deferred.schema_change_failure = Some(message);
         Self::Deferred(deferred)
     }
@@ -506,15 +637,29 @@ impl FederatedTable {
     /// A table served from an existing acceleration — registered with its
     /// checkpoint's schema — while a background task keeps trying to connect to the
     /// source until its provider is available.
+    ///
+    /// `engine_type_rewrites` are as for [`Self::new`]: the source the task reaches
+    /// serves the acceleration once its schema differs from the checkpoint's by no more
+    /// than them. `stored` says what the acceleration could do with a column this build
+    /// reads as another type, so that the warning for one names the right fix.
     #[must_use]
     pub fn new_deferred(
         dataset: Arc<DatasetSpec>,
         source: Arc<dyn RefreshSource>,
         checkpoint_schema: SchemaRef,
         shutdown_token: CancellationToken,
+        engine_type_rewrites: TypeRewriteRules,
+        stored: Option<StoredAcceleration>,
     ) -> Self {
-        let mut deferred =
-            Self::new_deferred_with_schema(dataset, source, checkpoint_schema, shutdown_token);
+        let mut deferred = Self::new_deferred_reporting(
+            dataset,
+            source,
+            checkpoint_schema,
+            shutdown_token,
+            engine_type_rewrites,
+            true,
+            stored,
+        );
         deferred.awaits_source = true;
         Self::Deferred(deferred)
     }
@@ -567,6 +712,19 @@ impl FederatedTable {
     /// Returns `None` until the [`DeferredTableProvider`] has resolved.
     pub fn try_table_provider_sync(&self) -> Option<Arc<dyn TableProvider>> {
         Some(Arc::clone(self.try_table_provider_sync_ref()?))
+    }
+
+    /// The provider whose layers carry the source-side search indexes: the resolved
+    /// provider, or, for a dataset serving its acceleration with refreshes paused, the
+    /// source's provider its indexes are kept with. Index discovery only: reads and
+    /// refreshes go through [`Self::try_table_provider_sync_ref`], which stays `None`
+    /// for a paused dataset.
+    #[must_use]
+    pub fn index_provider_sync_ref(&self) -> Option<&Arc<dyn TableProvider>> {
+        match self {
+            Self::Immediate(table_provider) => Some(table_provider),
+            Self::Deferred(deferred) => deferred.table.get().or_else(|| deferred.index_side.get()),
+        }
     }
 
     /// Attempts to return the [`TableProvider`] without waiting for a deferred [`TableProvider`] that has not resolved yet.
@@ -733,6 +891,32 @@ impl FederatedTable {
         source: Arc<dyn RefreshSource>,
         schema: SchemaRef,
         shutdown_token: CancellationToken,
+        engine_type_rewrites: TypeRewriteRules,
+    ) -> DeferredTableProvider {
+        Self::new_deferred_reporting(
+            dataset,
+            source,
+            schema,
+            shutdown_token,
+            engine_type_rewrites,
+            true,
+            None,
+        )
+    }
+
+    /// [`Self::new_deferred_with_schema`], which warns once when the source it reaches has
+    /// another schema only if `report_mismatch`: a caller that already said why the
+    /// dataset serves its acceleration passes `false`. When the difference is only columns
+    /// this build reads as another type, `stored` decides whether the warning says the
+    /// dataset pauses or that a restart loads the new types; without it, a restart.
+    fn new_deferred_reporting(
+        dataset: Arc<DatasetSpec>,
+        source: Arc<dyn RefreshSource>,
+        schema: SchemaRef,
+        shutdown_token: CancellationToken,
+        engine_type_rewrites: TypeRewriteRules,
+        report_mismatch: bool,
+        stored: Option<StoredAcceleration>,
     ) -> DeferredTableProvider {
         let constraints =
             crate::accelerated::checkpoint_primary_key::acceleration_primary_key(&schema);
@@ -757,14 +941,60 @@ impl FederatedTable {
                         source_reached_tx.send_replace(true);
                         let federated_schema = table_provider.schema();
 
-                        if let Some(differences) =
-                            schema_difference(&accelerated_schema, &federated_schema)
-                        {
+                        if let Some(differences) = stored_schema_difference(
+                            &accelerated_schema,
+                            &federated_schema,
+                            engine_type_rewrites,
+                        ) {
                             let error = DataConnectorError::SchemaMismatch {
                                 dataset_name: dataset_name.to_string(),
                                 differences,
                             };
-                            warn_once!(tracer, "{}", error);
+                            if !report_mismatch {
+                                tracing::debug!("{error}");
+                            } else if let Some(retypes) = retyping::retyped_since_start(
+                                source.as_ref(),
+                                &accelerated_schema,
+                                &federated_schema,
+                                engine_type_rewrites,
+                            )
+                            .await
+                            {
+                                // Registered with the stored types before the source
+                                // answered: a refresh would cast the new types to them,
+                                // so the dataset keeps serving them. A start that reaches
+                                // the source loads the new types, unless the acceleration
+                                // cannot take them at all.
+                                let name = dataset_name.to_string();
+                                let decision = stored.map(|stored| {
+                                    let constraint_columns = dataset_constraint_columns(
+                                        &dataset,
+                                        table_provider.constraints(),
+                                        &federated_schema,
+                                    );
+                                    retyping::decide(retypes.clone(), &constraint_columns, stored)
+                                });
+                                if let Some(OwnRetyping::Pause { retypes, refused }) = decision {
+                                    // Its search indexes stay unattached: they were not
+                                    // filled from the acceleration when it started, so a
+                                    // search would answer from an empty index. A search
+                                    // reports the dataset has none until a restart, which
+                                    // fills them as it registers the dataset paused.
+                                    warn_once!(
+                                        tracer,
+                                        "{}",
+                                        retyping::paused_warning(&name, &retypes, refused)
+                                    );
+                                } else {
+                                    warn_once!(
+                                        tracer,
+                                        "{}",
+                                        retyping::restart_warning(&name, &retypes)
+                                    );
+                                }
+                            } else {
+                                warn_once!(tracer, "{}", error);
+                            }
                             return Err(error.to_string());
                         }
 
@@ -831,6 +1061,7 @@ impl FederatedTable {
             source_reached,
             failed_attempts,
             retry_now,
+            index_side: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -844,6 +1075,20 @@ impl FederatedTableProvider for FederatedTable {
     fn try_table_provider_sync(&self) -> Option<Arc<dyn TableProvider>> {
         FederatedTable::try_table_provider_sync(self)
     }
+}
+
+/// The columns `retypes` names, each with its stored type and the type it is read as.
+fn describe_retypes(retypes: &[arrow_tools::type_mapping::OwnRetype]) -> String {
+    retypes
+        .iter()
+        .map(|retype| {
+            format!(
+                "column '{}' as {}, stored as {}",
+                retype.column, retype.source, retype.stored
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -909,6 +1154,7 @@ mod tests {
             source_reached: watch::channel(false).1,
             failed_attempts,
             retry_now,
+            index_side: Arc::new(OnceLock::new()),
         });
         (table, tx, task)
     }

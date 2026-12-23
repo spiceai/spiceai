@@ -24,6 +24,9 @@ limitations under the License.
 //! NOT touch this, and neither do the FENCE-SERIALIZED snapshot events (truncate /
 //! full-table delete / `INSERT OVERWRITE` / reopen): the listing fence already
 //! serializes their capture, so they advance only the additive `scan_input_version`.
+//! An `INSERT OVERWRITE` that also replaces the stored schema is the exception: the
+//! reuse fast path runs without the fence, and a scan bound to the new schema must
+//! not be served a view of the old one.
 //! A discontinuity that makes a cached view unusable or semantically wrong,
 //! rather than merely stale, advances this. A `WithinLag` serve may
 //! reuse a cached view across ordinary writes, but a capture that straddles a

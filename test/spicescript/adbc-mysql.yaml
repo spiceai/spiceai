@@ -1,0 +1,114 @@
+name: adbc-mysql
+duration: 9s
+description: >
+  MySQL through its ADBC driver returns the rows of a join whose two output
+  columns share a name, also when Spice computes the projection above the
+  join. MySQL refuses two columns of one name inside a common table
+  expression, which is how Spice reads a query's schema when the driver
+  cannot give it, so the schema is read from the query itself. The queries
+  have no ORDER BY: a sort sent through an ADBC driver is written with NULLS
+  LAST, which MySQL refuses. A volatile call such as uuid() or random() stays
+  in Spice over the driver and over the MySQL connector, while a filter that
+  can be repeated is still sent: MySQL merges a derived table into the query
+  that reads it and evaluates the call once for each reference, so one row
+  would show two values of one call.
+requires-env: [SPICESCRIPT_MYSQL_ADBC_DRIVER]
+sources:
+  src: { kind: mysql }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-mysql
+  datasets:
+    - { from: 'adbc:t', name: ta, params: '${sources.src.adbc_params}' }
+    - { from: 'adbc:t', name: tb, params: '${sources.src.adbc_params}' }
+    - { from: 'mysql:v', name: v, params: '${sources.src.params}' }
+    - { from: 'adbc:v', name: va, params: '${sources.src.adbc_params}' }
+steps:
+  - source-exec:
+      src: CREATE TABLE t (id INT NOT NULL PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4), (5);
+  - source-exec:
+      src: >-
+        CREATE TABLE v (id INT NOT NULL PRIMARY KEY);
+        INSERT INTO v WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n FROM s;
+  - start: {}
+  # regression guard for spiceai/datafusion-table-providers#146
+  - query: SELECT a.id, b.id FROM ta a JOIN tb b ON a.id + 1 = b.id
+    expect: { rows: [["1", "2"], ["2", "3"], ["3", "4"], ["4", "5"]] }
+  - query: SELECT a.id, b.id FROM ta a JOIN tb b ON a.id + 1 = b.id WHERE a.id < 3
+    expect: { rows: [["1", "2"], ["2", "3"]] }
+  # The join's own limit goes to MySQL with both columns.
+  - query: SELECT count(*) AS n FROM (SELECT a.id, b.id FROM ta a JOIN tb b ON a.id = b.id LIMIT 3) x
+    expect: { rows: [["3"]] }
+  - query: SELECT a.id, CAST(a.id + 0.5 AS BIGINT) AS c FROM ta a JOIN tb b ON a.id = b.id
+    expect: { rows: [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["5", "5"]] }
+  # A volatile call stays in Spice over an ADBC driver, above the join MySQL runs.
+  - query: SELECT a.id, uuid() IS NOT NULL AS has FROM ta a JOIN tb b ON a.id = b.id
+    expect: { rows: [["1", "true"], ["2", "true"], ["3", "true"], ["4", "true"], ["5", "true"]] }
+  - query: SELECT a.id, uuid() IS NOT NULL AS has FROM ta a, tb b WHERE a.id = b.id AND a.id < 3
+    expect: { rows: [["1", "true"], ["2", "true"]] }
+
+  # A volatile output read twice is one value per row. The oracle is MySQL told
+  # not to merge the derived table, which it otherwise does, drawing `uuid()`
+  # once for each of `s` and `u`.
+  - query: >-
+      SELECT count(*) AS n, sum(CASE WHEN s <> u THEN 1 ELSE 0 END) AS differ
+      FROM (SELECT r AS s, r AS u FROM (SELECT id, uuid() AS r FROM v) y) z
+    expect: { oracle: src }
+    oracle-sql: >-
+      SELECT count(*) AS n, sum(CASE WHEN s <> u THEN 1 ELSE 0 END) AS differ
+      FROM (SELECT /*+ NO_MERGE(y) */ r AS s, r AS u FROM (SELECT id, uuid() AS r FROM v) y) z
+    sent:
+      - { place: [], fragment: 'uuid', sent: false }
+  - query: >-
+      SELECT count(*) AS n, sum(CASE WHEN s <> u THEN 1 ELSE 0 END) AS differ
+      FROM (SELECT r AS s, r AS u FROM (SELECT id, uuid() AS r FROM va) y) z
+    expect: { oracle: src }
+    oracle-sql: >-
+      SELECT count(*) AS n, sum(CASE WHEN s <> u THEN 1 ELSE 0 END) AS differ
+      FROM (SELECT /*+ NO_MERGE(y) */ r AS s, r AS u FROM (SELECT id, uuid() AS r FROM v) y) z
+    sent:
+      - { place: [], fragment: 'uuid', sent: false }
+  # A filter on a volatile output keeps exactly the rows whose value passes it,
+  # and keeps some of the 1,000. MySQL has no `random()`, and over the MySQL
+  # connector a filter on such an output was refused before it was sent.
+  - query: >-
+      SELECT count(*) > 0 AS kept, coalesce(sum(CASE WHEN r < 0.5 THEN 0 ELSE 1 END), 0) AS wrong
+      FROM (SELECT id, random() AS r FROM v) x WHERE r < 0.5
+    expect: { rows: [["true", "0"]] }
+    sent:
+      - { place: [], fragment: 'random', sent: false }
+  - query: >-
+      SELECT count(*) > 0 AS kept, coalesce(sum(CASE WHEN r < 0.5 THEN 0 ELSE 1 END), 0) AS wrong
+      FROM (SELECT id, random() AS r FROM va) x WHERE r < 0.5
+    expect: { rows: [["true", "0"]] }
+    sent:
+      - { place: [], fragment: 'random', sent: false }
+  - query: >-
+      SELECT count(*) > 0 AS kept, coalesce(sum(CASE WHEN s <> u OR s <= '8' THEN 1 ELSE 0 END), 0) AS wrong
+      FROM (SELECT r AS s, r AS u FROM (SELECT id, uuid() AS r FROM v) y WHERE r > '8') z
+    expect: { rows: [["true", "0"]] }
+    sent:
+      - { place: [], fragment: 'uuid', sent: false }
+  - query: >-
+      SELECT count(*) > 0 AS kept, coalesce(sum(CASE WHEN s <> u OR s <= '8' THEN 1 ELSE 0 END), 0) AS wrong
+      FROM (SELECT r AS s, r AS u FROM (SELECT id, uuid() AS r FROM va) y WHERE r > '8') z
+    expect: { rows: [["true", "0"]] }
+    sent:
+      - { place: [], fragment: 'uuid', sent: false }
+  # A sample of the table: the call is computed in Spice over every row read.
+  - query: SELECT count(*) BETWEEN 1 AND 999 AS sampled FROM v WHERE random() < 0.5
+    expect: { rows: [["true"]] }
+    sent:
+      - { place: [], fragment: 'random', sent: false }
+  # A filter that can be repeated is still sent beside a volatile output. MySQL
+  # merges this derived table into `count(DISTINCT uuid())` and counts one
+  # distinct value, so the oracle reads it unmerged.
+  - query: SELECT count(*) AS n, count(DISTINCT r) AS distinct_r FROM (SELECT id, uuid() AS r FROM v WHERE id <= 100) x
+    expect: { oracle: src }
+    oracle-sql: >-
+      SELECT /*+ NO_MERGE(x) */ count(*) AS n, count(DISTINCT r) AS distinct_r
+      FROM (SELECT id, uuid() AS r FROM v WHERE id <= 100) x
+    sent:
+      - { place: [], fragment: '<= 100', sent: true }
+      - { place: [], fragment: 'uuid', sent: false }

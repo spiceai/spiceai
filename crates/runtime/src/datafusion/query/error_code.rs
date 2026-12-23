@@ -59,6 +59,12 @@ impl From<&ErrorCode> for i8 {
 
 impl From<&DataFusionError> for ErrorCode {
     fn from(error: &DataFusionError) -> Self {
+        // A dataset the query reads changed schema while the query was planned: refused
+        // before any row was returned, whether the planner or a scan found the change,
+        // and planning the query again answers it.
+        if runtime_datafusion::error::schema_changed_while_planning(error).is_some() {
+            return ErrorCode::QueryPlanningError;
+        }
         match error {
             DataFusionError::SQL(..) => ErrorCode::SyntaxError,
             DataFusionError::Plan(..) | DataFusionError::SchemaError(..) => {
@@ -263,6 +269,53 @@ mod tests {
         assert_eq!(
             ErrorCode::from(&DataFusionError::External(Box::new(std::io::Error::other(
                 "set `max_request_partitions`"
+            )))),
+            ErrorCode::QueryExecutionError
+        );
+    }
+
+    /// A query refused because a dataset it reads changed schema while it was planned
+    /// returned no rows and runs once planned again, so it has the planning code whether
+    /// the planner or a scan found the change, however it is wrapped. The same text
+    /// without the type is not this refusal.
+    #[test]
+    fn a_schema_change_while_planning_is_a_planning_error() {
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use runtime_datafusion::error::{
+            PlannedColumnChange, PlannedSchemaChanged, ScanSchemaChanged,
+        };
+
+        let planned = DataFusionError::External(Box::new(PlannedSchemaChanged {
+            table: "t".to_string(),
+            column: "c9".to_string(),
+            change: PlannedColumnChange::Added,
+        }));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )]));
+        let scanned = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::Shared(Arc::new(
+                DataFusionError::External(Box::new(ScanSchemaChanged {
+                    table: "ev".to_string(),
+                    column: "ts".to_string(),
+                    old_type: DataType::Timestamp(TimeUnit::Microsecond, None),
+                    new_type: DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    old_nullable: true,
+                    new_nullable: true,
+                    planned: Arc::clone(&schema),
+                    captured: schema,
+                    origin: None,
+                })),
+            ))),
+        );
+        assert_eq!(ErrorCode::from(&planned), ErrorCode::QueryPlanningError);
+        assert_eq!(ErrorCode::from(&scanned), ErrorCode::QueryPlanningError);
+        assert_eq!(
+            ErrorCode::from(&DataFusionError::External(Box::new(std::io::Error::other(
+                planned.to_string()
             )))),
             ErrorCode::QueryExecutionError
         );

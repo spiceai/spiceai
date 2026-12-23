@@ -1,0 +1,24 @@
+name: Set up the MySQL ADBC driver for spicescript
+description: Install the pinned MySQL ADBC driver that spicescript's `mysql` source offers as `adbc_params`.
+runs:
+  using: composite
+  steps:
+    - name: Install the MySQL ADBC driver
+      shell: bash
+      env:
+        # The archive the ADBC Driver Foundry publishes for this version, at the address
+        # its registry (https://dbc-cdn.columnar.tech/index.yaml) lists. `spiced` loads
+        # the library, so the checksum refuses any other bytes under the same name.
+        MYSQL_DRIVER_VERSION: 0.9.0
+        MYSQL_DRIVER_ARCHIVE_SHA256: c72ba7f7f6ffd924860fcdf0c920fae9b82c05768cad218923abc60842e7f393
+      run: |
+        set -euo pipefail
+        name="mysql_linux_amd64_v$MYSQL_DRIVER_VERSION"
+        archive="$RUNNER_TEMP/$name.tar.gz"
+        target="$RUNNER_TEMP/spicescript-mysql-adbc"
+        curl -fsSL --retry 8 --retry-all-errors --retry-max-time 300 -o "$archive" \
+          "https://dbc-cdn.columnar.tech/mysql/v$MYSQL_DRIVER_VERSION/$name.tar.gz"
+        echo "$MYSQL_DRIVER_ARCHIVE_SHA256  $archive" | sha256sum --check --strict
+        mkdir -p "$target"
+        tar -xzf "$archive" -C "$target" libadbc_driver_mysql.so
+        echo "SPICESCRIPT_MYSQL_ADBC_DRIVER=$target/libadbc_driver_mysql.so" >> "$GITHUB_ENV"

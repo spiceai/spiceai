@@ -309,6 +309,71 @@ pub fn expression_support_for_engine(engine: &str) -> Option<ExpressionSupport> 
     }
 }
 
+/// ADBC drivers whose engine computes a volatile output of a derived table once per
+/// row, each with the name of its library without the `lib` prefix and the extension.
+///
+/// An engine belongs here only with evidence from a run. `PostgreSQL` 13 to 18 and
+/// `DuckDB` 2.0 show one value of `random()` per row, whether the query around the
+/// derived table limits, sorts, filters or nests it. `MySQL` and `SQLite` show two.
+/// No run has shown it for another ADBC driver, so none is listed.
+const ADBC_DRIVERS_COMPUTING_VOLATILE_OUTPUTS_ONCE: &[(&str, &str)] = &[
+    ("duckdb", "duckdb"),
+    ("postgresql", "adbc_driver_postgresql"),
+];
+
+/// `support` for an ADBC driver, with volatile calls such as `random()` and `uuid()`
+/// kept in Spice unless the engine is known to compute them once per row.
+///
+/// An engine that merges a derived table into the query that reads it draws the call
+/// once per reference, so one row shows two values of one call. The generic dialect an
+/// ADBC driver gets does not say which engines do, and `driver` is a label that need not
+/// name the engine when `driver_path` selects the library. So the pushdown is kept only
+/// for [`ADBC_DRIVERS_COMPUTING_VOLATILE_OUTPUTS_ONCE`], and with a `driver_path` only
+/// when its file is that driver's library. Everything else, also a driver manifest, reads
+/// the rows and computes the call in Spice.
+#[must_use]
+pub fn and_adbc_volatile_call_gate(
+    support: FunctionSupport,
+    driver: &str,
+    driver_path: Option<&str>,
+) -> FunctionSupport {
+    let computes_once =
+        ADBC_DRIVERS_COMPUTING_VOLATILE_OUTPUTS_ONCE
+            .iter()
+            .any(|(name, library)| {
+                driver == *name && driver_path.is_none_or(|path| is_library_file(path, library))
+            });
+    if computes_once {
+        support
+    } else {
+        keep_volatile_calls_local(support)
+    }
+}
+
+/// `support` that also keeps volatile calls such as `random()` and `uuid()` in Spice.
+///
+/// For a source whose SQL is written in the generic dialect while its engine is not
+/// known: the engine may merge a derived table into the query that reads it and draw
+/// the call once per reference. The query is not refused. Spice reads the rows and
+/// computes the call, so each row has one value.
+#[must_use]
+pub fn keep_volatile_calls_local(support: FunctionSupport) -> FunctionSupport {
+    runtime_udfs_api::and_expression_support(
+        support,
+        Arc::new(|expr: &Expr, _: Option<&DFSchema>| !expr.is_volatile_node()),
+    )
+}
+
+/// Whether `path` is a shared library file named `library`, as the platforms spell it:
+/// `liblibrary.so`, `liblibrary.dylib` or `library.dll`.
+fn is_library_file(path: &str, library: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    file.split_once('.').is_some_and(|(stem, extension)| {
+        stem.strip_prefix("lib").unwrap_or(stem) == library
+            && matches!(extension, "so" | "dylib" | "dll")
+    })
+}
+
 /// `DataFusion` built-ins `SQLite` must not be handed.
 ///
 /// `SQLite` has no unparser-dialect seam (`SqliteTable` hardcodes
@@ -363,8 +428,8 @@ pub const SQLITE_DENIED_BUILTINS: &[&str] = &[
 /// federated scan instead. That costs the pushdown for those plans and returns
 /// the right rows, which is the trade the deny-list exists to make.
 ///
-/// Casts, `LIKE`/`ILIKE`, grouping sets and decimal aggregates are gated by
-/// [`sqlite_can_evaluate_expression`]. Aggregates and windows `SQLite` cannot
+/// Casts, `LIKE`/`ILIKE`, grouping sets, decimal aggregates and volatile calls
+/// are gated by [`sqlite_can_evaluate_expression`]. Aggregates and windows `SQLite` cannot
 /// evaluate are gated by [`sqlite_can_translate_aggregate`] and
 /// [`sqlite_can_translate_window`].
 #[must_use]
@@ -446,8 +511,15 @@ fn names_one_of(name: &str, names: &[&str]) -> bool {
     names.iter().any(|listed| name.eq_ignore_ascii_case(listed))
 }
 
-/// Whether `SQLite` evaluates this non-function expression node the way
-/// `DataFusion` does.
+/// Whether `SQLite` evaluates this expression node the way `DataFusion` does.
+///
+/// A volatile call such as `random()` or `uuid()` stays local. `SQLite`
+/// flattens a derived table into the query that reads it and evaluates the
+/// call once for each reference, so `SELECT r AS s, r AS u FROM (SELECT
+/// random() AS r FROM t)` shows two values in every row (measured on `SQLite`
+/// 3.54). Its `random()` is also a 64-bit integer where `DataFusion`'s is a
+/// float in [0, 1), so `random() * 10 < 1` kept about half the rows instead of
+/// a tenth, and it has no `uuid()`.
 ///
 /// `SQLite` has no `TRY_CAST`, so a federated one fails the query with a
 /// syntax error; it always stays local (issue #14398).
@@ -472,6 +544,9 @@ fn names_one_of(name: &str, names: &[&str]) -> bool {
 /// admitted beyond that set (see [`sqlite_date_literal_is_canonical`]).
 #[must_use]
 pub fn sqlite_can_evaluate_expression(expr: &Expr, schema: Option<&DFSchema>) -> bool {
+    if expr.is_volatile_node() {
+        return false;
+    }
     match expr {
         // `TRY_CAST` is not SQLite SQL (issue #14398). `LIKE` folds ASCII
         // case (`'alice' LIKE '%ALICE%'` is true) and `ILIKE` does not exist,
@@ -597,6 +672,11 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
 /// So does every `DataFusion` array, list and map function: `MySQL` has none of
 /// those types, so `range`, `make_array` and the rest fail there, and an
 /// `UNNEST` over one goes with them (`ERROR 1064 … near 'range(0, 100))'`).
+///
+/// A volatile call such as `uuid()` or `random()` stays local as well, by the
+/// same gate: `MySQL` merges a derived table into the query that reads it and
+/// evaluates the call once for each reference, so one row would show two
+/// values of one call.
 #[must_use]
 pub fn deny_spice_functions_for_mysql_table_providers() -> FunctionSupport {
     FunctionSupportBuilder::new()
@@ -636,8 +716,10 @@ pub const POSTGRES_PUSHABLE_ARRAY_FUNCTIONS: &[&str] = &[
 ///
 /// A cast from a fractional value into an integer stays local too, because
 /// `PostgreSQL` rounds it where `DataFusion` truncates, and so do a decimal `/`,
-/// which `PostgreSQL` answers with more digits than `DataFusion`'s scale, and a
-/// window function with `DISTINCT`, which `PostgreSQL` does not implement
+/// which `PostgreSQL` answers with more digits than `DataFusion`'s scale, a
+/// window function with `DISTINCT`, which `PostgreSQL` does not implement, a
+/// `round` of a float, which it rounds as a 15-digit `numeric`, and a
+/// `TRY_CAST`, which it does not have
 /// ([`crate::dialect::postgres_can_evaluate_expression`]).
 #[must_use]
 pub fn deny_spice_functions_for_postgres_table_providers() -> FunctionSupport {
@@ -701,6 +783,49 @@ mod tests {
             Field::new("start", DataType::Int64, true),
         ]);
         table_scan(Some("t"), &schema, None).expect("scan t")
+    }
+
+    /// `MySQL` and `SQLite` merge a derived table into the query that reads it
+    /// and evaluate a volatile call once for each reference, and `SQLite`'s
+    /// `random()` is an integer, so the call stays local on every route to
+    /// either: the `MySQL` connector's policy, and the engine gate an ADBC driver,
+    /// an ODBC profile or an ODBC `sql_dialect` for either engine gets. A filter
+    /// that can be repeated keeps its pushdown.
+    #[test]
+    fn a_volatile_call_stays_local_where_the_engine_merges_derived_tables() {
+        use datafusion::prelude::{random, uuid};
+        let gate = |engine| {
+            runtime_udfs_api::and_expression_support(
+                function_support(),
+                expression_support_for_engine(engine).expect("the engine has a gate"),
+            )
+        };
+        for (route, support) in [
+            (
+                "MySQL connector",
+                deny_spice_functions_for_mysql_table_providers(),
+            ),
+            ("MySQL engine gate", gate("mysql")),
+            ("SQLite engine gate", gate("sqlite")),
+        ] {
+            for plan in [
+                plan_projecting(uuid()),
+                plan_projecting(random()),
+                plan_filtering(random().lt(lit(0.5_f64))),
+            ] {
+                assert!(
+                    contains_unsupported_functions(&plan, &support)
+                        .expect("the support check must not error"),
+                    "{route}: {plan} must stay local"
+                );
+            }
+            let repeatable = plan_filtering(col("start").gt(lit(5_i64)));
+            assert!(
+                !contains_unsupported_functions(&repeatable, &support)
+                    .expect("the support check must not error"),
+                "{route}: {repeatable} must keep its pushdown"
+            );
+        }
     }
 
     /// Regression test for #14444. `DataFusion`'s own cast built-ins must be

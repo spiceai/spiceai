@@ -97,7 +97,7 @@ use futures::{Stream, StreamExt};
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
 use runtime::datafusion::request_context_extension::attach_results_cache_headers;
-use runtime_datafusion::error::is_partitions_unavailable;
+use runtime_datafusion::error::{is_partitions_unavailable, schema_changed_while_planning};
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
@@ -393,9 +393,9 @@ fn transaction_error_to_response(error: TransactionError) -> Response {
 /// Classifies a query error for HTTP status mapping: client-initiated
 /// cancellation maps to 499 Client Closed Request, a `runtime.query.timeout`
 /// expiry maps to 504 Gateway Timeout, a memory-pool refusal maps to 503
-/// Service Unavailable, everything else falls through to
-/// [`status_for_sql_error`].
-#[derive(Clone, Copy)]
+/// Service Unavailable, a table that changed schema while the query was planned maps
+/// to 409 Conflict, everything else falls through to [`status_for_sql_error`].
+#[derive(Clone)]
 enum SqlErrorKind {
     General,
     Cancellation,
@@ -418,10 +418,21 @@ enum SqlErrorKind {
     /// requests than `max_request_partitions` allows: the query is the client's to
     /// change.
     RefusedRequests,
+    /// A table the query reads changed schema while the query was planned, with the
+    /// refusal's own message: nothing ran, and the query planned again can succeed.
+    SchemaChangedWhilePlanning(String),
 }
 
 impl SqlErrorKind {
     fn of_query_error(e: &QueryError) -> Self {
+        if let QueryError::BindingParameters { source }
+        | QueryError::UnableToExecuteQuery { source }
+        | QueryError::UnableToCreateMemoryStream { source }
+        | QueryError::UnableToCollectResults { source } = e
+            && let Some(changed) = schema_changed_while_planning(source)
+        {
+            return Self::SchemaChangedWhilePlanning(changed.to_string());
+        }
         if data_components::refusal::is_compression_refusal(e) {
             return Self::RefusedData;
         }
@@ -444,7 +455,9 @@ impl SqlErrorKind {
     }
 
     fn of_datafusion_error(e: &datafusion::error::DataFusionError) -> Self {
-        if data_components::refusal::is_compression_refusal(e) {
+        if let Some(changed) = schema_changed_while_planning(e) {
+            Self::SchemaChangedWhilePlanning(changed.to_string())
+        } else if data_components::refusal::is_compression_refusal(e) {
             Self::RefusedData
         } else if data_components::refusal::is_request_bound_refusal(e) {
             Self::RefusedRequests
@@ -502,6 +515,11 @@ fn sql_error_response(message: String, kind: SqlErrorKind) -> Response {
                 axum::Json(json!({ "error": message })),
             )
                 .into_response();
+        }
+        // Answered with the refusal's own message, whatever wraps it, and the status
+        // of another optimistic-concurrency conflict: the client retries the query.
+        SqlErrorKind::SchemaChangedWhilePlanning(changed) => {
+            return (StatusCode::CONFLICT, changed).into_response();
         }
         SqlErrorKind::General => status_for_sql_error(&message),
     };
@@ -1149,6 +1167,88 @@ mod tests {
             SqlErrorKind::of_datafusion_error(&streamed),
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A table that changed schema while the query was planned is answered with 409
+    /// Conflict and the refusal's own message, whether the planner's check or a scan
+    /// found the change and whatever wraps it, so a client retries on the status.
+    #[tokio::test]
+    async fn a_schema_change_while_planning_is_a_conflict_with_its_own_message() {
+        use arrow::datatypes::{DataType, Schema, TimeUnit};
+        use runtime_datafusion::error::{
+            PlannedColumnChange, PlannedSchemaChanged, ScanSchemaChanged,
+        };
+        async fn answer(response: Response) -> (StatusCode, String) {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("the error body reads");
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+        let expected = "Failed to run the query on dataset 'ev', so it returned no rows. Cause: column 'ts' changed from `Timestamp(µs)` to `Timestamp(µs, \"UTC\")` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change";
+        let naive = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let planned = || {
+            datafusion::error::DataFusionError::Context(
+                "physical planning".to_string(),
+                Box::new(datafusion::error::DataFusionError::External(Box::new(
+                    PlannedSchemaChanged {
+                        table: "ev".to_string(),
+                        column: "ts".to_string(),
+                        change: PlannedColumnChange::Retyped {
+                            old_type: naive.clone(),
+                            old_nullable: true,
+                            new_type: utc.clone(),
+                            new_nullable: true,
+                        },
+                    },
+                ))),
+            )
+        };
+        let scanned = || {
+            datafusion::error::DataFusionError::External(Box::new(ScanSchemaChanged {
+                table: "ev".to_string(),
+                column: "ts".to_string(),
+                old_type: naive.clone(),
+                new_type: utc.clone(),
+                old_nullable: true,
+                new_nullable: true,
+                planned: std::sync::Arc::new(Schema::empty()),
+                captured: std::sync::Arc::new(Schema::empty()),
+                origin: None,
+            }))
+        };
+        for error in [planned(), scanned()] {
+            let streamed = error.to_string();
+            assert_eq!(
+                answer(sql_error_response(
+                    streamed,
+                    SqlErrorKind::of_datafusion_error(&error)
+                ))
+                .await,
+                (StatusCode::CONFLICT, expected.to_string())
+            );
+            let query = QueryError::UnableToCollectResults { source: error };
+            assert_eq!(
+                answer(sql_error_response(
+                    query.to_string(),
+                    SqlErrorKind::of_query_error(&query)
+                ))
+                .await,
+                (StatusCode::CONFLICT, expected.to_string())
+            );
+        }
+        // Its text alone is no refusal: only the typed error is answered with 409.
+        let text_only = datafusion::error::DataFusionError::Plan(expected.to_string());
+        assert_eq!(
+            answer(sql_error_response(
+                text_only.to_string(),
+                SqlErrorKind::of_datafusion_error(&text_only)
+            ))
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     /// A compression bomb is data the runtime will not process (422), and a query over
