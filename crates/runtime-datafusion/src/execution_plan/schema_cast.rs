@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow_tools::record_batch;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -32,7 +32,8 @@ use datafusion::physical_plan::execution_plan::{
     CardinalityEffect, InvariantLevel, check_default_invariants,
 };
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation,
 };
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -55,6 +56,9 @@ pub struct SchemaCastScanExec {
     target_schema: SchemaRef,
     /// The actual output schema (target schema with nullability adjustments from input)
     output_schema: SchemaRef,
+    /// The input column each output column carries over unchanged, if any. See
+    /// [`Self::output_to_input_columns`].
+    input_columns: Vec<Option<usize>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -97,8 +101,13 @@ impl SchemaCastScanExec {
             .with_metadata(schema.metadata().clone()),
         );
 
-        let eq_properties =
-            Self::output_equivalence_properties(&input, &input_schema, &output_schema);
+        let input_columns = Self::output_to_input_columns(&input_schema, &output_schema);
+        let eq_properties = Self::output_equivalence_properties(
+            &input,
+            &input_schema,
+            &output_schema,
+            &input_columns,
+        );
         let emission_type = input.pipeline_behavior();
         let boundedness = input.boundedness();
         let properties = Arc::new(PlanProperties::new(
@@ -111,6 +120,7 @@ impl SchemaCastScanExec {
             input,
             target_schema: schema,
             output_schema,
+            input_columns,
             properties,
         }
     }
@@ -120,10 +130,41 @@ impl SchemaCastScanExec {
     /// [`Self::output_to_input_columns`].
     #[must_use]
     pub fn input_column(&self, index: usize) -> Option<usize> {
-        Self::output_to_input_columns(&self.input.schema(), &self.output_schema)
-            .get(index)
-            .copied()
-            .flatten()
+        self.input_columns.get(index).copied().flatten()
+    }
+
+    /// Whether producing some output column can return an error for some row: a
+    /// cast that can reject a value, a non-nullable column the input lacks, or
+    /// a repeated name, where which column is cast is ambiguous.
+    fn can_fail(&self) -> bool {
+        let input_schema = self.input.schema();
+        self.output_schema
+            .fields()
+            .iter()
+            .zip(&self.input_columns)
+            .filter(|(_, carried)| carried.is_none())
+            .any(|(output, _)| {
+                let named = |schema: &Schema| {
+                    schema
+                        .fields()
+                        .iter()
+                        .filter(|field| field.name() == output.name())
+                        .count()
+                };
+                if named(&self.output_schema) != 1 {
+                    return true;
+                }
+                match named(&input_schema) {
+                    // Filled with NULLs.
+                    0 => !output.is_nullable(),
+                    1 => input_schema
+                        .field_with_name(output.name())
+                        .map_or(true, |input| {
+                            !cast_accepts_every_value(input.data_type(), output.data_type())
+                        }),
+                    _ => true,
+                }
+            })
     }
 
     /// For each output column, the input column it is derived from, or `None`
@@ -180,14 +221,12 @@ impl SchemaCastScanExec {
         input: &Arc<dyn ExecutionPlan>,
         input_schema: &SchemaRef,
         output_schema: &SchemaRef,
+        input_columns: &[Option<usize>],
     ) -> EquivalenceProperties {
         // Grouped by source column: one input column may be produced more than once,
         // and every target of a source has to travel with it.
         let mut sources: Vec<(usize, ProjectionTargets)> = Vec::new();
-        for (output_idx, input_idx) in Self::output_to_input_columns(input_schema, output_schema)
-            .into_iter()
-            .enumerate()
-        {
+        for (output_idx, input_idx) in input_columns.iter().copied().enumerate() {
             let Some(input_idx) = input_idx else { continue };
             let target: Arc<dyn PhysicalExpr> = Arc::new(Column::new(
                 output_schema.field(output_idx).name(),
@@ -251,7 +290,7 @@ impl SchemaCastScanExec {
     /// - a selected column the input does not carry (the cast fills it with
     ///   NULLs): the restated projection could not produce it, so this exec's
     ///   output columns would no longer sit at the positions of its input's, and
-    ///   filter and sort pushdown through this exec pair columns by position;
+    ///   sort pushdown through this exec pairs columns by position;
     /// - a dropped column that does not carry over unchanged (see
     ///   [`Self::output_to_input_columns`]): a retyped column, or one the input
     ///   lacks. Its cast can fail — a value that does not convert, an overflow,
@@ -312,10 +351,9 @@ impl SchemaCastScanExec {
             ));
             target_fields.push(target_field.as_ref().clone().with_name(&projected.alias));
         }
-        let carried = Self::output_to_input_columns(&input_schema, &self.output_schema);
         if selected
             .iter()
-            .zip(&carried)
+            .zip(&self.input_columns)
             .any(|(selected, carried)| !selected && carried.is_none())
         {
             return Ok(None);
@@ -328,6 +366,29 @@ impl SchemaCastScanExec {
         ));
         Ok(Some((input_projection, target_schema)))
     }
+}
+
+/// Whether casting `from` to `to` succeeds for every value, so that skipping a
+/// row cannot skip an error. Any pair not listed counts as fallible.
+fn cast_accepts_every_value(from: &DataType, to: &DataType) -> bool {
+    use DataType::{
+        Binary, BinaryView, Float32, Float64, Int8, Int16, Int32, Int64, LargeBinary, LargeUtf8,
+        UInt8, UInt16, UInt32, UInt64, Utf8, Utf8View,
+    };
+    matches!(
+        (from, to),
+        (Int8, Int16 | Int32 | Int64)
+            | (Int16, Int32 | Int64)
+            | (Int32, Int64)
+            | (UInt8, UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64)
+            | (UInt16, UInt32 | UInt64 | Int32 | Int64)
+            | (UInt32, UInt64 | Int64)
+            | (Float32, Float64)
+            | (Utf8, LargeUtf8 | Utf8View)
+            | (Utf8View, LargeUtf8)
+            | (Binary, LargeBinary | BinaryView)
+            | (BinaryView, LargeBinary)
+    )
 }
 
 /// Whether any name occurs more than once.
@@ -348,6 +409,7 @@ impl fmt::Debug for SchemaCastScanExec {
             .field("input", &self.input)
             .field("target_schema", &self.target_schema)
             .field("output_schema", &self.output_schema)
+            .field("input_columns", &self.input_columns)
             .field("properties", &self.properties)
             .finish()
     }
@@ -520,10 +582,10 @@ impl ExecutionPlan for SchemaCastScanExec {
         // in `AnalysisContext::try_from_statistics` (#14144). Project onto the
         // output schema via the same mapping as the equivalence properties;
         // dropped and retyped columns become unknown.
-        let column_map = Self::output_to_input_columns(&self.input.schema(), &self.output_schema);
-
-        let column_statistics: Vec<ColumnStatistics> = column_map
-            .into_iter()
+        let column_statistics: Vec<ColumnStatistics> = self
+            .input_columns
+            .iter()
+            .copied()
             .map(|input_idx| {
                 input_idx
                     .and_then(|idx| input_stats.column_statistics.get(idx).cloned())
@@ -592,13 +654,40 @@ impl ExecutionPlan for SchemaCastScanExec {
         Ok(Some(Arc::new(swapped)))
     }
 
+    /// Offers the input each filter whose columns all carry over unchanged,
+    /// restated over the input's columns. A filter on a cast column stays above:
+    /// beneath the cast it would compare values of another type.
+    ///
+    /// The `Post` phase pushes runtime bounds, such as a Top-K threshold or a
+    /// hash join's keys, which drop rows the query itself does not exclude.
+    /// Where producing an output column can fail, dropping such a row before its
+    /// cast would hide the error and return an answer in its place, so none are
+    /// pushed.
     fn gather_filters_for_pushdown(
         &self,
-        _phase: FilterPushdownPhase,
+        phase: FilterPushdownPhase,
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        FilterDescription::from_children(parent_filters, &self.children())
+        if matches!(phase, FilterPushdownPhase::Post) && self.can_fail() {
+            return Ok(FilterDescription::all_unsupported(
+                &parent_filters,
+                &self.children(),
+            ));
+        }
+        let to_input = self
+            .input_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(output, input)| Some((output, (*input)?)))
+            .collect();
+        Ok(FilterDescription::new().with_child(
+            ChildFilterDescription::from_child_with_column_mapping(
+                &parent_filters,
+                to_input,
+                &self.input,
+            )?,
+        ))
     }
 
     fn handle_child_pushdown_result(
@@ -697,12 +786,14 @@ mod tests {
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::logical_expr::TableProviderFilterPushDown;
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     use datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::expressions::col as physical_col;
     use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::filter_pushdown::PushedDown;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -2376,5 +2467,279 @@ mod tests {
             ],
             &batches
         );
+    }
+
+    fn cast_exec(input: &[Field], target: Vec<Field>) -> SchemaCastScanExec {
+        let input = Arc::new(EmptyExec::new(Arc::new(Schema::new(input.to_vec()))));
+        SchemaCastScanExec::new(input, Arc::new(Schema::new(target)))
+    }
+
+    /// `name@index > value`.
+    fn greater(name: &str, index: usize, value: ScalarValue) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new(name, index)),
+            Operator::Gt,
+            Arc::new(Literal::new(value)),
+        ))
+    }
+
+    /// What the cast offers its input for `filters`: each filter as the input
+    /// would see it, or `None` where it stays above.
+    fn offered(
+        cast: &SchemaCastScanExec,
+        phase: FilterPushdownPhase,
+        filters: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Vec<Option<Arc<dyn PhysicalExpr>>> {
+        let description = cast
+            .gather_filters_for_pushdown(phase, filters, &ConfigOptions::default())
+            .expect("filters are described");
+        let [child] = <[_; 1]>::try_from(description.parent_filters()).expect("one input");
+        child
+            .into_iter()
+            .map(|filter| {
+                matches!(filter.discriminant, PushedDown::Yes).then_some(filter.predicate)
+            })
+            .collect()
+    }
+
+    /// Only an unambiguous name of an unchanged type maps to an input column.
+    #[test]
+    fn input_column_names_only_columns_carried_over_unchanged() {
+        let int = |name: &str| Field::new(name, DataType::Int64, true);
+        let text = |name: &str| Field::new(name, DataType::Utf8, true);
+        let cast = cast_exec(
+            &[int("a"), int("b"), text("c"), int("twice"), int("twice")],
+            vec![text("c"), text("b"), int("a"), int("missing"), int("twice")],
+        );
+        let mapped = (0..6).map(|i| cast.input_column(i)).collect::<Vec<_>>();
+        assert_eq!(mapped, [Some(2), None, Some(0), None, None, None]);
+        assert!(format!("{cast:?}").contains("input_columns: [Some(2), None, Some(0)"));
+
+        let repeated_output = cast_exec(&[int("a"), int("b")], vec![int("a"), int("a"), int("b")]);
+        let mapped = (0..3)
+            .map(|i| repeated_output.input_column(i))
+            .collect::<Vec<_>>();
+        assert_eq!(mapped, [None, None, Some(1)]);
+    }
+
+    /// Both same-typed columns sit at each other's positions, so an index left
+    /// as it was would silently filter on the wrong one.
+    #[test]
+    fn filters_are_remapped_to_the_reordered_input_columns() {
+        let int = |name: &str| Field::new(name, DataType::Int64, false);
+        let cast = cast_exec(&[int("a"), int("b")], vec![int("b"), int("a")]);
+        for phase in [FilterPushdownPhase::Pre, FilterPushdownPhase::Post] {
+            let filters = vec![
+                greater("a", 1, ScalarValue::Int64(Some(7))),
+                greater("b", 0, ScalarValue::Int64(Some(9))),
+            ];
+            assert_eq!(
+                offered(&cast, phase, filters),
+                [
+                    Some(greater("a", 0, ScalarValue::Int64(Some(7)))),
+                    Some(greater("b", 1, ScalarValue::Int64(Some(9)))),
+                ],
+                "{phase}"
+            );
+        }
+    }
+
+    /// A remapped dynamic filter still follows its producer's updates.
+    #[test]
+    fn a_remapped_dynamic_filter_stays_live() {
+        let int = |name: &str| Field::new(name, DataType::Int64, false);
+        let cast = cast_exec(&[int("a"), int("b")], vec![int("b"), int("a")]);
+        let bound = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 1))],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        let pushed = offered(
+            &cast,
+            FilterPushdownPhase::Post,
+            vec![Arc::clone(&bound) as Arc<dyn PhysicalExpr>],
+        )
+        .remove(0)
+        .expect("the bound is offered");
+        assert_eq!(pushed.expression_id(), bound.expression_id());
+        bound
+            .update(greater("a", 1, ScalarValue::Int64(Some(5))))
+            .expect("the bound tightens");
+        let current = pushed
+            .snapshot()
+            .expect("a readable bound")
+            .expect("a dynamic filter has a snapshot");
+        assert_eq!(&current, &greater("a", 0, ScalarValue::Int64(Some(5))));
+    }
+
+    /// A static filter reads its column after the cast, so it moves only where
+    /// the cast leaves that column alone.
+    #[test]
+    fn a_static_filter_on_a_cast_column_stays_above() {
+        let cast = cast_exec(
+            &[
+                Field::new("a", DataType::Int64, false),
+                Field::new("code", DataType::Utf8, false),
+            ],
+            vec![
+                Field::new("code", DataType::Int64, false),
+                Field::new("a", DataType::Int64, false),
+            ],
+        );
+        let filters = vec![
+            greater("code", 0, ScalarValue::Int64(Some(1))),
+            greater("a", 1, ScalarValue::Int64(Some(1))),
+        ];
+        assert_eq!(
+            offered(&cast, FilterPushdownPhase::Pre, filters),
+            [None, Some(greater("a", 0, ScalarValue::Int64(Some(1))))]
+        );
+    }
+
+    /// A runtime bound moves beneath the cast only when no output column can
+    /// fail, whichever column the bound itself reads.
+    #[test]
+    fn a_runtime_bound_stays_above_a_cast_that_can_fail() {
+        let field = |name: &str, ty: DataType, nullable| Field::new(name, ty, nullable);
+        let cases = [
+            ("unchanged", field("v", DataType::Utf8, false), true),
+            (
+                "widened offsets",
+                field("v", DataType::LargeUtf8, false),
+                true,
+            ),
+            ("string view", field("v", DataType::Utf8View, false), true),
+            ("parsed", field("v", DataType::Int64, false), false),
+            ("null-filled", field("absent", DataType::Int64, true), true),
+            ("required", field("absent", DataType::Int64, false), false),
+        ];
+        for (case, column, pushes) in cases {
+            let cast = cast_exec(
+                &[
+                    field("id", DataType::Int64, false),
+                    field("v", DataType::Utf8, false),
+                ],
+                vec![field("id", DataType::Int64, false), column],
+            );
+            let bound = greater("id", 0, ScalarValue::Int64(Some(1)));
+            assert_eq!(
+                offered(&cast, FilterPushdownPhase::Post, vec![Arc::clone(&bound)]),
+                [pushes.then(|| Arc::clone(&bound))],
+                "{case}"
+            );
+            assert_eq!(
+                offered(&cast, FilterPushdownPhase::Pre, vec![Arc::clone(&bound)]),
+                [Some(bound)],
+                "{case}"
+            );
+        }
+        for (from, to, pushes) in [
+            (DataType::Int32, DataType::Int64, true),
+            (DataType::Int64, DataType::Int32, false),
+            (DataType::UInt64, DataType::Int64, false),
+            (DataType::UInt32, DataType::Int32, false),
+        ] {
+            let cast = cast_exec(
+                &[field("n", from.clone(), false)],
+                vec![field("n", to.clone(), false)],
+            );
+            assert_eq!(!cast.can_fail(), pushes, "{from} to {to}");
+        }
+        let ambiguous = cast_exec(
+            &[
+                field("id", DataType::Int64, false),
+                field("v", DataType::Utf8, false),
+                field("v", DataType::Utf8, false),
+            ],
+            vec![
+                field("id", DataType::Int64, false),
+                field("v", DataType::Utf8, false),
+            ],
+        );
+        let bound = greater("id", 0, ScalarValue::Int64(Some(1)));
+        assert_eq!(
+            offered(&ambiguous, FilterPushdownPhase::Post, vec![bound]),
+            [None]
+        );
+    }
+
+    /// Two rows in two files, of which only the losing one holds a value the
+    /// cast rejects. The Top-K keeps the other, and its bound would prune the
+    /// second file, so the query must fail rather than answer.
+    #[tokio::test]
+    async fn a_losing_row_that_fails_its_cast_still_fails_a_topk() {
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::prelude::ParquetReadOptions;
+
+        let stored = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("code", DataType::Utf8, false),
+        ]));
+        let dir = tempfile::tempdir().expect("temporary directory");
+        for (file, id, code) in [("a", 9, "42"), ("b", 1, "bad-value")] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&stored),
+                vec![
+                    Arc::new(Int64Array::from(vec![id])),
+                    Arc::new(StringArray::from(vec![code])),
+                ],
+            )
+            .expect("stored batch");
+            let out = std::fs::File::create(dir.path().join(format!("{file}.parquet")))
+                .expect("parquet file");
+            let mut writer =
+                datafusion::parquet::arrow::ArrowWriter::try_new(out, Arc::clone(&stored), None)
+                    .expect("parquet writer");
+            writer.write(&batch).expect("parquet rows");
+            writer.close().expect("parquet footer");
+        }
+        // One partition reads "a" before "b", so the bound is set by then.
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let path = dir.path().to_str().expect("UTF-8 path");
+        ctx.register_parquet("t", path, ParquetReadOptions::default().schema(&stored))
+            .await
+            .expect("table registered");
+        for (code, rejects) in [(DataType::Utf8View, false), (DataType::Int64, true)] {
+            let scan = ctx
+                .sql("SELECT * FROM t")
+                .await
+                .expect("query plans")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let target = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("code", code, false),
+            ]));
+            // A Parquet scan may surface strings as views, so pin the input type.
+            let input = cast_over(scan, Arc::clone(&stored));
+            let order = LexOrdering::new([PhysicalSortExpr::new(
+                Arc::new(Column::new("id", 0)),
+                SortOptions::new(true, false),
+            )])
+            .expect("one sort key");
+            let topk: Arc<dyn ExecutionPlan> =
+                Arc::new(SortExec::new(order, cast_over(input, target)).with_fetch(Some(1)));
+            let plan = FilterPushdown::new_post_optimization()
+                .optimize(topk, &ConfigOptions::default())
+                .expect("runtime filters are placed");
+            let shown = displayable(plan.as_ref()).indent(true).to_string();
+            let result = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await;
+            if rejects {
+                let error = result.expect_err(&shown).to_string();
+                assert!(error.contains("bad-value"), "{error}");
+            } else {
+                // The same bound does reach a scan beneath a cast that cannot fail.
+                assert!(shown.contains("DynamicFilter"), "{shown}");
+                assert!(shown.lines().any(|line| {
+                    line.contains("DataSourceExec") && line.contains("DynamicFilter")
+                }));
+                let rows: usize = result
+                    .expect("no value is rejected")
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum();
+                assert_eq!(rows, 1);
+            }
+        }
     }
 }
