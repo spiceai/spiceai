@@ -1275,11 +1275,15 @@ mod tests {
     }
 
     /// Writes `batch` with the full tier plus [`StringSearchCounter`], with or without plan reuse,
-    /// and returns the file and how many times its string column was searched.
+    /// and returns the file and how many times its string column was searched. The count is shared
+    /// by every write of the process, so one such write runs at a time.
     async fn write_counting_string_searches(
         batch: &arrow::array::RecordBatch,
         plan_reuse: bool,
     ) -> (vortex::buffer::ByteBuffer, usize) {
+        static ONE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        let _one_write = ONE_WRITE.lock().await;
         let mut strategy = write_strategy(
             full_compressor_for(&CompressionStrategy::Btrblocks)
                 .with_new_scheme(&StringSearchCounter),
@@ -1339,6 +1343,64 @@ mod tests {
         );
         assert_eq!(read_file(file_with_reuse, &batch).await, batch);
         assert_eq!(read_file(file_without_reuse, &batch).await, batch);
+    }
+
+    /// A dictionary-encoded column is written as runs, one dictionary each, and a maintenance write
+    /// searches for the encoding of a run's values in every ninth run and replays it on the others
+    /// (the Vortex fork's shared choice for dictionary runs: `docs/dev/fork_patches.md`, vortex).
+    /// Without that a run's values are a one-block column of their own, so every run is searched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_reuses_the_encoding_choice_across_dictionary_runs() {
+        // Each string twice in a row, which a dictionary halves. 1 MiB of values fills one.
+        let distinct = 40_000;
+        let rows = arrow::array::UInt32Array::from_iter_values((0..2 * distinct).map(|i| i / 2));
+        let batch =
+            arrow::compute::take_record_batch(&keyed_strings(distinct as usize, 500), &rows)
+                .expect("repeat every row");
+
+        let (file_without_reuse, searches_without_reuse) =
+            write_counting_string_searches(&batch, false).await;
+        let (file_with_reuse, searches_with_reuse) =
+            write_counting_string_searches(&batch, true).await;
+        let runs = dictionary_runs(file_with_reuse.clone());
+        assert!(
+            runs >= 18 && dictionary_runs(file_without_reuse.clone()) == runs,
+            "{runs} dictionary runs"
+        );
+        assert!(
+            searches_without_reuse >= runs,
+            "without plan reuse the values of {runs} dictionary runs were searched only \
+             {searches_without_reuse} times, so the counter does not see each run's search"
+        );
+        assert!(
+            searches_with_reuse * 3 <= searches_without_reuse,
+            "{runs} dictionary runs: {searches_with_reuse} searches with plan reuse, \
+             {searches_without_reuse} without"
+        );
+        assert!(
+            file_with_reuse.len() * 100 <= file_without_reuse.len() * 105,
+            "the reusing write is {} bytes against {} for searching every run",
+            file_with_reuse.len(),
+            file_without_reuse.len()
+        );
+        assert_eq!(read_file(file_with_reuse, &batch).await, batch);
+        assert_eq!(read_file(file_without_reuse, &batch).await, batch);
+    }
+
+    /// How many dictionaries the columns of `file` are written with.
+    fn dictionary_runs(file: vortex::buffer::ByteBuffer) -> usize {
+        use vortex::file::OpenOptionsSessionExt;
+
+        write_session()
+            .open_options()
+            .open_buffer(file)
+            .expect("open the probe table")
+            .footer()
+            .layout()
+            .depth_first_traversal()
+            .map(|layout| layout.expect("read the layout tree"))
+            .filter(|layout| layout.encoding_id().as_ref() == "vortex.dict")
+            .count()
     }
 
     /// The rows of each string array [`RecordedFsst`] compressed, other than samples.
