@@ -692,14 +692,27 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
     if let Some(batch) = stream.next().await {
         rows += batch.expect("first batch").num_rows();
     }
-    let before = placed
-        .native
-        .get_table("orders")
-        .await
-        .expect("table")
-        .current_snapshot_id;
+    // The snapshot the reader reads and its files. A compaction retires them:
+    // it replaces the snapshot or, on this table with no primary key,
+    // commits in place, keeping the snapshot and taking files out of it.
+    let current = || async {
+        let table = placed.native.get_table("orders").await.expect("table");
+        let files: BTreeSet<String> = placed
+            .native
+            .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+            .await
+            .expect("the snapshot's files")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect();
+        (table.current_snapshot_id, files)
+    };
+    let (before, read) = current().await;
+    let retired = |(snapshot, files): &(String, BTreeSet<String>)| {
+        *snapshot != before || !read.is_subset(files)
+    };
     // The background pass may have compacted already; more appends give the
-    // explicit pass small files to replace the reader's snapshot with.
+    // explicit pass small files to replace the reader's files with.
     for i in 5..8 {
         placed
             .insert(i * 1000 + 1, (i + 1) * 1000)
@@ -717,27 +730,16 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
             .drain_in_flight_maintenance()
             .await
             .expect("drain");
-        if placed
-            .native
-            .get_table("orders")
-            .await
-            .expect("table")
-            .current_snapshot_id
-            != before
-        {
+        if retired(&current().await) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_ne!(
-        placed
-            .native
-            .get_table("orders")
-            .await
-            .expect("table")
-            .current_snapshot_id,
-        before,
-        "a compaction replaced the snapshot the reader reads"
+    let after = current().await;
+    assert!(
+        retired(&after),
+        "a compaction retired the snapshot or files the reader reads (reader: {before} {read:?}; \
+         now: {after:?})"
     );
     placed.table.sweep_retired_snapshot_dirs_now().await;
     let swept = sweep_and_reclaim(&placed.table).await;

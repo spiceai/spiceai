@@ -2854,22 +2854,34 @@ mod data_path {
         } else {
             Some(placed.table.hold_compaction().await)
         };
+        // The current snapshot and the files it names. A compaction replaces
+        // the snapshot, or, committed in place on this table with no primary
+        // key, keeps it and takes files out of it; an append only adds files.
         let current = || async {
-            shared
+            let snapshot = shared
                 .get_table("facts")
                 .await
                 .expect("the dataset reads")
-                .current_snapshot_id
+                .current_snapshot_id;
+            let files: std::collections::BTreeSet<String> = shared
+                .get_snapshot_files(placed.table.table_id(), &snapshot)
+                .await
+                .expect("the snapshot's files")
+                .into_iter()
+                .map(|file| file.file_path)
+                .collect();
+            (snapshot, files)
         };
         eventually("the dataset accepts appends again", || async {
             insert(&placed.ctx, "facts", 5001, 5500).await.is_ok()
         })
         .await;
-        let before_appends = current().await;
+        let (before_appends, mut seen) = current().await;
         for first in [5501, 6001, 6501] {
             insert(&placed.ctx, "facts", first, first + 499)
                 .await
                 .expect("an acknowledged append");
+            seen.extend(current().await.1);
         }
         let expected = vec![7000, 7000, sum_v(1, 7000, 0)];
         assert_eq!(
@@ -2897,7 +2909,8 @@ mod data_path {
             expected,
             "{what}: after maintenance"
         );
-        let compacted = current().await != before_appends;
+        let (after, files) = current().await;
+        let compacted = after != before_appends || !seen.is_subset(&files);
         let data_url = placed.data_url.clone();
         drop((placed, shared, native));
         let reopened: Arc<dyn MetadataCatalog> = Arc::new(catalog(&store).await);
@@ -2940,23 +2953,44 @@ mod data_path {
     }
 
     /// Whether a head write's newest record sets a table's current snapshot,
-    /// as a rewrite's own commit does.
+    /// as a whole-table rewrite's own commit does.
     fn sets_the_current_snapshot(payload: &object_store::PutPayload) -> bool {
+        newest_record_has(payload, |kind| {
+            matches!(kind, cayenne_metastore_actions::Kind::SetCurrentSnapshot(_))
+        })
+    }
+
+    /// Whether a head write's newest record commits a small-file rewrite: it
+    /// sets the current snapshot, or replaces files in place, as a pass over
+    /// a table with no primary key in this location does.
+    fn commits_a_small_file_rewrite(payload: &object_store::PutPayload) -> bool {
+        newest_record_has(payload, |kind| {
+            matches!(
+                kind,
+                cayenne_metastore_actions::Kind::SetCurrentSnapshot(_)
+                    | cayenne_metastore_actions::Kind::ReplaceFiles(_)
+            )
+        })
+    }
+
+    /// Whether a head write's newest record holds an action `wanted` accepts.
+    fn newest_record_has(
+        payload: &object_store::PutPayload,
+        wanted: impl Fn(&cayenne_metastore_actions::Kind) -> bool,
+    ) -> bool {
         use prost::Message;
         let head = object_store_occ::headlog::Head::decode(payload.as_ref().concat().as_slice())
             .expect("a head");
         head.window.last().is_some_and(|newest| {
-            record_actions(&newest.encoded).iter().any(|action| {
-                matches!(
-                    action.kind,
-                    Some(cayenne_metastore_actions::Kind::SetCurrentSnapshot(_))
-                )
-            })
+            record_actions(&newest.encoded)
+                .iter()
+                .any(|action| action.kind.as_ref().is_some_and(&wanted))
         })
     }
 
     /// A rewrite, of the whole table or of its small files, whose own commit,
-    /// the one that makes its output current, has an unknown outcome (landed or
+    /// the one that makes its output current (in place, for a small-file pass
+    /// over this table with no primary key), has an unknown outcome (landed or
     /// not) keeps every row, with and without a compaction of the appends that
     /// follow it, in memory and in a local directory.
     #[rstest::rstest]
@@ -2981,7 +3015,13 @@ mod data_path {
             appends_after_a_rewrite_with_an_unknown_outcome(
                 inner,
                 whole,
-                |faults, head| lose_a_commit(faults, head, landed, sets_the_current_snapshot),
+                |faults, head| {
+                    if whole {
+                        lose_a_commit(faults, head, landed, sets_the_current_snapshot)
+                    } else {
+                        lose_a_commit(faults, head, landed, commits_a_small_file_rewrite)
+                    }
+                },
                 compacts,
                 &what,
             )

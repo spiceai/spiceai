@@ -1329,6 +1329,38 @@ async fn test_composite_key_promotion_keeps_only_tombstones_that_hide_datalake_r
     Ok(())
 }
 
+/// Records `/tmp/contracts_warm.vortex` in the current snapshot of
+/// `table_id`, so a position-based deletion vector can name it: a delete names
+/// a live file, as one the engine plans does, and the catalog refuses a
+/// position delete of a file no live snapshot holds.
+async fn record_contracts_warm_file(
+    catalog: &Arc<dyn MetadataCatalog>,
+    table_id: &str,
+    table_name: &str,
+) -> TestResult<()> {
+    let snapshot_id = catalog.get_table(table_name).await?.current_snapshot_id;
+    catalog
+        .upsert_current_snapshot_files(
+            table_id,
+            &snapshot_id,
+            &[cayenne::metadata::SnapshotFile {
+                table_id: table_id.to_string(),
+                snapshot_id: snapshot_id.clone(),
+                file_path: "/tmp/contracts_warm.vortex".to_string(),
+                row_count: 10,
+                file_size_bytes: 100,
+                min_sequence: 0,
+                max_sequence: 0,
+                digest: None,
+                recorded_statistics: None,
+                partition_values: None,
+                sketch_pending: false,
+            }],
+        )
+        .await?;
+    Ok(())
+}
+
 /// A key-based (`source: None`) or position-based deletion vector of
 /// `table_id` at `sequence_number`.
 fn deletion_vector(
@@ -1426,6 +1458,7 @@ async fn datalake_catalog_contracts(
     // A promotion keeping the tombstones above 10: only the key-based vector
     // above the cutoff and the insert record above it survive, in the commit
     // that registers the manifest. The position-based vector goes regardless.
+    record_contracts_warm_file(&catalog, &table_id, "datalake_contracts_t").await?;
     for (path, sequence, source) in [
         ("/tmp/contracts_k5.arrow", 5, None),
         ("/tmp/contracts_k10.arrow", 10, None),
@@ -1476,6 +1509,7 @@ async fn datalake_catalog_contracts(
 
     // The merge's tombstone clear removes key-based vectors and insert records
     // at or below its cutoff and leaves every position-based vector.
+    record_contracts_warm_file(&catalog, &table_id, "datalake_contracts_t").await?;
     catalog
         .add_delete_file(deletion_vector(
             &table_id,

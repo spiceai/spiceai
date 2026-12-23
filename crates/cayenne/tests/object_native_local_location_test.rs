@@ -306,6 +306,34 @@ async fn write(
     );
 }
 
+/// The current snapshot of the table `name` and the files it names.
+async fn snapshot_and_files(
+    catalog: &Arc<dyn MetadataCatalog>,
+    name: &str,
+) -> (String, std::collections::BTreeSet<String>) {
+    let table = catalog.get_table(name).await.expect("stored table");
+    let files = catalog
+        .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+        .await
+        .expect("the snapshot's files")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    (table.current_snapshot_id, files)
+}
+
+/// Whether a compaction ran since `before` (a snapshot id) while the files in
+/// `seen` were named: it replaced the snapshot, or, committed in place on a
+/// table with no primary key, kept it and took a file out of it. An append
+/// only adds files.
+fn compacted_since(
+    before: &str,
+    seen: &std::collections::BTreeSet<String>,
+    (snapshot, files): &(String, std::collections::BTreeSet<String>),
+) -> bool {
+    snapshot != before || !seen.is_subset(files)
+}
+
 /// Two datasets placed in `location`, one keyed, one not: placement, writes at
 /// final keys, and exact rows after appends, an upsert, deletes, a compaction
 /// and a reopen from the location alone.
@@ -337,16 +365,9 @@ async fn placed_writes_and_reopen(location: &Location) {
     .await;
 
     // Appends, then a compaction of the current snapshot's small files (after a
-    // write, or the pass below), which rewrites it under a new snapshot id, then
-    // a delete.
-    let current = || async {
-        catalog
-            .get_table("events")
-            .await
-            .expect("stored table")
-            .current_snapshot_id
-    };
-    let before_compaction = current().await;
+    // write, or the pass below), which rewrites it under a new snapshot id or,
+    // for this table with no primary key, in place, then a delete.
+    let (before_compaction, mut seen) = snapshot_and_files(&catalog, "events").await;
     let mut events_rows = BTreeMap::new();
     for append in 0..5_i64 {
         let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
@@ -360,15 +381,23 @@ async fn placed_writes_and_reopen(location: &Location) {
             &events_rows,
         )
         .await;
+        seen.extend(snapshot_and_files(&catalog, "events").await.1);
     }
+    let mut passed = false;
     for _ in 0..40 {
-        if current().await != before_compaction
-            || events
-                .table
-                .compact_current_snapshot_small_files()
-                .await
-                .expect("compact")
-        {
+        if compacted_since(
+            &before_compaction,
+            &seen,
+            &snapshot_and_files(&catalog, "events").await,
+        ) {
+            break;
+        }
+        passed = events
+            .table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compact");
+        if passed {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -378,10 +407,14 @@ async fn placed_writes_and_reopen(location: &Location) {
         .drain_in_flight_maintenance()
         .await
         .expect("drain");
-    assert_ne!(
-        current().await,
+    let after = snapshot_and_files(&catalog, "events").await;
+    assert!(
+        compacted_since(&before_compaction, &seen, &after),
+        "the small files were compacted (the pass below rewrote: {passed}; snapshot {} -> {}; \
+         files seen {seen:?}, now {:?})",
         before_compaction,
-        "the small files were compacted into a new snapshot"
+        after.0,
+        after.1
     );
     assert_eq!(
         rows(&ctx, "events").await,
@@ -562,22 +595,12 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
             .expect("register");
         placed.push((name, keyed, data_url, table));
     }
-    let current = |name: &'static str| {
-        let catalog = Arc::clone(&catalog);
-        async move {
-            catalog
-                .get_table(name)
-                .await
-                .expect("stored table")
-                .current_snapshot_id
-        }
-    };
-
     // Appends commit into the current snapshot; a compaction (after a write,
-    // or the pass below) rewrites it under a new id.
+    // or the pass below) rewrites it under a new id or, for this table with no
+    // primary key, in place.
     let events = Arc::clone(&placed[0].3);
     let orders = Arc::clone(&placed[1].3);
-    let before_compaction = current("events").await;
+    let (before_compaction, mut seen) = snapshot_and_files(&catalog, "events").await;
     let mut events_rows = BTreeMap::new();
     for append in 0..5_i64 {
         let (first, last) = (append * 1000 + 1, append * 1000 + 1000);
@@ -587,21 +610,29 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
             &format!("INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
         )
         .await;
+        seen.extend(snapshot_and_files(&catalog, "events").await.1);
         events.drain_in_flight_maintenance().await.expect("drain");
     }
     for _ in 0..40 {
-        if current("events").await != before_compaction
-            || events
-                .compact_current_snapshot_small_files()
-                .await
-                .expect("compact")
+        if compacted_since(
+            &before_compaction,
+            &seen,
+            &snapshot_and_files(&catalog, "events").await,
+        ) || events
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compact")
         {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     events.drain_in_flight_maintenance().await.expect("drain");
-    let compacted = current("events").await != before_compaction;
+    let compacted = compacted_since(
+        &before_compaction,
+        &seen,
+        &snapshot_and_files(&catalog, "events").await,
+    );
 
     // A keyed dataset: appends, then a key delete.
     let mut orders_rows = BTreeMap::new();
