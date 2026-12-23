@@ -1288,6 +1288,9 @@ mod tests {
     use vortex::session::VortexSession;
 
     use super::*;
+    use crate::CachedTerm;
+    use crate::KnownRows;
+    use crate::RecordRows;
     use crate::VortexAccessPlan;
     use crate::convert::exprs::DefaultExpressionConvertor;
     use crate::persistent::reader::DefaultVortexReaderFactory;
@@ -3596,12 +3599,20 @@ mod tests {
         matches: RoaringTreemap,
     }
 
+    /// One term of the conjunct, the rows known of it, and where to record the
+    /// rows a scan evaluates, unless the provider keeps none.
+    #[derive(Debug)]
+    struct Term {
+        expr: PhysicalExprRef,
+        known: Option<KnownRows>,
+        observed: Option<Arc<Mutex<Observed>>>,
+    }
+
     #[derive(Debug)]
     struct PartialProvider {
         conjunct: PhysicalExprRef,
         rows: u64,
-        known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
-        observed: Arc<Mutex<Observed>>,
+        terms: Vec<Term>,
     }
 
     #[async_trait::async_trait]
@@ -3612,20 +3623,25 @@ mod tests {
             _predicate: Option<&PhysicalExprRef>,
             _evaluator: &Arc<dyn VortexConjunctEvaluator>,
         ) -> Option<Arc<VortexAccessPlan>> {
-            let observed = Arc::clone(&self.observed);
             let expected_rows = self.rows;
-            VortexAccessPlan::cache_conjunct(
-                file,
-                &self.conjunct,
-                self.known.clone(),
-                move |rows, reused, covered, matches| {
-                    assert_eq!(rows, expected_rows);
-                    let mut observed = observed.lock();
-                    observed.reused += reused;
-                    observed.evaluated |= covered;
-                    observed.matches |= matches;
-                },
-            );
+            let terms = self
+                .terms
+                .iter()
+                .map(|term| CachedTerm {
+                    term: Arc::clone(&term.expr),
+                    known: term.known.clone(),
+                    record: term.observed.clone().map(|observed| -> RecordRows {
+                        Arc::new(move |rows, reused, covered, matches| {
+                            assert_eq!(rows, expected_rows);
+                            let mut observed = observed.lock();
+                            observed.reused += reused;
+                            observed.evaluated |= covered;
+                            observed.matches |= matches;
+                        })
+                    }),
+                })
+                .collect();
+            VortexAccessPlan::cache_conjunct(file, &self.conjunct, terms);
             None
         }
     }
@@ -3642,8 +3658,14 @@ mod tests {
         let provider = Arc::new(PartialProvider {
             conjunct: Arc::clone(predicate),
             rows,
-            known: known.map(|(covered, matches)| (Arc::new(covered), Arc::new(matches))),
-            observed: Arc::clone(&observed),
+            terms: vec![Term {
+                expr: Arc::clone(predicate),
+                known: known.map(|(covered, matches)| KnownRows {
+                    covered: Some(Arc::new(covered)),
+                    matches: Arc::new(matches),
+                }),
+                observed: Some(Arc::clone(&observed)),
+            }],
         });
         let kept = a_per_split(store, schema, splits, predicate, Some(provider)).await?;
         Ok((kept.concat(), std::mem::take(&mut *observed.lock())))
@@ -3673,12 +3695,18 @@ mod tests {
         opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
         opener.key_column = Some(Arc::from("a"));
         let observed = Arc::new(Mutex::new(Observed::default()));
-        let known = Arc::new([42].into_iter().collect());
+        let known: Arc<RoaringTreemap> = Arc::new([42].into_iter().collect());
         opener.runtime_access_plan_provider = Some(Arc::new(PartialProvider {
             conjunct: logical2physical(&like, &schema),
             rows: 24_576,
-            known: Some((Arc::clone(&known), known)),
-            observed: Arc::clone(&observed),
+            terms: vec![Term {
+                expr: logical2physical(&like, &schema),
+                known: Some(KnownRows {
+                    covered: Some(Arc::clone(&known)),
+                    matches: known,
+                }),
+                observed: Some(Arc::clone(&observed)),
+            }],
         }));
         take_point_reads();
         let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
@@ -3734,6 +3762,107 @@ mod tests {
         assert_eq!(observed.reused, 3);
         assert_eq!(observed.evaluated, [8, 4_104, 8_199].into_iter().collect());
         assert_eq!(observed.matches, [8_199].into_iter().collect());
+        Ok(())
+    }
+
+    /// Each branch of a disjunction is evaluated only over the selected rows it
+    /// is missing, a branch over a column the file lacks included, and a row is
+    /// kept when any branch is TRUE for it, whichever of the others are NULL.
+    #[tokio::test]
+    async fn partial_disjunction_evaluates_each_branch_where_it_is_missing() -> anyhow::Result<()> {
+        use vortex::scan::selection::Selection;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "branches.vortex";
+        let batch = record_batch!(
+            ("a", Int32, vec![0, 1, 2, 3, 4, 5, 6]),
+            (
+                "p",
+                Utf8,
+                vec![
+                    Some("x-a"),
+                    Some("x-a"),
+                    None,
+                    Some("x-c"),
+                    None,
+                    Some("x-a"),
+                    Some("x")
+                ]
+            ),
+            (
+                "q",
+                Utf8,
+                vec![
+                    None,
+                    None,
+                    Some("y-d"),
+                    Some("y"),
+                    None,
+                    Some("y-d"),
+                    Some("y-d")
+                ]
+            )
+        )?;
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("absent", DataType::Utf8, true)));
+        let schema = TableSchema::from(Arc::new(Schema::new(fields)));
+        let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
+        let mut file = PartitionedFile::new(path.to_string(), size);
+        let selected = [0, 2, 3, 4, 5, 6].into_iter().collect();
+        file.extensions.insert(
+            VortexAccessPlan::default().with_selection(Selection::IncludeRoaring(selected)),
+        );
+
+        let branches = [
+            col("p").like(lit("%-a%")),
+            col("q").like(lit("%-d%")),
+            col("absent").like(lit("%-z%")),
+            col("p").like(lit("%-c%")),
+        ];
+        let conjunct = branches
+            .iter()
+            .cloned()
+            .reduce(datafusion::logical_expr::Expr::or)
+            .expect("branches");
+        let conjunct = logical2physical(&conjunct, schema.table_schema());
+        let bitmap = |rows: &[u64]| Arc::new(rows.iter().copied().collect::<RoaringTreemap>());
+        let every_row = KnownRows {
+            covered: None,
+            matches: bitmap(&[0, 1, 5]),
+        };
+        let some_rows = KnownRows {
+            covered: Some(bitmap(&[0, 1, 2, 3])),
+            matches: bitmap(&[2]),
+        };
+        let observed: [_; 3] = std::array::from_fn(|_| Arc::new(Mutex::new(Observed::default())));
+        let terms = branches
+            .iter()
+            .zip([Some(every_row), Some(some_rows), None, None])
+            .enumerate()
+            .map(|(i, (branch, known))| Term {
+                expr: logical2physical(branch, schema.table_schema()),
+                known,
+                observed: observed.get(i).cloned(),
+            })
+            .collect();
+        let provider = Arc::new(PartialProvider {
+            conjunct: Arc::clone(&conjunct),
+            rows: 7,
+            terms,
+        });
+        let uncached = a_per_split(&store, &schema, &[file.clone()], &conjunct, None).await?;
+        let kept = a_per_split(&store, &schema, &[file], &conjunct, Some(provider)).await?;
+        assert_eq!(uncached, [[0, 2, 3, 5, 6]]);
+        assert_eq!(kept, uncached);
+
+        let seen = observed.map(|observed| std::mem::take(&mut *observed.lock()));
+        let rows = |rows: &RoaringTreemap| rows.iter().collect::<Vec<_>>();
+        assert_eq!(seen.each_ref().map(|seen| seen.reused), [6, 3, 0]);
+        assert_eq!(rows(&seen[0].evaluated), [0_u64; 0]);
+        assert_eq!(rows(&seen[1].evaluated), [4, 5, 6]);
+        assert_eq!(rows(&seen[1].matches), [5, 6]);
+        assert_eq!(rows(&seen[2].evaluated), [0, 2, 3, 4, 5, 6]);
+        assert_eq!(rows(&seen[2].matches), [0_u64; 0]);
         Ok(())
     }
 

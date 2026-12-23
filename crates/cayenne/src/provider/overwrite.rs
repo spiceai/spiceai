@@ -120,7 +120,7 @@ pub struct PreparedOverwrite {
     /// The new snapshot's manifest, for the commit to record; `None` when it is
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
-    full_text_run: Option<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
@@ -354,7 +354,7 @@ impl PreparedOverwrite {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: self.full_text_run.as_ref(),
+                        full_text_runs: &self.full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
                 table_statistics.as_ref(),
@@ -870,7 +870,7 @@ impl CayenneTableProvider {
                     delete_files: Vec::new(),
                     position_deletions: HashMap::new(),
                     manifest: None,
-                    full_text_run: None,
+                    full_text_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
                     publication: tokio::sync::Mutex::new(Publication::Unattempted),
@@ -932,11 +932,6 @@ impl CayenneTableProvider {
         // names them, so a stop before that record leaves them for the next
         // open to sketch.
         let write_policy = write_policy.marking_unsketched();
-
-        let write_policy = super::delta_encoding::WritePolicy {
-            observe_full_text: true,
-            ..write_policy
-        };
 
         // A first load has no rows of its own to cut split points from; it may
         // take them from the head of its input instead (`input_range_plan`).
@@ -1139,7 +1134,7 @@ impl CayenneTableProvider {
             }
         };
 
-        let full_text_run = match self
+        let full_text_runs = match self
             .stage_full_text_run(
                 &new_snapshot_id,
                 &new_snapshot_id,
@@ -1176,7 +1171,7 @@ impl CayenneTableProvider {
             delete_files,
             position_deletions,
             manifest,
-            full_text_run,
+            full_text_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,
             publication: tokio::sync::Mutex::new(Publication::Unattempted),
