@@ -1,4 +1,4 @@
-name: cdc-keys-and-column-types
+name: cdc-mixed-case-primary-key
 duration: 90s
 description: >
   MySQL and PostgreSQL CDC keep accelerated tables equal to the source, in
@@ -36,7 +36,7 @@ variants:
 spicepod:
   version: v1
   kind: Spicepod
-  name: cdc-keys-and-column-types
+  name: cdc-mixed-case-primary-key
   datasets:
     - from: mysql:lower_pk
       name: lower_pk
