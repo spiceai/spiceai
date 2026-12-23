@@ -620,6 +620,7 @@ pub struct CayenneAccelerator {
     /// sibling when another instance already owned it).
     isolated_dirs: parking_lot::Mutex<HashMap<String, String>>,
     footer_cache_mb: Option<usize>,
+    spill_compression: datafusion::config::SpillCompression,
     /// The cluster membership of this process. A scheduler or executor keeps the
     /// SQLite metastore under `cayenne_vnext` (see [`Self::metastore_type_for`]).
     cluster_role: Option<runtime_component::ClusterRole>,
@@ -2283,6 +2284,7 @@ impl CayenneAccelerator {
     #[must_use]
     pub fn from_runtime_config(config: &data_accelerator_api::CayenneRuntimeConfig) -> Self {
         let mut accelerator = Self::with_footer_cache_mb(config.footer_cache_mb);
+        accelerator.spill_compression = config.spill_compression;
         accelerator.cluster_role.clone_from(&config.cluster_role);
         accelerator
     }
@@ -2307,6 +2309,7 @@ impl CayenneAccelerator {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             isolated_dirs: parking_lot::Mutex::new(HashMap::new()),
             footer_cache_mb,
+            spill_compression: datafusion::config::SpillCompression::default(),
             cluster_role: None,
             compaction_semaphore: cayenne::compaction_budget(),
             inherited_snapshot_dir_pins: parking_lot::Mutex::new(HashMap::new()),
@@ -2746,6 +2749,23 @@ impl CayenneAccelerator {
             .is_some_and(|acceleration| uses_small_write_refresh_profile(source, acceleration));
         let workload = autotune::WorkloadProfile::hardware_only(small_write);
         Self::get_vortex_config_with_footer_cache(table_name, source, None, &workload).await
+    }
+
+    async fn table_config(
+        &self,
+        table_name: &str,
+        source: &dyn AccelerationSource,
+        workload: &autotune::WorkloadProfile,
+    ) -> Result<cayenne::metadata::VortexConfig> {
+        let mut config = Self::get_vortex_config_with_footer_cache(
+            table_name,
+            source,
+            self.footer_cache_mb,
+            workload,
+        )
+        .await?;
+        config.spill_compression = self.spill_compression;
+        Ok(config)
     }
 
     async fn get_vortex_config_with_footer_cache(
@@ -3883,13 +3903,7 @@ impl CayenneAccelerator {
             on_conflict.as_ref(),
         )
         .with_placement(placement);
-        let mut vortex_config = Self::get_vortex_config_with_footer_cache(
-            table_name,
-            source,
-            self.footer_cache_mb,
-            &workload,
-        )
-        .await?;
+        let mut vortex_config = self.table_config(table_name, source, &workload).await?;
         if layout == PartitionLayout::FileTags
             && let Some(acceleration) = acceleration
         {
@@ -6253,13 +6267,7 @@ impl DataAccelerator for CayenneAccelerator {
                 &stored_primary_keys,
                 partition_on_conflict.as_ref(),
             );
-            let mut vortex_config = Self::get_vortex_config_with_footer_cache(
-                &table_name,
-                source,
-                self.footer_cache_mb,
-                &workload,
-            )
-            .await?;
+            let mut vortex_config = self.table_config(&table_name, source, &workload).await?;
             // Partitioned tables are excluded from v1 schema evolution
             // (per-partition catalog tables would evolve lazily as each
             // partition opens, leaving mixed schemas across partitions); keep
@@ -8564,7 +8572,7 @@ mod tests {
         let configured = |mb| {
             CayenneAccelerator::from_runtime_config(&CayenneRuntimeConfig {
                 footer_cache_mb: mb,
-                cluster_role: None,
+                ..CayenneRuntimeConfig::default()
             })
             .footer_cache_mb
         };
@@ -8594,8 +8602,8 @@ mod tests {
     /// `register_data_accelerator!` ignores its argument, so registering through it would
     /// build the engine with `new()` and drop the operator's setting while every direct
     /// test stayed green. This goes through the constructor the slice actually holds.
-    #[test]
-    fn the_registered_constructor_forwards_the_runtime_config() {
+    #[tokio::test]
+    async fn the_registered_constructor_forwards_the_runtime_config() {
         use data_accelerator_api::{
             AcceleratorRuntimeConfig, CayenneRuntimeConfig, DATA_ACCELERATOR_REGISTRATIONS,
         };
@@ -8608,6 +8616,7 @@ mod tests {
         let built =
             (registration.constructor)(&AcceleratorRuntimeConfig::Cayenne(CayenneRuntimeConfig {
                 footer_cache_mb: Some(321),
+                spill_compression: datafusion::config::SpillCompression::Zstd,
                 cluster_role: None,
             }))
             .expect("the Cayenne registration accepts Cayenne configuration");
@@ -8616,8 +8625,21 @@ mod tests {
             .downcast_ref::<CayenneAccelerator>()
             .expect("the Cayenne registration builds a CayenneAccelerator");
 
+        let source = TestAccelerationSource::new("orders").with_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            ..Default::default()
+        });
+        let config = cayenne
+            .table_config("orders", &source, &autotune::WorkloadProfile::default())
+            .await
+            .expect("build the table config used for both base tables and partitions");
         assert_eq!(
-            cayenne.footer_cache_mb(),
+            config.spill_compression,
+            datafusion::config::SpillCompression::Zstd
+        );
+        assert_eq!(
+            config.footer_cache_mb,
             Some(321),
             "the registered constructor must pass the runtime config to the engine"
         );
@@ -9254,8 +9276,8 @@ mod tests {
 
         let executor =
             CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
-                footer_cache_mb: None,
                 cluster_role: Some(runtime_component::ClusterRole::Executor),
+                ..data_accelerator_api::CayenneRuntimeConfig::default()
             });
         executor
             .validate_init(&source)
