@@ -1570,8 +1570,36 @@ watch_for_signals() {
 # The process that started this script. On a remote run that is the `Sign off`
 # step's own shell, which lives exactly as long as the step does.
 #
-# Seeded from the environment so the unit tests can name a process of their own.
-SIGNOFF_LAUNCHER_PID="${SIGNOFF_LAUNCHER_PID:-$PPID}"
+# Read from the shell and never from the environment: a value inherited from a
+# caller would name some other process, and every remote run would then read as
+# cut short and publish nothing. The unit tests name a process through
+# launcher_gone's arguments instead.
+SIGNOFF_LAUNCHER_PID="$PPID"
+
+# Set once the step has been seen to have ended. A step does not come back, so
+# every later reading agrees with the first, whether or not the process table
+# can still be read: the job's teardown is reaping processes by then, and a
+# second reading that failed would publish the verdict the first one withheld.
+SIGNOFF_STEP_ENDED=""
+
+# Prints the parent of process $1, or fails. Linux answers from /proc, so the
+# reading does not depend on which `ps` a runner image carries (BusyBox's has
+# no `-p`); macOS has no /proc and answers from `ps`.
+parent_pid_of() {
+  local pid="$1" stat parent
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    # The command name sits in parentheses and may itself hold spaces and
+    # parentheses; the fields after the last ")" are the state, then the parent.
+    stat="$(<"/proc/${pid}/stat")" || return 1
+    stat="${stat##*) }"
+    read -r _ parent _ <<<"$stat" || return 1
+  else
+    parent="$(ps -o ppid= -p "$pid" 2>/dev/null)" || return 1
+    parent="${parent//[[:space:]]/}"
+  fi
+  [[ "$parent" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$parent"
+}
 
 # True when the step that started this run has ended while the run is still
 # going: the process that started this script is no longer its parent.
@@ -1590,20 +1618,23 @@ SIGNOFF_LAUNCHER_PID="${SIGNOFF_LAUNCHER_PID:-$PPID}"
 #
 # Remote runs only, as the signal handler is: a local run whose terminal has
 # closed is still its developer's run, and its verdict stands. A parent that
-# cannot be read is not a parent that is gone, so a failed `ps` leaves the
-# classification to the other readings.
+# cannot be read is not a parent that is gone, so a failed reading leaves the
+# classification to the other readings, and says so on the debug channel the
+# remote run keeps on: without that line nothing would show the check was inert.
 #
 # Usage: launcher_gone [<pid of this run>] [<pid that started it>]
 launcher_gone() {
   is_remote_run || return 1
+  [[ -z "$SIGNOFF_STEP_ENDED" ]] || return 0
   # `$$` is this script's own shell in a command substitution too, which is
   # where failure_kind runs.
   local self="${1:-$$}" launcher="${2:-$SIGNOFF_LAUNCHER_PID}" parent
-  [[ "$launcher" =~ ^[0-9]+$ ]] || return 1
-  parent="$(ps -o ppid= -p "$self" 2>/dev/null)" || return 1
-  parent="${parent//[[:space:]]/}"
-  [[ "$parent" =~ ^[0-9]+$ ]] || return 1
-  [[ "$parent" != "$launcher" ]]
+  if [[ ! "$launcher" =~ ^[0-9]+$ ]] || ! parent="$(parent_pid_of "$self")"; then
+    debug "could not read the parent of process ${self} (started by '${launcher}'), so whether the step that started this run has ended is unknown — taking it as still running"
+    return 1
+  fi
+  [[ "$parent" != "$launcher" ]] || return 1
+  SIGNOFF_STEP_ENDED=1
 }
 
 # Names what broke in a check run that did not pass, given run_checks' exit
