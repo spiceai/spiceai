@@ -1673,11 +1673,21 @@ impl RefreshTask {
             } else if let Some(period) = refresh.period {
                 // The window's start says nothing about the partition its oldest
                 // rows are in. A row already stored at or before the start does.
+                // The load itself needs no stored row: when they cannot be read,
+                // the time column alone bounds it, which reads more of the source
+                // and never fewer rows.
                 let start = get_timestamp(SystemTime::now() - period);
                 let partition = self
                     .partition_mark(&refresh, start)
                     .await
-                    .map_err(RetryError::permanent)?;
+                    .unwrap_or_else(|e| {
+                        tracing::debug!(
+                            "The refresh of {} {} reads its source without a bound on its partition column, because its stored rows could not be read: {e}",
+                            self.component_type(),
+                            self.dataset_name,
+                        );
+                        PartitionMark::Unbounded
+                    });
                 filters.push(window_filter(converter, start, partition, &refresh));
             }
         }
@@ -3366,7 +3376,7 @@ impl RefreshTask {
             Ok(None) => Ok(PartitionMark::Unbounded),
             Err(e) => {
                 tracing::debug!(
-                    "The append refresh of {} {} reads its source without a bound on partition column '{partition_column}': {e}",
+                    "The refresh of {} {} reads its source without a bound on partition column '{partition_column}': {e}",
                     self.component_type(),
                     self.dataset_name,
                 );
