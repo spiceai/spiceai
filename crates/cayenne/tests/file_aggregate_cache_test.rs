@@ -44,7 +44,10 @@ use crate::common;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, TimestampNanosecondArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampNanosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use cayenne::json_shred::CayenneJsonKeyRewrite;
@@ -58,6 +61,8 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion::scalar::ScalarValue;
+use datafusion_table_providers::util::column_reference::ColumnReference;
+use datafusion_table_providers::util::on_conflict::OnConflict;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -200,6 +205,9 @@ const ZERO_BY_DESIGN: &[&str] = &["nulls", "empty"];
 
 /// The statements whose 15-minute window holds whole files to cache.
 const FIFTEEN_MINUTE_STATEMENTS: u64 = 11;
+/// Those among them whose files' states are small by their form: `warnings_15m`,
+/// `buckets` and `timeouts`.
+const SMALL_STATEMENTS: u64 = 3;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -511,6 +519,7 @@ impl Fixture {
                 fifteen.inserts += after.inserts - before.inserts;
                 fifteen.unproven_files += after.unproven_files - before.unproven_files;
                 fifteen.fresh_files += after.fresh_files - before.fresh_files;
+                fifteen.proofs += after.proofs - before.proofs;
                 fifteen.statements.push(format!(
                     "{name}: hits {} fills {} fresh {} unproven {}",
                     after.hits - before.hits,
@@ -533,6 +542,8 @@ struct Phase {
     inserts: u64,
     unproven_files: u64,
     fresh_files: u64,
+    /// Files opened to prove the window's bound on them.
+    proofs: u64,
     statements: Vec<String>,
 }
 
@@ -626,7 +637,8 @@ fn compare_within(
     Ok(())
 }
 
-/// The sequence a dashboard drives: two runs (the second admits and fills),
+/// The sequence a dashboard drives: two runs (the first fills the small
+/// statements' files, the second admits the others and fills theirs),
 /// new files, compaction, a window that cuts a file, and position deletes;
 /// every answer exact.
 async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> TestResult {
@@ -640,20 +652,29 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
     table.assert_wrapped(&window_a).await?;
     let first = table.run(&window_a, "first run").await?;
     assert_eq!(
-        (first.runs, first.hits, first.fills),
-        (0, 0, 0),
-        "a shape's first run executes the aggregate without consulting the cache: {first:?}"
+        (first.runs, first.hits, first.fills, first.inserts),
+        (
+            SMALL_STATEMENTS,
+            0,
+            2 * SMALL_STATEMENTS,
+            2 * SMALL_STATEMENTS
+        ),
+        "only a small shape's first run consults the cache, and fills files 2 and 3: {first:?}"
     );
     let second = table.run(&window_a, "second run").await?;
     assert_eq!(
         second.runs, FIFTEEN_MINUTE_STATEMENTS,
         "every 15-minute statement consults the cache from its second run: {second:?}"
     );
-    assert_eq!(second.hits, 0, "nothing was cached before: {second:?}");
+    assert_eq!(
+        second.hits,
+        2 * SMALL_STATEMENTS,
+        "only the small statements' files were cached before: {second:?}"
+    );
     assert_eq!(
         second.fills,
-        2 * FIFTEEN_MINUTE_STATEMENTS,
-        "the second run fills files 2 and 3 for every 15-minute statement: {second:?}"
+        2 * (FIFTEEN_MINUTE_STATEMENTS - SMALL_STATEMENTS),
+        "the second run fills files 2 and 3 for every other 15-minute statement: {second:?}"
     );
     assert_eq!(
         second.inserts, second.fills,
@@ -702,6 +723,11 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
         edge_hit.unproven_files >= FIFTEEN_MINUTE_STATEMENTS,
         "file 5, cut by the window's edge, is read by every run: {edge_hit:?}"
     );
+    assert_eq!(
+        [&second, &third, &compacted, &edge_fill, &edge_hit].map(|phase| phase.proofs),
+        [0; 5],
+        "the statistics each file was listed with decide the window's bound, so no file is opened to prove it"
+    );
 
     // Position deletes in files 5 and 6: file 6's entry no longer matches its
     // deleted rows, so it is filled again under its new deletions.
@@ -715,6 +741,11 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
     assert_eq!(
         deleted_hit.hits, FIFTEEN_MINUTE_STATEMENTS,
         "file 6 is answered from its entry under the new deletions: {deleted_hit:?}"
+    );
+    // Deletes leave a listed null count an estimate, which proves nothing.
+    assert!(
+        deleted_hit.proofs >= FIFTEEN_MINUTE_STATEMENTS,
+        "file 6's own footer proves the window's bound on it: {deleted_hit:?}"
     );
     Ok(())
 }
@@ -849,12 +880,24 @@ fn an_oversized_shape_stops_consulting_the_cache_sqlite() -> Result<(), String> 
 type RunCounts = (u64, u64, u64, u64, u64);
 
 /// A range no file's statistics prove is proven once per file: the shape's
-/// first consulting run opens every file to prove it, later runs execute the
-/// aggregate directly without opening any, a run after an insert opens only
-/// the new file, and a range of the same shape that every file proves is still
-/// answered from the cache. Every answer is the oracle's.
-async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) -> TestResult {
+/// first consulting run finds every file unproven, later runs execute the
+/// aggregate directly, a run after an insert proves only the new file, and a
+/// range of the same shape that every file proves is still answered from the
+/// cache. With files listed without statistics, each of those proofs opens its
+/// file; with statistics, none does. Every answer is the oracle's.
+async fn a_range_no_file_proves_is_proven_once_per_file(
+    fixture: TestFixture,
+    listed_statistics: bool,
+) -> TestResult {
     let mut table = Fixture::new(&fixture).await?;
+    table
+        .ctx
+        .sql(&format!(
+            "SET datafusion.execution.collect_statistics = {listed_statistics}"
+        ))
+        .await?
+        .collect()
+        .await?;
     for k in 0..3 {
         table.insert(file_rows(k)?).await?;
     }
@@ -885,7 +928,8 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
         }
     }
 
-    // (statement, files inserted before it, what the run did)
+    // (statement, files inserted before it, what the run did when each proof
+    // opens its file)
     let steps: [(&String, i64, RunCounts); 9] = [
         // The shape's first run executes the aggregate directly.
         (&unproven, 0, (0, 0, 0, 0, 0)),
@@ -893,7 +937,7 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
         (&unproven, 0, (1, 3, 3, 0, 0)),
         // Every file is known unproven: the aggregate runs directly.
         (&unproven, 0, (0, 0, 0, 0, 0)),
-        // Only the new file is opened.
+        // Only the new file is proven.
         (&unproven, 1, (1, 1, 4, 0, 0)),
         (&unproven, 0, (0, 0, 0, 0, 0)),
         // The same shape under another range consults the cache and fills it.
@@ -922,8 +966,11 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
             after.fills - before.fills,
             after.hits - before.hits,
         );
+        let (runs, opened, unproven_files, fills, hits) = expected;
+        let opened = if listed_statistics { 0 } else { opened };
         assert_eq!(
-            observed, expected,
+            observed,
+            (runs, opened, unproven_files, fills, hits),
             "step {step}: (consulted, proofs, unproven files, fills, hits) of {sql}"
         );
     }
@@ -932,9 +979,191 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
 
 #[test]
 fn a_range_no_file_proves_is_proven_once_per_file_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, |fixture| {
+        a_range_no_file_proves_is_proven_once_per_file(fixture, true)
+    })
+}
+
+#[test]
+fn a_range_no_listed_file_proves_is_proven_once_per_footer_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, |fixture| {
+        a_range_no_file_proves_is_proven_once_per_file(fixture, false)
+    })
+}
+
+/// Rows `ids` of a table whose `n` is an `Int32`, or, once `widened`, an
+/// `Int64` beside an added `Float64` column `ratio`, `ratio(id)` in each row.
+fn measured_rows(
+    ids: std::ops::Range<i32>,
+    widened: bool,
+    ratio: impl Fn(i32) -> Option<f64>,
+) -> TestResult<RecordBatch> {
+    let service: StringArray = ids.clone().map(|id| Some(format!("s{}", id % 5))).collect();
+    let columns: Vec<ArrayRef> = if widened {
+        vec![
+            Arc::new(service),
+            Arc::new(Int64Array::from_iter_values(ids.clone().map(i64::from))),
+            Arc::new(ids.map(ratio).collect::<Float64Array>()),
+        ]
+    } else {
+        vec![
+            Arc::new(service),
+            Arc::new(Int32Array::from_iter_values(ids)),
+        ]
+    };
+    Ok(RecordBatch::try_new(measured_schema(widened), columns)?)
+}
+
+fn measured_schema(widened: bool) -> SchemaRef {
+    let mut fields = vec![Field::new("service", DataType::Utf8, true)];
+    if widened {
+        fields.push(Field::new("n", DataType::Int64, true));
+        fields.push(Field::new("ratio", DataType::Float64, true));
+    } else {
+        fields.push(Field::new("n", DataType::Int32, true));
+    }
+    Arc::new(Schema::new(fields))
+}
+
+/// Files listed with statistics that say nothing of the filter's column — it
+/// was added after they were written, or holds a NaN, which leaves its bounds
+/// out — are opened and stay unproven, while a file whose type was widened, one
+/// with a NULL and one the statistics prove are decided without being opened.
+/// Every answer is the oracle's.
+async fn ranges_over_evolved_columns_match_the_oracle(fixture: TestFixture) -> TestResult {
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                shared_runtime_env(),
+                CreateTableOptions {
+                    table_name: "measured".to_string(),
+                    schema: measured_schema(false),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path("measured"),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 0,
+                        compaction_background_interval_ms: 0,
+                        compaction_trigger_files: 1000,
+                        dynamic_tuning: false,
+                        ..VortexConfig::default()
+                    },
+                },
+            )
+            .await?,
+    );
+    common::insert_batch(table.as_ref(), measured_rows(0..600, false, |_| None)?).await?;
+    let evolution = arrow_tools::schema_evolution::EvolutionContext {
+        constraint_columns: &[],
+    };
+    let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) =
+        arrow_tools::schema_evolution::classify(
+            &measured_schema(false),
+            &measured_schema(true),
+            &evolution,
+        )
+    else {
+        return Err("widening `n` and adding a nullable column must classify as a widening".into());
+    };
+    table.evolve_schema_live(&plan).await?;
+    let ratio = |id: i32| Some(f64::from(id) / 1000.0);
+    let evolved = [
+        measured_rows(600..1200, true, ratio)?,
+        measured_rows(1200..1800, true, |id| {
+            if id == 1500 {
+                Some(f64::NAN)
+            } else {
+                ratio(id)
+            }
+        })?,
+        measured_rows(1800..2400, true, |id| {
+            (id != 2000).then(|| ratio(id)).flatten()
+        })?,
+    ];
+    for batch in &evolved {
+        common::insert_batch(table.as_ref(), batch.clone()).await?;
+    }
+    let ctx = session(true)?;
+    ctx.register_table("measured", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let oracle = session(false)?;
+    let mut oracle_rows = vec![measured_rows(0..600, true, |_| None)?];
+    oracle_rows.extend(evolved);
+    oracle.register_table(
+        "measured",
+        Arc::new(MemTable::try_new(measured_schema(true), vec![oracle_rows])?),
+    )?;
+
+    // A scan learns which columns each file stores as dictionaries, which the
+    // shape of every later plan includes.
+    let services = "SELECT count(DISTINCT service) AS n FROM measured";
+    assert_eq!(
+        rendered(&ctx, services).await?,
+        rendered(&oracle, services).await?
+    );
+
+    // (range, what its second run did): four files, of which the first was
+    // written before the widening, the third holds a NaN and the fourth a NULL.
+    let cases: [(&str, RunCounts); 4] = [
+        // Every file proves it, the first by its widened bounds.
+        ("n >= 0", (1, 0, 0, 4, 0)),
+        // The first file straddles it, the others prove it.
+        ("n > 300", (1, 0, 1, 0, 3)),
+        // The first file has no `ratio` and the third no bounds for it, so both
+        // are opened; neither they nor the fourth, with a NULL, prove it.
+        ("ratio >= 0", (1, 2, 3, 0, 1)),
+        ("ratio < 100", (1, 2, 3, 0, 1)),
+    ];
+    for (range, expected) in cases {
+        let sql = format!(
+            "SELECT service, count(*) AS n FROM measured WHERE {range} \
+             GROUP BY service ORDER BY service"
+        );
+        let answer = rendered(&oracle, &sql).await?;
+        assert!(!answer.is_empty(), "{range}: the oracle has rows");
+        let plan = rendered(&ctx, &format!("EXPLAIN {sql}")).await?;
+        assert!(
+            format!("{plan:?}").contains("CayenneFileAggregateExec"),
+            "{range}: the partial aggregate is not served by the per-file aggregate cache: {plan:#?}"
+        );
+        // `n` and `ratio` ranges alike share one shape, which consults the
+        // cache from its second run.
+        if table.file_aggregate_cache_counters().runs == 0 {
+            assert_eq!(rendered(&ctx, &sql).await?, answer, "{range}, first run");
+        }
+        let before = table.file_aggregate_cache_counters();
+        assert_eq!(rendered(&ctx, &sql).await?, answer, "{range}");
+        let after = table.file_aggregate_cache_counters();
+        assert_eq!(
+            (
+                after.runs - before.runs,
+                after.proofs - before.proofs,
+                after.unproven_files - before.unproven_files,
+                after.fills - before.fills,
+                after.hits - before.hits,
+            ),
+            expected,
+            "(consulted, proofs, unproven files, fills, hits) of {range}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ranges_over_evolved_columns_match_the_oracle_sqlite() -> Result<(), String> {
     common::run_with_backend_blocking(
         BackendType::Sqlite,
-        a_range_no_file_proves_is_proven_once_per_file,
+        ranges_over_evolved_columns_match_the_oracle,
+    )
+}
+
+#[test]
+fn ranges_over_evolved_columns_match_the_oracle_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        ranges_over_evolved_columns_match_the_oracle,
     )
 }
 
@@ -1235,5 +1464,354 @@ fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries_sqlite() 
     common::run_with_backend_blocking(
         BackendType::Sqlite,
         a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries,
+    )
+}
+
+/// `count(*)` of the rows `filter` keeps in the 15 minutes before `now`.
+fn total(filter: &str, now: &str) -> String {
+    format!(
+        "SELECT count(*) AS n FROM otel_logs WHERE {filter} \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes'"
+    )
+}
+
+/// `counted` per `bucket` of the rows [`total`] counts.
+fn chart(bucket: &str, counted: &str, filter: &str, now: &str) -> String {
+    format!(
+        "SELECT {bucket} AS bucket, {counted} AS n FROM otel_logs WHERE {filter} \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' GROUP BY 1 ORDER BY 1 NULLS FIRST"
+    )
+}
+
+/// (files aggregated to fill an entry, entries kept, files answered from an
+/// entry) in one run.
+type FileCounts = (u64, u64, u64);
+
+/// Runs `sql` on `ctx` and `oracle`, requires the same answer, and returns how
+/// the run used `table`'s cache.
+async fn counted_run(
+    table: &CayenneTableProvider,
+    ctx: &SessionContext,
+    oracle: &SessionContext,
+    label: &str,
+    sql: &str,
+) -> TestResult<FileCounts> {
+    let expected = rendered(oracle, sql).await?;
+    let before = table.file_aggregate_cache_counters();
+    let actual = rendered(ctx, sql).await?;
+    let after = table.file_aggregate_cache_counters();
+    assert_eq!(
+        actual, expected,
+        "{label}: the answer is the oracle's: {sql}"
+    );
+    Ok((
+        after.fills - before.fills,
+        after.inserts - before.inserts,
+        after.hits - before.hits,
+    ))
+}
+
+const MINUTE: &str = "date_trunc('minute', timestamp)";
+const TIMEOUTS: &str = "body LIKE '%timeout%'";
+
+/// The first run of a chart keeps each file's counts per time bucket. Those
+/// answer the same chart over another window and the total over the same
+/// filter, and nothing else: not another time unit or zone, another filter, or
+/// a count of a column's values. Every answer is the oracle's, over a window
+/// that cuts a file.
+async fn a_charts_file_states_answer_its_total(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..4 {
+        table.insert(file_rows(k)?).await?;
+    }
+    let oracle = table.oracle()?;
+    // Both windows hold files 2 and 3 whole; the second cuts file 1.
+    let (now, earlier) = (at(25, 0), at(22, 0));
+    let narrower = format!("{TIMEOUTS} AND severity_text = 'ERROR'");
+    let kolkata = "date_trunc('day', timestamp AT TIME ZONE 'Asia/Kolkata')";
+    let warnings = "severity_text = 'WARN'";
+    let nothing = "body LIKE '%no such text%'";
+    let steps: Vec<(&str, String, FileCounts)> = vec![
+        (
+            "a chart's first run keeps its files' states",
+            chart(MINUTE, "count(*)", TIMEOUTS, &now),
+            (2, 2, 0),
+        ),
+        ("its total takes them", total(TIMEOUTS, &now), (0, 0, 2)),
+        (
+            "the chart over another window takes them",
+            chart(MINUTE, "count(*)", TIMEOUTS, &earlier),
+            (0, 0, 2),
+        ),
+        (
+            "the total over another window takes them",
+            total(TIMEOUTS, &earlier),
+            (0, 0, 2),
+        ),
+        (
+            "a chart by the hour does not",
+            chart("date_trunc('hour', timestamp)", "count(*)", TIMEOUTS, &now),
+            (2, 2, 0),
+        ),
+        (
+            "a chart in another time zone does not",
+            chart(kolkata, "count(*)", TIMEOUTS, &now),
+            (2, 2, 0),
+        ),
+        (
+            "a total under a narrower filter does not",
+            total(&narrower, &now),
+            (2, 2, 0),
+        ),
+        (
+            "a count of a column's values does not",
+            total(TIMEOUTS, &now).replace("count(*)", "count(service_name)"),
+            (2, 2, 0),
+        ),
+        (
+            "a chart that counts a column's values",
+            chart(MINUTE, "count(service_name)", warnings, &now),
+            (2, 2, 0),
+        ),
+        (
+            "leaves nothing for a total of rows",
+            total(warnings, &now),
+            (2, 2, 0),
+        ),
+        (
+            "a chart under a narrower filter",
+            chart(
+                MINUTE,
+                "count(*)",
+                "service_name = 'cart' AND severity_text = 'INFO'",
+                &now,
+            ),
+            (2, 2, 0),
+        ),
+        (
+            "leaves nothing for a total under a wider one",
+            total("service_name = 'cart'", &now),
+            (2, 2, 0),
+        ),
+        (
+            "a chart no row passes",
+            chart(MINUTE, "count(*)", nothing, &now),
+            (2, 2, 0),
+        ),
+        ("leaves its total zeros", total(nothing, &now), (0, 0, 2)),
+    ];
+    for (label, sql, expected) in steps {
+        let counts = counted_run(&table.table, &table.ctx, &oracle, label, &sql).await?;
+        assert_eq!(
+            counts, expected,
+            "{label}: (files filled, entries kept, files answered from the cache) of {sql}"
+        );
+    }
+
+    // Deletes leave the files under new selections, which the old states do not
+    // describe; the chart's next run keeps new ones and its total takes those.
+    table.delete_debug_after(11).await?;
+    let oracle = table.oracle()?;
+    for (label, sql, expected) in [
+        ("a total after deletes", total(warnings, &now), (2, 2, 0)),
+        (
+            "a chart after deletes",
+            chart(MINUTE, "count(*)", TIMEOUTS, &now),
+            (2, 2, 0),
+        ),
+        ("its total after deletes", total(TIMEOUTS, &now), (0, 0, 2)),
+        // Deletes leave the listed statistics estimates, which prove nothing.
+        (
+            "a new total's first run opens no file to prove the window on it",
+            total("body LIKE '%time%'", &now),
+            (0, 0, 0),
+        ),
+        (
+            "its second run does",
+            total("body LIKE '%time%'", &now),
+            (2, 2, 0),
+        ),
+    ] {
+        let counts = counted_run(&table.table, &table.ctx, &oracle, label, &sql).await?;
+        assert_eq!(counts, expected, "{label}: {sql}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_charts_file_states_answer_its_total_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, a_charts_file_states_answer_its_total)
+}
+
+#[test]
+fn a_charts_file_states_answer_its_total_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_charts_file_states_answer_its_total,
+    )
+}
+
+/// A state larger than a first run may keep is kept from the second run, as is
+/// every state of a grouping whose size its form does not bound.
+async fn a_first_run_keeps_only_small_states(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..4 {
+        table.insert(file_rows(k)?).await?;
+    }
+    let oracle = table.oracle()?;
+    let now = at(25, 0);
+    // 300 buckets a file: more than 4 KiB.
+    let seconds = chart(
+        "date_trunc('second', timestamp)",
+        "count(*)",
+        "severity_text IS NOT NULL",
+        &now,
+    );
+    let services = chart("service_name", "count(*)", TIMEOUTS, &now);
+    for (sql, runs) in [
+        (&seconds, [(2, 0, 0), (2, 2, 0), (0, 0, 2)]),
+        (&services, [(0, 0, 0), (2, 2, 0), (0, 0, 2)]),
+    ] {
+        for (run, expected) in runs.into_iter().enumerate() {
+            let label = format!("run {}", run + 1);
+            let counts = counted_run(&table.table, &table.ctx, &oracle, &label, sql).await?;
+            assert_eq!(counts, expected, "{label}: {sql}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_first_run_keeps_only_small_states_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, a_first_run_keeps_only_small_states)
+}
+
+/// Rows of a keyed table whose `ts` is NULL in every fourth row: `body` says
+/// "timeout" for ids `matching` holds.
+fn keyed_rows(
+    ids: std::ops::Range<i64>,
+    matching: impl Fn(i64) -> bool,
+) -> TestResult<RecordBatch> {
+    let ts: Vec<Option<i64>> = ids
+        .clone()
+        .map(|id| (id % 4 != 0).then_some(nanos(0) + id * NANOS_PER_SECOND))
+        .collect();
+    let body: StringArray = ids
+        .clone()
+        .map(|id| Some(if matching(id) { "timeout" } else { "ok" }))
+        .collect();
+    Ok(RecordBatch::try_new(
+        keyed_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(ids)),
+            Arc::new(TimestampNanosecondArray::from(ts).with_timezone("UTC")),
+            Arc::new(body),
+        ],
+    )?)
+}
+
+fn keyed_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new("body", DataType::Utf8, false),
+    ]))
+}
+
+/// A chart's group of rows whose time is NULL counts toward its total. Rows an
+/// upsert replaces leave both: while their deletion is pending, when no state
+/// answers either, and after a compaction applies it.
+async fn null_times_and_upserts_keep_a_shared_total_exact(fixture: TestFixture) -> TestResult {
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                shared_runtime_env(),
+                CreateTableOptions {
+                    table_name: "keyed".to_string(),
+                    schema: keyed_schema(),
+                    primary_key: vec!["id".to_string()],
+                    on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]))),
+                    base_path: fixture.data_store.base_path("keyed"),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 0,
+                        compaction_background_interval_ms: 0,
+                        compaction_trigger_files: 1000,
+                        dynamic_tuning: false,
+                        ..VortexConfig::default()
+                    },
+                },
+            )
+            .await?,
+    );
+    let ctx = session(true)?;
+    ctx.register_table("keyed", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let oracle = |rows: Vec<RecordBatch>| -> TestResult<SessionContext> {
+        let ctx = session(false)?;
+        let table = MemTable::try_new(keyed_schema(), vec![rows])?;
+        ctx.register_table("keyed", Arc::new(table))?;
+        Ok(ctx)
+    };
+    // A table with a primary key consults the cache only once a compaction has
+    // merged what was written.
+    let compact = async || -> TestResult {
+        assert!(
+            table.force_full_compaction().await?,
+            "precondition: the compaction must commit"
+        );
+        table.drain_in_flight_maintenance().await?;
+        Ok(())
+    };
+    let chart = "SELECT date_trunc('minute', ts) AS bucket, count(*) AS n FROM keyed \
+                 WHERE body LIKE '%timeout%' GROUP BY 1 ORDER BY 1 NULLS FIRST";
+    let total = "SELECT count(*) AS n FROM keyed WHERE body LIKE '%timeout%'";
+    // The chart keeps the state of every file the compaction wrote, and the
+    // total takes them all.
+    let chart_then_total = async |oracle: &SessionContext, when: &str| -> TestResult {
+        let (files, kept, hits) = counted_run(&table, &ctx, oracle, when, chart).await?;
+        assert!(files > 0, "{when}: the chart fills the table's files");
+        assert_eq!((kept, hits), (files, 0), "{when}: the chart");
+        let counts = counted_run(&table, &ctx, oracle, when, total).await?;
+        assert_eq!(counts, (0, 0, files), "{when}: its total");
+        Ok(())
+    };
+
+    let first = keyed_rows(0..600, |id| id % 3 == 0)?;
+    common::insert_batch(table.as_ref(), first.clone()).await?;
+    compact().await?;
+    let inserted = oracle(vec![first])?;
+    let nulls = rendered(&inserted, chart).await?;
+    assert_eq!(
+        nulls.first().map(Vec::as_slice),
+        Some(&["NULL".to_string(), "50".to_string()][..]),
+        "precondition: 50 of the 200 matching rows have no time"
+    );
+    chart_then_total(&inserted, "with rows of no time").await?;
+
+    // Ids 0 to 299 are written again and none of them matches.
+    let replaced = keyed_rows(0..300, |_| false)?;
+    common::insert_batch(table.as_ref(), replaced.clone()).await?;
+    let upserted = oracle(vec![replaced, keyed_rows(300..600, |id| id % 3 == 0)?])?;
+    for sql in [total, chart, total] {
+        let counts = counted_run(&table, &ctx, &upserted, "after the upsert", sql).await?;
+        assert_eq!(counts, (0, 0, 0), "after the upsert: {sql}");
+    }
+    compact().await?;
+    chart_then_total(&upserted, "after the compaction").await
+}
+
+#[test]
+fn null_times_and_upserts_keep_a_shared_total_exact_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        null_times_and_upserts_keep_a_shared_total_exact,
     )
 }

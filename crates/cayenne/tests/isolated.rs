@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Tests that measure process-wide live bytes share a counting global allocator.
+//! Tests that measure the process's heap share a counting global allocator.
 //! Each test needs its own process: nextest provides it, and the guard at the
 //! start of each test enforces that requirement.
 
@@ -29,6 +29,7 @@ mod common;
 
 mod footer_cache_hit_counter_test;
 mod inline_cache_gauge_test;
+mod inline_refresh_copy_test;
 mod lookup_index_memory_test;
 mod mem_tier_limit_accounting_test;
 
@@ -37,12 +38,14 @@ struct CountingAllocator;
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every call delegates to `System` with unchanged arguments.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
+            ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
             let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
         }
@@ -59,6 +62,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if !new_ptr.is_null() {
             let live = if new_size >= layout.size() {
                 let added = new_size - layout.size();
+                ALLOCATED_BYTES.fetch_add(added, Ordering::Relaxed);
                 LIVE_BYTES.fetch_add(added, Ordering::Relaxed) + added
             } else {
                 let removed = layout.size() - new_size;
@@ -75,6 +79,12 @@ static ALLOC: CountingAllocator = CountingAllocator;
 
 pub(crate) fn live_bytes() -> usize {
     LIVE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Bytes requested since the process started, freed ones included. A
+/// reallocation adds only its growth.
+pub(crate) fn allocated_bytes() -> usize {
+    ALLOCATED_BYTES.load(Ordering::Relaxed)
 }
 
 pub(crate) fn peak_bytes() -> usize {

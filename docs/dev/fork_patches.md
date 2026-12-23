@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `b71513de938608812cb791f463051825e16b7fc1` | `spiceai-55` |
+| [datafusion](#datafusion) | `8fb255e90e5486a95636cc172941b963fb988223` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `84add30d561f03c48036a5f3227bb50ba6c802dc` | `spiceai-55` |
+| [vortex](#vortex) | `259d61193605d9ce65141ab20e46dbbb3a08ea6b` | `spiceai-55` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -181,6 +181,10 @@ The fork's `vortex-datafusion` is upstream's unmodified from `0.93.0`, and the
 fork's session-stored `WriteStrategyBuilder` (#6) is dropped:
 `VortexFormat::with_write_strategy` carries Cayenne's strategy explicitly.
 
+The pin's move to spiceai/vortex#115 changes only the OnPair encoding and the fork's own
+ledger, so every row below is still present at the new revision; it adds one row, the
+OnPair `LIKE` kernel backported from upstream `0.94.0`.
+
 Fork PR #33, which made the sink honour `target_file_size_mb`, is one of those
 vendored patches — it touches `vortex-datafusion` and nothing else — so it has no
 row here. Its behaviour is covered where the code lives, by
@@ -217,6 +221,7 @@ row here. Its behaviour is covered where the code lives, by
 | Exact default footer min/max for `Utf8`/`Binary` columns that fit the default byte bound, bounded (`Inexact`) otherwise (spiceai/vortex#110) | Footer min/max of every string column read back `Inexact`, so `footer_statistics` never reports an exact bound and `MIN`/`MAX` over short strings cannot be answered from file statistics | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_short_string_columns_footer_min_max_are_exact` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
 | A completed static file-statistics proof is reused without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`; spiceai/vortex#114). A polled pruning future caches the proof. Later requests reuse a completed static proof, and validate the child's mask length when the file may contain matches | Every pruning request otherwise builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_cached_file_statistics_proof_prunes_without_polling`, which checks that the second mask for the out-of-range filter is ready before polling and that the in-range filter still receives an all-true mask |
+| `LIKE` on OnPair-compressed strings runs on the codes (`vortex-onpair` `compute/like.rs`; spiceai/vortex#115, backported from upstream vortex-data/vortex#11501, which ships from `0.94.0`, so the row goes at the next upstream merge) | `LIKE '%term%'` on an OnPair string column, such as a log body, decompresses every value again before matching; under ingest load the six `LIKE` queries of a log mix ran at about twice the CPU, and query p99 rose from 6.1 s to 11.2 s | silent (perf) | **GAP** — a perf-only row; the fork's `cargo test -p vortex-onpair --lib compute::like` checks its results against the decompressing path |
 
 ## datafusion
 
@@ -300,8 +305,16 @@ hook that passes a cast input's type to the dialect; and #338 backports apache/d
 a sort key that is constant within each partition but differs between partitions in the key of a
 partitioned TopK. None changes a manifest. On top of #338, #342 carries #341 from
 `spiceai-55-release-2.4`: a partition-pruned listing that misses the list-files cache lists only its
-prefix and caches nothing for it. It changes no manifest. The pin is #342's merge commit
-(`b71513de938608812cb791f463051825e16b7fc1`).
+prefix and caches nothing for it. It changes no manifest. On top of #342, #343 keeps a row limit inside
+a derived table that computes a volatile output for a dialect whose engine flattens derived tables, and
+#344 names the derived tables of a plan decoded from Substrait, which carries no subquery alias, so the
+columns above them stay bound. Neither changes a manifest. On top of #344's merge commit, #340 adds a
+sqllogictest for a partitioned TopK over a `UNION ALL` whose arms tag their rows with constants; #345
+keeps the cast of `round`'s first argument when the PostgreSQL dialect makes it a `numeric`; and #346
+names the derived tables of a plan decoded from Substrait on every dialect, not only on one that
+requires a derived-table alias, and keeps the name off a relation beside the derived table and off a
+column a field access reads. None changes a manifest. The pin is #346's merge commit
+(`8fb255e90e5486a95636cc172941b963fb988223`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -467,6 +480,10 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Unparser: a join input's pass-through projection is kept under a wildcard select list (spiceai/datafusion#332) | `SELECT *` returns the columns the projection pruned, in the table's order | silent (wrong columns) | `crates/data_components/src/federation.rs::tests::a_join_input_projection_is_kept_under_a_wildcard` |
 | Unparser: the clauses between a projection and the `UNNEST` it reads are written once, and a dialect that spells `UNNEST` in the select list refuses a limit or sort there (spiceai/datafusion#332) | A dialect whose own `UNNEST` rendering declines the shape writes the limit twice; the generic dialect writes it over the `UNNEST`'s input, bounding the source rows | silent (wrong rows) | `crates/data_components/src/federation.rs::tests::unnest_clauses_are_written_once` |
 | Unparser: a join input whose scan filter is volatile is refused (spiceai/datafusion#332) | The filter is written into the join's `ON` or `WHERE`, which draws `random() < 0.5` once per joined row instead of once per input row, so an input row is kept for some of its matches and dropped for others | silent (wrong rows) | `crates/data_components/src/federation.rs::tests::a_volatile_filter_on_a_join_input_is_refused` |
+| Unparser: a sort and row limit below a projection stay inside the derived table, and are restated on the query above it, when the derived table computes a volatile output and the dialect answers `false` to `derived_table_evaluates_volatile_outputs_once`; the restated limit skips no `OFFSET` rows (`order_rows_of_derived_input` in `unparser/plan.rs`; spiceai/datafusion#343) | MySQL and SQLite flatten the derived table into the query above it once its `LIMIT` has moved out, and then evaluate the volatile output once for each reference: each row of `SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM t ORDER BY id LIMIT 10)` comes back with `s` and `u` different | silent (wrong data) | `crates/data_components/src/federation.rs::tests::a_row_limit_beside_a_volatile_output_keeps_one_value_per_row` (on SQLite); in the fork, the `volatile_output_read_twice` cases in `plan_to_sql.rs` |
+| Unparser: a derived table that no `SubqueryAlias` names, as in every plan decoded from Substrait, takes the name of the one relation its outputs come from when no other relation or correlation in the statement uses that name; an aggregate over an aggregate takes a free numbered name and its references are requalified; its aggregate outputs are named; a filter over such an aggregate stays in its derived table; and a shape it cannot name safely is refused: qualified outputs whose relation name is not free, grouping sets, a `FULL JOIN` input whose filter no scan applies, and an invented name a correlation outside the derived table would capture (`unparser/plan.rs`, `utils.rs`, `ast.rs`, `mod.rs`; spiceai/datafusion#344) | Through a sidecar, the upstream writes SQL whose outer query names a relation hidden inside a derived table, or an aggregate output by a name the derived table never gives it, which the source rejects (`missing FROM-clause entry for table "t"`, `column "count(Int64(1))" does not exist`) for `GROUP BY … ORDER BY`, joins with an aggregating or `LIMIT` subquery, `INTERSECT` and `EXCEPT` ([#17555](https://github.com/spiceai/spiceai/issues/17555), [#17556](https://github.com/spiceai/spiceai/issues/17556), [#17557](https://github.com/spiceai/spiceai/issues/17557)); a name chosen without the statement-wide checks binds a column to the wrong relation | silent (query failure; wrong data where a name is captured) | `crates/data_components/src/federation.rs::tests::a_plan_decoded_from_substrait_unparses_to_the_querys_rows` (on SQLite), and `test/spicescript/sidecar-substrait-derived-tables.yaml` through a sidecar over PostgreSQL; in the fork, `substrait/tests/cases/derived_table_scope.rs` and the derived-table cases #344 adds to `plan_to_sql.rs` |
+| Unparser: a derived table that no `SubqueryAlias` names, whose outputs a relation qualifies, is named on every dialect, also one that accepts a derived table without a name (default, SQLite, DuckDB, BigQuery, custom); an invented name that a relation beside it or a column a field access reads already has takes the next free numbered one, and a derived table whose relation shares its name with such a column is refused (`unparser/plan.rs`, `ast.rs`, `mod.rs`; spiceai/datafusion#346) | Through a sidecar over DuckDB, the upstream writes `INTERSECT`, `EXCEPT` and joins with an aggregating subquery as an unnamed derived table whose `ON` or `EXISTS` still names the relation inside it, which the source rejects (`Referenced table "t" not found`); a name taken from a struct column binds a field path to the derived table's column | silent (query failure; wrong data where a name is captured) | `crates/data_components/src/federation.rs::tests::a_plan_decoded_from_substrait_unparses_to_the_querys_rows` (on SQLite), and the `duckdb` row of `test/spicescript/sidecar-substrait-derived-tables.yaml`; in the fork, `every_dialect_names_its_derived_tables` and `duckdb_names_its_derived_tables` in `substrait/tests/cases/derived_table_scope.rs`, and the derived-table naming cases the branch adds to `plan_to_sql.rs` |
+| Unparser: the PostgreSQL dialect's `round` keeps a cast of its first argument to `numeric` (`NUMERIC`, `DECIMAL`, `DEC`) as written, and wraps a cast to a float in the cast to `NUMERIC` instead of replacing it; any other cast still becomes the cast to `NUMERIC` (`PostgreSqlDialect::round_to_sql_enforce_numeric` in `unparser/dialect.rs`; spiceai/datafusion#345) | A federated PostgreSQL source is sent `round(CAST(x AS NUMERIC), 0)` for `round(CAST(x AS DECIMAL(10,1)), 0)`, so the rounding to one place is lost and 1.45 rounds to 1 instead of 2; `round(CAST(x AS DOUBLE), n)` loses the conversion to a double | silent (wrong data) | the `round(CAST(f AS DECIMAL(10,1)), 0)` query in `test/spicescript/corpus/pushdown-shapes.sql` (`postgres` row of `pushdown-shapes.yaml`); in the fork, `test_postgres_round_keeps_the_cast_of_its_argument` and `test_round_scalar_fn_to_expr` in `unparser/expr.rs` |
 | Optimizer: with a `HAVING` over an aggregate without `GROUP BY`, `RewriteSetComparison` writes `CASE WHEN (SELECT <having> …) THEN x op (sub) ELSE … END` (`ELSE false` for ANY, `ELSE true` for ALL); a `HAVING` with an outer column or a subquery, a constant compared value, and a division, modulo, cast or function call above the aggregate keep the `EXISTS` form (`optimizer/src/rewrite_set_comparison.rs`; spiceai/datafusion#313) | A `HAVING` that holds for the aggregate over no rows keeps that row, which the `EXISTS` form loses: `t.v >= ALL (SELECT max(s.v) … HAVING count(*) = 0)` keeps a `t` row whose comparison is NULL | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::any_all_over_an_aggregate_with_a_having_compares_with_its_row`; in the fork, the HAVING cases in `subquery.slt` and `rewrite_set_comparison.rs::a_constant_read_through_an_expression_does_not_read_input` |
 | Optimizer: when decorrelation lifts the `HAVING` of a correlated scalar subquery over an aggregate without `GROUP BY`, the count-bug `CASE` covers every value of the subquery, also one that is NULL over no rows, tests the `HAVING` with `IS NOT TRUE` through the subquery alias, and gives a value that reads no column its value over no rows; a `HAVING` or filter above a count-like aggregate that reads an outer column is refused (`optimizer/src/decorrelate.rs`, `scalar_subquery_to_join.rs`; ports the constant hunk of apache/datafusion#26013 and apache/datafusion#26723; spiceai/datafusion#316) | The `HAVING` is ignored for a constant and for a value that is NULL over no rows, an outer row with no inner row gets a constant NULL, and a group whose `HAVING` is NULL is kept: `(SELECT max(s.v) FROM s WHERE s.k = t.k HAVING count(*) < 2)` returns the `max` for a `t` row with two `s` rows. Two such subqueries in one query fail to plan, and an outer-column `HAVING` over `count` returns 0 for a group it rejects | silent (wrong data / query failure) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_scalar_subquery_applies_its_having_to_every_value`; in the fork, the scalar-subquery `HAVING` cases in `subquery.slt` and `async_udf.slt` |
 | SQL planning: the aggregate and window `count` planners refuse `count(DISTINCT <wildcard>)` before they rewrite a wildcard argument to `1`, and the message names `count(DISTINCT (a, b))` (`functions-aggregate/src/planner.rs`, `functions-window/src/planner.rs`; spiceai/datafusion#317) | `count(DISTINCT t.*)` and `count(DISTINCT *)` are planned as `count(DISTINCT 1)` and return 1 for any non-empty input | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::count_distinct_of_a_wildcard_is_refused`; in the fork, the `count(DISTINCT` wildcard cases in `aggregate.slt` |
@@ -1091,7 +1108,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**80 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1254,7 +1271,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism and OnPair `LIKE` on the codes; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
