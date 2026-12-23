@@ -174,6 +174,7 @@ mod scalar_function_pushdown_test;
 mod scan_projection_pushdown_test;
 mod scan_view_retention_test;
 mod selective_join_pk_probe_test;
+mod selective_scan_memory_branch_test;
 mod shared_metastore_concurrency_test;
 mod similar_to_semantics_test;
 mod small_file_compaction_position_mode_test;
