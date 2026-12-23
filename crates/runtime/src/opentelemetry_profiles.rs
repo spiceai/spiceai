@@ -148,8 +148,8 @@ pub fn refused_export_message(error: &StoreError) -> Option<String> {
 /// the sender can change, for an export refused for what it holds, and `INTERNAL` for a
 /// failure to assemble its batches, whatever kind of error Arrow reports that as. The
 /// export is not at fault for the second, and its sender is not told that it is.
-fn export_error(error: StoreError) -> ArrowError {
-    match refused_export_message(&error) {
+fn export_error(error: &StoreError) -> ArrowError {
+    match refused_export_message(error) {
         Some(message) => ArrowError::InvalidArgumentError(message),
         None => ArrowError::ComputeError(error.to_string()),
     }
@@ -161,7 +161,7 @@ fn build_batches(
     received_unix_nano: u64,
     limits: &Limits,
 ) -> Result<Batches, ArrowError> {
-    export_to_batches(request, received_unix_nano, limits).map_err(export_error)
+    export_to_batches(request, received_unix_nano, limits).map_err(|error| export_error(&error))
 }
 
 /// Most development versions whose refusal is logged. Each is logged once, and a sender

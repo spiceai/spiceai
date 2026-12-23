@@ -325,7 +325,7 @@ fn an_export_that_cannot_be_stored_is_told_why() {
 #[tokio::test]
 async fn a_batch_that_cannot_be_assembled_is_not_the_senders_error() {
     let status = crate::opentelemetry_logs::run_batch_builder(OtlpSignal::Profiles, (), |()| {
-        Err::<(), _>(export_error(StoreError::Batch {
+        Err::<(), _>(export_error(&StoreError::Batch {
             source: ArrowError::InvalidArgumentError("columns differ".to_string()),
         }))
     })
@@ -338,7 +338,7 @@ async fn a_batch_that_cannot_be_assembled_is_not_the_senders_error() {
     );
     // An export refused for what it holds is the sender's to change.
     let status = crate::opentelemetry_logs::run_batch_builder(OtlpSignal::Profiles, (), |()| {
-        Err::<(), _>(export_error(StoreError::TooManyRows { limit: 7 }))
+        Err::<(), _>(export_error(&StoreError::TooManyRows { limit: 7 }))
     })
     .await
     .expect_err("the export is not stored");
