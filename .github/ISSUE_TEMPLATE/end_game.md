@@ -152,6 +152,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [DeepSeek](https://github.com/spiceai/cookbook/blob/trunk/deepseek/README.md)
      - [ ] [Llama](https://github.com/spiceai/cookbook/blob/trunk/llama/README.md)
      - [ ] [OpenAI Model](https://github.com/spiceai/cookbook/blob/trunk/models/openai/README.md)
+     - [ ] [Spice.ai Model](https://github.com/spiceai/cookbook/blob/trunk/models/spiceai/README.md)
      - [ ] [xAI Model](https://github.com/spiceai/cookbook/blob/trunk/models/xai/README.md)
      - [ ] [Filesystem Model](https://github.com/spiceai/cookbook/blob/trunk/models/filesystem/README.md)
      - [ ] [OpenAI Responses API](https://github.com/spiceai/cookbook/blob/trunk/openai-responses-api/README.md)

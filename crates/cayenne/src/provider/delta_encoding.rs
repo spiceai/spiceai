@@ -517,6 +517,11 @@ pub(crate) struct WritePolicy {
     /// A rewrite of rows already sketched marks nothing; the metastore marks
     /// its files when it replaces unsketched ones.
     pub(crate) marks_unsketched: bool,
+    /// The writes of one pass that run side by side, this one included. A
+    /// partitioned write holds its share of the rows waiting for an open file
+    /// (`MAX_BUFFERED_PARTITION_BYTES` divided by this), so the pass holds no
+    /// more than one write would.
+    pub(crate) side_by_side_writes: usize,
 }
 
 /// Which commit registers the lookup runs a write observes.
@@ -553,6 +558,7 @@ impl WritePolicy {
         sorted_input: false,
         sort_input_bytes: None,
         marks_unsketched: true,
+        side_by_side_writes: 1,
     };
 
     /// A load into an empty table, routed in whole batches. It writes the
@@ -581,6 +587,7 @@ impl WritePolicy {
         sorted_input: false,
         sort_input_bytes: None,
         marks_unsketched: false,
+        side_by_side_writes: 1,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -596,6 +603,7 @@ impl WritePolicy {
         sorted_input: false,
         sort_input_bytes: None,
         marks_unsketched: false,
+        side_by_side_writes: 1,
     };
 
     /// This policy, for a write of new rows: its files are committed as
