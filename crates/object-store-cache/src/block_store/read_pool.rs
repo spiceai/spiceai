@@ -465,11 +465,20 @@ mod tests {
     }
 
     /// Two counted submissions each get their own wake from two jobs taken
-    /// before either starts waiting; neither wake is lost to the other.
+    /// before either starts waiting; neither wake is lost to the other. The
+    /// thread stays in the second job, so it takes no job of theirs that
+    /// could wake a submission whose own wake was lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_counted_submissions_each_get_a_wake() {
         let pool = Arc::new(ReadPool::new(1, 2, "test-read").expect("pool"));
-        let (hold, queued_ran) = hold_thread_and_queue(&pool, 2).await;
+        let (started, hold_first) = submit_job(&pool, true);
+        within("the first job starts", started)
+            .await
+            .expect("started");
+        let (quick_ran, _) = submit_job(&pool, false);
+        until("the quick job is queued", || pool.queued() == 1).await;
+        let (last_started, hold_last) = submit_job(&pool, true);
+        until("the queue fills", || pool.queued() == 2).await;
         let pauses = [
             pool.pause_next(PauseAt::Registered),
             pool.pause_next(PauseAt::Registered),
@@ -484,19 +493,27 @@ mod tests {
         }
         assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 2);
         // The thread takes both queued jobs, each with two submissions
-        // counted, then goes idle with the queue empty.
-        hold.send(()).expect("release the thread");
-        for ran in queued_ran {
-            within("a queued job runs", ran).await.expect("ran");
-        }
+        // counted, and stays in the second one with the queue empty.
+        hold_first.send(()).expect("release the first job");
+        within("the quick job runs", quick_ran).await.expect("ran");
+        within("the last job starts", last_started)
+            .await
+            .expect("started");
         until("the queue empties", || pool.queued() == 0).await;
         for resume in resumes {
             resume.send(()).expect("resume a submission");
         }
-        let [a, b] = late;
-        assert_eq!(answer("the first submission is woken", a).await, 7);
-        assert_eq!(answer("the second submission is woken", b).await, 8);
+        // Each submission's own wake lets it queue its job while the thread
+        // is still held.
+        until("both woken submissions queue their jobs", || {
+            pool.queued() == 2
+        })
+        .await;
         assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 0);
+        hold_last.send(()).expect("release the last job");
+        let [a, b] = late;
+        assert_eq!(answer("the first submission answers", a).await, 7);
+        assert_eq!(answer("the second submission answers", b).await, 8);
     }
 
     /// A woken submission can lose the room to a newer one. It counts itself
