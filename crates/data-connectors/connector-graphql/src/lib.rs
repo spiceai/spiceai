@@ -428,10 +428,9 @@ pub fn factory() -> Arc<dyn DataConnectorFactory> {
 /// Maps a provider build failure to the connector error the runtime retries on.
 ///
 /// An invalid query, a query that needs a `json_pointer` and has none, a resource the API
-/// reports as `NOT_FOUND`, and a refusal the API
-/// named (HTTP 401/403, a `FORBIDDEN` or `UNAUTHENTICATED` GraphQL error) are permanent:
-/// retrying cannot change the answer. Everything else, including a refusal inferred from
-/// an ambiguous message, is retriable.
+/// reports as `NOT_FOUND`, and a refusal the API named (HTTP 401/403, a `FORBIDDEN` or
+/// `UNAUTHENTICATED` GraphQL error) are permanent: retrying cannot change the answer.
+/// Everything else, including a refusal inferred from an ambiguous message, is retriable.
 fn read_provider_error(
     e: graphql::Error,
     connector_component: ConnectorComponent,

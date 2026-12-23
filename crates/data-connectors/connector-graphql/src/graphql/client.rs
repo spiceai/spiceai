@@ -2326,6 +2326,7 @@ fn handle_http_error(
         .flatten()
         .unwrap_or("No message provided")
         .to_string();
+
         let message_lower = message.to_ascii_lowercase();
 
         if status == StatusCode::TOO_MANY_REQUESTS || message_lower.contains("rate limit") {
