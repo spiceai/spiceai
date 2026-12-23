@@ -127,7 +127,7 @@ steps:
   - source-exec:
       api: '{ path: /flat, status: 500, headers: { retry-after: "0" }, body: database is down }'
   - query: SELECT id, v FROM flat
-    expect-error: "Failed to query dataset 'flat' \\(graphql\\)\\. The upstream server returned text instead of JSON \\(HTTP 500 Internal Server Error\\)\\. database is down"
+    expect-error: "Failed to query dataset 'flat' (graphql). The upstream server returned text instead of JSON (HTTP 500 Internal Server Error). database is down"
   - source-query: { api: count /flat }
     expect: { rows: [['8']] }
   - query: SELECT id, v FROM other
@@ -137,19 +137,19 @@ steps:
   - source-exec:
       api: '{ path: /flat, status: 401, headers: { content-type: application/json }, body: ''{"message":"Bad credentials"}'' }'
   - query: SELECT id, v FROM flat
-    expect-error: "Failed to query dataset 'flat' \\(graphql\\)\\. The API failed with status code 401 Unauthorized\\. Verify the provided credentials are correct\\. Details: Bad credentials"
+    expect-error: "Failed to query dataset 'flat' (graphql). The API failed with status code 401 Unauthorized. Verify the provided credentials are correct. Details: Bad credentials"
   - source-query: { api: count /flat }
     expect: { rows: [['9']] }
   - source-exec:
       api: '{ path: /flat, status: 403, headers: { content-type: application/json }, body: ''{"message":"Not yours"}'' }'
   - query: SELECT id, v FROM flat
-    expect-error: "Failed to query dataset 'flat' \\(graphql\\)\\. The API failed with status code 403 Forbidden\\. Verify the provided credentials have the necessary permissions\\. Details: Not yours"
+    expect-error: "Failed to query dataset 'flat' (graphql). The API failed with status code 403 Forbidden. Verify the provided credentials have the necessary permissions. Details: Not yours"
   - source-query: { api: count /flat }
     expect: { rows: [['10']] }
   - source-exec:
       api: '{ path: /flat, headers: { content-type: application/json }, body: ''{"errors":[{"message":"Field v is gone","locations":[{"line":1,"column":20}]}]}'' }'
   - query: SELECT id, v FROM flat
-    expect-error: "Failed to query dataset 'flat' \\(graphql\\)\\. Server returned an error: Field v is gone"
+    expect-error: "Failed to query dataset 'flat' (graphql). Server returned an error: Field v is gone"
   - source-query: { api: count /flat }
     expect: { rows: [['11']] }
   - query: SELECT id, v FROM other
