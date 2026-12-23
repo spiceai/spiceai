@@ -1305,6 +1305,9 @@ mod tests {
     /// truncated (docs/dev/fork_patches.md).
     #[test]
     fn a_fractional_number_is_refused_for_an_integer_column() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{DataType, Field, Int64Type};
+
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
         let read = |json: &'static [u8]| {
             json::ReaderBuilder::new(Arc::clone(&schema))
@@ -1323,12 +1326,7 @@ mod tests {
             .expect("every value is an integer");
         let values: Vec<i64> = batches
             .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_primitive::<arrow::datatypes::Int64Type>()
-                    .values()
-                    .to_vec()
-            })
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
             .collect();
         assert_eq!(values, [2, 2_000, 9_007_199_254_740_993]);
     }
