@@ -1,12 +1,13 @@
 name: state-location-move-slot
 duration: 15s
+tags: [long]
 description: >
   With `runtime.params.cayenne_vnext` enabled, a PostgreSQL change-capture
   dataset's replication slot is named for its state location. Moving the
   location (the local default to S3, then one S3 prefix to another) loads the
   dataset into the new location on a new slot. The instance records each slot
   it consumes, so once the dataset consumes its new slot and the old
-  location's slot has stayed unused for 90 seconds, Spice drops the old slot
+  location's slot has stayed unused for 5 minutes, Spice drops the old slot
   and the source does not retain WAL for it (#17337). An inactive slot with
   the dataset's generated name that this instance never used, as another
   deployment's slot on another location would be, stays on the source, and
@@ -74,12 +75,12 @@ steps:
       src: UPDATE orders SET status = 'paid' WHERE id <= 10;
   - query: SELECT * FROM orders
     eventually: 60s
-  # The default location's slot is dropped once it has been unused for 90
-  # seconds; only the two slots this instance never used stay inactive.
+  # The default location's slot is dropped once it has been unused for 5
+  # minutes; only the two slots this instance never used stay inactive.
   - source-query:
       src: SELECT string_agg(slot_name, ',' ORDER BY slot_name) AS left_behind FROM pg_replication_slots WHERE database = current_database() AND NOT active AND slot_name NOT LIKE '%deadbeef' AND slot_name NOT LIKE '%\_cdc'
     expect: { rows: [[null]] }
-    eventually: 240s
+    eventually: 480s
   - assert-log:
       count: { "INFO .*Dataset 'orders': dropped replication slot `spice_orders_[0-9a-f]{6}_[0-9a-f]{8}`, which this instance used for the dataset under an earlier state location": '1' }
   # Move it again, to another prefix of the bucket.
@@ -94,7 +95,7 @@ steps:
   - source-query:
       src: SELECT string_agg(slot_name, ',' ORDER BY slot_name) AS left_behind FROM pg_replication_slots WHERE database = current_database() AND NOT active AND slot_name NOT LIKE '%deadbeef' AND slot_name NOT LIKE '%\_cdc'
     expect: { rows: [[null]] }
-    eventually: 240s
+    eventually: 480s
   - assert-log:
       count: { "INFO .*Dataset 'orders': dropped replication slot `spice_orders_[0-9a-f]{6}_[0-9a-f]{8}`, which this instance used for the dataset under an earlier state location": '2' }
   # A start on the same location has no earlier slot to drop.
