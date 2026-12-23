@@ -1,5 +1,5 @@
 name: schema-recreate-parameterized-types
-duration: 10s
+duration: 5s
 description: >
   A column keeps its kind of type but changes its size, precision, scale, unit
   or time zone at the source: a vector gains an element, a decimal's scale
@@ -88,8 +88,7 @@ steps:
         CREATE TABLE zoned (id INTEGER, v TIMESTAMPTZ);
         INSERT INTO zoned VALUES (1, '2026-01-02 03:04:05+00'), (2, NULL);
   - start: { ready: false }
-  - &refresh
-    refresh: { dataset: vec, wait: false }
+  - refresh: { dataset: vec, wait: false }
   - refresh: { dataset: narrowed, wait: false }
   - refresh: { dataset: scaled, wait: false }
   - refresh: { dataset: zoned, wait: false }
