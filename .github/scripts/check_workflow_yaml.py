@@ -420,6 +420,9 @@ def check_ci_role_jobs(document: dict) -> list[str]:
 # The compiler cache and the macOS SMB share take writes from more than trunk. A job that attests
 # what it builds must not use them on trunk, or a planted object ends up in an attested file.
 SHARED_BUILD_CACHES = ("$/.github/actions/setup-sccache", "spiceai/spiceio/.github/actions/setup")
+# A test archive run by a job whose token can write the repository is held to the same rule: on
+# trunk that job would run, with that token, what an object another ref cached compiled into.
+TEST_ARCHIVE_RUN = re.compile(r"\bnextest\s+run\b[^;&|]*--archive-file\b")
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
 
@@ -598,11 +601,22 @@ def _action_python_installs(steps: object) -> list[str]:
     return problems
 
 
+def _runs_a_test_archive_with_a_write_token(job: object) -> bool:
+    """Whether the job runs a nextest archive while its token can write the repository."""
+    if not isinstance(job, dict):
+        return False
+    permissions = job.get("permissions")
+    writes = permissions == "write-all" or (isinstance(permissions, dict) and str(permissions.get("contents")) == "write")
+    return writes and any(TEST_ARCHIVE_RUN.search(str(step.get("run", ""))) for step in _steps(job))
+
+
 def check_attested_builds(jobs: dict) -> list[str]:
-    """Report a build whose output is attested and that sets up a shared build cache on trunk.
+    """Report a build that sets up a shared build cache on trunk and whose output is attested,
+    or is a test archive that a job runs with a token that can write the repository.
 
     An attested build is a job that attests its own output, or a job that an attesting job
-    `needs`: an attest job of its own signs what the build job it waits on built.
+    `needs`: an attest job of its own signs what the build job it waits on built. A job that
+    runs a test archive runs what the jobs it `needs` built.
     """
     attested: dict[str, str] = {}
     for name, job in jobs.items():
@@ -612,6 +626,12 @@ def check_attested_builds(jobs: dict) -> list[str]:
         needs = job.get("needs") or []
         for need in [needs] if isinstance(needs, str) else needs:
             attested.setdefault(str(need), f"job `{need}`'s output is attested by job `{name}`")
+    for name, job in jobs.items():
+        if not _runs_a_test_archive_with_a_write_token(job):
+            continue
+        needs = job.get("needs") or []
+        for need in [needs] if isinstance(needs, str) else needs:
+            attested.setdefault(str(need), f"job `{name}` runs the test archive job `{need}` builds, with `contents: write`")
     problems = []
     for name, why in attested.items():
         for position, step in enumerate(_steps(jobs.get(name)), start=1):
@@ -621,7 +641,7 @@ def check_attested_builds(jobs: dict) -> list[str]:
                 problems.append(
                     f"{why}, but step `{label}` of `{name}` sets up a shared build cache without "
                     "`github.ref != 'refs/heads/trunk'` in its `if:`; other refs can write that cache, "
-                    "so trunk's attested build must not read it"
+                    "so this build must not read it on trunk"
                 )
     return problems
 

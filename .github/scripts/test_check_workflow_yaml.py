@@ -729,6 +729,53 @@ class CheckAttestedBuildsTest(unittest.TestCase):
         kept_off = split.replace("{cond}", "        if: github.ref != 'refs/heads/trunk'\n")
         self.assertEqual([p for p in check_workflow_yaml.check_workflow(kept_off) if "shared build cache" in p], [])
 
+    ARCHIVE = (
+        "on: push\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
+        "      - name: Set up sccache\n{cond}        uses: $/.github/actions/setup-sccache\n"
+        "      - run: cargo nextest archive --archive-file tests.tar.zst\n"
+        "  test:\n    needs: build\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: {contents}\n"
+        "    steps:\n      - run: |\n          {command}\n"
+    )
+    RUN = "cargo nextest run --workspace-remap . \\\n            --archive-file tests.tar.zst"
+
+    def archive_problems(self, cond="", contents="write", command=RUN):
+        text = self.ARCHIVE.replace("{cond}", cond).replace("{contents}", contents).replace("{command}", command)
+        return [p for p in check_workflow_yaml.check_workflow(text) if "shared build cache" in p]
+
+    def test_a_test_archive_run_with_a_write_token_is_built_without_the_cache_on_trunk(self):
+        found = self.archive_problems()
+        self.assertEqual(len(found), 1)
+        self.assertIn("job `test` runs the test archive job `build` builds, with `contents: write`", found[0])
+        self.assertIn("step `Set up sccache` of `build`", found[0])
+        self.assertEqual(self.archive_problems(cond="        if: github.ref != 'refs/heads/trunk'\n"), [])
+        # A condition that can hold on trunk keeps nothing off it.
+        self.assertEqual(len(self.archive_problems(cond="        if: github.ref != 'refs/heads/trunk' || always()\n")), 1)
+
+    def test_a_test_archive_run_with_a_read_token_may_be_built_with_the_cache(self):
+        self.assertEqual(self.archive_problems(contents="read"), [])
+
+    def test_a_job_that_runs_no_archive_does_not_bind_the_build_it_needs(self):
+        # pr.yml's push-snapshots: it pushes the snapshots a build wrote, and runs nothing of it.
+        self.assertEqual(self.archive_problems(command="git push origin HEAD:snapshots"), [])
+        self.assertEqual(self.archive_problems(command="cargo nextest archive --archive-file other.tar.zst"), [])
+
+    def test_the_github_test_archive_is_built_without_the_cache_on_trunk(self):
+        # trunk_tests.yml calls this file on trunk; its `integration` job then runs the archive
+        # `build` made, with `contents: write` and the organization App token.
+        workflow = Path(__file__).resolve().parents[1] / "workflows" / "integration_github.yml"
+        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        self.assertEqual(jobs["integration"]["needs"], "build")
+        self.assertEqual(jobs["integration"]["permissions"]["contents"], "write")
+        self.assertEqual(check_workflow_yaml.check_attested_builds(jobs), [])
+        cache = [step for step in jobs["build"]["steps"] if step.get("uses") == "$/.github/actions/setup-sccache"]
+        self.assertEqual(len(cache), 1)
+        self.assertEqual(cache[0]["if"], "github.ref != 'refs/heads/trunk'")
+        # The rule is what holds it there: without the condition, the checker reports the step.
+        del cache[0]["if"]
+        found = check_workflow_yaml.check_attested_builds(jobs)
+        self.assertEqual(len(found), 1)
+        self.assertIn("job `integration` runs the test archive job `build` builds", found[0])
+
     def test_integration_llms_signs_its_test_binary_in_a_job_that_builds_nothing(self):
         # Its build job compiles `ref`, which trunk_tests can set to a release branch's commit.
         workflow = Path(__file__).resolve().parents[1] / "workflows" / "integration_llms.yml"

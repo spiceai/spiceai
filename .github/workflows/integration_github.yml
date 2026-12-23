@@ -135,6 +135,10 @@ jobs:
           export-env: 'false'
 
       - name: Set up sccache
+        # Not on trunk, where `integration` runs this archive with `contents: write` and the
+        # organization App token: no compiler cache, which other refs can write. The archive
+        # is then compiled from scratch, within the bound below.
+        if: github.ref != 'refs/heads/trunk'
         uses: $/.github/actions/setup-sccache
         with:
           minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
