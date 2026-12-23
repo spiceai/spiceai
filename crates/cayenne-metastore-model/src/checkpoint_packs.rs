@@ -1,39 +1,42 @@
 // Copyright 2024-2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Packed checkpoints: a checkpoint object carries the pages it writes, and
-//! lists the rest as byte ranges of older checkpoint objects.
+//! Checkpoints whose objects pack their pages: a checkpoint object carries
+//! the pages it writes, and references the rest in older checkpoint objects.
 //!
 //! The writer stages the checkpoint at `at` from the floor's: a page whose
-//! content the floor's checkpoint lists is listed again by reference (the
-//! object that holds it and its range), and every other page goes into the
-//! object at `at` itself. The writer may also write a listed page again into
-//! its own object (repacking, so an old object stops being referenced). The
-//! object is created in one write, so it is whole or absent; the writer may
-//! abandon an attempt before or after the write. Recording the checkpoint
-//! moves the floor.
+//! content the floor's checkpoint uses is kept by reference (the object that
+//! holds it, and its position there, as a bitmap per object), and every
+//! other page goes into the object at `at` itself. The writer may also write
+//! a used page again into its own object (repacking, so an old object stops
+//! being referenced): the implementation does so for the pages of an object
+//! it would use less than half of, or beyond the newest `MAX_PACKS`, which
+//! the model's free choice of what to repack covers. The object is created
+//! in one write, so it is whole or absent; the writer may abandon an attempt
+//! before or after the write. Recording the checkpoint moves the floor.
 //!
-//! The collector collects at a floor that came due, as in `checkpoint-pages`:
-//! it reads that floor's checkpoint, and lists the objects it may delete: an
-//! object written at or below the floor, other than the floor's own, that the
-//! floor's checkpoint does not reference. Unlike unpacked checkpoints, a
-//! checkpoint object below the floor is not deleted for being below it: it
-//! may hold pages a retained checkpoint lists. A checkpoint below the floor
-//! collected at is no longer read as a checkpoint (a reader polls again), but
-//! its object stays while referenced. A fenced writer's delayed upload may
-//! create a deleted object again with other content (`Recreate`); readers
-//! check each range's digest, and the collector treats a floor checkpoint
-//! whose digest differs from the head's as gone, as in `checkpoint-pages`.
+//! The collector collects at a floor that came due: it reads that floor's
+//! checkpoint, and lists the objects it may delete: an object written at or
+//! below the floor, other than the floor's own, that the floor's checkpoint
+//! does not reference. A checkpoint object below the floor is not deleted
+//! for being below it: it may hold pages a retained checkpoint uses. A
+//! checkpoint below the floor collected at is no longer read as a checkpoint
+//! (a reader polls again), but its object stays while referenced. A fenced
+//! writer's delayed upload may create a deleted object again with other
+//! content (`Recreate`); readers check each index and page against its
+//! digest, and the collector treats a floor checkpoint whose digest differs
+//! from the head's as gone.
 //!
 //! The safety property: every object a retained checkpoint (the one collected
 //! at and every recorded one above it) needs, its own and every one it
 //! references, is present with the content that checkpoint saw.
 //! Controls: `collect-below-floor` deletes every checkpoint object below the
-//! floor, as unpacked checkpoints do; `reuse-older-floor` references a page
-//! an older floor's checkpoint lists but the floor's does not;
-//! `collect-ignores-floor` collects objects written above the floor;
-//! `collect-trusts-recreated` reads a checkpoint object created again as if
-//! it were the floor's.
+//! floor, as if each held only its own checkpoint; `reuse-found-present`
+//! keeps a page from any object found present, not only those the floor
+//! uses; `reuse-older-floor` keeps a page an older floor's checkpoint uses
+//! but the floor's does not; `collect-ignores-floor` collects objects written
+//! above the floor; `collect-trusts-recreated` reads a checkpoint object
+//! created again as if it were the floor's.
 use stateright::{Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -221,6 +224,18 @@ impl Model for Protocol {
                 n.next += 1;
                 let floor: Vec<Page> = if self.mode.contains("reuse-older-floor") {
                     s.recorded.values().flatten().copied().collect()
+                } else if self.mode.contains("reuse-found-present") {
+                    // Pages in objects found present, older floors' first.
+                    let mut present: Vec<Page> = s
+                        .recorded
+                        .iter()
+                        .filter(|(at, _)| **at != s.floor)
+                        .flat_map(|(_, pages)| pages)
+                        .filter(|page| s.store.get(&page.0) == Some(&true))
+                        .copied()
+                        .collect();
+                    present.extend(s.recorded[&s.floor].iter().copied());
+                    present
                 } else {
                     s.recorded[&s.floor].clone()
                 };

@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 mod action_compatibility;
 mod checkpoint_packs;
-mod checkpoint_pages;
 mod commits;
 mod concurrent;
 mod core;
@@ -1032,60 +1031,20 @@ pub fn runs() -> Vec<Run> {
             failure: "I2 acknowledged logical write exactly once",
         },
         Run {
-            name: "checkpoint-pages",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages",
-            bound: 2,
-            seed: None,
-            failure: "",
-        },
-        Run {
-            name: "checkpoint-pages-reuse-found-present",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-reuse-found-present",
-            bound: 2,
-            seed: None,
-            failure: "retained checkpoints are whole",
-        },
-        Run {
-            name: "checkpoint-pages-reuse-older-floor",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-reuse-older-floor",
-            bound: 2,
-            seed: None,
-            failure: "retained checkpoints are whole",
-        },
-        Run {
-            name: "checkpoint-pages-collect-ignores-floor",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-collect-ignores-floor",
-            bound: 2,
-            seed: None,
-            failure: "retained checkpoints are whole",
-        },
-        Run {
-            name: "checkpoint-pages-collect-ignores-listing",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-collect-ignores-listing",
-            bound: 2,
-            seed: None,
-            failure: "retained checkpoints are whole",
-        },
-        Run {
-            name: "checkpoint-pages-collect-trusts-recreated",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-collect-trusts-recreated",
-            bound: 2,
-            seed: None,
-            failure: "retained checkpoints are whole",
-        },
-        Run {
             name: "checkpoint-packs",
             family: "checkpoint-packs",
             mode: "checkpoint-packs",
             bound: 2,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "checkpoint-packs-reuse-found-present",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-reuse-found-present",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
         },
         Run {
             name: "checkpoint-packs-collect-below-floor",
@@ -4691,7 +4650,6 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
-        "checkpoint-pages" => v.visit(checkpoint_pages::Protocol::new(r.mode), r, None),
         "checkpoint-packs" => v.visit(checkpoint_packs::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
             v.visit(retention::deadline::Protocol::new(r.mode), r, None)
@@ -5062,10 +5020,9 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 15] = [
+    const TEXT_ONLY: [&str; 14] = [
         "action-compatibility",
         "checkpoint-packs",
-        "checkpoint-pages",
         "group-commit",
         "publisher",
         "publisher-conflicts",
@@ -5176,7 +5133,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 41, "{:?}", render.families);
+        assert_eq!(render.families.len(), 40, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
