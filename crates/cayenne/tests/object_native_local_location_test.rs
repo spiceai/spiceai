@@ -1315,4 +1315,95 @@ async fn native_text_match_applies_exact_filters_and_limits() {
             .value(0),
         4
     );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        6
+    );
+
+    // A TopK above the match: its dynamic filter may skip rows early, never the top ones.
+    // The ids are unique, so the rows at the LIMIT cut-off are exact.
+    let top = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        }
+    };
+    let set = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan setting")
+                .collect()
+                .await
+                .expect("apply setting");
+        }
+    };
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id < 7 ORDER BY id LIMIT 3").await,
+        vec![1, 3, 4]
+    );
+    let plan = ctx
+        .sql("EXPLAIN SELECT id FROM red_notes ORDER BY id DESC LIMIT 2")
+        .await
+        .expect("plan explain")
+        .collect()
+        .await
+        .expect("run explain");
+    let plan = arrow::util::pretty::pretty_format_batches(&plan)
+        .expect("format plan")
+        .to_string();
+    // The TopK's dynamic filter reaches the match, and every file has column statistics.
+    assert!(
+        plan.contains("NativeMatchExec") && plan.contains("pushed=1"),
+        "{plan}"
+    );
+    assert!(plan.contains("with_statistics=3"), "{plan}");
+
+    // One partition reads the three files one after another, so the TopK's threshold
+    // tightens while the scan runs. The results equal those without the dynamic filter.
+    set("SET datafusion.execution.target_partitions = 1").await;
+    let queries = [
+        "SELECT id FROM red_notes ORDER BY id DESC LIMIT 2",
+        "SELECT id FROM red_notes ORDER BY id LIMIT 2",
+        "SELECT id FROM red_notes WHERE id > 2 ORDER BY id DESC LIMIT 3",
+    ];
+    let mut pushed = Vec::new();
+    for sql in queries {
+        pushed.push(top(sql).await);
+    }
+    set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = false").await;
+    for (sql, with_pushdown) in queries.into_iter().zip(&pushed) {
+        assert_eq!(&top(sql).await, with_pushdown, "{sql}");
+    }
+    assert_eq!(pushed, [vec![9, 7], vec![1, 3], vec![9, 7, 6]]);
+    set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = true").await;
 }

@@ -499,6 +499,7 @@ pub(super) async fn plan_reads(
 
 /// One file's listings to read, and what decoding them needs. It owns its data, so a
 /// blocking thread can decode it.
+#[derive(Clone)]
 pub(super) struct FileRead {
     name: String,
     run_id: usize,
@@ -515,9 +516,14 @@ impl FileRead {
     pub(super) fn run_id(&self) -> usize {
         self.run_id
     }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// One listing of a [`FileRead`].
+#[derive(Clone)]
 struct ListingRead {
     term: usize,
     rows: Range<u64>,

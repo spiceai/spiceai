@@ -25,20 +25,31 @@ use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
-    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, matches,
-    search,
+    FileMatches, FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    TextSearchConfig, plan_matches, search,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Statistics;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::TableType;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+};
+use datafusion::physical_plan::stream::RecordBatchReceiverStream;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -392,13 +403,8 @@ impl NativeTextQuery {
         live
     }
 
-    async fn batches(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Vec<RecordBatch>> {
+    /// The scan view and what a search reads under it: the live files and the index runs.
+    async fn prepare(&self, state: &dyn Session) -> Result<Prepared> {
         let table = &self.table;
         let catalog = table
             .catalog()
@@ -413,33 +419,15 @@ impl NativeTextQuery {
             store: Arc::clone(store),
             url: ListingTableUrl::parse(store_config.url.as_str())?.object_store(),
         };
-        // The view pins the files it captured until it is dropped, after the
-        // hits are read back.
+        // The view pins the files it captured until it is dropped, after the hits are read
+        // back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
         let (live, runs) = self.live_files(state, &view, catalog, store).await?;
-        let live = match self.query {
-            LocalTextQuery::Match => self.prune_files(state, live, filters),
-            // Every live file feeds the BM25 statistics.
-            LocalTextQuery::Search { .. } => live,
-        };
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
             .ok_or_else(|| invalid("Native text search needs object-native file storage"))?;
-
-        let visibility = live
-            .iter()
-            .map(|(name, file)| {
-                (
-                    name.clone(),
-                    FileVisibility {
-                        row_count: file.row_count,
-                        deleted_rows: &file.deleted,
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         let runs: Vec<_> = runs
             .into_iter()
             .filter(|run| run.index_key == self.index_key)
@@ -448,63 +436,55 @@ impl NativeTextQuery {
                 size_bytes: run.size_bytes,
             })
             .collect();
-        let run_headers = table.context.full_text_index().run_headers();
-        let hits = match self.query {
-            LocalTextQuery::Search { .. } => {
-                let total_field_bytes = live_field_bytes(
-                    store.as_ref(),
-                    run_headers,
-                    &runs,
-                    &visibility,
-                    &self.config.text_search,
-                )
-                .await?;
-                let request = self.query.request(&self.text, &self.column);
-                let found = search(
-                    store.as_ref(),
-                    run_headers,
-                    &runs,
-                    &Snapshot {
-                        files: &visibility,
-                        total_field_bytes,
-                    },
-                    &mut demo_analyzer(),
-                    &request,
-                    &self.config.text_search,
-                )
-                .await
-                .map_err(external)?;
-                Hits::scored(found.into_iter().map(|hit| (hit.file, hit.row, hit.score)))?
-            }
-            LocalTextQuery::Match => {
-                // Matching needs no field lengths: they only feed BM25.
-                let request = self.query.request(&self.text, &self.column);
-                let matched = matches(
-                    store.as_ref(),
-                    run_headers,
-                    &runs,
-                    &Snapshot {
-                        files: &visibility,
-                        total_field_bytes: 0,
-                    },
-                    &mut demo_analyzer(),
-                    &request,
-                    &self.config.text_search,
-                )
-                .await
-                .map_err(external)?;
-                Hits::Matched(
-                    matched
-                        .into_iter()
-                        .map(|file| FileHits {
-                            file: file.file.into(),
-                            rows: file.rows,
-                        })
-                        .collect(),
-                )
-            }
-        };
+        Ok(Prepared {
+            data,
+            live,
+            runs,
+            view,
+        })
+    }
 
+    /// `text_search`: the best hits by score, read back in score order.
+    async fn search_batches(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+    ) -> Result<Vec<RecordBatch>> {
+        let Prepared {
+            data,
+            live,
+            runs,
+            view,
+        } = self.prepare(state).await?;
+        let table = &self.table;
+        let store = &data.store;
+        // Every live file feeds the BM25 statistics.
+        let visibility = visibility(&live);
+        let run_headers = table.context.full_text_index().run_headers();
+        let total_field_bytes = live_field_bytes(
+            store.as_ref(),
+            run_headers,
+            &runs,
+            &visibility,
+            &self.config.text_search,
+        )
+        .await?;
+        let request = self.query.request(&self.text, &self.column);
+        let found = search(
+            store.as_ref(),
+            run_headers,
+            &runs,
+            &Snapshot {
+                files: &visibility,
+                total_field_bytes,
+            },
+            &mut demo_analyzer(),
+            &request,
+            &self.config.text_search,
+        )
+        .await
+        .map_err(external)?;
+        let hits = ScoredHits::new(found.into_iter().map(|hit| (hit.file, hit.row, hit.score)))?;
         tracing::debug!(
             target: "cayenne::native_fts",
             dataset = table.table_name(),
@@ -512,115 +492,101 @@ impl NativeTextQuery {
             hits = hits.len(),
             "Executed native Cayenne full-text search"
         );
-        let hits = match hits {
-            // Unordered and unscored: rows that fail a filter go before any other column is
-            // read, and once `limit` rows pass, the rest are not read.
-            Hits::Matched(files) => {
-                let mut files = self
-                    .filter_hits(state, &data, &live, files, filters, limit)
-                    .await?;
-                if let Some(limit) = limit {
-                    truncate_file_hits(&mut files, limit);
-                }
-                Hits::Matched(files)
-            }
-            scored @ Hits::Scored { .. } => scored,
-        };
         let batches = self.hydrate(&data, &live, &hits, projection).await?;
         drop(view);
         Ok(batches)
     }
 
-    /// The hits whose rows pass `filters`, evaluated on only the columns the filters name,
-    /// read for the hit rows. With a `limit`, stops reading files once at least `limit` hits
-    /// pass. `filters` are the ones [`TableProvider::supports_filters_pushdown`] reported
-    /// `Exact`, so a filter that cannot be evaluated here is an error.
-    async fn filter_hits(
+    /// `text_match` as a lazy plan over the files that `filters` do not rule out by their
+    /// statistics. The match is planned here once, for every partition.
+    async fn match_exec(
         &self,
         state: &dyn Session,
-        data: &DataFiles,
-        live: &BTreeMap<String, LiveFile>,
-        hits: Vec<FileHits>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> Result<Vec<FileHits>> {
-        let Some(predicate) = datafusion::logical_expr::utils::conjunction(
-            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
-        ) else {
-            return Ok(hits);
-        };
-        if hits.is_empty() {
-            return Ok(hits);
-        }
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Prepared {
+            data,
+            live,
+            runs,
+            view,
+        } = self.prepare(state).await?;
+        let live = self.prune_files(state, live, filters);
         let table_schema = self.table.table_schema();
-        let mut fields = Vec::new();
-        for column in predicate.column_refs() {
-            fields.push(Arc::new(
-                table_schema.field_with_name(&column.name)?.clone(),
-            ));
-        }
-        fields.sort_by(|a, b| a.name().cmp(b.name()));
-        fields.dedup_by(|a, b| a.name() == b.name());
-        let fields = Fields::from(fields);
-        let filter_schema = Arc::new(Schema::new(fields.clone()));
-        let df_schema = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())?;
-        let physical = state.create_physical_expr(predicate, &df_schema)?;
-
-        // One read per file, of the filter columns only.
-        let mut reads = Vec::with_capacity(hits.len());
-        for file in hits {
-            let object = live_object(live, &file.file)?;
-            reads.push((file, object));
-        }
-        let mut files = futures::stream::iter(reads)
-            .map(|(hits, object)| {
-                let data = data.clone();
-                let fields = fields.clone();
-                let schema = Arc::clone(&filter_schema);
-                let physical = Arc::clone(&physical);
-                spawned(async move {
-                    let batch = read_hit_rows(&data, &object, &fields, &schema, &hits.rows).await?;
-                    let mask = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
-                    let mask = mask
-                        .as_boolean_opt()
-                        .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
-                    let rows = hits
-                        .rows
-                        .iter()
-                        .zip(mask.iter())
-                        .filter(|(_, keep)| keep.unwrap_or(false))
-                        .map(|(row, _)| row)
-                        .collect::<RoaringBitmap>();
-                    Ok::<_, DataFusionError>(FileHits {
-                        file: hits.file,
-                        rows,
-                    })
-                })
-            })
-            .buffered(self.config.hydrate_concurrency.get());
-        let mut kept = Vec::new();
-        let mut passed = 0_u64;
-        while let Some(file) = files.try_next().await? {
-            if file.rows.is_empty() {
-                continue;
+        // `filters` are the ones reported `Exact`, so one that cannot be evaluated here is an
+        // error.
+        let predicate = match datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) {
+            Some(expr) => {
+                let df_schema =
+                    datafusion::common::DFSchema::try_from(table_schema.as_ref().clone())?;
+                Some(state.create_physical_expr(expr, &df_schema)?)
             }
-            passed += file.rows.len();
-            kept.push(file);
-            if limit.is_some_and(|limit| passed >= limit as u64) {
-                break;
-            }
-        }
-        Ok(kept)
+            None => None,
+        };
+        let schema = match projection {
+            Some(projection) => Arc::new(self.schema.project(projection)?),
+            None => self.schema(),
+        };
+        let request = self.query.request(&self.text, &self.column);
+        let plan = {
+            let visibility = visibility(&live);
+            plan_matches(
+                data.store.as_ref(),
+                self.table.context.full_text_index().run_headers(),
+                &runs,
+                &Snapshot {
+                    files: &visibility,
+                    total_field_bytes: 0,
+                },
+                &mut demo_analyzer(),
+                &request,
+                &self.config.text_search,
+            )
+            .await
+            .map_err(external)?
+        };
+        let files: Arc<[String]> = plan
+            .as_ref()
+            .map(|plan| plan.files().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let partitions = state
+            .config()
+            .target_partitions()
+            .clamp(1, files.len().max(1));
+        let inputs = MatchInputs {
+            text: self.text.clone(),
+            plan,
+            data,
+            table_schema,
+            live,
+            runs,
+            _view: view,
+            predicate,
+            partitions,
+            limit,
+            read_concurrency: self.config.text_search.read_concurrency.get(),
+            hydrate_concurrency: self.config.hydrate_concurrency.get(),
+            output_batch_rows: self.config.output_batch_rows.get(),
+        };
+        Ok(Arc::new(NativeMatchExec::new(
+            Arc::new(inputs),
+            schema,
+            files,
+            Vec::new(),
+        )))
     }
 
-    /// The output rows for `hits`, in output order, with `projection` of [`Self::schema`].
+    /// The output rows for `hits`, in score order, with `projection` of [`Self::schema`].
     /// Reads only the projected table columns, and only the hit rows, of each file with a
     /// hit; reads no data file when no table column is projected.
     async fn hydrate(
         &self,
         data: &DataFiles,
         live: &BTreeMap<String, LiveFile>,
-        hits: &Hits,
+        hits: &ScoredHits,
         projection: Option<&Vec<usize>>,
     ) -> Result<Vec<RecordBatch>> {
         let table_fields = self.table.table_schema().fields().clone();
@@ -647,7 +613,7 @@ impl NativeTextQuery {
                                 .ok_or_else(|| invalid("Native text hydration lost a column"))?,
                         );
                     } else {
-                        out.push(hits.scores(range.clone())?);
+                        out.push(hits.scores(range.clone()));
                     }
                 }
                 Ok(RecordBatch::try_new_with_options(
@@ -693,36 +659,47 @@ impl NativeTextQuery {
     }
 }
 
-/// The rows a native text query returns, before they are read back.
-enum Hits {
-    /// `text_match`: unordered, so one row set per file.
-    Matched(Vec<FileHits>),
-    /// `text_search`: in score order across files.
-    Scored {
-        /// Each file with a hit, once.
-        files: Vec<Arc<str>>,
-        /// In score order.
-        hits: Vec<ScoredHit>,
-    },
+/// What a native text search reads, under a scan view that pins its files.
+struct Prepared {
+    data: DataFiles,
+    live: BTreeMap<String, LiveFile>,
+    runs: Vec<RunObject>,
+    view: Arc<super::ScanView>,
 }
 
-/// The hit rows of one data file.
-#[derive(Clone)]
-struct FileHits {
-    file: Arc<str>,
-    rows: RoaringBitmap,
+/// Each live file's physical rows and deleted rows, as the search snapshot takes them.
+fn visibility(live: &BTreeMap<String, LiveFile>) -> BTreeMap<String, FileVisibility<'_>> {
+    live.iter()
+        .map(|(name, file)| {
+            (
+                name.clone(),
+                FileVisibility {
+                    row_count: file.row_count,
+                    deleted_rows: &file.deleted,
+                },
+            )
+        })
+        .collect()
+}
+
+/// `text_search` hits, in score order across files.
+struct ScoredHits {
+    /// Each file with a hit, once.
+    files: Vec<Arc<str>>,
+    /// In score order.
+    hits: Vec<ScoredHit>,
 }
 
 struct ScoredHit {
-    /// Index into the `files` of [`Hits::Scored`].
+    /// Index into [`ScoredHits::files`].
     file: u32,
     row: u64,
     score: f32,
 }
 
-impl Hits {
+impl ScoredHits {
     /// Hits from `(file, row, score)` in score order.
-    fn scored(found: impl IntoIterator<Item = (String, u64, f32)>) -> Result<Self> {
+    fn new(found: impl IntoIterator<Item = (String, u64, f32)>) -> Result<Self> {
         let mut files: Vec<Arc<str>> = Vec::new();
         let mut index: HashMap<String, u32> = HashMap::new();
         let mut hits = Vec::new();
@@ -738,78 +715,39 @@ impl Hits {
             };
             hits.push(ScoredHit { file, row, score });
         }
-        Ok(Self::Scored { files, hits })
+        Ok(Self { files, hits })
     }
 
-    /// Output rows.
     fn len(&self) -> usize {
-        match self {
-            Self::Matched(files) => files
-                .iter()
-                .map(|file| usize::try_from(file.rows.len()).unwrap_or(usize::MAX))
-                .fold(0, usize::saturating_add),
-            Self::Scored { hits, .. } => hits.len(),
-        }
+        self.hits.len()
     }
 
-    /// Each file to read, with its hit rows. For `Scored`, in `files` order.
+    /// Each file to read, with its hit rows, in `files` order.
     fn files(&self) -> Vec<(Arc<str>, RoaringBitmap)> {
-        match self {
-            Self::Matched(files) => files
-                .iter()
-                .map(|file| (Arc::clone(&file.file), file.rows.clone()))
-                .collect(),
-            Self::Scored { files, hits } => {
-                let mut rows = vec![RoaringBitmap::new(); files.len()];
-                for hit in hits {
-                    // The run format limits a file to `u32` row numbers.
-                    if let (Some(rows), Ok(row)) = (
-                        file_index(hit.file)
-                            .ok()
-                            .and_then(|file| rows.get_mut(file)),
-                        u32::try_from(hit.row),
-                    ) {
-                        rows.insert(row);
-                    }
-                }
-                files.iter().map(Arc::clone).zip(rows).collect()
+        let mut rows = vec![RoaringBitmap::new(); self.files.len()];
+        for hit in &self.hits {
+            // The run format limits a file to `u32` row numbers.
+            if let (Some(rows), Ok(row)) = (
+                file_index(hit.file)
+                    .ok()
+                    .and_then(|file| rows.get_mut(file)),
+                u32::try_from(hit.row),
+            ) {
+                rows.insert(row);
             }
         }
+        self.files.iter().map(Arc::clone).zip(rows).collect()
     }
 
     /// The `_score` column of output rows `range`.
-    fn scores(&self, range: std::ops::Range<usize>) -> Result<ArrayRef> {
-        match self {
-            Self::Scored { hits, .. } => Ok(Arc::new(
-                hits[range]
-                    .iter()
-                    .map(|hit| f64::from(hit.score))
-                    .collect::<Float64Array>(),
-            )),
-            Self::Matched(_) => Err(invalid("text_match has no score column")),
-        }
+    fn scores(&self, range: std::ops::Range<usize>) -> ArrayRef {
+        Arc::new(
+            self.hits[range]
+                .iter()
+                .map(|hit| f64::from(hit.score))
+                .collect::<Float64Array>(),
+        )
     }
-}
-
-/// Keep the first `limit` rows of `files`, in file order and row order within a file.
-fn truncate_file_hits(files: &mut Vec<FileHits>, limit: usize) {
-    let mut remaining = u64::try_from(limit).unwrap_or(u64::MAX);
-    files.retain_mut(|file| {
-        if remaining == 0 {
-            return false;
-        }
-        if file.rows.len() > remaining {
-            // `select(n)` is the row of rank `n`: the first row past the limit.
-            if let Some(first_cut) = u32::try_from(remaining)
-                .ok()
-                .and_then(|rank| file.rows.select(rank))
-            {
-                file.rows.remove_range(first_cut..);
-            }
-        }
-        remaining -= file.rows.len();
-        true
-    });
 }
 
 /// `0..len` in ranges of at most `size` rows.
@@ -819,10 +757,11 @@ fn row_ranges(len: usize, size: usize) -> impl Iterator<Item = std::ops::Range<u
         .map(move |start| start..(start + size).min(len))
 }
 
-/// The table columns of the output rows, as batches with the output rows each covers.
-/// `files` is [`Hits::files`], and `sources` holds the rows read for each of its entries.
+/// The table columns of the output rows, interleaved back into score order, as batches with
+/// the output rows each covers. `files` is [`ScoredHits::files`], and `sources` holds the
+/// rows read for each of its entries, in row order.
 fn arrange(
-    hits: &Hits,
+    hits: &ScoredHits,
     files: &[(Arc<str>, RoaringBitmap)],
     sources: &[RecordBatch],
     output_batch_rows: usize,
@@ -830,57 +769,34 @@ fn arrange(
     if files.len() != sources.len() {
         return Err(invalid("Native text hydration lost a file"));
     }
-    match hits {
-        // Each file's rows are already output rows, in the files' order.
-        Hits::Matched(_) => {
-            let mut start = 0;
-            files
-                .iter()
-                .zip(sources)
-                .map(|((_, rows), batch)| {
-                    if batch.num_rows() as u64 != rows.len() {
-                        return Err(invalid("Native text hydration lost a row"));
-                    }
-                    let range = start..start + batch.num_rows();
-                    start = range.end;
-                    Ok((batch.clone(), range))
-                })
-                .collect()
-        }
-        // Interleave the files' rows back into score order.
-        Hits::Scored { hits: scored, .. } => {
-            let sources_ref: Vec<&RecordBatch> = sources.iter().collect();
-            let mut order = Vec::with_capacity(scored.len());
-            for hit in scored {
-                let file = file_index(hit.file)?;
-                let row = u32::try_from(hit.row)
-                    .map_err(|_| invalid("Native text hit row is out of range"))?;
-                let (_, file_rows) = files
-                    .get(file)
-                    .ok_or_else(|| invalid("Native text hydration lost a file"))?;
-                // A file's rows are read in row order, so a row's position is its rank - 1.
-                let position = file_rows
-                    .rank(row)
-                    .checked_sub(1)
-                    .filter(|_| file_rows.contains(row))
-                    .and_then(|position| usize::try_from(position).ok())
-                    .ok_or_else(|| invalid("Native text hydration lost a row"))?;
-                order.push((file, position));
-            }
-            row_ranges(scored.len(), output_batch_rows)
-                .map(|range| {
-                    let batch = arrow::compute::interleave_record_batch(
-                        &sources_ref,
-                        &order[range.clone()],
-                    )?;
-                    Ok((batch, range))
-                })
-                .collect()
-        }
+    let sources_ref: Vec<&RecordBatch> = sources.iter().collect();
+    let mut order = Vec::with_capacity(hits.hits.len());
+    for hit in &hits.hits {
+        let file = file_index(hit.file)?;
+        let row =
+            u32::try_from(hit.row).map_err(|_| invalid("Native text hit row is out of range"))?;
+        let (_, file_rows) = files
+            .get(file)
+            .ok_or_else(|| invalid("Native text hydration lost a file"))?;
+        // A file's rows are read in row order, so a row's position is its rank - 1.
+        let position = file_rows
+            .rank(row)
+            .checked_sub(1)
+            .filter(|_| file_rows.contains(row))
+            .and_then(|position| usize::try_from(position).ok())
+            .ok_or_else(|| invalid("Native text hydration lost a row"))?;
+        order.push((file, position));
     }
+    row_ranges(hits.hits.len(), output_batch_rows)
+        .map(|range| {
+            let batch =
+                arrow::compute::interleave_record_batch(&sources_ref, &order[range.clone()])?;
+            Ok((batch, range))
+        })
+        .collect()
 }
 
-/// A [`ScoredHit::file`] as an index into the `files` of [`Hits::Scored`].
+/// A [`ScoredHit::file`] as an index into [`ScoredHits::files`].
 fn file_index(file: u32) -> Result<usize> {
     usize::try_from(file).map_err(|_| invalid("Native text hit file is out of range"))
 }
@@ -1042,7 +958,7 @@ impl TableProvider for NativeTextQuery {
     }
 
     /// `text_match` applies a filter exactly when it reads only table columns and can be
-    /// evaluated row by row (no subquery, no volatile function): `filter_hits` evaluates it
+    /// evaluated row by row (no subquery, no volatile function): `NativeMatchExec` evaluates it
     /// on the hit rows. With every filter exact, DataFusion pushes a `LIMIT` into the scan.
     /// `text_search` applies none: its hits are ranked first.
     fn supports_filters_pushdown(
@@ -1068,13 +984,19 @@ impl TableProvider for NativeTextQuery {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // `text_match` rows are unordered: they stream from the partitions of a lazy plan, so
+        // the plan above the scan (for example a GROUP BY) runs in parallel. `text_search`
+        // keeps its score order in one partition.
+        if matches!(self.query, LocalTextQuery::Match) {
+            return self.match_exec(state, projection, filters, limit).await;
+        }
         let projected = match projection {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
-        let batches = self.batches(state, projection, filters, limit).await?;
+        let batches = self.search_batches(state, projection).await?;
         Ok(MemorySourceConfig::try_new_exec(
-            &partition(batches, self.query, state.config().target_partitions()),
+            &[batches],
             projected,
             None,
         )?)
@@ -1131,23 +1053,377 @@ fn files_failing_statistics(
         .collect()
 }
 
-/// Split a query's output batches over partitions. `text_match` rows are unordered, so they
-/// go round-robin over up to `target_partitions` partitions and the plan above the scan (for
-/// example a GROUP BY) runs in parallel. `text_search` keeps its score order in one partition.
-fn partition(
-    batches: Vec<RecordBatch>,
-    query: LocalTextQuery,
-    target_partitions: usize,
-) -> Vec<Vec<RecordBatch>> {
-    let partitions = match query {
-        LocalTextQuery::Match => target_partitions.clamp(1, batches.len().max(1)),
-        LocalTextQuery::Search { .. } => 1,
-    };
-    let mut split = vec![Vec::new(); partitions];
-    for (index, batch) in batches.into_iter().enumerate() {
-        split[index % partitions].push(batch);
+/// What every partition of a [`NativeMatchExec`] reads: the table's data files and index
+/// runs, pinned by the scan view until the plan is dropped.
+struct MatchInputs {
+    text: String,
+    /// The posting reads of every live file, planned once for all partitions. `None` when
+    /// the query matches nothing.
+    plan: Option<MatchPlan>,
+    data: DataFiles,
+    table_schema: SchemaRef,
+    live: BTreeMap<String, LiveFile>,
+    runs: Vec<RunObject>,
+    /// Pins the files of `live` until the plan is dropped.
+    _view: Arc<super::ScanView>,
+    /// The scan's `Exact` filters, on `table_schema`.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Partition `p` reads files `p`, `p + partitions`, ... of the exec's file order.
+    partitions: usize,
+    /// Rows each partition returns at most.
+    limit: Option<usize>,
+    /// Files whose postings are read and decoded ahead, over all partitions.
+    read_concurrency: usize,
+    /// Files whose rows are filtered and read back at once, over all partitions.
+    hydrate_concurrency: usize,
+    output_batch_rows: usize,
+}
+
+impl std::fmt::Debug for MatchInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchInputs")
+            .field("text", &self.text)
+            .field("files", &self.live.len())
+            .field("runs", &self.runs.len())
+            .finish_non_exhaustive()
     }
-    split
+}
+
+/// `text_match` over a table's native index, run lazily: each partition matches, filters and
+/// reads back the rows of its share of the files, one file at a time, when executed. So a
+/// LIMIT above it stops it early, and a TopK above it (ORDER BY ... LIMIT) narrows the rows it
+/// reads back through the dynamic filter pushed down to it.
+#[derive(Debug)]
+struct NativeMatchExec {
+    inputs: Arc<MatchInputs>,
+    schema: SchemaRef,
+    /// The files to read, in the order they are read.
+    files: Arc<[String]>,
+    /// Filters pushed down from the plan above, on `schema`. The plan above applies them
+    /// again, so applying them here only skips rows early.
+    pushed: Vec<Arc<dyn PhysicalExpr>>,
+    cache: Arc<PlanProperties>,
+}
+
+impl NativeMatchExec {
+    fn new(
+        inputs: Arc<MatchInputs>,
+        schema: SchemaRef,
+        files: Arc<[String]>,
+        pushed: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Self {
+        let cache = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(inputs.partitions),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            inputs,
+            schema,
+            files,
+            pushed,
+            cache,
+        }
+    }
+
+    fn with_files_and_pushed(
+        &self,
+        files: Arc<[String]>,
+        pushed: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Self {
+        Self::new(
+            Arc::clone(&self.inputs),
+            Arc::clone(&self.schema),
+            files,
+            pushed,
+        )
+    }
+}
+
+impl DisplayAs for NativeMatchExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "NativeMatchExec: query={:?}, files={}, with_statistics={}, runs={}, limit={:?}, pushed={}",
+            self.inputs.text,
+            self.files.len(),
+            self.inputs
+                .live
+                .values()
+                .filter(|file| file.statistics.is_some())
+                .count(),
+            self.inputs.runs.len(),
+            self.inputs.limit,
+            self.pushed.len()
+        )
+    }
+}
+
+impl ExecutionPlan for NativeMatchExec {
+    fn name(&self) -> &'static str {
+        "NativeMatchExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.cache
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.is_empty() {
+            Ok(self)
+        } else {
+            Err(invalid("NativeMatchExec has no children"))
+        }
+    }
+
+    /// Keeps the filters of the late (`Post`) pushdown phase, such as a TopK's dynamic
+    /// filter, and reports every filter as not pushed down, so the plan above still applies
+    /// it. This is safe: the scan only drops rows that such a filter rejects now, and the
+    /// filter only tightens, so the plan above would drop those rows too.
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let filters: Vec<Arc<dyn PhysicalExpr>> = child_pushdown_result
+            .parent_filters
+            .iter()
+            .map(|result| Arc::clone(&result.filter))
+            .collect();
+        let propagation = FilterPushdownPropagation::all_unsupported(child_pushdown_result);
+        if phase != FilterPushdownPhase::Post || filters.is_empty() {
+            return Ok(propagation);
+        }
+        let mut pushed = self.pushed.clone();
+        pushed.extend(filters);
+        Ok(propagation.with_updated_node(Arc::new(
+            self.with_files_and_pushed(Arc::clone(&self.files), pushed),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let inputs = Arc::clone(&self.inputs);
+        let schema = Arc::clone(&self.schema);
+        let check = RowCheck::new(
+            &inputs.table_schema,
+            inputs.predicate.as_ref(),
+            &self.pushed,
+        )?;
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .skip(partition)
+            .step_by(inputs.partitions)
+            .cloned()
+            .collect();
+        let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
+        let tx = builder.tx();
+        builder.spawn(async move { match_partition(inputs, files, schema, check, tx).await });
+        Ok(builder.build())
+    }
+}
+
+/// A predicate evaluated on the matched rows of a file before any projected column is read:
+/// the scan's filters and the pushed-down filters, on the columns they name.
+#[derive(Clone)]
+struct RowCheck {
+    fields: Fields,
+    schema: SchemaRef,
+    predicate: Arc<dyn PhysicalExpr>,
+}
+
+impl RowCheck {
+    fn new(
+        table_schema: &Schema,
+        predicate: Option<&Arc<dyn PhysicalExpr>>,
+        pushed: &[Arc<dyn PhysicalExpr>],
+    ) -> Result<Option<Self>> {
+        use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
+        // Pushed filters that name a column outside the table are left to the plan above.
+        let exprs: Vec<&Arc<dyn PhysicalExpr>> = predicate
+            .into_iter()
+            .chain(pushed.iter().filter(|expr| {
+                collect_columns(expr)
+                    .iter()
+                    .all(|column| table_schema.field_with_name(column.name()).is_ok())
+            }))
+            .collect();
+        if exprs.is_empty() {
+            return Ok(None);
+        }
+        let mut names: Vec<String> = exprs
+            .iter()
+            .flat_map(|expr| collect_columns(expr))
+            .map(|column| column.name().to_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        let fields = names
+            .iter()
+            .map(|name| Ok(Arc::new(table_schema.field_with_name(name)?.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let fields = Fields::from(fields);
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let mut combined: Option<Arc<dyn PhysicalExpr>> = None;
+        for expr in exprs {
+            let expr = reassign_expr_columns(Arc::clone(expr), &schema)?;
+            combined = Some(match combined {
+                None => expr,
+                Some(left) => Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                    left,
+                    datafusion::logical_expr::Operator::And,
+                    expr,
+                )),
+            });
+        }
+        Ok(combined.map(|predicate| Self {
+            fields,
+            schema,
+            predicate,
+        }))
+    }
+}
+
+/// Match, filter and read back the files of one partition, sending each file's rows as soon
+/// as they are read. Stops at the limit, or when the receiver is dropped.
+async fn match_partition(
+    inputs: Arc<MatchInputs>,
+    names: Vec<String>,
+    schema: SchemaRef,
+    check: Option<RowCheck>,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+) -> Result<()> {
+    let Some(plan) = inputs.plan.as_ref() else {
+        return Ok(());
+    };
+    let partitions = inputs.partitions.max(1);
+    let reads = (inputs.read_concurrency / partitions).max(2);
+    let hydrates = (inputs.hydrate_concurrency / partitions).max(2);
+    let mut files = plan.stream(
+        inputs.data.store.as_ref(),
+        &inputs.runs,
+        names,
+        Arc::new(|_: &str| true),
+        reads,
+    );
+    let mut pending = futures::stream::FuturesOrdered::new();
+    let mut exhausted = false;
+    let mut sent = 0_usize;
+    loop {
+        while !exhausted && pending.len() < hydrates {
+            match files.try_next().await.map_err(external)? {
+                Some(file) => pending.push_back(spawned(read_matched(
+                    Arc::clone(&inputs),
+                    file,
+                    check.clone(),
+                    Arc::clone(&schema),
+                ))),
+                None => exhausted = true,
+            }
+        }
+        let Some(batches) = pending.next().await else {
+            return Ok(());
+        };
+        for batch in batches? {
+            let batch = match inputs.limit {
+                Some(limit) => batch.slice(0, batch.num_rows().min(limit - sent)),
+                None => batch,
+            };
+            sent += batch.num_rows();
+            if batch.num_rows() > 0 && tx.send(Ok(batch)).await.is_err() {
+                return Ok(());
+            }
+            if inputs.limit.is_some_and(|limit| sent >= limit) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The output rows of one file's matches: the rows that pass `check`, with the columns of
+/// `schema`. Reads the check's columns, then the projected columns of the rows that pass.
+async fn read_matched(
+    inputs: Arc<MatchInputs>,
+    file: FileMatches,
+    check: Option<RowCheck>,
+    schema: SchemaRef,
+) -> Result<Vec<RecordBatch>> {
+    let object = live_object(&inputs.live, &file.file)?;
+    let rows = match check {
+        None => file.rows,
+        Some(check) => {
+            let batch = read_hit_rows(
+                &inputs.data,
+                &object,
+                &check.fields,
+                &check.schema,
+                &file.rows,
+            )
+            .await?;
+            let mask = check
+                .predicate
+                .evaluate(&batch)?
+                .into_array(batch.num_rows())?;
+            let mask = mask
+                .as_boolean_opt()
+                .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
+            file.rows
+                .iter()
+                .zip(mask.iter())
+                .filter(|(_, keep)| keep.unwrap_or(false))
+                .map(|(row, _)| row)
+                .collect::<RoaringBitmap>()
+        }
+    };
+    let row_count = usize::try_from(rows.len()).unwrap_or(usize::MAX);
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+    if schema.fields().is_empty() {
+        // Only the row count is needed, as for `count(*)`.
+        return row_ranges(row_count, inputs.output_batch_rows)
+            .map(|range| {
+                Ok(RecordBatch::try_new_with_options(
+                    Arc::clone(&schema),
+                    Vec::new(),
+                    &RecordBatchOptions::new().with_row_count(Some(range.len())),
+                )?)
+            })
+            .collect();
+    }
+    let batches = read_file_rows(&inputs.data, &object, schema.fields(), &rows).await?;
+    if batches.iter().map(RecordBatch::num_rows).sum::<usize>() != row_count {
+        return Err(invalid("Native text hit points outside its Vortex file"));
+    }
+    batches
+        .into_iter()
+        .map(|batch| {
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                batch.columns().to_vec(),
+            )?)
+        })
+        .collect()
 }
 
 /// The UTF-8 bytes of the indexed column over the live rows of `files`, from
@@ -1297,42 +1573,7 @@ mod tests {
 
     use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 
-    use super::{LiveFile, LocalTextQuery, files_failing_statistics, partition};
-
-    fn batches(count: i64) -> Vec<RecordBatch> {
-        (0..count)
-            .map(|value| {
-                RecordBatch::try_from_iter([(
-                    "a",
-                    Arc::new(Int64Array::from(vec![value])) as ArrayRef,
-                )])
-                .expect("batch")
-            })
-            .collect()
-    }
-
-    fn sizes(split: &[Vec<RecordBatch>]) -> Vec<usize> {
-        split.iter().map(Vec::len).collect()
-    }
-
-    #[test]
-    fn text_match_output_spreads_over_partitions_and_text_search_keeps_one() {
-        assert_eq!(
-            sizes(&partition(batches(5), LocalTextQuery::Match, 2)),
-            [3, 2]
-        );
-        // No more partitions than batches, and at least one.
-        assert_eq!(
-            sizes(&partition(batches(2), LocalTextQuery::Match, 8)),
-            [1, 1]
-        );
-        assert_eq!(sizes(&partition(Vec::new(), LocalTextQuery::Match, 8)), [0]);
-        let search = LocalTextQuery::Search {
-            limit: None,
-            include_score: false,
-        };
-        assert_eq!(sizes(&partition(batches(5), search, 8)), [5]);
-    }
+    use super::{LiveFile, files_failing_statistics};
 
     #[test]
     fn statistics_skip_only_files_that_cannot_match() {
@@ -1395,7 +1636,7 @@ mod tests {
     }
 
     fn arranged(
-        hits: &super::Hits,
+        hits: &super::ScoredHits,
         sources: &[RecordBatch],
         output_batch_rows: usize,
     ) -> Vec<(Vec<i64>, std::ops::Range<usize>)> {
@@ -1417,34 +1658,9 @@ mod tests {
     }
 
     #[test]
-    fn text_match_hydration_follows_the_order_of_its_file_hits() {
-        use super::{FileHits, Hits};
-        // Files in reverse name order: the output follows the hits, not the names.
-        let hits = Hits::Matched(vec![
-            FileHits {
-                file: "b".into(),
-                rows: [1_u32, 4].into_iter().collect(),
-            },
-            FileHits {
-                file: "a".into(),
-                rows: [0_u32].into_iter().collect(),
-            },
-        ]);
-        assert_eq!(hits.len(), 3);
-        // The rows read from each file, in its row order: id = 10 * file + row.
-        let sources = [ids(&[21, 24]), ids(&[10])];
-        assert_eq!(
-            arranged(&hits, &sources, 8192),
-            [(vec![21, 24], 0..2), (vec![10], 2..3)]
-        );
-        // A file whose read lost a row is an error.
-        assert!(super::arrange(&hits, &hits.files(), &[ids(&[21]), ids(&[10])], 8192).is_err());
-    }
-
-    #[test]
     fn text_search_hydration_keeps_score_order_across_files() {
-        use super::Hits;
-        let hits = Hits::scored([
+        use super::ScoredHits;
+        let hits = ScoredHits::new([
             ("b".to_owned(), 5, 0.9),
             ("a".to_owned(), 2, 0.8),
             ("b".to_owned(), 1, 0.7),
@@ -1465,7 +1681,7 @@ mod tests {
             [(vec![25, 12, 21], 0..3), (vec![17], 3..4)]
         );
         use arrow::array::Array as _;
-        let scores = hits.scores(1..3).expect("scores");
+        let scores = hits.scores(1..3);
         assert_eq!(
             scores
                 .as_any()
@@ -1478,34 +1694,11 @@ mod tests {
     }
 
     #[test]
-    fn a_count_needs_only_the_number_of_hits() {
-        use super::{FileHits, Hits, row_ranges, truncate_file_hits};
-        let mut files = vec![
-            FileHits {
-                file: "b".into(),
-                rows: (0_u32..10_000).collect(),
-            },
-            FileHits {
-                file: "a".into(),
-                rows: (0_u32..10_000).step_by(2).collect(),
-            },
-        ];
-        assert_eq!(Hits::Matched(files.clone()).len(), 15_000);
+    fn output_rows_split_into_batches_of_at_most_the_batch_size() {
         assert_eq!(
-            row_ranges(15_000, 8192).collect::<Vec<_>>(),
+            super::row_ranges(15_000, 8192).collect::<Vec<_>>(),
             [0..8192, 8192..15_000]
         );
-        // A LIMIT keeps the first rows in file order.
-        truncate_file_hits(&mut files, 10_003);
-        assert_eq!(
-            files
-                .iter()
-                .map(|file| (&*file.file, file.rows.len(), file.rows.max()))
-                .collect::<Vec<_>>(),
-            [("b", 10_000, Some(9_999)), ("a", 3, Some(4))]
-        );
-        truncate_file_hits(&mut files, 5);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].rows.len(), 5);
+        assert_eq!(super::row_ranges(0, 8192).count(), 0);
     }
 }

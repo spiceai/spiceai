@@ -17,9 +17,11 @@ limitations under the License.
 //! Unscored matching for `text_match`: the rows of each live file that match
 //! a query, read file by file.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use roaring::RoaringBitmap;
@@ -27,7 +29,7 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
 use super::plan::Plan;
-use super::postings::{FilePostings, Scoring, load_file_then, plan_reads};
+use super::postings::{DecodeShape, FilePostings, FileRead, Scoring, load_file_then, plan_reads};
 use super::row_sets::{Matched, evaluate};
 use super::{
     Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
@@ -108,6 +110,49 @@ pub async fn matches(
     request: &SearchRequest<'_>,
     config: &TextSearchConfig,
 ) -> Result<Vec<FileMatches>> {
+    if request.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(plan) =
+        plan_matches(store, headers, runs, snapshot, analyzer, request, config).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let files = plan.files().map(str::to_owned).collect();
+    let mut stream = plan.stream(
+        store,
+        runs,
+        files,
+        Arc::new(|_: &str| true),
+        config.read_concurrency.get(),
+    );
+    let mut matched = Matches {
+        files: Vec::new(),
+        remaining: request.limit,
+    };
+    while let Some(file) = stream.try_next().await? {
+        if matched.add(&file.file, file.rows) {
+            break;
+        }
+    }
+    Ok(matched.files)
+}
+
+/// Plan a `text_match` once over `snapshot`: read the run headers and dictionaries, and list
+/// what to read of every live file that can match. `None` when the query matches nothing.
+/// `request.limit` is not used: [`MatchPlan::stream`] returns every match of its files.
+///
+/// # Errors
+/// As for [`search`](super::search), for errors before any posting is read.
+pub async fn plan_matches(
+    store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    analyzer: &mut TextAnalyzer,
+    request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
+) -> Result<Option<MatchPlan>> {
     let Some(mut plan) = plan::plan(
         request.query,
         request.column,
@@ -115,11 +160,8 @@ pub async fn matches(
         analyzer,
     )?
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    if request.limit == 0 {
-        return Ok(Vec::new());
-    }
     count_live_rows(snapshot)?;
     let (reads, shape) = plan_reads(
         store,
@@ -131,63 +173,109 @@ pub async fn matches(
         Scoring::Unscored,
     )
     .await?;
-    let shape = Arc::new(shape);
-    let plan = Arc::new(plan);
-    // One file at a time in order, with the next files read and decoded ahead of it, so
-    // memory holds the postings of a few files. Futures are built up front: a stream whose
-    // closure borrows `store` makes callers' futures fail `Send` inside `async_trait`.
-    let loads = reads
-        .into_iter()
-        .map(|read| {
-            let path = &runs[read.run_id()].path;
-            let shape = Arc::clone(&shape);
-            let plan = Arc::clone(&plan);
-            load_file_then(store, path, read, shape, move |file| decide(file, &plan))
-        })
-        .collect::<Vec<_>>();
-    let mut files = futures::stream::iter(loads).buffered(config.read_concurrency.get());
-    let mut matched = Matches {
-        files: Vec::new(),
-        remaining: request.limit,
-    };
-    while let Some(decided) = files.try_next().await? {
-        let (name, rows) = match decided {
-            Decided::Rows { name, rows } => (name, rows),
+    Ok(Some(MatchPlan {
+        plan: Arc::new(plan),
+        shape: Arc::new(shape),
+        reads: reads
+            .into_iter()
+            .map(|read| (read.name().to_owned(), read))
+            .collect(),
+        match_batch_size: config.match_batch_size.get(),
+    }))
+}
+
+/// A `text_match` planned once over a snapshot: what to read of every live file that can
+/// match. Parts of a scan stream the matches of their own files from one plan.
+pub struct MatchPlan {
+    plan: Arc<Plan>,
+    shape: Arc<DecodeShape>,
+    /// By file path. A file that cannot match is not here.
+    reads: BTreeMap<String, FileRead>,
+    match_batch_size: usize,
+}
+
+impl MatchPlan {
+    /// The files that can match, in path order.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.reads.keys().map(String::as_str)
+    }
+
+    /// The matches of `files`, in that order. Up to `concurrency` files are read and decoded
+    /// ahead of the file the stream returns. `keep` is asked for each file just before its
+    /// read starts, so a caller can rule out later files with what it learned from earlier
+    /// ones. Files that `keep` rules out, files not in [`Self::files`], and files without a
+    /// match are left out. Dropping the stream stops the reads.
+    pub fn stream<'a>(
+        &'a self,
+        store: &'a dyn ObjectStore,
+        runs: &'a [RunObject],
+        files: Vec<String>,
+        keep: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        concurrency: usize,
+    ) -> BoxStream<'a, Result<FileMatches>> {
+        // Futures are built up front: a stream whose closure borrows `store` makes callers'
+        // futures fail `Send` inside `async_trait`.
+        let loads = files
+            .into_iter()
+            .filter_map(|name| self.reads.get(&name).cloned())
+            .map(|read| {
+                let keep = Arc::clone(&keep);
+                async move {
+                    if !keep(read.name()) {
+                        return Ok(None);
+                    }
+                    let path = &runs[read.run_id()].path;
+                    let plan = Arc::clone(&self.plan);
+                    let decided =
+                        load_file_then(store, path, read, Arc::clone(&self.shape), move |file| {
+                            decide(file, &plan)
+                        })
+                        .await?;
+                    let (file, rows) = self.verify(store, runs, decided).await?;
+                    Ok::<_, Error>((!rows.is_empty()).then_some(FileMatches { file, rows }))
+                }
+            })
+            .collect::<Vec<_>>();
+        futures::stream::iter(loads)
+            .buffered(concurrency.max(1))
+            .try_filter_map(|file| std::future::ready(Ok(file)))
+            .boxed()
+    }
+
+    /// A file's matching rows: the decided rows, and the unsure rows whose phrases match.
+    async fn verify(
+        &self,
+        store: &dyn ObjectStore,
+        runs: &[RunObject],
+        decided: Decided,
+    ) -> Result<(String, RoaringBitmap)> {
+        match decided {
+            Decided::Rows { name, rows } => Ok((name, rows)),
             // Only the rows that a phrase decides read positions, a batch at a time.
             Decided::Unsure {
                 file,
                 yes: mut rows,
                 unsure,
             } => {
+                let path = &runs[file.run_id].path;
                 let mut unsure = unsure.iter().map(u64::from);
                 loop {
                     let batch = unsure
                         .by_ref()
-                        .take(config.match_batch_size.get())
+                        .take(self.match_batch_size)
                         .collect::<Vec<_>>();
                     if batch.is_empty() {
                         break;
                     }
-                    let path = &runs[file.run_id].path;
-                    for hit in find_candidates(store, path, &file, &plan, &batch, None).await? {
+                    for hit in find_candidates(store, path, &file, &self.plan, &batch, None).await?
+                    {
                         rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
                     }
-                    // With a limit, stop once enough rows below the next batch are known.
-                    let below = batch.last().map_or(0, |&last| {
-                        rows.range_cardinality(..=u32::try_from(last).unwrap_or(u32::MAX))
-                    });
-                    if below >= matched.remaining as u64 {
-                        break;
-                    }
                 }
-                (file.name, rows)
+                Ok((file.name, rows))
             }
-        };
-        if matched.add(&name, rows) {
-            break;
         }
     }
-    Ok(matched.files)
 }
 
 /// A file's rows as the posting lists decide them.
