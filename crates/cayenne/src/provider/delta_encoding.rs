@@ -495,8 +495,6 @@ pub(crate) struct WritePolicy {
     pub(crate) fan_out: crate::provider::table::EncodeFanOut,
     pub(crate) encode_budget: EncodeBudgetUse,
     pub(crate) routing: ShardRouting,
-    /// Capture the physical rows for this write's full-text run.
-    pub(crate) observe_full_text: bool,
     pub(crate) lookup_runs: LookupRunCommit,
     /// Encode shards this write may run at most, whatever the table's write
     /// concurrency asks for. `None` leaves the fan-out to the table.
@@ -517,6 +515,11 @@ pub(crate) struct WritePolicy {
     /// A rewrite of rows already sketched marks nothing; the metastore marks
     /// its files when it replaces unsketched ones.
     pub(crate) marks_unsketched: bool,
+    /// The writes of one pass that run side by side, this one included. A
+    /// partitioned write holds its share of the rows waiting for an open file
+    /// (`MAX_BUFFERED_PARTITION_BYTES` divided by this), so the pass holds no
+    /// more than one write would.
+    pub(crate) side_by_side_writes: usize,
 }
 
 /// Which commit registers the lookup runs a write observes.
@@ -547,12 +550,12 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Sized,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
-        observe_full_text: true,
         lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
         marks_unsketched: true,
+        side_by_side_writes: 1,
     };
 
     /// A load into an empty table, routed in whole batches. It writes the
@@ -562,7 +565,6 @@ impl WritePolicy {
     /// it is visible.
     pub(crate) const BULK_LOAD: Self = Self {
         routing: ShardRouting::WholeBatch,
-        observe_full_text: true,
         // New rows, whose statistics the load records.
         marks_unsketched: true,
         ..Self::MAINTENANCE
@@ -575,12 +577,12 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Sized,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
-        observe_full_text: false,
         lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
         marks_unsketched: false,
+        side_by_side_writes: 1,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -590,12 +592,12 @@ impl WritePolicy {
         fan_out: crate::provider::table::EncodeFanOut::Serial,
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
-        observe_full_text: false,
         lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
         marks_unsketched: false,
+        side_by_side_writes: 1,
     };
 
     /// This policy, for a write of new rows: its files are committed as

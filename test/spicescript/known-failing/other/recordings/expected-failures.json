@@ -107,6 +107,48 @@
       "group": "other"
     }
   ],
+  "model2vec-embedding-usage": [
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": \\\"hello world\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 2, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 2, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": \\\"hello world\\\", \\\"encoding_format\\\": \\\"base64\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 2, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 2, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": [\\\"The food was delicious\\\", \\\"and the waiter...\\\"]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 10, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 10, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": \\\"Unbelievably tokenizable café\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 9, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 9, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion_short\\\", \\\"input\\\": [\\\"The food was delicious\\\", \\\"hello world\\\"]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 5, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 5, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    }
+  ],
   "on-zero-results-partial": [
     {
       "run": "on-zero-results-partial[action=use_source,contents=partial]",
@@ -198,6 +240,32 @@
       "key": "assert-log: {\"lacks\":[\"Unable to unload dataset victim\"]}",
       "kind": "other",
       "signature": "1 log problem in <path>",
+      "group": "other"
+    }
+  ],
+  "search-exists-subquery": [
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    },
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT id FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    },
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM vector_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
       "group": "other"
     }
   ]
