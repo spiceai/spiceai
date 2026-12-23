@@ -19,7 +19,9 @@ limitations under the License.
 
 use arrow::datatypes::DataType;
 use datafusion::{
-    logical_expr::{Expr, Operator, binary_expr, cast, lit, try_cast},
+    logical_expr::{
+        Expr, Operator, binary_expr, cast, lit, try_cast, utils::split_conjunction_owned,
+    },
     prelude::{and, ident},
     scalar::ScalarValue,
 };
@@ -629,6 +631,23 @@ impl TimestampFilterConvert {
             self.time_is_day_granular,
             Some(&self.time_format),
         ));
+        self.and_partition_from(time_expr, timestamp_in_nanos, partition)
+    }
+
+    /// `time_expr`, with the partition column bounded by `partition` for rows read
+    /// from `timestamp_in_nanos` on: at or after the stored partition value, never
+    /// later than that time itself, and a NULL partition value passes.
+    ///
+    /// Each conjunct of the bound admits the NULL value on its own. The bound on an
+    /// ISO 8601 text column is a text comparison a source can run and a cast that
+    /// stays local: under one `OR` the two would stay local together, and the source
+    /// would read every partition.
+    fn and_partition_from(
+        &self,
+        time_expr: Expr,
+        timestamp_in_nanos: i128,
+        partition: PartitionMark,
+    ) -> Expr {
         match (
             partition,
             &self.time_partition_column,
@@ -639,21 +658,22 @@ impl TimestampFilterConvert {
                 Some(time_partition_column),
                 Some(time_partition_format),
             ) => {
-                let from_mark = mark_bound(
+                let from_time = mark_bound(
                     timestamp_in_nanos,
                     self.time_partition_is_day_granular,
                     Operator::GtEq,
                 );
                 let at_or_after = convert_timestamp_expr(
-                    partition_in_nanos.min(from_mark.timestamp_in_nanos),
+                    partition_in_nanos.min(from_time.timestamp_in_nanos),
                     time_partition_column,
                     time_partition_format,
                     Operator::GtEq,
                 );
-                and(
-                    time_expr,
-                    at_or_after.or(ident(time_partition_column).is_null()),
-                )
+                let no_partition = ident(time_partition_column).is_null();
+                split_conjunction_owned(at_or_after)
+                    .into_iter()
+                    .map(|bound| bound.or(no_partition.clone()))
+                    .fold(time_expr, and)
             }
             _ => time_expr,
         }
@@ -1713,6 +1733,51 @@ mod tests {
                 Some("2021-05-02 23:59:59".to_string()),
                 Some("2021-05-03T08:00:00+09:00".to_string()),
             ],
+        );
+    }
+
+    /// The text half of an ISO 8601 partition bound stays a conjunct of its own,
+    /// with no cast in it, so a source can still evaluate it.
+    #[test]
+    fn an_iso_text_partition_bound_keeps_a_conjunct_a_source_can_run() {
+        let time_format =
+            data_type_to_timestamp_format(&DataType::Timestamp(TimeUnit::Nanosecond, None), None)
+                .expect("time format resolves");
+        let partition_format =
+            data_type_to_timestamp_format(&DataType::Utf8, None).expect("text format resolves");
+        let converter = TimestampFilterConvert::new(
+            "ts".to_string(),
+            time_format,
+            Some("day_text".to_string()),
+            Some(partition_format),
+        );
+        // The mark is 2021-05-03T12:00Z; the newest stored row at or before it is in
+        // the partition '2021-05-03'.
+        let conjuncts: Vec<String> = split_conjunction_owned(
+            converter.convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::At(TS_NANOS)),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let [time, text_bound, instant_bound] = conjuncts.as_slice() else {
+            panic!("expected the time bound and two partition bounds, got {conjuncts:?}");
+        };
+        assert_eq!(
+            time,
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None)"
+        );
+        // A day of slack for a value written with an offset: the text bound is a
+        // superset of the rows the instant bound selects.
+        assert_eq!(
+            text_bound,
+            "day_text >= Utf8(\"2021-05-02\") OR day_text IS NULL"
+        );
+        assert!(
+            instant_bound.starts_with("CAST(regexp_replace(")
+                && instant_bound.ends_with(
+                    " AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None) OR day_text IS NULL"
+                ),
+            "{instant_bound}"
         );
     }
 
