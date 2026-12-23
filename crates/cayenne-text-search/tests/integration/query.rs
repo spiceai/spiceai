@@ -22,7 +22,7 @@ use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     TextSearchConfig, matches, search,
 };
-use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
+use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
 use object_store::{
     ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
 };
@@ -240,10 +240,16 @@ async fn query_matches_snapshot() {
             )
             .await
             .expect("match query");
-            let rows: Vec<(&str, u64)> = rows
+            let mut rows: Vec<(&str, u64)> = rows
                 .iter()
-                .map(|row| (row.file.as_str(), row.row))
+                .flat_map(|matches| {
+                    matches
+                        .rows
+                        .iter()
+                        .map(|row| (matches.file.as_str(), u64::from(row)))
+                })
                 .collect();
+            rows.sort_unstable();
             assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
         }
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
@@ -368,7 +374,7 @@ async fn match_rows(
     .await
     .expect("match query")
     .into_iter()
-    .map(|row| row.row)
+    .flat_map(|file| file.rows.into_iter().map(u64::from))
     .collect()
 }
 
@@ -1051,4 +1057,322 @@ async fn regexes_are_bare_words_unless_allowed() {
     assert_eq!(addresses(&only_regex), [("a", 0)]);
     let without_regexes = execute(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
     assert_eq!(addresses(&without_regexes), []);
+}
+
+#[tokio::test]
+async fn required_terms_limit_the_other_listings_across_blocks() {
+    // Long "red", "blue" and "green" listings over many posting blocks; a short "rare".
+    const ROWS: u64 = 1000;
+    const RARE: [u64; 5] = [5, 7, 300, 301, 999];
+    const DELETED: [u64; 2] = [7, 300];
+    let blue = |row: u64| row.is_multiple_of(7);
+    let green = |row: u64| row.is_multiple_of(3);
+    let rare = |row: u64| RARE.contains(&row);
+    let texts = (0..ROWS)
+        .map(|row| {
+            let mut text = "red".to_owned();
+            if blue(row) {
+                text.push_str(" blue");
+            }
+            if green(row) {
+                text.push_str(" green");
+            }
+            if rare(row) {
+                text.push_str(" rare");
+            }
+            text
+        })
+        .collect::<Vec<_>>();
+    let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let other = ["red blue", "red"];
+    let store = InMemory::new();
+    let run = upload(&store, "run", build_run(&[("a", &texts), ("b", &other)])).await;
+    let runs = [run];
+    let files = BTreeMap::from([
+        (
+            "a".to_owned(),
+            FileVisibility {
+                row_count: ROWS,
+                deleted_rows: &DELETED,
+            },
+        ),
+        (
+            "b".to_owned(),
+            FileVisibility {
+                row_count: 2,
+                deleted_rows: &[],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    let expect = |matched: &dyn Fn(u64) -> bool| {
+        (0..ROWS)
+            .filter(|row| !DELETED.contains(row) && matched(*row))
+            .collect::<Vec<_>>()
+    };
+    for (query, expected, in_b) in [
+        (
+            "+rare +red -green",
+            expect(&|row| rare(row) && !green(row)),
+            vec![],
+        ),
+        (
+            "+blue +red -rare",
+            expect(&|row| blue(row) && !rare(row)),
+            vec![0],
+        ),
+        ("+rare \"red blue\"", expect(&rare), vec![]),
+        (
+            "+rare +\"red blue\"",
+            expect(&|row| rare(row) && blue(row)),
+            vec![],
+        ),
+        (
+            "+red -\"red blue\" -green",
+            expect(&|row| !blue(row) && !green(row)),
+            vec![1],
+        ),
+        (
+            "+green +(blue OR rare)",
+            expect(&|row| green(row) && (blue(row) || rare(row))),
+            vec![],
+        ),
+    ] {
+        for config in [TextSearchConfig::default(), lazy_positions()] {
+            let mut request = SearchRequest::new(query, "body", usize::MAX);
+            request.allow_regexes();
+            let matched = matches(
+                &store,
+                &headers(),
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &config,
+            )
+            .await
+            .expect("match query");
+            let rows_in = |file: &str| {
+                matched
+                    .iter()
+                    .filter(|matches| matches.file == file)
+                    .flat_map(|matches| matches.rows.iter().map(u64::from))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows_in("a"), expected, "{query}");
+            assert_eq!(rows_in("b"), in_b, "{query}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_left_out_of_the_snapshot_reads_no_postings() {
+    // A caller leaves out a file whose statistics fail the query's filters. The run still
+    // indexes it, but none of its listings may be read.
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let bytes = build_run(&[("a", &["red apple", "blue"]), ("b", &["red car", "red"])]);
+    let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+    let red_in_b = header
+        .terms
+        .iter()
+        .find(|entry| entry.term == "red")
+        .expect("red postings")
+        .listings
+        .iter()
+        .find(|list| list.file_id == 1)
+        .expect("red in b")
+        .rows_bytes
+        .clone();
+    let run = upload(&local, "run", bytes).await;
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), red_in_b)]));
+    let runs = [run];
+    let visible = |row_count| FileVisibility {
+        row_count,
+        deleted_rows: &[],
+    };
+    let both = BTreeMap::from([("a".to_owned(), visible(2)), ("b".to_owned(), visible(2))]);
+    let only_a = BTreeMap::from([("a".to_owned(), visible(2))]);
+    for (files, expected, reads_b) in [(&both, vec![0, 0, 1], true), (&only_a, vec![0], false)] {
+        let snapshot = Snapshot {
+            files,
+            total_field_bytes: 1,
+        };
+        assert_eq!(
+            match_rows(
+                &store,
+                &runs,
+                &snapshot,
+                "red",
+                &TextSearchConfig::default()
+            )
+            .await,
+            expected
+        );
+        assert_eq!(store.take_length_bytes() > 0, reads_b);
+    }
+}
+
+#[tokio::test]
+async fn match_limits_cut_across_files_in_path_order() {
+    let store = InMemory::new();
+    let run = upload(
+        &store,
+        "run",
+        build_run(&[
+            ("a", &["red", "blue", "red"]),
+            ("b", &["red red", "red blue", "blue"]),
+        ]),
+    )
+    .await;
+    let runs = [run];
+    let visible = |row_count| FileVisibility {
+        row_count,
+        deleted_rows: &[],
+    };
+    let files = BTreeMap::from([("a".to_owned(), visible(3)), ("b".to_owned(), visible(3))]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    for (query, limit, expected) in [
+        (
+            "red",
+            usize::MAX,
+            vec![("a", vec![0, 2]), ("b", vec![0, 1])],
+        ),
+        ("red", 3, vec![("a", vec![0, 2]), ("b", vec![0])]),
+        ("red", 2, vec![("a", vec![0, 2])]),
+        ("\"red blue\"", 1, vec![("b", vec![1])]),
+        (
+            "+red -\"red blue\"",
+            3,
+            vec![("a", vec![0, 2]), ("b", vec![0])],
+        ),
+    ] {
+        let request = SearchRequest::new(query, "body", limit);
+        let matched = matches(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig::default(),
+        )
+        .await
+        .expect("match query");
+        let got = matched
+            .iter()
+            .map(|file| {
+                (
+                    file.file.as_str(),
+                    file.rows.iter().map(u64::from).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(got, expected, "{query} limit {limit}");
+    }
+}
+
+#[tokio::test]
+async fn a_term_lookup_reads_one_dictionary_block() {
+    // 100 rows, each with its own term: four dictionary blocks.
+    let texts = (0..100).map(|row| format!("t{row:03}")).collect::<Vec<_>>();
+    let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let bytes = build_run(&[("a", &texts)]);
+    let size = bytes.len() as u64;
+    let end = RunHeader::index_end(&bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    let header = RunHeader::decode(&bytes, size).expect("decode");
+    let dictionary = &header.dictionary;
+    assert_eq!(dictionary.block_count(), 4);
+    let blocks = dictionary.block_bytes(0).start..dictionary.block_bytes(3).end;
+    let one_block = dictionary.block_bytes(dictionary.block_of("t050").expect("a block"));
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let run = upload(&local, "run", bytes).await;
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), blocks)]));
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 100,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 400,
+    };
+    // The first read ends at the end of the dictionary index, so it reads no block.
+    let config = TextSearchConfig {
+        index_read_bytes: std::num::NonZeroUsize::new(usize::try_from(end).expect("end"))
+            .expect("nonzero"),
+        ..TextSearchConfig::default()
+    };
+    assert_eq!(
+        match_rows(&store, &runs, &snapshot, "t050", &config).await,
+        [50]
+    );
+    assert_eq!(
+        store.take_length_bytes(),
+        one_block.end - one_block.start,
+        "exactly the bytes of the term's block"
+    );
+    // A regex with a literal prefix reads only the blocks of that prefix.
+    assert_eq!(
+        match_rows(&store, &runs, &snapshot, "body:/t05.*/", &config).await,
+        (50..60).collect::<Vec<u64>>()
+    );
+    assert_eq!(store.take_length_bytes(), one_block.end - one_block.start);
+}
+
+#[tokio::test]
+async fn rows_with_every_phrase_term_out_of_order_do_not_match_the_phrase() {
+    // Each row has both "red" and "fox", so the sets alone cannot decide the phrase: a phrase
+    // check that accepts every such row returns too many rows here.
+    let texts = [
+        "red fox",         // 0: the phrase
+        "fox red",         // 1: reversed
+        "red big fox",     // 2: one word apart
+        "red fox red fox", // 3: the phrase twice
+        "fox x x x x red", // 4: far apart
+        "redder fox",      // 5: a prefix of the first word
+    ];
+    let store = InMemory::new();
+    let run = upload(&store, "run", build_run(&[("a", &texts)])).await;
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: texts.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    for (query, expected) in [
+        ("\"red fox\"", vec![0, 3]),
+        ("\"red fox\" OR big", vec![0, 2, 3]),
+        ("+fox -\"red fox\"", vec![1, 2, 4, 5]),
+        ("\"red fox\"~1", vec![0, 2, 3]),
+        ("\"red f\"*", vec![0, 3]),
+        ("big \"fox red\"", vec![1, 2, 3]),
+    ] {
+        for config in [TextSearchConfig::default(), lazy_positions()] {
+            assert_eq!(
+                match_rows(&store, &runs, &snapshot, query, &config).await,
+                expected,
+                "{query}"
+            );
+        }
+    }
 }

@@ -164,55 +164,172 @@ pub(crate) struct Listing {
     pub(crate) block_positions_offsets: Vec<u64>,
 }
 
-/// Decode and validate a ROWS slice of a file with `row_count` physical rows.
+/// Decode and validate every block of a ROWS slice of a file with `row_count` physical rows.
 pub(crate) fn decode_listing(bytes: &[u8], row_count: u64) -> Result<Listing> {
-    let mut input = Input(bytes);
-    let count = input.varint()?;
-    ensure!(
-        count > 0 && count <= row_count,
-        InvalidRunSnafu {
-            reason: "invalid posting count"
-        }
-    );
-    let count = usize::try_from(count).ok().context(InvalidRunSnafu {
-        reason: "invalid posting count",
-    })?;
-    let block_count = count.div_ceil(POSTING_BLOCK);
+    let reader = ListingReader::new(bytes, row_count)?;
     // Bound allocations by the slice size, not by the untrusted count.
-    let mut skips = Vec::new();
-    for _ in 1..block_count {
-        skips.push((input.varint()?, input.varint()?, input.varint()?));
-    }
-    let data = input.0;
-    let capacity = count.min(bytes.len().saturating_mul(POSTING_BLOCK));
+    let capacity = reader
+        .count()
+        .min(bytes.len().saturating_mul(POSTING_BLOCK));
     let mut rows = Vec::with_capacity(capacity);
     let mut frequencies = Vec::with_capacity(capacity);
-    let mut block_positions_offsets = Vec::new();
-    block_positions_offsets.push(0);
-    let mut previous_row: Option<u64> = None;
-    for block in 0..block_count {
-        if block > 0 {
-            let (last_row, rows_offset, positions_offset) = skips[block - 1];
+    let mut block_positions_offsets = Vec::with_capacity(reader.block_count());
+    for block in 0..reader.block_count() {
+        reader.decode_block(block, &mut rows, Some(&mut frequencies))?;
+        block_positions_offsets.push(reader.positions_offset(block));
+    }
+    Ok(Listing {
+        rows,
+        frequencies,
+        block_positions_offsets,
+    })
+}
+
+/// One skip table entry: the last row of a block, then where the next block starts.
+#[derive(Clone, Copy)]
+struct Skip {
+    last_row: u64,
+    /// From the end of the skip table.
+    rows_offset: u64,
+    /// From the start of the listing's POSITIONS slice.
+    positions_offset: u64,
+}
+
+/// A ROWS slice whose posting count and skip table are read and checked, so each block can
+/// be decoded on its own.
+pub(crate) struct ListingReader<'a> {
+    count: usize,
+    row_count: u64,
+    /// One entry per block except the last.
+    skips: Vec<Skip>,
+    /// The blocks, after the skip table.
+    data: &'a [u8],
+}
+
+impl<'a> ListingReader<'a> {
+    /// Read the posting count and skip table of a ROWS slice of a file with `row_count`
+    /// physical rows.
+    pub(crate) fn new(bytes: &'a [u8], row_count: u64) -> Result<Self> {
+        let mut input = Input(bytes);
+        let count = input.varint()?;
+        ensure!(
+            count > 0 && count <= row_count,
+            InvalidRunSnafu {
+                reason: "invalid posting count"
+            }
+        );
+        let count = usize::try_from(count).ok().context(InvalidRunSnafu {
+            reason: "invalid posting count",
+        })?;
+        // Bound allocations by the slice size, not by the untrusted count.
+        let mut skips: Vec<Skip> = Vec::new();
+        for _ in 1..count.div_ceil(POSTING_BLOCK) {
+            let skip = Skip {
+                last_row: input.varint()?,
+                rows_offset: input.varint()?,
+                positions_offset: input.varint()?,
+            };
             ensure!(
-                previous_row == Some(last_row)
-                    && rows_offset == (data.len() - input.0.len()) as u64
-                    && block_positions_offsets
-                        .last()
-                        .is_some_and(|&previous| previous < positions_offset),
+                skip.last_row < row_count
+                    && skip.rows_offset > 0
+                    && skip.positions_offset > 0
+                    && skips.last().is_none_or(|previous| {
+                        previous.last_row < skip.last_row
+                            && previous.rows_offset < skip.rows_offset
+                            && previous.positions_offset < skip.positions_offset
+                    }),
                 InvalidRunSnafu {
                     reason: "skip table disagrees with its blocks"
                 }
             );
-            block_positions_offsets.push(positions_offset);
+            skips.push(skip);
         }
-        let len = POSTING_BLOCK.min(count - block * POSTING_BLOCK);
+        let data = input.0;
+        ensure!(
+            skips
+                .last()
+                .is_none_or(|skip| skip.rows_offset < data.len() as u64),
+            InvalidRunSnafu {
+                reason: "skip table disagrees with its blocks"
+            }
+        );
+        Ok(Self {
+            count,
+            row_count,
+            skips,
+            data,
+        })
+    }
+
+    /// Postings in the listing, deleted rows included.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.skips.len() + 1
+    }
+
+    /// The rows that block `block` can hold, from one past the last row of the block before
+    /// through its own last row.
+    pub(crate) fn block_rows(&self, block: usize) -> std::ops::RangeInclusive<u64> {
+        let first = block
+            .checked_sub(1)
+            .map_or(0, |previous| self.skips[previous].last_row + 1);
+        let last = self
+            .skips
+            .get(block)
+            .map_or(self.row_count - 1, |skip| skip.last_row);
+        first..=last
+    }
+
+    /// Start of block `block`'s positions, in bytes from the start of the listing's
+    /// POSITIONS slice.
+    pub(crate) fn positions_offset(&self, block: usize) -> u64 {
+        block
+            .checked_sub(1)
+            .map_or(0, |previous| self.skips[previous].positions_offset)
+    }
+
+    /// Decode block `block`: append its rows to `rows`, and its frequencies to
+    /// `frequencies` when given. A bit-packed block's frequencies are skipped otherwise.
+    pub(crate) fn decode_block(
+        &self,
+        block: usize,
+        rows: &mut Vec<u64>,
+        frequencies: Option<&mut Vec<u64>>,
+    ) -> Result<()> {
+        let previous = block.checked_sub(1).map(|previous| self.skips[previous]);
+        let start = previous.map_or(0, |skip| skip.rows_offset);
+        let end = self
+            .skips
+            .get(block)
+            .map_or(self.data.len() as u64, |skip| skip.rows_offset);
+        let bytes = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .and_then(|(start, end)| self.data.get(start..end))
+            .context(InvalidRunSnafu {
+                reason: "skip table disagrees with its blocks",
+            })?;
+        let mut input = Input(bytes);
+        let len = POSTING_BLOCK.min(self.count - block * POSTING_BLOCK);
         let (gaps, block_frequencies) = if len == POSTING_BLOCK {
             let row_bits = input.byte()?;
             let frequency_bits = input.byte()?;
-            (
-                unpack(&mut input, row_bits)?,
-                unpack(&mut input, frequency_bits)?,
-            )
+            let gaps = unpack(&mut input, row_bits)?;
+            if frequencies.is_some() {
+                (gaps, Some(unpack(&mut input, frequency_bits)?))
+            } else {
+                ensure!(
+                    frequency_bits <= 64,
+                    InvalidRunSnafu {
+                        reason: "bit width above 64"
+                    }
+                );
+                input.take(PACKED_BYTES_PER_BIT as u64 * u64::from(frequency_bits))?;
+                (gaps, None)
+            }
         } else {
             let mut gaps = Vec::with_capacity(len);
             let mut block_frequencies = Vec::with_capacity(len);
@@ -220,35 +337,44 @@ pub(crate) fn decode_listing(bytes: &[u8], row_count: u64) -> Result<Listing> {
                 gaps.push(input.varint()?);
                 block_frequencies.push(input.varint()?);
             }
-            (gaps, block_frequencies)
+            (gaps, Some(block_frequencies))
         };
-        for (gap, frequency) in gaps.into_iter().zip(block_frequencies) {
+        ensure!(
+            input.0.is_empty(),
+            InvalidRunSnafu {
+                reason: "skip table disagrees with its blocks"
+            }
+        );
+        let mut previous_row = previous.map(|skip| skip.last_row);
+        for gap in gaps {
             let row = match previous_row {
                 None => Some(gap),
                 Some(previous) => previous.checked_add(gap).and_then(|row| row.checked_add(1)),
             }
-            .filter(|&row| row < row_count)
+            .filter(|&row| row < self.row_count)
             .context(InvalidRunSnafu {
                 reason: "posting row outside the file",
             })?;
             rows.push(row);
-            frequencies.push(frequency.checked_add(1).context(InvalidRunSnafu {
-                reason: "term frequency overflow",
-            })?);
             previous_row = Some(row);
         }
-    }
-    ensure!(
-        input.0.is_empty(),
-        InvalidRunSnafu {
-            reason: "trailing bytes in a rows slice"
+        ensure!(
+            self.skips
+                .get(block)
+                .is_none_or(|skip| previous_row == Some(skip.last_row)),
+            InvalidRunSnafu {
+                reason: "skip table disagrees with its blocks"
+            }
+        );
+        if let (Some(frequencies), Some(block_frequencies)) = (frequencies, block_frequencies) {
+            for frequency in block_frequencies {
+                frequencies.push(frequency.checked_add(1).context(InvalidRunSnafu {
+                    reason: "term frequency overflow",
+                })?);
+            }
         }
-    );
-    Ok(Listing {
-        rows,
-        frequencies,
-        block_positions_offsets,
-    })
+        Ok(())
+    }
 }
 
 /// Decode one block of a POSITIONS slice: the positions of each posting, for postings with

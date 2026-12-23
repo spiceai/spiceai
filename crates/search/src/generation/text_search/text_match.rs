@@ -108,9 +108,11 @@ pub trait TextMatchBackend: Debug + Send + Sync {
     /// query fails before any data is read.
     fn validate_query(&self, query: &TextMatchQuery) -> DataFusionResult<()>;
 
-    /// How the backend applies each filter. See [`TableProvider::supports_filters_pushdown`].
+    /// How the backend applies each filter to the rows that match `query`. See
+    /// [`TableProvider::supports_filters_pushdown`].
     fn supports_filters_pushdown(
         &self,
+        query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>>;
 
@@ -165,7 +167,7 @@ impl TableProvider for TextMatchProvider {
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        self.backend.supports_filters_pushdown(filters)
+        self.backend.supports_filters_pushdown(&self.query, filters)
     }
 
     async fn scan(
@@ -237,6 +239,7 @@ impl TextMatchBackend for TantivyTextMatchBackend {
     /// Every filter is applied exactly: the plan filters the table before the join.
     fn supports_filters_pushdown(
         &self,
+        _query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
@@ -354,13 +357,18 @@ impl TextMatchBackend for NativeTextMatchBackend {
         self.index.matches(query.as_str()).map(|_| ())
     }
 
-    /// The accelerator may use filters to skip matching rows before it reads them back, but
-    /// DataFusion still applies them above the scan.
+    /// The accelerator decides: it reports `Exact` for the filters it evaluates on the
+    /// matching rows, and `DataFusion` applies the others above the scan. With every filter
+    /// exact, `DataFusion` pushes a `LIMIT` into the scan, so the accelerator can stop reading
+    /// rows once enough of them pass the filters.
     fn supports_filters_pushdown(
         &self,
+        query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        self.index
+            .matches(query.as_str())?
+            .supports_filters_pushdown(filters)
     }
 
     async fn scan(

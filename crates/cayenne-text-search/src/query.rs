@@ -26,9 +26,9 @@ limitations under the License.
 //! The query analyzer must be the same pipeline used to create the runs. This
 //! module uses Tantivy query grammar, text analysis, and BM25. Term queries can
 //! skip row lengths using a conservative score bound and the current top-k.
-//! Posting intersections and phrase matching use the on-disk u64 row and
-//! position coordinates throughout. Sloppy phrases count matches the way
-//! Tantivy's scored phrase search does.
+//! Boolean clauses are evaluated with set operations on Roaring bitmaps of
+//! each file's rows; only rows that a phrase decides read positions. Sloppy
+//! phrases count matches the way Tantivy's scored phrase search does.
 
 mod candidates;
 mod headers;
@@ -36,6 +36,7 @@ mod matching;
 mod phrase_query;
 mod plan;
 mod postings;
+mod row_sets;
 mod scoring;
 mod top_hits;
 
@@ -48,14 +49,14 @@ use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::tokenizer::TextAnalyzer;
 
-use crate::{PREFIX_BYTES, WORD};
-use candidates::{ROW_BATCH_SIZE, find_candidates};
-use postings::{candidate_rows, read_postings};
+use crate::WORD;
+use candidates::{PhraseCounts, ROW_BATCH_SIZE, find_candidates};
+use postings::{Scoring, load_files, plan_reads};
 use scoring::Weights;
 use top_hits::TopHits;
 
 pub use headers::{RunFile, RunHeaderCache, RunIndex};
-pub use matching::{MatchedRow, TextSearchConfig, matches};
+pub use matching::{FileMatches, MatchPlan, TextSearchConfig, matches, plan_matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -179,6 +180,9 @@ pub enum Error {
     /// A payload value or aggregate cannot be represented.
     #[snafu(display("Full-text query value overflow"))]
     Overflow,
+    /// A decode task was cancelled before it finished.
+    #[snafu(display("Full-text decode task was cancelled"))]
+    Cancelled,
 }
 
 /// Result of executing a full-text search.
@@ -226,7 +230,18 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, headers, runs, snapshot, &mut plan, config).await?;
+    let (reads, shape) = plan_reads(
+        store,
+        headers,
+        runs,
+        snapshot,
+        &mut plan,
+        config,
+        Scoring::Scored,
+    )
+    .await?;
+    // BM25 statistics need every file's postings before the first score.
+    let files = load_files(store, runs, reads, shape, config).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }
@@ -242,8 +257,10 @@ pub async fn search(
     } else {
         files
             .values()
-            .flat_map(|file| &file.terms)
-            .fold(0_usize, |sum, list| sum.saturating_add(list.len()))
+            .flat_map(|file| &file.live_counts)
+            .fold(0_usize, |sum, &live| {
+                sum.saturating_add(usize::try_from(live).unwrap_or(usize::MAX))
+            })
             .min(total_docs)
     };
     let limit = request.limit.min(candidate_bound);
@@ -254,14 +271,20 @@ pub async fn search(
     let mut top = TopHits::new(limit, prune)?;
     for (name, file) in &files {
         let path = &runs[file.run_id].path;
-        let mut rows = candidate_rows(file, &plan);
+        // Only rows that can match are candidates: set operations on the posting lists
+        // decide every row except those a phrase decides.
+        let universe = file.universe();
+        let (_, possible) = row_sets::evaluate(&plan.expr, &plan, file, &universe).into_parts();
+        let possible = possible.into_rows(&universe);
+        let mut rows = possible.iter().map(u64::from);
         loop {
             let batch = rows.by_ref().take(ROW_BATCH_SIZE).collect::<Vec<_>>();
             if batch.is_empty() {
                 break;
             }
             let cutoff = top.threshold().map(|threshold| (&weights, threshold));
-            let hits = find_candidates(store, path, file, &plan, &batch, cutoff).await?;
+            let hits = find_candidates(store, path, file, &plan, &batch, cutoff, PhraseCounts::All)
+                .await?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;
             let lengths = buffers
@@ -309,12 +332,13 @@ fn count_live_rows(snapshot: &Snapshot<'_>) -> Result<u64> {
     })
 }
 
-async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+/// The first `len` bytes of `run`.
+async fn read_prefix(store: &dyn ObjectStore, run: &RunObject, len: u64) -> Result<Bytes> {
     // Checking the range response's object size also detects truncation in
     // payload ranges that this query can safely skip.
     let path = &run.path;
     let response = store
-        .get_opts(path, GetOptions::new().with_range(Some(0..PREFIX_BYTES)))
+        .get_opts(path, GetOptions::new().with_range(Some(0..len)))
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
     ensure!(
@@ -329,7 +353,7 @@ async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> 
         .bytes()
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
-    if bytes.len() as u64 != PREFIX_BYTES {
+    if bytes.len() as u64 != len {
         return Err(invalid_payload("short range read"));
     }
     Ok(bytes)

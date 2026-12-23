@@ -282,3 +282,166 @@ fn rejects_repeated_positions_for_a_term_in_one_row() {
         })
     );
 }
+
+#[test]
+fn separate_file_builders_encode_like_one_build() {
+    let mut a = FileBuilder::default();
+    a.end_row(0).expect("null row");
+    for (term, position) in [("fox", 0), ("red", 1), ("fox", 3)] {
+        a.add_token(term, position).expect("add token");
+    }
+    a.end_row(14).expect("end row");
+    let mut b = FileBuilder::default();
+    b.add_token("red", 0).expect("add token");
+    b.add_token("reds", 1).expect("add token");
+    b.end_row(8).expect("end row");
+    assert_eq!(a.row_count(), 2);
+
+    let run = encode_files([("b.vortex", &b), ("a.vortex", &a)]).expect("encode");
+    assert_eq!(run.bytes, fixture());
+    assert_eq!(run.row_count, 3);
+    // The builders are only read, so a retried publication can encode them again.
+    let again = encode_files([("a.vortex", &a), ("b.vortex", &b)]).expect("encode again");
+    assert_eq!(again.bytes, run.bytes);
+    assert_eq!(
+        encode_files([("a.vortex", &a), ("a.vortex", &b)]).err(),
+        Some(Error::InvalidRun {
+            reason: "duplicate data file"
+        })
+    );
+}
+
+#[test]
+fn dictionary_blocks_split_across_merged_files() {
+    // More terms than one dictionary block, spread over two files, with shared terms.
+    let mut a = FileBuilder::default();
+    let mut b = FileBuilder::default();
+    let mut one = RunBuilder::default();
+    one.start_file("a.vortex").expect("start a");
+    for index in 0..40_u64 {
+        let term = format!("t{index:02}");
+        a.add_token(&term, 0).expect("add token");
+        a.end_row(3).expect("end row");
+        one.add_token(&term, 0).expect("add token");
+        one.end_row(3).expect("end row");
+    }
+    one.start_file("b.vortex").expect("start b");
+    for index in (20..70_u64).step_by(2) {
+        let term = format!("t{index:02}");
+        b.add_token(&term, 0).expect("add token");
+        b.add_token(&term, 2).expect("add token");
+        b.end_row(5).expect("end row");
+        one.add_token(&term, 0).expect("add token");
+        one.add_token(&term, 2).expect("add token");
+        one.end_row(5).expect("end row");
+    }
+    let merged = encode_files([("b.vortex", &b), ("a.vortex", &a)]).expect("encode");
+    assert_eq!(merged.bytes, one.finish().expect("encode one").bytes);
+    let header = Header::decode(&merged.bytes, merged.bytes.len() as u64).expect("decode");
+    assert_eq!(header.terms.len(), 55);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .find(|entry| entry.term == "t30")
+            .map(|entry| entry.listings.len()),
+        Some(2)
+    );
+}
+
+/// One file of 100 rows; row `i` has the one term `t{i:03}`, so the dictionary has four blocks.
+fn hundred_terms() -> EncodedRun {
+    let mut builder = RunBuilder::default();
+    builder.start_file("a.vortex").expect("start file");
+    for row in 0..100 {
+        builder
+            .add_token(&format!("t{row:03}"), 0)
+            .expect("add token");
+        builder.end_row(4).expect("end row");
+    }
+    builder.finish().expect("encode")
+}
+
+#[test]
+fn the_index_end_is_found_from_the_first_bytes() {
+    let run = hundred_terms();
+    let size = run.bytes.len() as u64;
+    let header_len = Header::byte_len(&run.bytes, size).expect("header size");
+    let end = RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    assert!(end < header_len, "the blocks follow the index");
+    // The bytes up to the index end are enough to find it.
+    let prefix = usize::try_from(end).expect("end");
+    assert_eq!(
+        RunHeader::index_end(&run.bytes[..prefix], size).expect("index end"),
+        Some(end)
+    );
+    // The fixed prefix alone is not.
+    assert_eq!(RunHeader::index_end(&run.bytes[..20], size), Ok(None));
+}
+
+#[test]
+fn a_run_header_decodes_without_its_blocks_and_blocks_decode_alone() {
+    let run = hundred_terms();
+    let size = run.bytes.len() as u64;
+    let end = RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run");
+    let header = RunHeader::decode(&run.bytes[..usize::try_from(end).expect("end")], size)
+        .expect("decode without blocks");
+    let dictionary = &header.dictionary;
+    assert_eq!(header.files.len(), 1);
+    assert_eq!(dictionary.term_count(), 100);
+    assert_eq!(dictionary.block_count(), 4);
+
+    // One block, decoded from its own bytes, equals the same terms of a full decode.
+    let full = Header::decode(&run.bytes, size).expect("full decode");
+    let range = dictionary.block_bytes(2);
+    let bytes = &run.bytes
+        [usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")];
+    let block = dictionary.decode_block(2, bytes).expect("decode block 2");
+    assert_eq!(block.len(), 32);
+    for (decoded, expected) in block.iter().zip(&full.terms[64..96]) {
+        assert_eq!(decoded.term, expected.term);
+        assert_eq!(
+            decoded.listings[0].rows_bytes,
+            expected.listings[0].rows_bytes
+        );
+        assert_eq!(
+            decoded.listings[0].positions_bytes,
+            expected.listings[0].positions_bytes
+        );
+    }
+    // A block's bytes do not decode as another block.
+    assert!(dictionary.decode_block(1, bytes).is_err());
+    assert_eq!(
+        dictionary.decode_block(9, bytes).err(),
+        Some(Error::BlockNotLoaded { block: 9 })
+    );
+}
+
+#[test]
+fn a_term_needs_one_block_and_a_range_needs_its_blocks() {
+    use std::ops::Bound;
+
+    let run = hundred_terms();
+    let header = RunHeader::decode(&run.bytes, run.bytes.len() as u64).expect("decode");
+    let dictionary = &header.dictionary;
+    assert_eq!(dictionary.block_of("t050"), Some(1));
+    assert_eq!(dictionary.block_of("t000"), Some(0));
+    // Before the first term no block can hold a term.
+    assert_eq!(dictionary.block_of("a"), None);
+    assert_eq!(dictionary.block_of("zzz"), Some(3));
+    assert_eq!(
+        dictionary.blocks_between(
+            Bound::Included(b"t030".as_slice()),
+            Bound::Excluded(b"t070".as_slice())
+        ),
+        0..3
+    );
+    assert_eq!(
+        dictionary.blocks_between(Bound::Unbounded, Bound::Unbounded),
+        0..4
+    );
+}
