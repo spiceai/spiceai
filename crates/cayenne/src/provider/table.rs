@@ -36603,6 +36603,16 @@ impl CayenneTableProvider {
         self.partition_key.as_deref()
     }
 
+    /// A strict time delete on the configured retention column, after the
+    /// runtime has simplified its timestamp casts.
+    pub(super) fn time_retention_cutoff(&self, filters: &[Expr]) -> Option<(String, ScalarValue)> {
+        let builder = self.time_retention_filter_builder.as_ref()?;
+        let [filter] = filters else { return None };
+        let (column, op, cutoff) =
+            super::retention::extract_retention_column_and_threshold(filter).ok()?;
+        (column == builder.column_name() && op == Operator::Lt).then_some((column, cutoff))
+    }
+
     /// The record of files this table's writers put in snapshot directories
     /// that no commit names yet.
     pub(crate) fn uncommitted_files(&self) -> &super::uncommitted_files::UncommittedFiles {
@@ -45636,12 +45646,13 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Whether a deletion hides rows that the files' own statistics still
-    /// describe: a key tombstone, or a position delete. A table with a primary
-    /// key can hold position deletes with no tombstone, which
-    /// [`Self::has_pending_deletions`] does not report.
+    /// The retention cutoff advances even on an idle table, so the files and
+    /// the cached aggregate sent to the coordinator can include hidden rows
+    /// without a single deletion. A keyed table can also hold position deletes
+    /// without a tombstone, which [`Self::has_pending_deletions`] misses.
     pub(crate) fn has_rows_hidden_from_file_statistics(&self) -> bool {
-        self.has_pending_deletions()
+        self.time_retention_filter_builder.is_some()
+            || self.has_pending_deletions()
             || !self.pk_deletion_strategy.position_cache().load().is_empty()
     }
 
@@ -65009,7 +65020,7 @@ impl TableProvider for CayenneTableProvider {
 
     async fn delete_from(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.ensure_writes_allowed()?;
@@ -65048,10 +65059,19 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
+        let source = if state
+            .config()
+            .get_extension::<util::session_state::TimeRetentionDelete>()
+            .is_some()
+        {
+            DeletionRequestSource::TimeRetention
+        } else {
+            DeletionRequestSource::User
+        };
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
-                file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
+                file_sink: DeletionSinkSource::BuildAtExecution(source),
                 filters,
             }),
         ))))
@@ -65877,12 +65897,7 @@ enum InlinedViewFor {
 pub(crate) enum DeletionRequestSource {
     User,
     Cdc,
-}
-
-impl DeletionRequestSource {
-    fn requires_exact_count(self) -> bool {
-        matches!(self, Self::User)
-    }
+    TimeRetention,
 }
 
 impl CayenneTableProvider {
@@ -66128,7 +66143,7 @@ impl CayenneTableProvider {
         .with_scan_input_version(Arc::clone(&self.scan_input_version))
         .with_capture_locks(capture_locks)
         .with_owner(self.clone_for_write())
-        .with_exact_count(source.requires_exact_count())
+        .with_request_source(source)
         .with_committed_files(committed_files.then(|| Arc::clone(&self.current_snapshot_id)));
 
         Ok(sink)
@@ -66362,9 +66377,7 @@ impl CayenneTableProvider {
 
         // Only use file-based path when the filter is a retention-pattern delete
         // on the configured retention column: `col < threshold`.
-        let is_retention_filter = filters.len() == 1
-            && super::retention::extract_retention_column_and_threshold(&filters[0])
-                .is_ok_and(|(col, op, _)| col == builder.column_name() && op == Operator::Lt);
+        let is_retention_filter = self.time_retention_cutoff(filters).is_some();
 
         if !is_retention_filter {
             tracing::debug!(
