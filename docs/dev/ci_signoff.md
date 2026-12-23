@@ -722,8 +722,17 @@ and a run that read it as a check failure published `signoff=failure` over a
 after the correction step had already found that `success` and left it alone. So
 before it publishes, a remote run also checks that the process that started it is
 still its parent. When it is not, the step has ended, and the run publishes no
-verdict in either direction, whatever `make` returned. A local run has no step to
-outlive, so the check is inert there.
+verdict in either direction, whatever `make` returned. The first reading that finds
+the step ended is kept for the rest of the run, because the teardown that follows can
+leave the process table unreadable, and a reading that cannot be taken at all leaves
+the verdict to the other readings and says so in the run's debug output. A local run
+has no step to outlive, so the check is inert there.
+
+`make signoff-remote` dispatches on the branch it signs off, so the script a remote run
+executes is that branch's own copy (see the trusted helpers below). A branch cut before
+this check existed has it once it merges `trunk`; until then, cancelling its remote
+sign-off after a local one has passed can still leave `signoff=failure` on the commit,
+and a fresh sign-off repairs it.
 
 **The correction step is the backstop.** A run cannot always decline for itself: a
 `SIGKILL` runs no handler, and the script can be killed in the window between
