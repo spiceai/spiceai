@@ -6,7 +6,7 @@ description: >
   but gives no way to request them, with a cursor that is null, empty, absent
   or the one just sent, fails the query with an error that names the dataset;
   it never ends the scan as a shorter answer. A `LIMIT` that the rows read
-  so far satisfy still answers. A refresh that meets such a page fails and
+  so far satisfy still answers, but never with the rows of a page sent twice. A refresh that meets such a page fails and
   keeps the rows of the last one. The mock endpoint's pages are the reference
   for every expected row.
 sources:
@@ -58,9 +58,18 @@ steps:
         - '{ path: /back, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
         - '{ path: /back, times: 1, body: ''{"data":{"items":{"nodes":[{"id":3},{"id":4}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
   - query: SELECT id FROM fwd ORDER BY id
-    expect-error: "Failed to read every row of dataset 'fwd' \\(graphql\\): after 4 rows the endpoint reported that more follow, but returned the cursor it had just been sent\\. Check the `pageInfo` the endpoint returns for this query\\. See: https://spiceai\\.org/docs/components/data-connectors/graphql"
+    expect-error: "Failed to read every row of dataset 'fwd' \\(graphql\\): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent\\. Check the `pageInfo` the endpoint returns for this query\\. See: https://spiceai\\.org/docs/components/data-connectors/graphql"
   - query: SELECT id FROM back ORDER BY id
-    expect-error: "Failed to read every row of dataset 'back' \\(graphql\\): after 4 rows .* returned the cursor it had just been sent"
+    expect-error: "Failed to read every row of dataset 'back' \\(graphql\\): after 2 rows .* returned the cursor it had just been sent"
+
+  # An endpoint that ignores the cursor sends its first page again. The repeated rows
+  # never fill a limit.
+  - source-exec:
+      api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
+  - query: SELECT id FROM fwd LIMIT 4
+    expect-error: "after 2 rows .* returned the cursor it had just been sent"
+  - query: SELECT id FROM fwd LIMIT 2
+    expect: { rows: [[1], [2]] }
 
   # A cursor that is null, empty, a number, or absent.
   - source-exec:
