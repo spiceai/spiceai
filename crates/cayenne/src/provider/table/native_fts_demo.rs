@@ -320,7 +320,7 @@ impl NativeTextQuery {
         let table = &self.table;
         let current = table.pk_deletion_strategy.position_cache().load_full();
         let schema = table.table_schema();
-        let pending: Vec<(&str, &datafusion::datasource::listing::PartitionedFile)> = captured
+        let pending = captured
             .iter()
             .filter(|(files, _, _)| Arc::ptr_eq(&files.positions, &current))
             .flat_map(|(files, _, snapshot_id)| {
@@ -329,8 +329,7 @@ impl NativeTextQuery {
                     .iter()
                     .filter(|file| file.statistics.is_none())
                     .map(move |file| (*snapshot_id, file))
-            })
-            .collect();
+            });
         // Futures boxed up front: a stream whose closure borrows `table` makes the scan's
         // future fail `Send` inside `async_trait`.
         let loads: Vec<futures::future::BoxFuture<'_, _>> = pending
@@ -551,10 +550,9 @@ impl NativeTextQuery {
             .await
             .map_err(external)?
         };
-        let files: Arc<[String]> = plan
-            .as_ref()
-            .map(|plan| plan.files().map(str::to_owned).collect())
-            .unwrap_or_default();
+        let files: Arc<[String]> = plan.as_ref().map_or_else(Arc::default, |plan| {
+            plan.files().map(str::to_owned).collect()
+        });
         let partitions = state
             .config()
             .target_partitions()
@@ -962,7 +960,7 @@ impl TableProvider for NativeTextQuery {
 
     /// `text_match` applies a filter exactly when it reads only table columns and can be
     /// evaluated row by row (no subquery, no volatile function): `NativeMatchExec` evaluates it
-    /// on the hit rows. With every filter exact, DataFusion pushes a `LIMIT` into the scan.
+    /// on the hit rows. With every filter exact, `DataFusion` pushes a `LIMIT` into the scan.
     /// `text_search` applies none: its hits are ranked first.
     fn supports_filters_pushdown(
         &self,
@@ -1094,7 +1092,7 @@ impl std::fmt::Debug for MatchInputs {
 
 /// `text_match` over a table's native index, run lazily: each partition matches, filters and
 /// reads back the rows of its share of the files, one file at a time, when executed. So a
-/// LIMIT above it stops it early, and a TopK above it (ORDER BY ... LIMIT) narrows the rows it
+/// LIMIT above it stops it early, and a `TopK` above it (ORDER BY ... LIMIT) narrows the rows it
 /// reads back through the dynamic filter pushed down to it.
 #[derive(Debug)]
 struct NativeMatchExec {
@@ -1177,7 +1175,7 @@ impl NativeMatchExec {
     }
 
     /// Whether a file can hold rows that pass the pushed-down filters, by its statistics.
-    /// Asked as each file's read is due, so a TopK's dynamic filter, tightened by the files
+    /// Asked as each file's read is due, so a `TopK`'s dynamic filter, tightened by the files
     /// read before, rules out later files.
     fn keep_check(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
         let table_schema = Arc::clone(&self.inputs.table_schema);
@@ -1292,7 +1290,7 @@ impl ExecutionPlan for NativeMatchExec {
         }
     }
 
-    /// Keeps the filters of the late (`Post`) pushdown phase, such as a TopK's dynamic
+    /// Keeps the filters of the late (`Post`) pushdown phase, such as a `TopK`'s dynamic
     /// filter, and reports every filter as not pushed down, so the plan above still applies
     /// it. This is safe: the scan only drops rows that such a filter rejects now, and the
     /// filter only tightens, so the plan above would drop those rows too.
@@ -1683,7 +1681,7 @@ mod tests {
 
     use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 
-    use super::{LiveFile, files_failing_statistics};
+    use super::{LiveFile, ObjectMeta, files_failing_statistics};
 
     #[test]
     fn statistics_skip_only_files_that_cannot_match() {
