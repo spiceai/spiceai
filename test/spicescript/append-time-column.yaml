@@ -1,5 +1,5 @@
 name: append-time-column
-duration: 11s
+duration: 18s
 description: >
   Append refresh on a time column adds exactly the source rows newer than the
   stored maximum minus the overlap window: new rows and late rows inside the
@@ -7,7 +7,9 @@ description: >
   window adds nothing, and a row changed in place inside the window replaces
   the stored one when the dataset has a primary key with upsert. An append
   after a load whose 50,000 rows share one timestamp stays fast: the rows at
-  the high-water mark are not compared with the new rows one by one.
+  the high-water mark are not compared with the new rows one by one, and so
+  does a load of 50,000 new rows that share one later timestamp, followed by
+  a refresh with no new rows: each row is then held once.
   Without `time_format`, a timestamptz time column fails to load with an error
   that says the format defaulted to 'timestamp' and names the fix.
 
@@ -117,6 +119,20 @@ steps:
   - query: SELECT * FROM same_ts
   - query: SELECT count(*), count(DISTINCT id) FROM same_ts
     oracle-sql: SELECT count(*), count(DISTINCT id) FROM same_ts
+
+  # A large load at one new time value: the stored rows at the mark and the
+  # 50,000 incoming rows must not be compared pair by pair.
+  - source-exec:
+      src: INSERT INTO same_ts SELECT 300000 + g, TIMESTAMPTZ '2100-01-04 00:00:00+00', g % 100 FROM generate_series(1, 50000) AS g;
+  - refresh: same_ts
+  - query: SELECT count(*), count(DISTINCT id), sum(v) FROM same_ts
+    oracle-sql: SELECT count(*), count(DISTINCT id), sum(v) FROM same_ts
+  # A refresh with no new rows: the stored rows at the mark are the whole
+  # large load, and none of them is appended again.
+  - refresh: same_ts
+  - query: SELECT count(*), count(DISTINCT id), sum(v) FROM same_ts
+    oracle-sql: SELECT count(*), count(DISTINCT id), sum(v) FROM same_ts
+  - query: SELECT ts, count(*) FROM same_ts GROUP BY ts
 
   # Without `time_format`, a timestamptz time column does not match the default
   # format, so the dataset fails to load, naming the fix; its error says the

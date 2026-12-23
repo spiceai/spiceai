@@ -2358,6 +2358,124 @@ async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     );
 }
 
+/// A change-stream table without a primary key, holding `seed`.
+async fn append_only_stream(
+    name: &str,
+    seed: &[(i64, i64)],
+) -> (
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        setup
+            .builder(&setup.store(None), Arc::clone(&catalog), &ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: setup.data_url.clone(),
+                partition_column: None,
+                vortex_config: cdc_config(CdcDurability::File),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    cdc_upsert(&table, seed).await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    (catalog, table, ctx)
+}
+
+/// The row count the table reports as exact, if it does.
+fn exact_count(table: &CayenneTableProvider) -> Option<usize> {
+    match table.optimizer_table_statistics()?.num_rows {
+        datafusion::common::stats::Precision::Exact(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+/// A row count reported as exact answers `COUNT(*)` without a scan, so at every
+/// step of a burst's append it is the count a scan returns: while the append is
+/// only buffered, once its record commits but before the burst publishes it, and
+/// after. Each step reads a table of its own, whose listing nothing has cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exact_count_matches_a_scan_at_every_step_of_a_bursts_append() {
+    let mut seen = Vec::new();
+    for (step, name) in [
+        "count_while_buffered",
+        "count_once_committed",
+        "count_once_published",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+        assert_eq!(exact_count(&table), Some(50), "precondition: {name}");
+        let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+            cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+        })
+        .await;
+        let mut after_commit = Some(after_commit);
+        if step >= 1 {
+            catalog
+                .commit_pending_for(table.table_id())
+                .await
+                .expect("commit the scope");
+        }
+        if step >= 2 {
+            after_commit.take().expect("not run yet").run().await;
+        }
+        table.drain_in_flight_maintenance().await.expect("drain");
+        let exact = exact_count(&table);
+        seen.push((name, exact, sorted_rows(&ctx, name).await.len()));
+    }
+    for (name, exact, scanned) in &seen {
+        assert!(
+            exact.is_none_or(|exact| exact == *scanned),
+            "{name}: an exact count of {exact:?} over {scanned} scanned rows, of {seen:?}"
+        );
+    }
+    assert_eq!(
+        seen[2],
+        ("count_once_published", Some(100), 100),
+        "a published append is counted exactly"
+    );
+}
+
+/// A full rewrite that runs between the commit of a burst's record and its
+/// publish reads the burst's rows and counts them, so the publish does not count
+/// them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_between_a_bursts_commit_and_its_publish_counts_its_rows_once() {
+    let name = "rewrite_before_publish";
+    let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+    let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+        cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+    })
+    .await;
+    catalog
+        .commit_pending_for(table.table_id())
+        .await
+        .expect("commit the scope");
+    assert!(
+        table.force_full_compaction().await.expect("rewrite"),
+        "precondition: the rewrite commits"
+    );
+    after_commit.run().await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    assert_eq!(
+        (exact_count(&table), sorted_rows(&ctx, name).await),
+        (Some(100), prefix_rows(100)),
+        "the exact count and the rows"
+    );
+}
+
 /// A checkpoint of a RAM tier that holds the deletes of many source transactions
 /// writes one deletion-vector object for its pure deletes and one for its
 /// re-inserted keys, not one per transaction, and the rows stay exact through a
