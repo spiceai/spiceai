@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-index-select-cu](#candle-and-its-kernel-crates) | `75fc0b689b33a327907d36dd479f7d242640ca71` | `master` |
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
-| [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
+| [clickhouse-rs](#clickhouse-rs) | `65c86dd3ca9fe5c9c15bd65fcb3ba6348f781f75` | `async-await` |
 | [datafusion](#datafusion) | `8fb255e90e5486a95636cc172941b963fb988223` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
