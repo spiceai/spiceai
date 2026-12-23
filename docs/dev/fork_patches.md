@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `a9c7dc13c70ef8ffcb87927edbbe89490ce11a13` | `spiceai-55` |
+| [vortex](#vortex) | `bf1d53c7af62015a6cfaf6935769346999672131` | `spiceai-55` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -191,6 +191,11 @@ write path's per-column state (`vortex-compressor`, `vortex-btrblocks`, `vortex-
 ledger. It keeps every row below and adds one, per-column plan reuse across a write's chunks;
 with reuse on, the byte-capped blocks row's once-per-row-block grouping no longer runs.
 
+The move to spiceai/vortex#119's merge, which includes spiceai/vortex#120, changes only the
+compressor (`vortex-compressor`, and a test in `vortex-btrblocks`) and the fork's ledger. It
+keeps every row below and adds two: a replay kept when the search picks its encoding again,
+and a sample's winner compressed once.
+
 Fork PR #33, which made the sink honour `target_file_size_mb`, is one of those
 vendored patches — it touches `vortex-datafusion` and nothing else — so it has no
 row here. Its behaviour is covered where the code lives, by
@@ -221,6 +226,8 @@ row here. Its behaviour is covered where the code lives, by
 | Intra-file decode parallelism — sub-split large chunk spans (fork PR #62) | Scan throughput on large chunk spans drops to single-stream decode | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) for why it is deliberately unguarded |
 | Byte-capped data blocks for string and binary columns (`vortex-file` `WriteStrategyBuilder::with_data_block_max_bytes`, `vortex-layout` `RepartitionStrategy::with_block_size_maximum`). The same patch chose encodings once per row block (`CompressingStrategy::with_group_rows`, `vortex-compressor` `CompressionPlan`); with per-column plan reuse on, as Cayenne writes, the writer reuses encodings through that instead, and the grouping applies only with reuse off | Cayenne's string and binary columns are written in 8,192-row blocks whatever their width again, so a one-row lookup reads and copies a whole block — ~12.5 MiB for ~3 KB JSON rows ([#15323](https://github.com/spiceai/spiceai/issues/15323)) — and with no encoding reuse across the capped blocks those writes are 3-4x slower. Losing `with_data_block_max_bytes` itself fails the build | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::btrblocks_full_tier_splits_wide_string_blocks`; `crates/vortex/src/persistent/opener.rs::a_point_read_of_a_wide_column_reads_one_capped_block` |
 | Per-column plan reuse across a write's chunks (`vortex-compressor` `StatefulCompressor`, `PlanReuseOptions`; `vortex-layout` `CompressingStrategy::with_stateful`; `vortex-file` `WriteStrategyBuilder::with_plan_reuse`). A port of upstream vortex-data/vortex#13439 to 0.93: each column node replays its last winning scheme while the compression ratio stays within 10% of the one it was chosen at, and searches again after 8 replays or on drift. Upstream's per-scheme FSST state and `PlanReuseScope` need encoder APIs 0.93 lacks and are left out. Child plans a scheme records through another scheme it calls directly (frame-of-reference's blocked bit-packing offsets) and Variant core storage are not reused, as upstream | Every Cayenne write searches every column's schemes again for every data block. Upstream's version of the patch measured 16% less writer CPU on a compaction of OTLP logs with bytes within 2%; reuse can choose different encodings, and so different bytes, than a search of every block | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::a_maintenance_write_reuses_encoding_choices_across_data_blocks` (40 data blocks of one string column: 43 searches without the patch, at most 20 allowed; the same write with reuse off must search every block, and the reusing file must be compressed and within 5% of it) |
+| Plan reuse keeps a replay when the fresh search picks the encoding it replayed (spiceai/vortex#120) | A block that is due for a search is compressed twice with the same encoding, so a write of columns whose neighbouring blocks compress very differently costs more CPU with plan reuse than without it. The bytes are the same | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::a_maintenance_write_compresses_no_data_block_again_for_reusing_its_encoding` (20 data blocks of one string column whose search always picks the same encoding: the write compresses as many blocks as with reuse off, and two more without the patch) |
+| A sample's winning encoding compresses it once (`vortex-compressor` `Winner::compressed`; spiceai/vortex#119) | Each sample a write takes to choose an encoding is compressed a second time with the encoding that won, at every level of nesting. The bytes are the same | silent (perf) | **GAP** — a perf-only row; the fork's `compressing_a_sample_compresses_the_winner_once` counts the compressions |
 | Chunked reads skip the chunks a known mask excludes. Upstreamed at 0.93 as `MaskFuture::peek` and `ChunkedReader`'s skip of a completed mask's unselected chunks | A key-block point read asks for every capped block of the 8,192-row range that holds its key, so on a wide column it reads more than with no cap at all (6.05 MB vs 5.72 MB in the guard) | silent (perf) | `crates/vortex/src/persistent/opener.rs::a_point_read_of_a_wide_column_reads_one_capped_block` |
 | File statistics on top of each column's defaults (`VortexWriteOptions::with_additional_file_statistics`). 0.93 records no `Sum` in a file's statistics by default, and replacing the defaults with one list would trade a string column's byte-bounded min/max for unbounded ones | Cayenne's metadata fold stops answering whole-table `SUM` and `AVG` from file statistics for every file written after the loss, and scans them instead | silent (perf) | `crates/vortex/src/persistent/sink.rs::a_written_file_records_its_column_sums` |
 | Weak in-flight/live sharing (`WeakArraySlot`) in `FlatReader` and `DictReader` (`vortex-layout`, `vortex-array`; spiceai/vortex#111) | Strong `OnceLock`/`DashMap` caches in `FlatReader` and `DictReader` pin every scanned chunk's decoded segment and canonicalized dictionary for the entire file scan lifetime, causing multi-gigabyte untracked anonymous RSS spikes and OOMKills during concurrent multi-file scans | silent (memory) | `crates/vortex/src/persistent/mod.rs::layout_reader_releases_flat_and_dict_segments_after_reads_drop` |
@@ -1115,7 +1122,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**82 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1278,7 +1285,8 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism and OnPair `LIKE` on the codes; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism, OnPair `LIKE` on the codes and a sample's winner
+    compressed once; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;

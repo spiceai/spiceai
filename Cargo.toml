@@ -545,15 +545,15 @@ flatbuffers = "25.2.10"
 # Vortex tagged releases publish version 0.1.0 in their Cargo.toml, not the actual release version,
 # so we specify git deps here directly. The [patch.crates-io] entries below exist to override
 # transitive vortex dependencies pulled in by other patched crates.
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-compressor = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-compressor = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13", features = ["tokio"] } # branch: spiceai-55 (vortex 0.93.0)
-vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131", features = ["tokio"] } # branch: spiceai-55 (vortex 0.93.0)
+vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
 
 x509-certificate = "0.25.0"
 spiceai = "5.1.0"
@@ -744,12 +744,12 @@ arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e
 arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
 parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }      # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
 
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
-vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "a9c7dc13c70ef8ffcb87927edbbe89490ce11a13" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "bf1d53c7af62015a6cfaf6935769346999672131" } # branch: spiceai-55 (vortex 0.93.0)
 
 # `ttf-parser` is unmaintained (RUSTSEC-2026-0192). The workspace vendors it under
 # `crates/vendor/ttf-parser` for `lopdf` and `pdf-extract`; this patch routes the
