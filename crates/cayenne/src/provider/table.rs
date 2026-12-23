@@ -4037,6 +4037,11 @@ pub struct CayenneTableProvider {
     /// there. Consumed on first fire.
     #[cfg(test)]
     test_key_vector_merge_pre_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired by a key deletion vector merge after its check with
+    /// no lock held and before it takes the locks it commits under, so a test
+    /// can land a write there. Consumed on first fire.
+    #[cfg(test)]
+    test_key_vector_merge_pre_lock_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
     /// has read them and before it records their statistics, so a test can
     /// land an overwrite in between. Consumed on first fire.
@@ -18219,6 +18224,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_key_vector_merge_pre_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_key_vector_merge_pre_lock_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_survivors_read_hook: Arc::new(ParkingMutex::new(None)),
@@ -21412,6 +21419,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_key_vector_merge_pre_commit_hook: Arc::clone(
                 &self.test_key_vector_merge_pre_commit_hook,
+            ),
+            #[cfg(test)]
+            test_key_vector_merge_pre_lock_hook: Arc::clone(
+                &self.test_key_vector_merge_pre_lock_hook,
             ),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::clone(&self.test_pre_unsketched_persist_hook),
@@ -27599,7 +27610,7 @@ impl CayenneTableProvider {
             for result in &results {
                 if let Some(span) = KeySequenceSpan::new(lowest, result.delete_file.sequence_number)
                 {
-                    spans.insert(result.delete_file.delete_file_id.clone(), span);
+                    spans.insert(result.delete_file.path.clone(), span);
                 }
             }
         }
@@ -30849,20 +30860,19 @@ impl CayenneTableProvider {
         let Some(storage) = self.dataset_storage.as_ref() else {
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         };
-        let (listed, insert_records, boundaries) = {
-            let _write = self.write_lock_arc().lock_owned().await;
-            let listed = self.catalog.get_table_delete_files(table_id).await?;
-            let insert_records = self.catalog.get_insert_records(table_id).await?;
-            let boundaries = self
-                .key_deletion_vector_merge_boundaries(&listed, &insert_records)
-                .await?;
-            (listed, insert_records, boundaries)
-        };
+        // Read with no lock held: a write that lands meanwhile only makes the
+        // listing stale, and the commit checks again what the listing decided
+        // ([`Self::merge_key_deletion_vector_group`]).
+        let listed = self.catalog.get_table_delete_files(table_id).await?;
+        let insert_records = self.catalog.get_insert_records(table_id).await?;
+        let boundaries = self
+            .key_deletion_vector_merge_boundaries(&listed, &insert_records)
+            .await?;
         // A delete still in the mem tier caps a bake's cutoff one below it, so no
         // vector at or above the oldest is merged: such a merge would hold back
-        // the bake prune. Read after `write_lock` is released, so a delete that
-        // reaches the mem tier later can still fall inside a merged vector; the
-        // bake then prunes less ([`Self::key_vector_spans`]).
+        // the bake prune. A delete that reaches the mem tier later can still fall
+        // inside a merged vector; the bake then prunes less
+        // ([`Self::key_vector_spans`]).
         let pending_floor = self.min_pending_mem_tier_delete_sequence();
         let listed_count = listed
             .iter()
@@ -31003,7 +31013,8 @@ impl CayenneTableProvider {
     /// it in their place. `keys_by_id` holds each input's keys.
     ///
     /// `listed_ids` names every delete file the merge listed. The commit runs
-    /// only once [`Self::merge_inputs_still_pure`] holds under `write_lock` and
+    /// only once [`Self::merge_inputs_still_pure`] holds with no lock held and
+    /// [`Self::merge_inputs_unchanged`] holds under `write_lock` and
     /// `mem_checkpoint_lock`.
     async fn merge_key_deletion_vector_group(
         &self,
@@ -31042,18 +31053,22 @@ impl CayenneTableProvider {
         })?;
         let merged = written.delete_file;
         let merged_path = std::path::PathBuf::from(&merged.path);
-        let merged_id = merged.delete_file_id.clone();
+        // Spans are named by path: the catalog assigns the delete file id only
+        // when it commits the vector.
+        let merged_key = merged.path.clone();
         let input_ids: Vec<String> = inputs
             .iter()
             .map(|file| file.delete_file_id.clone())
             .collect();
         // The span goes in before the commit makes the merged vector live, so no
-        // bake prune splits it ([`KeyVectorSpans`]). After an error the commit's
-        // outcome is unknown, so the entry stays; it only lowers a later prune.
+        // bake prune splits it ([`KeyVectorSpans`]). While the commit's outcome
+        // is unknown the entry stays; it only lowers a later prune.
         if let Some(span) = lowest_key_sequence
             .and_then(|lowest| KeySequenceSpan::new(lowest, merged.sequence_number))
         {
-            self.key_vector_spans.lock().insert(merged_id.clone(), span);
+            self.key_vector_spans
+                .lock()
+                .insert(merged_key.clone(), span);
         }
         #[cfg(test)]
         self.run_test_key_vector_merge_pre_commit_hook().await;
@@ -31061,64 +31076,75 @@ impl CayenneTableProvider {
         // re-insert of an input key after it, as a pipelined upsert's deletes do.
         // The merged vector, recorded above that re-insert's vector, would then
         // outlive it: the sweep removes vectors by recorded sequence, and the
-        // next open would read the key's delete with no re-insert. So the commit
-        // runs under `write_lock`, once no staged write is left between reserving
-        // and publishing, and under `mem_checkpoint_lock` (after `write_lock`, the
-        // order every holder of both uses), and first checks the inputs again.
-        // A write that starts later takes sequences above every input.
-        let write_guard = self
+        // next open would read the key's delete with no re-insert. So the inputs
+        // are checked again, first with no lock held, reading any re-inserting
+        // vector the listing did not see.
+        let known = match self
+            .merge_inputs_still_pure(inputs, keys_by_id, listed_ids, storage)
+            .await
+        {
+            Ok(Some(known)) => known,
+            Ok(None) => {
+                self.discard_merged_vector(&merged_key, &merged_path, storage)
+                    .await;
+                return Ok(KeyDeletionVectorMerge::Changed);
+            }
+            Err(error) => {
+                self.discard_merged_vector(&merged_key, &merged_path, storage)
+                    .await;
+                return Err(error);
+            }
+        };
+        #[cfg(test)]
+        self.run_test_key_vector_merge_pre_lock_hook().await;
+        // Then the commit runs under `write_lock`, once no staged write is left
+        // between reserving and publishing, and under `mem_checkpoint_lock`
+        // (after `write_lock`, the order every holder of both uses). Under them
+        // it only reads the catalog's in-memory state: a re-inserting vector the
+        // check above did not read makes it wait for a later pass. A write that
+        // starts later takes sequences above every input.
+        let Some(write_guard) = self
             .lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
-            .await;
-        let checkpoint_guard = if write_guard.is_some() {
-            Some(self.mem_checkpoint_lock_for_writer().lock_owned().await)
-        } else {
-            None
+            .await
+        else {
+            self.discard_merged_vector(&merged_key, &merged_path, storage)
+                .await;
+            return Ok(KeyDeletionVectorMerge::Changed);
         };
-        // A drain that timed out leaves the merge to a later pass.
-        let still_pure = if write_guard.is_some() {
-            self.merge_inputs_still_pure(inputs, keys_by_id, listed_ids, storage)
-                .await
-        } else {
-            Ok(false)
-        };
-        // An error leaves the merged object held: the commit's outcome is not
-        // known, and the orphan sweep reclaims the object once no commit names it.
-        let committed = match still_pure {
-            Ok(true) => {
+        let checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
+        let attempt = match self
+            .merge_inputs_unchanged(inputs, keys_by_id, &known)
+            .await
+        {
+            Ok(true) => Some(
                 self.catalog
                     .replace_key_delete_files(table_id, &input_ids, merged)
-                    .await
-            }
-            Ok(false) => Ok(false),
+                    .await,
+            ),
+            Ok(false) => None,
             Err(error) => {
-                self.key_vector_spans.lock().remove([merged_id.as_str()]);
-                super::delete::vector_io::cleanup_uncommitted_delete_paths(
-                    std::slice::from_ref(&merged_path),
-                    Some(storage.as_ref()),
-                )
-                .await;
+                drop(checkpoint_guard);
+                drop(write_guard);
+                self.discard_merged_vector(&merged_key, &merged_path, storage)
+                    .await;
                 return Err(error);
             }
         };
         drop(checkpoint_guard);
         drop(write_guard);
-        let committed = committed?;
-        {
-            let mut spans = self.key_vector_spans.lock();
-            if committed {
-                spans.remove(input_ids.iter().map(String::as_str));
-            } else {
-                spans.remove([merged_id.as_str()]);
-            }
-        }
+        let committed = match attempt {
+            None => false,
+            Some(Ok(committed)) => committed,
+            Some(Err(error)) => self.key_vector_merge_landed(&merged_key, &error).await?,
+        };
         if !committed {
-            super::delete::vector_io::cleanup_uncommitted_delete_paths(
-                std::slice::from_ref(&merged_path),
-                Some(storage.as_ref()),
-            )
-            .await;
+            self.discard_merged_vector(&merged_key, &merged_path, storage)
+                .await;
             return Ok(KeyDeletionVectorMerge::Changed);
         }
+        self.key_vector_spans
+            .lock()
+            .remove(inputs.iter().map(|file| file.path.as_str()));
         // The writer record holds a vector from before its upload until something
         // releases it, and the retirement sweep skips a held file. The commit
         // removed the inputs, so nothing else would release them.
@@ -31131,22 +31157,64 @@ impl CayenneTableProvider {
         Ok(KeyDeletionVectorMerge::Committed)
     }
 
-    /// Whether a merge of `inputs` may still commit, read under `write_lock` and
-    /// `mem_checkpoint_lock` right before it does: no input is at or above a
-    /// delete still in the mem tier, and no key of an input has an insert record
-    /// or is in a re-inserting vector the merge did not list (`listed_ids`).
-    /// `false` when such a vector cannot be read.
+    /// Drop a merged vector no commit names: its span, and its object.
+    async fn discard_merged_vector(
+        &self,
+        merged_key: &str,
+        merged_path: &std::path::Path,
+        storage: &Arc<crate::dataset_storage::DatasetStorage>,
+    ) {
+        self.key_vector_spans.lock().remove([merged_key]);
+        super::delete::vector_io::cleanup_uncommitted_delete_paths(
+            &[merged_path.to_path_buf()],
+            Some(storage.as_ref()),
+        )
+        .await;
+    }
+
+    /// Whether a merge commit that reported `error` landed: whether the catalog,
+    /// read back, names the merged vector at `merged_path`. When that read fails
+    /// too, the outcome stays unknown, as after any commit whose outcome is
+    /// unknown, and the merged object is kept.
+    async fn key_vector_merge_landed(
+        &self,
+        merged_path: &str,
+        error: &crate::catalog::CatalogError,
+    ) -> Result<bool> {
+        let table_id = self.table_metadata.table_id.as_str();
+        match super::append_commit::once_readable(|| self.catalog.get_table_delete_files(table_id))
+            .await
+        {
+            Ok(files) => Ok(files.iter().any(|file| file.path == merged_path)),
+            Err(read_error) => {
+                self.mark_publication_outcome_unknown();
+                Err(unresolved_commit_error(
+                    self.table_metadata.table_name.clone(),
+                    "a key deletion vector merge",
+                    error,
+                    &read_error,
+                    true,
+                ))
+            }
+        }
+    }
+
+    /// Whether a merge of `inputs` may still commit, read with no lock held right
+    /// before the commit takes its locks: no input is at or above a delete still
+    /// in the mem tier, and no key of an input has an insert record or is in a
+    /// re-inserting vector the merge did not list (`listed_ids`), whose keys it
+    /// reads here. `Some` with the delete files it has seen, for
+    /// [`Self::merge_inputs_unchanged`]; `None` when a check fails or such a
+    /// vector cannot be read.
     async fn merge_inputs_still_pure(
         &self,
         inputs: &[crate::metadata::DeleteFile],
         keys_by_id: &HashMap<String, HashMap<Box<[u8]>, i64>>,
         listed_ids: &HashSet<String>,
         storage: &Arc<crate::dataset_storage::DatasetStorage>,
-    ) -> Result<bool> {
-        if let Some(floor) = self.min_pending_mem_tier_delete_sequence()
-            && inputs.iter().any(|file| file.sequence_number >= floor)
-        {
-            return Ok(false);
+    ) -> Result<Option<HashSet<String>>> {
+        if self.merge_inputs_at_or_above_pending_delete(inputs) {
+            return Ok(None);
         }
         let table_id = self.table_metadata.table_id.as_str();
         let mut reinserted: HashSet<Box<[u8]>> = self
@@ -31155,10 +31223,10 @@ impl CayenneTableProvider {
             .await?
             .into_keys()
             .collect();
-        let unlisted_reinserting: Vec<crate::metadata::DeleteFile> = self
-            .catalog
-            .get_table_delete_files(table_id)
-            .await?
+        let files = self.catalog.get_table_delete_files(table_id).await?;
+        let mut known = listed_ids.clone();
+        known.extend(files.iter().map(|file| file.delete_file_id.clone()));
+        let unlisted_reinserting: Vec<crate::metadata::DeleteFile> = files
             .into_iter()
             .filter(|file| {
                 file.source_data_file_path.is_none()
@@ -31173,16 +31241,74 @@ impl CayenneTableProvider {
             )
             .await?;
             if !missing.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             reinserted.extend(deleted.into_keys());
             reinserted.extend(reinserted_keys.into_keys());
         }
-        Ok(!inputs.iter().any(|file| {
+        Ok((!Self::merge_inputs_hold_any(inputs, keys_by_id, &reinserted)).then_some(known))
+    }
+
+    /// [`Self::merge_inputs_still_pure`] again, under `write_lock` and
+    /// `mem_checkpoint_lock`, from the catalog's in-memory state alone: `false`
+    /// when the check fails now, or a re-inserting vector the earlier check did
+    /// not read (`known`) has committed since. No vector object is read here.
+    async fn merge_inputs_unchanged(
+        &self,
+        inputs: &[crate::metadata::DeleteFile],
+        keys_by_id: &HashMap<String, HashMap<Box<[u8]>, i64>>,
+        known: &HashSet<String>,
+    ) -> Result<bool> {
+        if self.merge_inputs_at_or_above_pending_delete(inputs) {
+            return Ok(false);
+        }
+        let table_id = self.table_metadata.table_id.as_str();
+        if self
+            .catalog
+            .get_table_delete_files(table_id)
+            .await?
+            .iter()
+            .any(|file| {
+                file.source_data_file_path.is_none()
+                    && file.reinsert_sequence.is_some()
+                    && !known.contains(&file.delete_file_id)
+            })
+        {
+            return Ok(false);
+        }
+        let reinserted: HashSet<Box<[u8]>> = self
+            .catalog
+            .get_insert_records(table_id)
+            .await?
+            .into_keys()
+            .collect();
+        Ok(!Self::merge_inputs_hold_any(
+            inputs,
+            keys_by_id,
+            &reinserted,
+        ))
+    }
+
+    /// Whether an input is at or above the oldest delete still in the mem tier.
+    fn merge_inputs_at_or_above_pending_delete(
+        &self,
+        inputs: &[crate::metadata::DeleteFile],
+    ) -> bool {
+        self.min_pending_mem_tier_delete_sequence()
+            .is_some_and(|floor| inputs.iter().any(|file| file.sequence_number >= floor))
+    }
+
+    /// Whether a key of `inputs` is in `keys`.
+    fn merge_inputs_hold_any(
+        inputs: &[crate::metadata::DeleteFile],
+        keys_by_id: &HashMap<String, HashMap<Box<[u8]>, i64>>,
+        keys: &HashSet<Box<[u8]>>,
+    ) -> bool {
+        inputs.iter().any(|file| {
             keys_by_id
                 .get(&file.delete_file_id)
-                .is_some_and(|keys| keys.keys().any(|key| reinserted.contains(key)))
-        }))
+                .is_some_and(|input| input.keys().any(|key| keys.contains(key)))
+        })
     }
 
     /// Each of the pure key deletion vectors `pure` with its keys, less every
@@ -47841,6 +47967,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_key_vector_merge_pre_commit_hook(&self) {
         let hook = self.test_key_vector_merge_pre_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only key vector merge pre-lock hook, if one
+    /// is installed. See [`Self::test_key_vector_merge_pre_lock_hook`].
+    #[cfg(test)]
+    async fn run_test_key_vector_merge_pre_lock_hook(&self) {
+        let hook = self.test_key_vector_merge_pre_lock_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }

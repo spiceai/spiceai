@@ -63,7 +63,9 @@ impl UnsplitCutoff {
     }
 }
 
-/// The spans of a table's live key deletion vectors, by delete file id.
+/// The spans of a table's live key deletion vectors, by the vector's path.
+/// The path names a vector from its write on, while the catalog assigns its
+/// delete file id only when it commits it.
 ///
 /// A vector's span is added before its keys can be in the deletion index
 /// without it: at the write of a vector, before its commit, and at a load of
@@ -76,17 +78,17 @@ pub(crate) struct KeyVectorSpans {
 }
 
 impl KeyVectorSpans {
-    pub(crate) fn insert(&mut self, delete_file_id: String, span: KeySequenceSpan) {
-        self.spans.insert(delete_file_id, span);
+    pub(crate) fn insert(&mut self, path: String, span: KeySequenceSpan) {
+        self.spans.insert(path, span);
     }
 
     pub(crate) fn extend(&mut self, spans: impl IntoIterator<Item = (String, KeySequenceSpan)>) {
         self.spans.extend(spans);
     }
 
-    pub(crate) fn remove<'a>(&mut self, delete_file_ids: impl IntoIterator<Item = &'a str>) {
-        for id in delete_file_ids {
-            self.spans.remove(id);
+    pub(crate) fn remove<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
+            self.spans.remove(path);
         }
     }
 

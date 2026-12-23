@@ -654,8 +654,11 @@ async fn a_checkpoint_during_a_cold_capped_rewrite_keeps_its_vector_whole() {
 /// key 0 would outlive that re-insert: a bake keeps the snapshot at 6, so the
 /// sweep removes the vectors at or below 6, and the restart would read key 0's
 /// delete with no re-insert.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reinsert_published_during_a_merge_survives_the_sweep_and_restart() {
+///
+/// `before_lock` lands the upsert after the merge's check with no lock held,
+/// so only its check under the commit's locks sees it; otherwise it lands
+/// before that first check.
+async fn reinsert_published_during_a_merge(before_lock: bool) {
     let location = Location::new();
     let table = location.create().await;
     insert(&table, &[(0, 0), (1, 10), (2, 20), (3, 30)]).await;
@@ -670,7 +673,7 @@ async fn a_reinsert_published_during_a_merge_survives_the_sweep_and_restart() {
     assert_eq!(reserved, 5, "precondition: the upsert holds 5 and 6");
     assert_eq!(vectors(&table).await, [(4, 1), (7, 1)], "precondition");
     let upserting = table.clone_for_write();
-    *table.test_key_vector_merge_pre_commit_hook.lock() = Some(Box::new(move || {
+    let hook: TestPostCaptureHook = Box::new(move || {
         Box::pin(async move {
             upserting
                 .seed_protected_snapshot_at_sequence(
@@ -708,10 +711,16 @@ async fn a_reinsert_published_during_a_merge_survives_the_sweep_and_restart() {
                 .await
                 .expect("publish the upsert's vector in memory");
         })
-    }));
+    });
+    if before_lock {
+        *table.test_key_vector_merge_pre_lock_hook.lock() = Some(hook);
+    } else {
+        *table.test_key_vector_merge_pre_commit_hook.lock() = Some(hook);
+    }
     let merge = table.merge_key_deletion_vectors().await.expect("merge");
     assert!(
-        table.test_key_vector_merge_pre_commit_hook.lock().is_none(),
+        table.test_key_vector_merge_pre_lock_hook.lock().is_none()
+            && table.test_key_vector_merge_pre_commit_hook.lock().is_none(),
         "precondition: the upsert published inside the merge"
     );
     let vectors_after_merge = vectors(&table).await;
@@ -740,9 +749,101 @@ async fn a_reinsert_published_during_a_merge_survives_the_sweep_and_restart() {
     let recovered = rows(&reopened).await;
     reopened.quiesce().await;
     eprintln!(
-        "merge {merge:?}; vectors after merge {vectors_after_merge:?}, after sweep \
+        "before_lock={before_lock}: merge {merge:?}; vectors after merge {vectors_after_merge:?}, after sweep \
          {vectors_after_sweep:?}; live {live:?}; after restart {recovered:?}"
     );
+    assert_eq!(live, expected, "live rows");
+    assert_eq!(recovered, expected, "rows after restart");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reinsert_published_during_a_merge_survives_the_sweep_and_restart() {
+    reinsert_published_during_a_merge(false).await;
+}
+
+/// The same, with the upsert landing between the merge's two checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reinsert_published_before_the_merge_locks_survives_the_sweep_and_restart() {
+    reinsert_published_during_a_merge(true).await;
+}
+
+/// Two vectors that span sequences, written by two mem-tier checkpoints of one
+/// running table, must both hold back a prune. The first holds key 50 below the
+/// newest datalake file and 51 above it, the second keys 52 and 53 above it.
+/// The datalake compaction's clear then takes its cutoff from the datalake
+/// files, inside the first vector's span: both of its keys must stay in memory
+/// while it stays, and the insert of key 50 must survive a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_checkpoint_vectors_both_hold_back_a_cold_tombstone_clear() {
+    let location = Location::with_cold_tier();
+    let table = location.create().await;
+    insert(&table, &[(0, 0), (1, 10)]).await;
+    let low = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    insert(&table, &[(2, 20), (3, 30)]).await;
+    assert!(
+        table.promote_warm_to_cold().await.expect("promotion"),
+        "precondition: the promotion moves the rows to the datalake"
+    );
+    let high = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    plant_pending_deletes(&table, low, high);
+    table
+        .checkpoint_mem_tier()
+        .await
+        .expect("the first checkpoint");
+    let later = table
+        .reserve_sequences_local(2)
+        .await
+        .expect("reserve two sequences");
+    for (sequence, id) in [(later, 52), (later + 1, 53)] {
+        let mut tombstones = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([id]);
+        tombstones.stamp(sequence);
+        let shard = table.mem_tier.shard(0);
+        let next = shard
+            .load()
+            .append_segment(Arc::new(vec![]), sequence, tombstones, 0, 0, 0);
+        shard.store(Arc::new(next));
+    }
+    table
+        .checkpoint_mem_tier()
+        .await
+        .expect("the second checkpoint");
+    assert_eq!(
+        vectors(&table).await,
+        [(high, 2), (later + 1, 2)],
+        "precondition: one vector for each checkpoint"
+    );
+    table.clear_tombstones_no_cold_row_needs().await;
+    let vectors_after = vectors(&table).await;
+    let index_after = tombstones(&table, &[50, 51, 52, 53]);
+    table.clear_cached_pk_keyset();
+    insert(&table, &[(50, 500)]).await;
+    let live = rows(&table).await;
+    table.quiesce().await;
+    drop(table);
+    let reopened = location.reopen().await;
+    let recovered = rows(&reopened).await;
+    reopened.quiesce().await;
+    eprintln!(
+        "low {low}, high {high}, later {later}; vectors after {vectors_after:?}, index after \
+         {index_after:?}; live {live:?}; after restart {recovered:?}"
+    );
+    assert_eq!(
+        vectors_after,
+        [(high, 2), (later + 1, 2)],
+        "precondition: the clear keeps both vectors"
+    );
+    assert_eq!(
+        index_after,
+        [Some(low), Some(high), Some(later), Some(later + 1)],
+        "both vectors stay, so all of their keys stay in memory"
+    );
+    let expected = vec![(0, 0), (1, 10), (2, 20), (3, 30), (50, 500)];
     assert_eq!(live, expected, "live rows");
     assert_eq!(recovered, expected, "rows after restart");
 }

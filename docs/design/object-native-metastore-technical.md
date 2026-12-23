@@ -1446,14 +1446,21 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   and hide the row. The sweep and the clear remove the re-inserting vector by
   its own recorded sequence, so the same holds for them. A re-insert can
   publish after the merge listed the table: a pipelined upsert reserves its
-  sequences, and commits its deletes with its data later. So the merge
-  commits under `write_lock`, taken once no staged write is between
-  reserving and publishing, and under `mem_checkpoint_lock` (after
-  `write_lock`). Under both, it first checks again that no input key has an
-  insert record or is in a re-inserting vector it did not list, and that no
-  input is at or above a delete still in the mem tier. If any check fails,
-  it commits nothing. A write that starts later takes sequences above every
-  input. A vector that holds more deletes than all the
+  sequences, and commits its deletes with its data later. So the merge lists
+  with no lock held and checks its inputs again before it commits: no input
+  key has an insert record or is in a re-inserting vector it did not list,
+  and no input is at or above a delete still in the mem tier. It runs the
+  check first with no lock held, reading the keys of each re-inserting vector
+  committed since the listing. It then runs the check again from the
+  catalog's in-memory state alone, with no object read, under `write_lock`
+  (taken once no staged write is between reserving and publishing) and
+  `mem_checkpoint_lock` (after `write_lock`). There a re-inserting vector the
+  first check did not read stops the merge. It commits under the same locks.
+  If any check fails, it commits nothing and deletes the merged object. A
+  write that starts later takes sequences above every input. If the commit
+  reports an error, the merge reads the catalog back. When the catalog does
+  not name the merged vector, the merge deletes it. When the read fails too,
+  the outcome stays unknown, as after any commit whose outcome is unknown. A vector that holds more deletes than all the
   smaller inputs together stays out of the merge, so each delete is rewritten
   about log2(deletes) times. The record retires the inputs like any removal.
   - *No prune splits a key vector that spans sequences.* A bake prunes
@@ -1465,7 +1472,9 @@ their count, not their bytes, sets the cost of commits and of opening a table.
     disk: an insert of such a key then finds no tombstone and records no
     re-insert, and the next open hides the row. So the table keeps the span
     (lowest key, recorded sequence) of each such vector in memory
-    (`KeyVectorSpans`). It adds a span before the commit that makes the vector
+    (`KeyVectorSpans`), by the vector's path: the path names the vector from
+    its write on, while the catalog assigns its delete file id only when it
+    commits it. It adds a span before the commit that makes the vector
     live: at the vector's write (merge or checkpoint), and at each load of the
     deletion index (open, refresh, recovery), before the loaded index is
     published. The bake lowers its prune cutoff to the highest one that splits

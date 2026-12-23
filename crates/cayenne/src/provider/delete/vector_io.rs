@@ -912,7 +912,7 @@ impl<'a> DeletionVectorWriter<'a> {
 /// What a deletion-vector read returns: deleted positions per data file, deleted
 /// keys with their delete sequence, re-inserted keys with theirs, the key
 /// vectors whose file is missing, and the span of each key vector whose keys
-/// hold more than one delete sequence, by delete file id.
+/// hold more than one delete sequence, by the vector's path.
 pub type DeletionVectorReadResult = (
     HashMap<String, RoaringBitmap>,
     HashMap<Box<[u8]>, i64>,
@@ -1195,7 +1195,7 @@ impl DeletionVectorReadState {
             .and_then(|lowest| KeySequenceSpan::new(lowest, delete_file.sequence_number))
         {
             self.key_sequence_spans
-                .push((delete_file.delete_file_id.clone(), span));
+                .push((delete_file.path.clone(), span));
         }
         Ok(())
     }
@@ -2012,7 +2012,7 @@ mod tests {
         assert_eq!(results.len(), 1, "one file for every sequence");
         assert_eq!(results[0].delete_file.sequence_number, 14);
         assert_eq!(results[0].delete_file.delete_count, 4);
-        let file_id = results[0].delete_file.delete_file_id.clone();
+        let file_path = results[0].delete_file.path.clone();
 
         let (positions, keys, reinserted, missing, spans) = detect_deletion_type_and_read(
             results
@@ -2024,7 +2024,7 @@ mod tests {
         assert!(positions.is_empty() && reinserted.is_empty() && missing.is_empty());
         assert_eq!(
             spans,
-            [(file_id, KeySequenceSpan::new(9, 14).expect("a span"))],
+            [(file_path, KeySequenceSpan::new(9, 14).expect("a span"))],
             "the span runs from the lowest row's sequence to the recorded one"
         );
         let expected: HashMap<Box<[u8]>, i64> = [
