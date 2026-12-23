@@ -21,9 +21,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use cayenne::metadata::{CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig};
 use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use cayenne::provider::CayenneContext;
-use cayenne::{
-    CayenneTableProvider, CayenneTableProviderBuilder, CayenneTransaction, MetadataCatalog,
-};
+use cayenne::{CayenneTableProvider, CayenneTransaction, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -129,18 +127,18 @@ impl Fixture {
             ..Default::default()
         };
         let context = CayenneContext::new(&config, Arc::clone(&self.runtime), name);
-        let mut builder = CayenneTableProviderBuilder::new(
+        let mut builder = super::table_builder_on_store(
             Arc::clone(&self.catalog) as Arc<dyn MetadataCatalog>,
             Arc::clone(&self.runtime),
+            ObjectStoreConfig {
+                url: url::Url::parse(&format!(
+                    "s3://indexed-upsert/{}",
+                    self.catalog.datasets_prefix()
+                ))?,
+                store: Arc::clone(&self.store),
+            },
         )
         .with_context(context)
-        .with_object_store(ObjectStoreConfig {
-            url: url::Url::parse(&format!(
-                "s3://indexed-upsert/{}",
-                self.catalog.datasets_prefix()
-            ))?,
-            store: Arc::clone(&self.store),
-        })
         .with_secondary_indexes(if indexed {
             vec![vec!["OrderId".to_string()]]
         } else {

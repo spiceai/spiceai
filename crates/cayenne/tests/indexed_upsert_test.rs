@@ -18,6 +18,7 @@ limitations under the License.
 
 #[path = "common/indexed_upsert.rs"]
 mod fixture;
+use crate::common::table_builder_on_store;
 use cayenne::CayenneTransaction;
 use fixture::{Fixture, TestResult, commit, context, read, rows, seed, stream};
 use std::collections::BTreeMap;
@@ -109,15 +110,62 @@ async fn indexed_upsert_mutations_compaction_and_reopen_match_model() -> TestRes
 }
 
 #[tokio::test]
-async fn indexed_upsert_declines_absent_or_hashed_index() -> TestResult {
+async fn indexed_upsert_declines_absent_and_verifies_hashed_index() -> TestResult {
     let fixture = Fixture::new().await?;
-    for (name, indexed, bits) in [("uncovered", false, None), ("hashed", true, Some(1))] {
+    let mut maintained = Vec::new();
+    // An index that covers no file declines; one whose integer words are hashed
+    // answers by reading its candidate rows back.
+    for (name, indexed, bits, validated) in [
+        ("uncovered", false, None, false),
+        ("hashed", true, Some(1), true),
+    ] {
         let table = fixture.open(name, indexed, true, bits).await?;
         seed(&table, rows(&[(1, 10), (2, 20)])).await?;
         commit(&table, rows(&[(1, 99), (3, 30)])).await?;
-        assert_eq!(table.indexed_upsert_batches(), 0);
+        assert_eq!(table.indexed_upsert_batches() > 0, validated, "{name}");
         assert_model(&table, &BTreeMap::from([(1, 99), (2, 20), (3, 30)])).await?;
+        // A deleted key's stored row is dead: upserting it again resurrects it
+        // once, through a transaction and through a plain append.
+        context(&table)?
+            .sql("DELETE FROM t WHERE \"Payload\" = 20")
+            .await?
+            .collect()
+            .await?;
+        assert_model(&table, &BTreeMap::from([(1, 99), (3, 30)])).await?;
+        let before = table.indexed_upsert_batches();
+        commit(&table, rows(&[(2, 21)])).await?;
+        assert_eq!(
+            table.indexed_upsert_batches() > before,
+            validated,
+            "{name}: resurrection"
+        );
+        assert_model(&table, &BTreeMap::from([(1, 99), (2, 21), (3, 30)])).await?;
+        // The deleted row the resurrection replaced was not live, so it is not
+        // superseded: both validation paths maintain the same live-row count.
+        table.flush_pending_maintenance().await?;
+        maintained.push(
+            datafusion::datasource::TableProvider::statistics(table.as_ref())
+                .map(|statistics| statistics.num_rows),
+        );
+        context(&table)?
+            .sql("DELETE FROM t WHERE \"Payload\" = 21")
+            .await?
+            .collect()
+            .await?;
+        seed(&table, rows(&[(2, 22)])).await?;
+        assert_model(&table, &BTreeMap::from([(1, 99), (2, 22), (3, 30)])).await?;
+        table.force_full_compaction().await?;
+        assert_model(&table, &BTreeMap::from([(1, 99), (2, 22), (3, 30)])).await?;
     }
+    assert!(
+        maintained.iter().all(Option::is_some),
+        "statistics must be maintained: {maintained:?}"
+    );
+    assert_eq!(
+        maintained.first(),
+        maintained.last(),
+        "maintained live rows after a resurrection"
+    );
     Ok(())
 }
 
@@ -619,5 +667,244 @@ async fn indexed_upsert_string_view_budget_counts_logical_key_bytes() -> TestRes
         "logical string bytes must choose the ordinary validator before encoding probe rows"
     );
     assert_typed_model(&table, &model).await?;
+    Ok(())
+}
+
+/// A composite `(Time, Series)` key, as OTLP metrics tables declare one.
+type CompositeKey = (u64, u64);
+
+fn composite_schema() -> arrow_schema::SchemaRef {
+    use arrow_schema::{DataType, Field, Schema};
+    Arc::new(Schema::new(vec![
+        Field::new("Time", DataType::UInt64, false),
+        Field::new("Series", DataType::UInt64, false),
+        Field::new("Payload", DataType::Int64, false),
+    ]))
+}
+
+fn composite_rows(values: &[(CompositeKey, i64)]) -> TestResult<arrow::record_batch::RecordBatch> {
+    use arrow::array::{Int64Array, UInt64Array};
+    Ok(arrow::record_batch::RecordBatch::try_new(
+        composite_schema(),
+        vec![
+            Arc::new(UInt64Array::from_iter_values(
+                values.iter().map(|((time, _), _)| *time),
+            )),
+            Arc::new(UInt64Array::from_iter_values(
+                values.iter().map(|((_, series), _)| *series),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                values.iter().map(|(_, payload)| *payload),
+            )),
+        ],
+    )?)
+}
+
+/// Opens a production-default composite-key upsert table: the automatic
+/// primary-key index, optionally the inline tier, and optionally partitioned in
+/// one table by a key over `Time`, as an object-native `partition_by` is.
+async fn open_composite(
+    fixture: &Fixture,
+    name: &str,
+    partitioned: bool,
+    inline: bool,
+    word_bits: Option<u32>,
+) -> TestResult<Arc<cayenne::CayenneTableProvider>> {
+    use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
+    use cayenne::metastore::object_native::new_dataset_folder;
+    use cayenne::provider::CayenneContext;
+    use cayenne::provider::partition_key::PartitionKeyField;
+    use datafusion_common::Column;
+    use datafusion_expr::{Expr, lit};
+    use datafusion_table_providers::util::{
+        column_reference::ColumnReference, on_conflict::OnConflict,
+    };
+    let mut config = VortexConfig {
+        compaction_background_interval_ms: 0,
+        cdc_mem_tier_max_bytes: 0,
+        ..Default::default()
+    };
+    if !inline {
+        config.inline_max_rows = 0;
+        config.inline_max_bytes = 0;
+        config.inline_max_buffer_bytes = 0;
+    }
+    let context = CayenneContext::new(&config, Arc::clone(&fixture.runtime), name);
+    let mut builder = table_builder_on_store(
+        Arc::clone(&fixture.catalog) as Arc<dyn cayenne::MetadataCatalog>,
+        Arc::clone(&fixture.runtime),
+        ObjectStoreConfig {
+            url: url::Url::parse(&format!(
+                "s3://indexed-upsert/{}",
+                fixture.catalog.datasets_prefix()
+            ))?,
+            store: Arc::clone(&fixture.store),
+        },
+    )
+    .with_context(context)
+    .with_automatic_primary_key_index();
+    if partitioned {
+        builder = builder.with_partition_key(vec![PartitionKeyField {
+            name: "hour".to_string(),
+            expression: "Time / 4".to_string(),
+            expr: Expr::Column(Column::new_unqualified("Time")) / lit(4_u64),
+        }]);
+    }
+    if let Some(bits) = word_bits {
+        builder = builder.with_index_word_bits(bits);
+    }
+    let key = vec!["Time".to_string(), "Series".to_string()];
+    Ok(Arc::new(
+        builder
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: composite_schema(),
+                primary_key: key.clone(),
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(key))),
+                base_path: format!(
+                    "s3://indexed-upsert/{}/{}/data",
+                    fixture.catalog.datasets_prefix(),
+                    new_dataset_folder(name)
+                ),
+                partition_column: None,
+                vortex_config: config,
+            })
+            .await?,
+    ))
+}
+
+async fn assert_composite_model(
+    table: &Arc<cayenne::CayenneTableProvider>,
+    model: &BTreeMap<CompositeKey, i64>,
+) -> TestResult {
+    use arrow::array::{AsArray, Int64Array};
+    use arrow::datatypes::UInt64Type;
+    let ctx = context(table)?;
+    let batches = ctx
+        .sql("SELECT \"Time\", \"Series\", \"Payload\" FROM t")
+        .await?
+        .collect()
+        .await?;
+    let mut actual = BTreeMap::new();
+    for batch in batches {
+        let times = batch.column(0).as_primitive::<UInt64Type>();
+        let series = batch.column(1).as_primitive::<UInt64Type>();
+        let payloads = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("payload");
+        for row in 0..batch.num_rows() {
+            let key = (times.value(row), series.value(row));
+            assert!(
+                actual.insert(key, payloads.value(row)).is_none(),
+                "duplicate key {key:?}"
+            );
+        }
+    }
+    assert_eq!(&actual, model);
+    Ok(())
+}
+
+/// Plain appends (the path OTLP exports take) and staged transactions on a
+/// composite key validate through the automatic index, with and without
+/// partitions, inline rows and forced word collisions, and keep exactly one
+/// row per key through deletes, compaction and a reopen.
+#[tokio::test]
+async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
+    // Series values cover both ends of `UInt64`; times cross several partitions.
+    let series = [0, 1, 2, u64::MAX - 1, u64::MAX];
+    for (partitioned, inline, bits) in [
+        (false, false, None),
+        (true, false, Some(1)),
+        (true, true, None),
+        (false, true, Some(1)),
+    ] {
+        let case = format!("partitioned={partitioned} inline={inline} bits={bits:?}");
+        let fixture = Fixture::new().await?;
+        let table = open_composite(&fixture, "composite", partitioned, inline, bits).await?;
+        let mut model = BTreeMap::new();
+        let mut payload = 0_i64;
+        let mut next = |model: &mut BTreeMap<CompositeKey, i64>, keys: Vec<CompositeKey>| {
+            keys.into_iter()
+                .map(|key| {
+                    payload += 1;
+                    model.insert(key, payload);
+                    (key, payload)
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = next(
+            &mut model,
+            (0..12)
+                .flat_map(|time| series.iter().map(move |series| (time, *series)))
+                .collect(),
+        );
+        seed(&table, composite_rows(&initial)?).await?;
+        table.catch_up_lookup_index().await;
+        assert_composite_model(&table, &model).await?;
+        for round in 0..4_usize {
+            let time = 12 + u64::try_from(round)?;
+            // Half the stored keys, the keys the previous round added, and new
+            // keys in a later partition.
+            let mut keys: Vec<CompositeKey> = model
+                .keys()
+                .copied()
+                .enumerate()
+                .filter(|(i, _)| (i + round) % 2 == 0)
+                .map(|(_, key)| key)
+                .collect();
+            keys.extend(series.iter().map(|series| (time, *series)));
+            let changes = next(&mut model, keys);
+            let before = table.indexed_upsert_batches();
+            seed(&table, composite_rows(&changes)?).await?;
+            assert!(
+                table.indexed_upsert_batches() > before,
+                "an append did not validate through the index ({case}, round {round})"
+            );
+            assert_composite_model(&table, &model).await?;
+        }
+        // Delete by payload, so the delete shares no key encoding with the index.
+        let (deleted, value) = model
+            .iter()
+            .nth(1)
+            .map(|(key, value)| (*key, *value))
+            .expect("a second key");
+        context(&table)?
+            .sql(&format!("DELETE FROM t WHERE \"Payload\" = {value}"))
+            .await?
+            .collect()
+            .await?;
+        model.remove(&deleted);
+        assert_composite_model(&table, &model).await?;
+        // The deleted key comes back once; a live key is replaced.
+        let live = *model.keys().next().expect("a live key");
+        let changes = next(&mut model, vec![deleted, live]);
+        seed(&table, composite_rows(&changes)?).await?;
+        assert_composite_model(&table, &model).await?;
+        let changes = next(&mut model, vec![deleted, (99, 7)]);
+        let before = table.indexed_upsert_batches();
+        commit(&table, composite_rows(&changes)?).await?;
+        assert!(
+            table.indexed_upsert_batches() > before,
+            "a transaction did not validate through the index ({case})"
+        );
+        assert_composite_model(&table, &model).await?;
+        table.force_full_compaction().await?;
+        assert_composite_model(&table, &model).await?;
+        let hold = table.persist_lookup_index_for_snapshot().await;
+        drop(hold);
+        drop(table);
+        let reopened_fixture = Fixture::on_store(Arc::clone(&fixture.store)).await?;
+        let reopened =
+            open_composite(&reopened_fixture, "composite", partitioned, inline, bits).await?;
+        let changes = next(&mut model, vec![deleted, live, (100, 0)]);
+        seed(&reopened, composite_rows(&changes)?).await?;
+        assert!(
+            reopened.indexed_upsert_batches() > 0,
+            "a reopened table did not validate through the index ({case})"
+        );
+        assert_composite_model(&reopened, &model).await?;
+    }
     Ok(())
 }

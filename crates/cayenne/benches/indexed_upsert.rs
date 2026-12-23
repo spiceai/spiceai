@@ -22,6 +22,21 @@ limitations under the License.
 
 #[path = "../tests/common/indexed_upsert.rs"]
 mod fixture;
+
+/// The bench's copy of `common::table_builder_on_store`, which the integration
+/// tests use: the SQLite metastore pairs only with local data files.
+fn table_builder_on_store(
+    catalog: Arc<dyn cayenne::MetadataCatalog>,
+    runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    config: cayenne::metadata::ObjectStoreConfig,
+) -> cayenne::CayenneTableProviderBuilder {
+    assert!(
+        !catalog.as_any().is::<cayenne::CayenneCatalog>(),
+        "Cayenne pairs the SQLite metastore only with local data files (data files at '{}')",
+        config.url
+    );
+    cayenne::CayenneTableProviderBuilder::new(catalog, runtime_env).with_object_store(config)
+}
 #[path = "indexed_upsert/throughput.rs"]
 mod throughput;
 use arrow::array::RecordBatch;

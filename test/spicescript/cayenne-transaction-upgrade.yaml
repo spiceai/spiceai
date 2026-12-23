@@ -184,8 +184,8 @@ steps:
   # Those upserts validated their keys through the primary-key index.
   - assert-log:
       contains:
-        - "'txn': validated \\d+ staged upsert keys through the primary-key index"
-        - "'txn_s': validated \\d+ staged upsert keys through the primary-key index"
+        - "'txn': validated \\d+ upsert keys through the primary-key index"
+        - "'txn_s': validated \\d+ upsert keys through the primary-key index"
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM txn
   - query: SELECT count(*) AS n, count(DISTINCT k) AS ks FROM txn_s
   - query: SELECT id, v FROM txn_idx WHERE v = 3

@@ -652,21 +652,23 @@ pub(crate) struct LookupIndexView {
 }
 
 impl LookupIndexView {
+    /// The shape indexing exactly `columns` (name and type, in key order, none
+    /// nullable), and whether its words are the keys themselves. Hashed words
+    /// need each candidate's stored key read back before a conflict is decided.
     pub(crate) fn upsert_primary_key_shape(
         &self,
-        column: &str,
-        data_type: &DataType,
+        columns: &[(&str, &DataType)],
     ) -> Option<(usize, bool)> {
         self.shapes.iter().enumerate().find_map(|(index, shape)| {
-            let matches = matches!(shape.columns.as_slice(), [key]
-                if key.name == column && &key.data_type == data_type && !key.nullable);
-            (matches
-                && (shape.encoder.exact_words()
-                    || matches!(
-                        data_type,
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )))
-            .then(|| (index, shape.encoder.exact_words()))
+            let matches = shape.columns.len() == columns.len()
+                && shape
+                    .columns
+                    .iter()
+                    .zip(columns)
+                    .all(|(key, (name, data_type))| {
+                        key.name == *name && &key.data_type == *data_type && !key.nullable
+                    });
+            matches.then(|| (index, shape.encoder.exact_words()))
         })
     }
 
@@ -674,34 +676,41 @@ impl LookupIndexView {
         self.views[shape].covers(file_name(path))
     }
 
-    /// Whether every key's view covers `path`, ignoring the single-column key
-    /// on `column`: an automatic primary-key shape added to an existing table.
-    pub(crate) fn covers_ignoring_single_column(&self, path: &str, column: &str) -> bool {
+    /// Whether every key's view covers `path`, ignoring the key on exactly
+    /// `columns`: an automatic primary-key shape added to an existing table.
+    pub(crate) fn covers_ignoring_key(&self, path: &str, columns: &[String]) -> bool {
         let name = file_name(path);
         self.shapes.iter().zip(&self.views).all(|(shape, view)| {
-            matches!(shape.columns.as_slice(), [key] if key.name == column) || view.covers(name)
+            (shape.columns.len() == columns.len()
+                && shape
+                    .columns
+                    .iter()
+                    .zip(columns)
+                    .all(|(key, column)| &key.name == column))
+                || view.covers(name)
         })
     }
 
-    /// Visits candidate addresses. Hashed words require stored-value verification.
+    /// Visits candidate addresses of each row's key over `columns`, in key
+    /// order. Hashed words require stored-value verification.
     pub(crate) fn upsert_candidates(
         &self,
         shape: usize,
-        column: &ArrayRef,
+        columns: &[ArrayRef],
         mut visit: impl FnMut(usize, &str, u64) -> bool,
     ) -> datafusion_common::Result<bool> {
         // The ordinary classifier supplies the existing NULL-key error.
-        if column.null_count() != 0 {
+        if columns.iter().any(|column| column.null_count() != 0) {
             return Ok(true);
         }
-        let bound = self.shapes[shape]
-            .encoder
-            .bind(std::slice::from_ref(column))
-            .map_err(|error| {
-                datafusion_common::exec_datafusion_err!("Indexed upsert key: {error}")
-            })?;
+        let Some(rows) = columns.first().map(|column| column.len()) else {
+            return Ok(true);
+        };
+        let bound = self.shapes[shape].encoder.bind(columns).map_err(|error| {
+            datafusion_common::exec_datafusion_err!("Indexed upsert key: {error}")
+        })?;
         let mut encoded = Vec::new();
-        for row in 0..column.len() {
+        for row in 0..rows {
             encoded.clear();
             bound.encode_row(row, &mut encoded);
             if self.views[shape]

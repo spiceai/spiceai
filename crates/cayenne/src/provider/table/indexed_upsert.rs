@@ -19,10 +19,12 @@ limitations under the License.
 
 use super::{CayenneTableProvider, RawScanInput};
 use crate::provider::deletion_strategy::PositionDeletionVector;
+use crate::provider::inlined_cache::InlinedViewEntry;
 use crate::provider::lookup_index::{LookupIndexView, RUNTIME_INDEX_MAX_ROWS, file_name};
 use crate::provider::on_conflict::PkDeletionSnapshot;
 use crate::provider::pk_index::{
-    CachedPkIndex, CachedPkKeyset, RowLocation, pk_keyset_entry_overhead_bytes,
+    CachedPkIndex, CachedPkKeyset, PkDigestSet, RowLocation, pk_digest_bytes,
+    pk_keyset_entry_overhead_bytes,
 };
 use crate::row_converter::{RowConverter, Rows};
 use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
@@ -33,10 +35,11 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use futures::StreamExt;
+use hash_index::PrehashedBuildHasher;
 use object_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Weak};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
@@ -46,6 +49,84 @@ use vortex::expr::{get_item, pack, root};
 use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_session::VortexSession;
+
+/// Reads candidate rows back; a session registers every encoding, so it is
+/// built once rather than per validated batch.
+static VERIFY_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
+
+/// How many times a write captures the index's inputs before it validates
+/// through a keyset rebuild instead, when each capture races a publish.
+const CAPTURE_ATTEMPTS: usize = 4;
+
+/// The primary-key digests of inline rows, each with the number of digested
+/// entries that hold it.
+type InlineKeys = HashMap<u128, u32, PrehashedBuildHasher>;
+
+/// The primary-key digests of the inline view's rows, kept by entry so a write
+/// digests only the entries that are new to the view. An entry's rows never
+/// change: a delete or an upsert that removes inline rows, and a checkpoint,
+/// leave a view with new entries in place of the ones they change, whose
+/// digests are then taken out.
+#[derive(Default)]
+pub(crate) struct InlineKeyDigests {
+    state: parking_lot::Mutex<InlineDigestState>,
+}
+
+#[derive(Default)]
+struct InlineDigestState {
+    /// The entries `keys` counts the digests of, in view order.
+    entries: Vec<DigestedEntry>,
+    keys: Arc<InlineKeys>,
+    /// The charge for `keys` and the entries' digests in the query memory
+    /// pool, for as long as they are kept.
+    reservation: Option<MemoryReservation>,
+}
+
+struct DigestedEntry {
+    /// A `Weak` keeps its entry's allocation, so no later entry can share its
+    /// address.
+    entry: Weak<InlinedViewEntry>,
+    digests: Arc<[u128]>,
+}
+
+impl InlineDigestState {
+    fn holds(&self, entries: &[Arc<InlinedViewEntry>]) -> bool {
+        self.entries.len() == entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(entries)
+                .all(|(digested, entry)| std::ptr::eq(digested.entry.as_ptr(), Arc::as_ptr(entry)))
+    }
+
+    fn bytes(&self) -> usize {
+        let digests: usize = self.entries.iter().map(|entry| entry.digests.len()).sum();
+        digests
+            .saturating_mul(size_of::<u128>())
+            .saturating_add(self.keys.capacity().saturating_mul(size_of::<(u128, u32)>() + 1))
+    }
+}
+
+/// The primary-key digests of `entry`'s rows; `None` when a key is NULL.
+fn digest_entry(
+    entry: &InlinedViewEntry,
+    columns: &[usize],
+    converter: &RowConverter,
+) -> crate::provider::Result<Option<Arc<[u128]>>> {
+    let mut digests = Vec::with_capacity(entry.batches.iter().map(RecordBatch::num_rows).sum());
+    for batch in &entry.batches {
+        let key_columns: Vec<ArrayRef> = columns
+            .iter()
+            .map(|column| Arc::clone(batch.column(*column)))
+            .collect();
+        if key_columns.iter().any(|column| column.null_count() != 0) {
+            return Ok(None);
+        }
+        let rows = converter.convert_columns(&key_columns)?;
+        digests.extend((0..rows.num_rows()).map(|row| pk_digest_bytes(rows.row(row).data())));
+    }
+    Ok(Some(digests.into()))
+}
 
 pub(crate) fn supported_primary_key(data_type: &DataType) -> bool {
     matches!(
@@ -83,7 +164,14 @@ pub(crate) struct IndexedUpsertValidation {
     files: HashMap<String, LiveFile>,
     shape: usize,
     exact: bool,
-    column: usize,
+    /// The primary-key columns, in key order.
+    columns: Vec<usize>,
+    /// Digests of the keys of the inline rows a keyset rebuild would fold in,
+    /// read under the fence the file set was checked under. Their rows are not
+    /// indexed, so each probe checks them here.
+    inline_keys: Arc<InlineKeys>,
+    /// The keys of staged appends still in flight, captured under that fence.
+    staged_keys: Vec<Arc<PkDigestSet>>,
     store: Arc<dyn ObjectStore>,
     _reservation: MemoryReservation,
 }
@@ -132,23 +220,32 @@ impl IndexedUpsertValidation {
     ) -> Option<MemoryReservation> {
         let reservation = MemoryConsumer::new("Cayenne indexed upsert batch")
             .register(&table.context.runtime_env().memory_pool);
-        let column = batch.column(self.column);
-        let bytes = batch
-            .num_rows()
-            .saturating_mul(pk_keyset_entry_overhead_bytes().saturating_add(128))
-            .saturating_add(column.get_array_memory_size().saturating_mul(4))
-            .saturating_add(expanded_view_bytes(column.as_ref()).saturating_mul(4));
+        let bytes = self.columns.iter().fold(
+            batch
+                .num_rows()
+                .saturating_mul(pk_keyset_entry_overhead_bytes().saturating_add(128)),
+            |bytes, column| {
+                let column = batch.column(*column);
+                bytes
+                    .saturating_add(column.get_array_memory_size().saturating_mul(4))
+                    .saturating_add(expanded_view_bytes(column.as_ref()).saturating_mul(4))
+            },
+        );
         (bytes <= table.effective_single_keyset_budget() && reservation.try_grow(bytes).is_ok())
             .then_some(reservation)
     }
 
     /// The incoming keys with a live stored row, for exact words: a key's
     /// candidates are exactly its rows, so no stored value is read.
-    fn exact_keyset(&self, column: &ArrayRef, rows: &Rows) -> Result<CachedPkKeyset> {
-        let mut hits = vec![false; column.len()];
-        let integers = column.as_any().downcast_ref::<Int64Array>();
+    fn exact_keyset(&self, columns: &[ArrayRef], rows: &Rows) -> Result<CachedPkKeyset> {
+        let mut hits = vec![false; rows.num_rows()];
+        // Integer tombstones are keyed by the value of a single `Int64` key.
+        let integers = match columns {
+            [column] => column.as_any().downcast_ref::<Int64Array>(),
+            _ => None,
+        };
         self.index()?
-            .upsert_candidates(self.shape, column, |row, name, position| {
+            .upsert_candidates(self.shape, columns, |row, name, position| {
                 if !hits[row]
                     && let Some(file) = self.files.get(name)
                 {
@@ -175,7 +272,7 @@ impl IndexedUpsertValidation {
     /// absent. CPU-bound, with no I/O.
     fn hashed_candidates(
         &self,
-        column: &ArrayRef,
+        columns: &[ArrayRef],
         reservation: &MemoryReservation,
         budget: usize,
     ) -> Result<Option<HashedCandidates>> {
@@ -183,7 +280,7 @@ impl IndexedUpsertValidation {
         let mut visited = 0;
         let complete =
             self.index()?
-                .upsert_candidates(self.shape, column, |_, name, position| {
+                .upsert_candidates(self.shape, columns, |_, name, position| {
                     if visited == RUNTIME_INDEX_MAX_ROWS {
                         return false;
                     }
@@ -235,29 +332,35 @@ impl IndexedUpsertValidation {
         reservation: &MemoryReservation,
         table: &CayenneTableProvider,
     ) -> Result<Option<CachedPkKeyset>> {
+        // New keys usually have no candidate: nothing to read back.
+        if candidates.is_empty() {
+            return Ok(Some(CachedPkKeyset::with_capacity(0)));
+        }
         let budget = table.effective_single_keyset_budget();
         let pool = &table.context.runtime_env().memory_pool;
         let incoming = (0..rows.num_rows())
             .map(|row| rows.row(row).data())
             .collect::<HashSet<_>>();
-        let field = self.input.file_statistics_schema.field(self.column);
-        // Use different names in the projection even if the user's PK is called position.
-        let target = Field::new_struct(
-            "",
-            vec![
-                Arc::new(Field::new("key", field.data_type().clone(), false)),
-                Arc::new(Field::new("position", DataType::UInt64, false)),
-            ],
-            false,
-        );
-        let projection = pack(
-            [
-                ("key", get_item(field.name().as_str(), root())),
-                ("position", row_idx()),
-            ],
-            Nullability::NonNullable,
-        );
-        let session = VortexSession::default();
+        let key_columns = self.columns.len();
+        // Use names of our own in the projection, whatever the key's columns are
+        // called: a user's key column may be called `position`.
+        let mut target_fields = Vec::with_capacity(key_columns + 1);
+        let mut projected = Vec::with_capacity(key_columns + 1);
+        for (ordinal, column) in self.columns.iter().enumerate() {
+            let field = self.input.file_statistics_schema.field(*column);
+            let name = format!("key{ordinal}");
+            target_fields.push(Arc::new(Field::new(
+                name.as_str(),
+                field.data_type().clone(),
+                false,
+            )));
+            projected.push((name, get_item(field.name().as_str(), root())));
+        }
+        target_fields.push(Arc::new(Field::new("position", DataType::UInt64, false)));
+        projected.push(("position".to_string(), row_idx()));
+        let target = Field::new_struct("", target_fields, false);
+        let projection = pack(projected, Nullability::NonNullable);
+        let session = &*VERIFY_SESSION;
         let mut keyset = CachedPkKeyset::with_capacity(incoming.len());
         for (name, positions) in candidates {
             let file = self.files.get(&name).ok_or_else(|| {
@@ -315,26 +418,40 @@ impl IndexedUpsertValidation {
                 let decoded_bytes = decoded
                     .get_array_memory_size()
                     .saturating_mul(4)
-                    .saturating_add(
-                        expanded_view_bytes(decoded.column(0).as_ref()).saturating_mul(4),
-                    );
+                    .saturating_add(decoded.columns()[..key_columns].iter().fold(
+                        0usize,
+                        |bytes, column| {
+                            bytes.saturating_add(
+                                expanded_view_bytes(column.as_ref()).saturating_mul(4),
+                            )
+                        },
+                    ));
                 if !admit(decoded_bytes.saturating_sub(scratch.size())) {
                     return Ok(None);
                 }
                 let positions = decoded
-                    .column(1)
+                    .column(key_columns)
                     .as_primitive_opt::<UInt64Type>()
                     .ok_or_else(|| {
                         internal_datafusion_err!(
                             "Indexed key verification has invalid row coordinates"
                         )
                     })?;
-                if positions.null_count() != 0 || decoded.column(0).null_count() != 0 {
+                if positions.null_count() != 0
+                    || decoded.columns()[..key_columns]
+                        .iter()
+                        .any(|column| column.null_count() != 0)
+                {
                     return Err(internal_datafusion_err!(
                         "Indexed key verification returned NULL coordinates or keys"
                     ));
                 }
-                let verified = converter.convert_columns(&[Arc::clone(decoded.column(0))])?;
+                let verified = converter.convert_columns(&decoded.columns()[..key_columns])?;
+                // Integer tombstones are keyed by the value of a single `Int64` key.
+                let integers = match &decoded.columns()[..key_columns] {
+                    [column] => column.as_any().downcast_ref::<Int64Array>(),
+                    _ => None,
+                };
                 for row in 0..decoded.num_rows() {
                     let position = positions.value(row);
                     if !pending.remove(&position) {
@@ -343,7 +460,13 @@ impl IndexedUpsertValidation {
                         ));
                     }
                     let key = verified.row(row);
-                    if incoming.contains(key.data()) && self.live(file, position, key.data(), None)
+                    if incoming.contains(key.data())
+                        && self.live(
+                            file,
+                            position,
+                            key.data(),
+                            integers.map(|array| array.value(row)),
+                        )
                     {
                         keyset.insert(key.owned(), RowLocation::FileUnlocated);
                     }
@@ -356,6 +479,30 @@ impl IndexedUpsertValidation {
             }
         }
         Ok(Some(keyset))
+    }
+}
+
+impl IndexedUpsertValidation {
+    /// Adds the incoming keys the index does not answer for, as a keyset
+    /// rebuild folds them: a key with a live inline row is located there,
+    /// whatever its files hold, and an in-flight staged key counts as present.
+    fn fold_unindexed_tiers(&self, keyset: &mut CachedPkKeyset, rows: &Rows) {
+        if self.inline_keys.is_empty() && self.staged_keys.is_empty() {
+            return;
+        }
+        for row in 0..rows.num_rows() {
+            let key = rows.row(row);
+            let digest = pk_digest_bytes(key.data());
+            if self.inline_keys.contains_key(&digest) {
+                keyset.insert(key.owned(), RowLocation::Inlined);
+            } else if self
+                .staged_keys
+                .iter()
+                .any(|keys| keys.contains_digest(digest))
+            {
+                keyset.insert_if_absent(key.owned(), RowLocation::FileUnlocated);
+            }
+        }
     }
 }
 
@@ -395,14 +542,14 @@ impl CayenneTableProvider {
         {
             self.indexed_upsert_batches.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(
-                "Dataset '{}': validated {} staged upsert keys through the primary-key index",
+                "Dataset '{}': validated {} upsert keys through the primary-key index",
                 self.table_name(),
                 batch.num_rows()
             );
             return Ok((batch, CachedPkIndex::Exact(keys), Some(reservation)));
         }
         let keys = self
-            .load_pk_index_for_validation(&[index.column], &converter)
+            .load_pk_index_for_validation(&index.columns, &converter)
             .await?;
         Ok((batch, keys, None))
     }
@@ -418,19 +565,25 @@ impl CayenneTableProvider {
         let Some(reservation) = index.admit(batch, self) else {
             return Ok(None);
         };
-        let column = Arc::clone(batch.column(index.column));
+        let columns: Vec<ArrayRef> = index
+            .columns
+            .iter()
+            .map(|column| Arc::clone(batch.column(*column)))
+            .collect();
         if index.exact {
             // Walking every key's postings is CPU work the size of the batch,
             // so it leaves the async workers, as the hashed enumeration does.
             let (index, converter) = (Arc::clone(index), Arc::clone(converter));
             return tokio::task::spawn_blocking(move || -> Result<_> {
-                let rows = converter.convert_columns(std::slice::from_ref(&column))?;
-                Ok(Some((index.exact_keyset(&column, &rows)?, reservation)))
+                let rows = converter.convert_columns(&columns)?;
+                let mut keyset = index.exact_keyset(&columns, &rows)?;
+                index.fold_unindexed_tiers(&mut keyset, &rows);
+                Ok(Some((keyset, reservation)))
             })
             .await
             .map_err(external)?;
         }
-        let rows = converter.convert_columns(std::slice::from_ref(&column))?;
+        let rows = converter.convert_columns(&columns)?;
         // Hashed candidates can number up to the row bound whatever the batch
         // size, so enumerating them leaves the async workers. Reading their
         // stored keys is async I/O and stays on this task: blocking a worker
@@ -439,7 +592,7 @@ impl CayenneTableProvider {
         let (candidates, reservation) = {
             let index = Arc::clone(index);
             tokio::task::spawn_blocking(move || {
-                let candidates = index.hashed_candidates(&column, &reservation, budget);
+                let candidates = index.hashed_candidates(&columns, &reservation, budget);
                 (candidates, reservation)
             })
             .await
@@ -448,10 +601,125 @@ impl CayenneTableProvider {
         let Some(candidates) = candidates? else {
             return Ok(None);
         };
-        Ok(index
+        let Some(mut keyset) = index
             .verify_candidates(candidates, &rows, converter, &reservation, self)
             .await?
-            .map(|keys| (keys, reservation)))
+        else {
+            return Ok(None);
+        };
+        index.fold_unindexed_tiers(&mut keyset, &rows);
+        Ok(Some((keyset, reservation)))
+    }
+
+    /// The key digests of `entries`' rows, digesting only the entries the last
+    /// call did not see, or why it cannot: a NULL inline key, or digests the
+    /// memory pool refuses. The digesting runs on the blocking pool.
+    async fn inline_entry_keys(
+        &self,
+        entries: &Arc<Vec<Arc<InlinedViewEntry>>>,
+        columns: &[usize],
+    ) -> crate::provider::Result<Result<Arc<InlineKeys>, &'static str>> {
+        // Take the kept state, so its counts are changed in place when no
+        // validation still reads them; one running meanwhile counts from
+        // scratch.
+        let kept = {
+            let mut state = self.indexed_inline_keys.state.lock();
+            if state.holds(entries) {
+                return Ok(Ok(Arc::clone(&state.keys)));
+            }
+            std::mem::take(&mut *state)
+        };
+        let reservation = kept.reservation.unwrap_or_else(|| {
+            MemoryConsumer::new("Cayenne inline key digests")
+                .register(&self.context.runtime_env().memory_pool)
+        });
+        let converter = self.build_pk_converter(columns)?;
+        let (entries, columns) = (Arc::clone(entries), columns.to_vec());
+        let (kept_entries, kept_keys) = (kept.entries, kept.keys);
+        let built = tokio::task::spawn_blocking(
+            move || -> crate::provider::Result<Option<(Vec<DigestedEntry>, Arc<InlineKeys>)>> {
+                let mut position: HashMap<*const InlinedViewEntry, usize> = kept_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, digested)| (digested.entry.as_ptr(), index))
+                    .collect();
+                let mut kept_digests: Vec<Option<Arc<[u128]>>> = kept_entries
+                    .iter()
+                    .map(|digested| Some(Arc::clone(&digested.digests)))
+                    .collect();
+                let mut digested = Vec::with_capacity(entries.len());
+                let mut added = Vec::new();
+                for entry in entries.iter() {
+                    let reused = position
+                        .remove(&Arc::as_ptr(entry))
+                        .and_then(|index| kept_digests[index].take());
+                    let digests = match reused {
+                        Some(digests) => digests,
+                        None => {
+                            let Some(digests) = digest_entry(entry, &columns, &converter)? else {
+                                return Ok(None);
+                            };
+                            added.push(Arc::clone(&digests));
+                            digests
+                        }
+                    };
+                    digested.push(DigestedEntry {
+                        entry: Arc::downgrade(entry),
+                        digests,
+                    });
+                }
+                // Count from scratch when no kept entry is still in the view,
+                // as after a checkpoint; otherwise take out the entries that
+                // left it and add the new ones.
+                let any_kept = kept_digests.iter().any(Option::is_none);
+                let mut keys = if any_kept { kept_keys } else { Arc::default() };
+                let counts = Arc::make_mut(&mut keys);
+                if any_kept {
+                    for digest in kept_digests.iter().flatten().flat_map(|digests| digests.iter()) {
+                        if let Some(count) = counts.get_mut(digest) {
+                            *count -= 1;
+                            if *count == 0 {
+                                counts.remove(digest);
+                            }
+                        }
+                    }
+                }
+                for digest in added.iter().flat_map(|digests| digests.iter()) {
+                    *counts.entry(*digest).or_insert(0) += 1;
+                }
+                Ok(Some((digested, keys)))
+            },
+        )
+        .await
+        .map_err(external)??;
+        let Some((entries, keys)) = built else {
+            // The rebuild reports this; let it.
+            return Ok(Err("NULL inline key"));
+        };
+        let state = InlineDigestState {
+            entries,
+            keys,
+            reservation: None,
+        };
+        let bytes = state.bytes();
+        if bytes > self.effective_single_keyset_budget() || reservation.try_resize(bytes).is_err() {
+            return Ok(Err("inline keys over budget"));
+        }
+        let keys = Arc::clone(&state.keys);
+        *self.indexed_inline_keys.state.lock() = InlineDigestState {
+            reservation: Some(reservation),
+            ..state
+        };
+        Ok(Ok(keys))
+    }
+
+    /// Logs why a write validates without the primary-key index.
+    fn indexed_validation_declined(&self, reason: &'static str) -> Option<IndexedUpsertValidation> {
+        tracing::trace!(
+            "Dataset '{}': validating upsert keys without the primary-key index ({reason})",
+            self.table_name()
+        );
+        None
     }
 
     pub(super) async fn capture_indexed_upsert_validation(
@@ -462,48 +730,87 @@ impl CayenneTableProvider {
             || self.is_memory_resident_mode()
             || self.table_metadata.partition_column.is_some()
         {
-            return Ok(None);
+            return Ok(self.indexed_validation_declined("table shape"));
         }
-        let Some(indices) = self.primary_key_indices()? else {
-            return Ok(None);
-        };
-        let [column] = indices.as_slice() else {
-            return Ok(None);
+        let Some(columns) = self.primary_key_indices()? else {
+            return Ok(self.indexed_validation_declined("no primary key"));
         };
         let schema = self.table_schema();
-        let field = schema.field(*column);
-        if !supported_primary_key(field.data_type()) || field.is_nullable() {
-            return Ok(None);
-        }
-        let input = self.capture_raw_scan_input().await?;
-        let _fence = self.listing_fence.read().await;
-        if self.scan_input_version.load(Ordering::Acquire) != input.scan_input_version
-            || input.file_statistics_schema.field(*column) != field
-            || !self.snapshot_inflight_staged_pk_keys().is_empty()
-            || input.mem_tier_shards.iter().any(|shard| !shard.is_empty())
-            || !input.inlined_view.is_empty()
-            || input
-                .cold_files
-                .as_ref()
-                .is_some_and(|files| !files.is_empty())
+        let fields: Vec<&Field> = columns.iter().map(|column| schema.field(*column)).collect();
+        if fields
+            .iter()
+            .any(|field| !supported_primary_key(field.data_type()) || field.is_nullable())
         {
-            return Ok(None);
+            return Ok(self.indexed_validation_declined("key column type"));
+        }
+        // A publish that lands between the capture and the fence (a checkpoint,
+        // a compaction, another write's files) advances the version; capture
+        // again rather than give this write to a keyset rebuild.
+        let mut attempts = 0;
+        let (input, _fence) = loop {
+            let input = self.capture_raw_scan_input().await?;
+            // Decode the inline rows off the fence, so the fenced read below is a
+            // cache hit in the common case, as the keyset rebuild does.
+            self.read_inlined_batches_if_present().await?;
+            let fence = self.listing_fence.read().await;
+            // A checkpoint that moves inline rows into files, or any other change
+            // to what a scan sees, advances the version: the inline rows and
+            // in-flight keys read under this fence then belong with the files
+            // captured above.
+            if self.scan_input_version.load(Ordering::Acquire) == input.scan_input_version {
+                break (input, fence);
+            }
+            drop(fence);
+            attempts += 1;
+            if attempts == CAPTURE_ATTEMPTS {
+                return Ok(self.indexed_validation_declined("scan input changed"));
+            }
+        };
+        if columns
+            .iter()
+            .zip(&fields)
+            .any(|(column, field)| input.file_statistics_schema.field(*column) != *field)
+        {
+            return Ok(self.indexed_validation_declined("key schema changed"));
+        }
+        if input.mem_tier_shards.iter().any(|shard| !shard.is_empty()) {
+            return Ok(self.indexed_validation_declined("in-memory rows"));
+        }
+        if input
+            .cold_files
+            .as_ref()
+            .is_some_and(|files| !files.is_empty())
+        {
+            return Ok(self.indexed_validation_declined("cold-tier files"));
         }
         if matches!(input.deletion_snapshot, PkDeletionSnapshot::PositionBased)
             || (input.protected_map.is_empty() && input.deletion_snapshot.insert_len() > 0)
             || input.protected_files.len() != input.protected_map.len()
         {
-            return Ok(None);
+            return Ok(self.indexed_validation_declined("deletion state"));
         }
+        let staged_keys = self.snapshot_inflight_staged_pk_keys();
+        // The inline rows a keyset rebuild folds in: while a write's inline rows
+        // are not yet published, the writer's view, so they are checked too.
+        let inlined = self.keyset_inlined_entries().await?;
         let Some(index) = &input.lookup_index else {
-            return Ok(None);
+            return Ok(self.indexed_validation_declined("no lookup index"));
         };
-        let Some((shape, exact)) = index.upsert_primary_key_shape(field.name(), field.data_type())
-        else {
-            return Ok(None);
+        let key: Vec<(&str, &DataType)> = fields
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .collect();
+        let Some((shape, exact)) = index.upsert_primary_key_shape(&key) else {
+            return Ok(self.indexed_validation_declined("index shape"));
         };
         let reservation = MemoryConsumer::new("Cayenne indexed upsert files")
             .register(&self.context.runtime_env().memory_pool);
+        let budget = self.effective_single_keyset_budget();
+        // The kept digest set carries its own charge (`inline_entry_keys`).
+        let inline_keys = match self.inline_entry_keys(&inlined, &columns).await? {
+            Ok(keys) => keys,
+            Err(reason) => return Ok(self.indexed_validation_declined(reason)),
+        };
         let mut files = HashMap::new();
         for (captured, id) in std::iter::once((&input.warm_files, None)).chain(
             input
@@ -514,29 +821,28 @@ impl CayenneTableProvider {
             let deletion_floor = match id {
                 Some(id) => match input.protected_map.get(id) {
                     Some(floor) => Some(*floor),
-                    None => return Ok(None),
+                    None => return Ok(self.indexed_validation_declined("protected snapshot floor")),
                 },
                 None => None,
             };
             if !captured.whole_snapshot {
-                return Ok(None);
+                return Ok(self.indexed_validation_declined("partial snapshot listing"));
             }
             for file in captured.files.iter() {
                 let path = file.object_meta.location.as_ref();
                 let name = file_name(path);
                 if !index.upsert_covers(shape, path) {
                     self.shared_handle().request_runtime_lookup_index_build();
-                    return Ok(None);
+                    return Ok(self.indexed_validation_declined("file not indexed"));
                 }
                 if files.contains_key(name) {
-                    return Ok(None);
+                    return Ok(self.indexed_validation_declined("repeated file name"));
                 }
                 let file_bytes = name.len().saturating_add(path.len()).saturating_add(256);
-                if reservation.size().saturating_add(file_bytes)
-                    > self.effective_single_keyset_budget()
+                if reservation.size().saturating_add(file_bytes) > budget
                     || reservation.try_grow(file_bytes).is_err()
                 {
-                    return Ok(None);
+                    return Ok(self.indexed_validation_declined("file set over budget"));
                 }
                 files.insert(
                     name.to_string(),
@@ -560,7 +866,9 @@ impl CayenneTableProvider {
             files,
             shape,
             exact,
-            column: *column,
+            columns,
+            inline_keys,
+            staged_keys,
             store,
             _reservation: reservation,
         }))
