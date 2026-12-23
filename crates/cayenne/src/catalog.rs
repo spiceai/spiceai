@@ -940,8 +940,8 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
-    /// Full-text run for the Vortex files written by this checkpoint.
-    pub full_text_run: Option<IndexRunRecord>,
+    /// Full-text runs for the Vortex files written by this checkpoint.
+    pub full_text_runs: Vec<IndexRunRecord>,
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: Vec<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
@@ -1010,8 +1010,8 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
-    /// Full-text run covering the newly published data files.
-    pub full_text_run: Option<&'a IndexRunRecord>,
+    /// Full-text runs covering the newly published data files.
+    pub full_text_runs: &'a [IndexRunRecord],
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: &'a [IndexRunRecord],
 }
@@ -1745,8 +1745,8 @@ pub enum TombstoneClear<'a> {
 pub struct SnapshotManifest<'a> {
     /// Physical files in the new snapshot.
     pub files: &'a [SnapshotFile],
-    /// The uploaded full-text run, when the table indexes text.
-    pub full_text_run: Option<&'a IndexRunRecord>,
+    /// The uploaded full-text runs, when the table indexes text.
+    pub full_text_runs: &'a [IndexRunRecord],
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: &'a [IndexRunRecord],
 }
@@ -1755,7 +1755,7 @@ impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
     fn from(files: &'a [SnapshotFile]) -> Self {
         Self {
             files,
-            full_text_run: None,
+            full_text_runs: &[],
             lookup_runs: &[],
         }
     }

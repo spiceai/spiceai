@@ -24,6 +24,7 @@ runtime-checkpoint-api = { path = "../runtime-checkpoint-api" }
 data_components = { path = "../data_components", features = ["flightsql"] }
 datafusion.workspace = true
 datafusion-datasource.workspace = true
+datafusion-dml = { path = "../datafusion-dml" }
 datafusion-expr.workspace = true
 datafusion-federation.workspace = true
 datafusion-functions-json.workspace = true
