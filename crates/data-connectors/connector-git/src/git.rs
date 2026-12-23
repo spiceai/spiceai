@@ -656,7 +656,9 @@ impl ExecutionPlan for GitExec {
                 .context(GitSnafu)
                 .boxed()
                 .map_err(DataFusionError::External)?;
-            GitClient::read_commit(&repo, commit, &options, &schema, |batch| {
+            // A blocking task cannot be aborted, so the walk asks whether its reader is gone.
+            let stopped = || tx.is_closed();
+            GitClient::read_commit(&repo, commit, &options, &schema, &stopped, |batch| {
                 let batch = match &projection {
                     Some(indices) => batch
                         .project(indices)
@@ -1036,7 +1038,7 @@ impl GitClient {
             } else {
                 tracing::info!(
                     "Cloning repository {} to {}",
-                    repo_url,
+                    sanitize_repo_url(&repo_url),
                     cache_path.display()
                 );
                 std::fs::create_dir_all(&cache_path).context(IoSnafu)?;
@@ -1138,7 +1140,7 @@ impl GitClient {
             let _cache_guard = cache_guard;
             let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
             let mut batches = Vec::new();
-            Self::read_commit(&repo, commit, &options, &schema, |batch| {
+            Self::read_commit(&repo, commit, &options, &schema, &|| false, |batch| {
                 batches.push(batch);
                 Ok(true)
             })?;
@@ -1149,12 +1151,14 @@ impl GitClient {
     }
 
     /// Walks the tree of `commit_oid` and passes its files to `emit` in batches, until the limit or
-    /// until `emit` returns `false`.
+    /// until `emit` returns `false`. Once `stopped` returns `true` nobody reads the rows, so the walk
+    /// ends without them.
     fn read_commit(
         repo: &Repository,
         commit_oid: Oid,
         options: &ReadOptions,
         schema: &SchemaRef,
+        stopped: &dyn Fn() -> bool,
         mut emit: impl FnMut(RecordBatch) -> Result<bool>,
     ) -> Result<()> {
         let commit = repo.find_commit(commit_oid).context(GitSnafu)?;
@@ -1168,8 +1172,13 @@ impl GitClient {
         let mut count = 0;
         // What stopped the walk early, other than the limit or `emit`.
         let mut failure = None;
+        let objects = repo.odb().context(GitSnafu)?;
 
         tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+            if stopped() {
+                return TreeWalkResult::Abort;
+            }
+
             // Apply limit if specified
             if let Some(limit) = options.limit
                 && count >= limit
@@ -1196,8 +1205,10 @@ impl GitClient {
                 return TreeWalkResult::Ok;
             }
 
-            let object = match entry.to_object(repo) {
-                Ok(obj) => obj,
+            // The header gives the size without loading the file, which can be far larger than
+            // `max_file_bytes`.
+            let blob_size = match objects.read_header(entry.id()) {
+                Ok((size, _)) => size,
                 // The clone lost the object. Skipping the file would drop its row silently.
                 Err(source) => {
                     failure = Some(Error::GitError { source });
@@ -1205,13 +1216,9 @@ impl GitClient {
                 }
             };
 
-            let Some(blob) = object.as_blob() else {
-                return TreeWalkResult::Ok;
-            };
-
             // Determine the authoritative on-disk byte length. For
             // LFS-tracked files the blob itself only holds the pointer,
-            // so `blob.size()` is ~150 bytes regardless of the real
+            // so `blob_size` is ~150 bytes regardless of the real
             // payload. When `enable_lfs` is on we stat the working-tree
             // entry and use that size both for the row's `size` column
             // and for the `max_file_bytes` check.
@@ -1247,7 +1254,7 @@ impl GitClient {
             } else {
                 None
             };
-            let effective_size = lfs_on_disk_size.unwrap_or_else(|| blob.size());
+            let effective_size = lfs_on_disk_size.unwrap_or(blob_size);
 
             let Ok(size) = i64::try_from(effective_size) else {
                 tracing::warn!(
@@ -1315,7 +1322,13 @@ impl GitClient {
                         }
                     }
                 } else {
-                    decode(blob.content())
+                    match repo.find_blob(entry.id()) {
+                        Ok(blob) => decode(blob.content()),
+                        Err(source) => {
+                            failure = Some(Error::GitError { source });
+                            return TreeWalkResult::Abort;
+                        }
+                    }
                 }
             } else {
                 None
@@ -1323,7 +1336,7 @@ impl GitClient {
 
             // Get commit history for this file to determine created/updated times
             let (created_at, updated_at) = if options.fetch_timestamps {
-                Self::get_file_timestamps(repo, &full_path, commit_oid)
+                Self::get_file_timestamps(repo, &full_path, commit_oid, stopped)
             } else {
                 (None, None)
             };
@@ -1373,6 +1386,9 @@ impl GitClient {
 
         if let Some(err) = failure {
             return Err(err);
+        }
+        if stopped() {
+            return Ok(());
         }
         if !entries.is_empty() {
             emit(Self::entries_to_record_batch(&entries, Arc::clone(schema))?)?;
@@ -1429,11 +1445,12 @@ impl GitClient {
         })
     }
 
-    /// Get timestamps for a file by walking its commit history
+    /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
     fn get_file_timestamps(
         repo: &Repository,
         path: &str,
         start_commit: Oid,
+        stopped: &dyn Fn() -> bool,
     ) -> (Option<i64>, Option<i64>) {
         let Ok(mut revwalk) = repo.revwalk() else {
             return (None, None);
@@ -1447,6 +1464,9 @@ impl GitClient {
         let mut last_commit_time = None;
 
         for oid in revwalk.flatten() {
+            if stopped() {
+                break;
+            }
             let Ok(commit) = repo.find_commit(oid) else {
                 continue;
             };
@@ -2749,6 +2769,52 @@ mod tests {
         );
         assert_eq!(read(Some(&vec![]), None).await.num_rows(), 7);
         assert_eq!(read(None, Some(3)).await, all.slice(0, 3));
+    }
+
+    /// A walk whose reader is gone ends at the next file. Otherwise it would hold its thread, and
+    /// read the history of every file left, for rows that nobody takes.
+    #[tokio::test]
+    async fn a_walk_whose_reader_is_gone_ends_at_the_next_file() {
+        let (provider, _directories) = provider_of(&numbered_files(10)).await;
+        let commit = provider
+            .client
+            .resolve_commit()
+            .await
+            .expect("resolve the commit");
+        let repo = Repository::open(&provider.client.cache_path).expect("open the clone");
+        let options = ReadOptions {
+            limit: None,
+            include: None,
+            fetch_content: true,
+            fetch_timestamps: false,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            lfs_content_root: None,
+            batch_rows: DEFAULT_BATCH_ROWS,
+        };
+        let read_until = |entries: usize| {
+            let checks = std::cell::Cell::new(0);
+            let mut rows = 0;
+            GitClient::read_commit(
+                &repo,
+                commit,
+                &options,
+                &provider.schema,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() > entries
+                },
+                |batch| {
+                    rows += batch.num_rows();
+                    Ok(true)
+                },
+            )
+            .expect("a walk without a reader is not an error");
+            (checks.get(), rows)
+        };
+        // The check that ends the walk, and the one after it that drops the rows read so far.
+        assert_eq!(read_until(3), (5, 0));
+        // 13 tree entries (12 files and `src/`), then the check before the last batch.
+        assert_eq!(read_until(usize::MAX), (14, 12));
     }
 
     /// A file whose object the clone lost fails the query. It must not go missing from the rows.
