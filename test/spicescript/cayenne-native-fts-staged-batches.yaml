@@ -35,7 +35,8 @@ spicepod:
         engine: cayenne
         mode: file
         refresh_mode: full
-        primary_key: DocId
+        # No primary key: a staged append is refused for a table with one,
+        # because each of its appends is checked against the table's rows.
       columns:
         - name: Body
           full_text_search: { enabled: true, row_id: [DocId] }

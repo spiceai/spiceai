@@ -734,6 +734,40 @@ fn operand_type(operand: &Expr, scope: &DFSchema) -> Option<DataType> {
         .map(|field| field.data_type().clone())
 }
 
+/// The widest fractional scale `BigQuery`'s `BIGNUMERIC` holds. A decimal
+/// scale past it is rounded away silently rather than refused.
+const BIGNUMERIC_MAX_SCALE: i8 = 38;
+
+/// Whether `BigQuery` renders this cast at the precision `DataFusion`
+/// evaluates it at.
+///
+/// It does not for a **decimal scale past `BIGNUMERIC`'s 38** (issue #13887).
+/// The dialect renders every wide decimal as `BIGNUMERIC`, whose scale
+/// overflow `BigQuery` rounds away silently where an integer overflow it
+/// refuses outright. Only `Decimal256` can name such a scale, so the cast
+/// stays local.
+///
+/// A cast from text into a nanosecond timestamp is not refused, although
+/// `BigQuery` holds at most six sub-second digits and the dialect strips the
+/// rest before parsing (`REGEXP_REPLACE(…, r'(\.\d{6})\d+', r'\1')`). Text
+/// carrying seven to nine sub-second digits therefore parses to an earlier
+/// instant than the same cast evaluated locally. How many digits a column's
+/// strings carry cannot be read from the plan, and `CAST(<text> AS TIMESTAMP)`
+/// over a JSON extraction is the most common `BigQuery` query shape, so
+/// refusing it would split whole-statement federation for that shape. This is
+/// the trade [`Dialect::timestamp_literal_max_subsecond_digits`] makes for
+/// timestamp literals.
+#[must_use]
+pub(crate) fn bigquery_cast_is_renderable(expr: &Expr) -> bool {
+    let (Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })) = expr else {
+        return true;
+    };
+    match field.data_type() {
+        DataType::Decimal256(_, scale) => *scale <= BIGNUMERIC_MAX_SCALE,
+        _ => true,
+    }
+}
+
 /// Names of the functions [`new_bigquery_dialect`] rewrites to native
 /// `BigQuery` SQL. The federation deny-list derives its `BigQuery` carve-out
 /// from this list; see [`crate::function_support::deny_spice_functions_for_bigquery_table_providers`].
@@ -822,7 +856,7 @@ mod tests {
         postgres_can_evaluate_expression, string_timestamp_cast_is_renderable,
     };
     use crate::function_support::bigquery_can_evaluate_expression;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::common::DFSchema;
     use datafusion::functions::encoding::expr_fn::encode;
     use datafusion::functions::expr_fn::{concat, upper};
@@ -1876,6 +1910,89 @@ mod tests {
                  `{name}`; one here would send DuckDB a call it answers differently"
             );
         }
+    }
+
+    /// Regression test for #13887: `BIGNUMERIC` holds 38 fractional digits, and
+    /// `BigQuery` rounds a scale past that away silently where it refuses an
+    /// integer overflow outright, so a cast into a wider scale stays local.
+    /// Only `Decimal256` can name such a scale.
+    #[test]
+    fn a_decimal_cast_past_bignumeric_scale_stays_local_on_bigquery() {
+        let scope = scope_of(&[
+            ("d", DataType::Decimal256(76, 38)),
+            ("f", DataType::Float64),
+        ]);
+        for expr in [
+            cast(col("d"), DataType::Decimal256(76, 42)),
+            try_cast(col("d"), DataType::Decimal256(76, 39)),
+            cast(col("f"), DataType::Decimal256(76, 40)),
+            cast(lit(1.5_f64), DataType::Decimal256(76, 50)),
+        ] {
+            assert!(
+                !bigquery_can_evaluate_expression(&expr, Some(&scope)),
+                "BigQuery rounds the scale of {expr} away, so it must stay local"
+            );
+        }
+    }
+
+    /// The complement: the refusal costs only the casts it is about. A text
+    /// cast into a timestamp of any unit federates, as do a decimal scale
+    /// `BIGNUMERIC` holds and everything else the policy admitted before.
+    #[test]
+    fn every_other_cast_still_federates_on_bigquery() {
+        let scope = scope_of(&[
+            ("s", DataType::Utf8),
+            ("us", DataType::Timestamp(TimeUnit::Microsecond, None)),
+            ("dt", DataType::Date32),
+            ("d", DataType::Decimal256(76, 38)),
+            ("n", DataType::Int64),
+        ]);
+        for expr in [
+            cast(col("s"), DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            try_cast(
+                col("s"),
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            ),
+            cast(col("s"), DataType::Timestamp(TimeUnit::Microsecond, None)),
+            try_cast(col("s"), DataType::Timestamp(TimeUnit::Millisecond, None)),
+            cast(col("s"), DataType::Timestamp(TimeUnit::Second, None)),
+            cast(col("us"), DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            cast(col("dt"), DataType::Timestamp(TimeUnit::Nanosecond, None)),
+            cast(col("s"), DataType::Date32),
+            cast(col("s"), DataType::Utf8View),
+            cast(col("d"), DataType::Decimal256(76, 38)),
+            cast(col("d"), DataType::Decimal128(38, 38)),
+            cast(col("n"), DataType::Decimal256(76, 2)),
+            cast(col("d"), DataType::Float64),
+            col("s"),
+            col("s").like(lit("u%")),
+            col("us").gt(col("us")),
+        ] {
+            assert!(
+                bigquery_can_evaluate_expression(&expr, Some(&scope)),
+                "BigQuery renders {expr} faithfully, so it must keep federating"
+            );
+        }
+    }
+
+    /// With no scope a column's type cannot be read. The refusal reads only
+    /// the target type, so a cast into a nanosecond timestamp still federates
+    /// and a cast past `BIGNUMERIC`'s scale still stays local.
+    #[test]
+    fn bigquery_decides_a_cast_whose_operand_type_cannot_be_read_by_its_target() {
+        let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        assert!(bigquery_can_evaluate_expression(
+            &cast(col("a"), nanos.clone()),
+            None
+        ));
+        assert!(bigquery_can_evaluate_expression(
+            &cast(lit("2026-01-15T10:30:00.390436170Z"), nanos),
+            None
+        ));
+        assert!(!bigquery_can_evaluate_expression(
+            &cast(col("a"), DataType::Decimal256(76, 39)),
+            None
+        ));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 name: reload-edit-while-source-down
-duration: 310s
+duration: 74s
 description: >
   Known failing. An edit to a watched spicepod that reloads an accelerated
   dataset in full (a new `acceleration.mode`, or a new source table) while

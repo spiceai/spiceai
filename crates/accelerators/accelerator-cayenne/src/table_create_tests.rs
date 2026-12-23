@@ -2090,6 +2090,11 @@ async fn reopening_a_large_inline_tier_keeps_the_inline_cache_within_budget() {
          reopen, or this test does not reach the state it is about"
     );
     // The process the inline tier outlives: everything in memory is gone.
+    // Background work can keep the dropped accelerator alive for a while, and
+    // the writer lease tells two runs of an instance apart by process, so
+    // unless it hands the lease back, its next renewal takes the lease from
+    // the reopened table.
+    accelerator.release_writer_leases().await;
     drop((table, accelerator));
     let budget_bytes =
         u64::try_from(stats.ipc_bytes).expect("non-negative") * BUDGET_PER_STORED_BYTE;
@@ -2137,6 +2142,7 @@ async fn reopening_a_large_inline_tier_keeps_the_inline_cache_within_budget() {
 
     // Whatever the reopen moved out of the inline tier is durable: a further
     // reopen still sees every row exactly once.
+    accelerator.release_writer_leases().await;
     drop((ctx, table, accelerator));
     let accelerator = Arc::new(CayenneAccelerator::new());
     let table = create_with(&accelerator, &reopened, log_rows::schema())

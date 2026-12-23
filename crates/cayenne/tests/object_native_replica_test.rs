@@ -185,6 +185,196 @@ struct Instance {
     ctx: SessionContext,
 }
 
+#[tokio::test]
+async fn replica_open_skips_orphan_dv_sweep() {
+    use cayenne::metadata::{DeleteFile, DeletionType, InlineDeletes, InlineDeletesEncoding};
+
+    const BACKLOG: usize = 20;
+    crate::common::require_process_per_test("it installs the process-wide meter provider");
+    let reader = telemetry::metrics_reader::MetricsReader::new_cumulative();
+    opentelemetry::global::set_meter_provider(
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build(),
+    );
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (writer, data_url) = Instance::open(&objects, Access::Writer).await;
+    let table = Arc::new(
+        writer
+            .builder(&objects, &data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create the writer's table"),
+    );
+    writer
+        .ctx
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the writer's table");
+    writer.insert(1, 1).await.expect("write one live row");
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let table_id = table.table_id();
+
+    // Model a restart after a floor-advancing commit and before the writer
+    // signalled cleanup. Empty key vectors at sequence 0 shadow no rows.
+    writer
+        .catalog
+        .add_delete_files(
+            (0..BACKLOG)
+                .map(|_| {
+                    let id = uuid::Uuid::now_v7().to_string();
+                    DeleteFile {
+                        path: format!("inline:{id}"),
+                        delete_file_id: id,
+                        table_id: table_id.to_string(),
+                        source_data_file_path: None,
+                        path_is_relative: false,
+                        format: "arrow_ipc".to_string(),
+                        delete_count: 0,
+                        file_size_bytes: 0,
+                        deletion_type: DeletionType::KeyBased,
+                        sequence_number: 0,
+                        reinsert_sequence: None,
+                        inline: Some(InlineDeletes {
+                            encoding: InlineDeletesEncoding::SortedKeys,
+                            payload: Vec::new(),
+                        }),
+                    }
+                })
+                .collect(),
+        )
+        .await
+        .expect("publish the backlog");
+
+    let requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    let replica_store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let (replica, _) = Instance::open(&replica_store, Access::Replica).await;
+    let warnings = SweepWarnings::default();
+    let captured = warnings.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || captured.clone())
+            .finish(),
+    );
+    let replica_table = replica
+        .builder(&replica_store, &data_url)
+        .open(TABLE)
+        .await
+        .expect("open the table on the replica");
+    replica_table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain the open-time sweep");
+    {
+        let captured = warnings.0.lock().expect("warning buffer");
+        let captured = String::from_utf8_lossy(&captured);
+        let sweep_warnings: Vec<_> = captured
+            .lines()
+            .filter(|line| line.contains("reclaimable deletion vector"))
+            .collect();
+        assert_eq!(
+            (
+                orphan_dv_sweep_count(&reader, "failed"),
+                sweep_warnings.len()
+            ),
+            (0, 0),
+            "replica open must not attempt orphan deletion-vector removal: {sweep_warnings:?}"
+        );
+    }
+    assert_eq!(
+        replica
+            .catalog
+            .get_table_delete_files(table_id)
+            .await
+            .expect("vectors")
+            .len(),
+        BACKLOG,
+        "the writer's backlog remains on the replica"
+    );
+    assert!(
+        requests.log().iter().all(|request| matches!(
+            request.op,
+            Op::Get | Op::GetConditional | Op::Head | Op::List
+        )),
+        "replica sends only reads"
+    );
+
+    table.drain_orphan_dv_sweep(BACKLOG).await;
+    assert_eq!(orphan_dv_sweep_count(&reader, "reclaimed"), 1);
+    assert_eq!(
+        writer
+            .catalog
+            .get_table_delete_files(table_id)
+            .await
+            .expect("vectors")
+            .len(),
+        0,
+        "the writer reclaims the same backlog"
+    );
+    replica.register(replica_table);
+    assert_eq!(replica.count_and_sum().await, (1, 10));
+    assert_eq!(writer.count_and_sum().await, (1, 10));
+}
+
+#[derive(Clone, Default)]
+struct SweepWarnings(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SweepWarnings {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("warning buffer")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn orphan_dv_sweep_count(reader: &telemetry::metrics_reader::MetricsReader, outcome: &str) -> u64 {
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::reader::MetricReader as _;
+
+    let mut metrics = ResourceMetrics::default();
+    reader.collect(&mut metrics).expect("collect metrics");
+    metrics
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == "cayenne_maintenance_outcome_total")
+        .filter_map(|metric| match metric.data() {
+            AggregatedMetrics::U64(MetricData::Sum(sum)) => Some(sum),
+            _ => None,
+        })
+        .flat_map(opentelemetry_sdk::metrics::data::Sum::data_points)
+        .filter(|point| {
+            [
+                ("table", TABLE),
+                ("op", "orphan_dv_sweep"),
+                ("outcome", outcome),
+            ]
+            .into_iter()
+            .all(|(key, value)| {
+                point
+                    .attributes()
+                    .any(|attr| attr.key.as_str() == key && attr.value.as_str() == value)
+            })
+        })
+        .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+        .sum()
+}
+
 impl Instance {
     /// Open the location; returns the instance and the data path a new
     /// dataset `TABLE` would get there.

@@ -203,6 +203,13 @@ pub(crate) fn default_rate_controller() -> Arc<RateController> {
         .build()
 }
 
+/// The client of an `OpenAI` or Azure `OpenAI` model. A refusal keeps its HTTP status and message in
+/// every shape [`crate::error_body::read_refusal`] lists, because a gateway, a proxy or another
+/// server with the `OpenAI` API does not always send the `OpenAI` error body.
+fn refusal_client<C: Config>(cfg: C) -> Client<C> {
+    crate::error_body::client(cfg, crate::error_body::read_refusal)
+}
+
 /// An Azure `OpenAI` client.
 ///
 /// # Errors
@@ -254,7 +261,7 @@ pub fn new_azure_client_with_chat_backend(
     }
 
     Ok(Openai {
-        client: crate::provider::client_without_retry(cfg)?,
+        client: refusal_client(cfg),
         model,
         rate_controller: default_rate_controller(),
         chat_backend,
@@ -343,7 +350,7 @@ pub fn new_azure_client_with_token_provider(
     let azure = azure_config(&model, Some(api_base), api_version, deployment_name)
         .with_entra_token(String::new());
     Ok(Openai {
-        client: crate::provider::client_without_retry(AzureTokenConfig { azure, token })?,
+        client: refusal_client(AzureTokenConfig { azure, token }),
         model,
         rate_controller: default_rate_controller(),
         chat_backend,
@@ -410,7 +417,7 @@ pub fn new_openai_client_with_chat_backend(
     }
 
     Ok(Openai {
-        client: crate::provider::client_without_retry(cfg)?,
+        client: refusal_client(cfg),
         model,
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
@@ -449,7 +456,7 @@ pub fn new_openai_client_with_token_provider(
         }
     }
     Ok(Openai {
-        client: crate::provider::client_without_retry(cfg)?,
+        client: refusal_client(cfg),
         model,
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
@@ -467,13 +474,21 @@ pub fn new_openai_client_with_config<C: async_openai::config::Config + Clone>(
     model: String,
     cfg: C,
 ) -> Result<Openai<C>, OpenAIError> {
-    Ok(Openai {
-        client: crate::provider::client_without_retry(cfg)?,
+    Ok(openai_with_client(
+        model,
+        crate::provider::client_without_retry(cfg)?,
+    ))
+}
+
+/// An OpenAI-compatible model reached through `client`.
+pub(crate) fn openai_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Openai<C> {
+    Openai {
+        client,
         model,
         rate_controller: default_rate_controller(),
         chat_backend: ChatBackend::ChatCompletions,
         endpoint: Endpoint::OpenAiCompatible,
-    })
+    }
 }
 
 impl<C: Config + Clone> Openai<C> {
@@ -782,6 +797,52 @@ mod allowed_tools_wire_tests {
             serde_json::from_slice(&body).expect("the request body is JSON");
 
         assert_eq!(sent["tool_choice"], tool_choice, "{sent}");
+    }
+
+    /// The `OpenAI` API reference lists no `reasoning_content` on an assistant message, so the
+    /// reasoning a client sends back on an earlier turn does not reach the provider. The
+    /// message's text does.
+    #[tokio::test]
+    async fn an_earlier_turns_reasoning_does_not_reach_the_provider() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                { "role": "user", "content": "What is the capital of France?" },
+                {
+                    "role": "assistant",
+                    "content": "Paris.",
+                    "reasoning_content": "The user asks for a capital."
+                },
+                { "role": "user", "content": "And of Spain?" }
+            ]
+        }))
+        .expect("a request with an earlier turn's reasoning deserializes");
+
+        let (api_base, rx) = capture_one_request_body();
+        let client = new_openai_client_with_chat_backend(
+            "gpt-4o-mini".to_string(),
+            Some(&api_base),
+            Some("sk-test"),
+            None,
+            None,
+            None,
+            ChatBackend::ChatCompletions,
+        )
+        .expect("the client builds");
+        // The reply is not a chat completion, so this fails; the request it sent
+        // first is what the assertion reads.
+        let _ = tokio::time::timeout(Duration::from_secs(20), client.chat_request(request)).await;
+        let body = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the endpoint received a request");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&body).expect("the request body is JSON");
+
+        assert_eq!(sent["messages"][1]["content"], "Paris.", "{sent}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("reasoning_content"),
+            "{sent}"
+        );
     }
 }
 
