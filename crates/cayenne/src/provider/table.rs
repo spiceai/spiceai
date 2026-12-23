@@ -66173,9 +66173,16 @@ impl CayenneTableProvider {
 
     /// Returns `true` if deletes can use whole-file deletion instead of per-row deletion vectors.
     ///
+    /// The path this chooses ([`FileBasedDeletionSink`]) unlinks the files itself.
+    /// A table whose data is in an object store keeps the deletion-vector path. On
+    /// a table with no primary key in the object-native location, that path takes
+    /// a file the delete leaves no row in out of the snapshot in its own commit,
+    /// without reading it when its recorded statistics prove every row expired,
+    /// and the retired-file sweep deletes it once no reader can still use it.
+    ///
     /// Requirements:
     /// - Time-based retention is configured (`time_retention_filter_builder`).
-    /// - The table is **not** backed by S3 storage.
+    /// - The table's data is **not** in an object store.
     /// - The filter is a single `retention_col < threshold` expression matching
     ///   the configured retention column. Non-retention deletes (e.g. CDC
     ///   change-batch `DELETE WHERE pk = value`) fall through to the
@@ -116220,6 +116227,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
+    mod object_native_retention_drop;
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;

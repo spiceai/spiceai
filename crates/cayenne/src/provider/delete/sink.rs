@@ -101,6 +101,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex as TokioMutex;
 
 // Position-based deletion methods implemented in sink/position_based.rs
+mod expired_files;
 mod position_based;
 
 // File-based deletion for time-based retention (deletes entire expired files)

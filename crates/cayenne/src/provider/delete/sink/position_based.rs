@@ -21,10 +21,12 @@ limitations under the License.
 //! row exclusion during Vortex scans.
 
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
+use super::expired_files::UpperBoundFilter;
 use super::{
     CayenneDeletionSink, CommittedManifest, DeleteScanTable, PreparedDeletionCache,
     PreparedDeletionPublish,
 };
+use crate::metadata::RecordedFileStatistics;
 use crate::provider::Error;
 use crate::provider::deletion_strategy::PositionDeletionVector;
 use crate::provider::utils::convert_to_u64_box;
@@ -77,6 +79,8 @@ impl CayenneDeletionSink {
     ///
     /// # Key optimizations
     ///
+    /// - **Expired files are not read**: a file whose recorded statistics prove the
+    ///   filter matches every row leaves the snapshot without being opened
     /// - **Zero data I/O**: Projects only `row_idx()`, skips all data columns
     /// - **Filter pushdown**: Leverages Vortex scan statistics for chunk pruning
     /// - **Per-file deletion vectors**: File-local row IDs remain valid regardless of scan order
@@ -126,7 +130,9 @@ impl CayenneDeletionSink {
 
     /// The file-local positions of the rows the filter matches in `tables`, per
     /// data file, leaving out rows a deletion vector already hides, with the
-    /// files of the current snapshot the delete may take out whole.
+    /// files of the current snapshot the delete may take out whole. A file whose
+    /// recorded statistics prove the filter matches every row it holds is not
+    /// read: it is only among the latter ([`RemovableFiles::fully_matched`]).
     async fn scan_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
@@ -150,7 +156,15 @@ impl CayenneDeletionSink {
             .map(|manifest| RemovableFiles {
                 manifest,
                 row_counts: HashMap::new(),
+                fully_matched: HashMap::new(),
             });
+        // Only a file the delete can take out whole is worth proving: any other
+        // needs the positions of its rows.
+        let upper_bound = if removable.is_some() {
+            UpperBoundFilter::try_new(&self.coerce_filters_for_schema()?, &self.schema)
+        } else {
+            None
+        };
 
         // Plan the filter once - all tables share the same schema.
         let position_filter = self.position_filter()?;
@@ -181,6 +195,22 @@ impl CayenneDeletionSink {
             let mut scan_futures = Vec::new();
             for pf in &files {
                 let file_path = pf.path().to_string();
+                if table_index == 0
+                    && let (Some(removable), Some(upper_bound)) = (&mut removable, &upper_bound)
+                {
+                    // Decoding statistics is CPU work, and a snapshot can name
+                    // many thousands of files.
+                    tokio::task::yield_now().await;
+                    if removable.manifest.paths.contains_key(&file_path)
+                        && let Some(rows) = pf
+                            .extensions
+                            .get::<RecordedFileStatistics>()
+                            .and_then(|recorded| upper_bound.rows_if_all_match(recorded))
+                    {
+                        removable.fully_matched.insert(file_path, rows);
+                        continue;
+                    }
+                }
                 let vortex_session = vortex_session.clone();
                 let object_store = Arc::clone(&object_store);
                 let position_filter = &position_filter;
@@ -245,7 +275,10 @@ impl CayenneDeletionSink {
             );
         }
 
-        if per_file_row_ids.is_empty() {
+        let files_matched_unread = removable
+            .as_ref()
+            .map_or(0, |removable| removable.fully_matched.len());
+        if per_file_row_ids.is_empty() && files_matched_unread == 0 {
             tracing::debug!("No new deletions to persist");
             return Ok((per_file_row_ids, None));
         }
@@ -255,6 +288,7 @@ impl CayenneDeletionSink {
             table = %table_name,
             total_new_deletions,
             files_with_deletions = per_file_row_ids.len(),
+            files_matched_unread,
             "Position-based delete: persisting deletions"
         );
 
@@ -1159,7 +1193,8 @@ impl CayenneDeletionSink {
     ///
     /// A file of `removable` the delete leaves no row in gets no vector: the
     /// publish names it as removed from the current snapshot, and the caller's
-    /// commit takes it out together with its earlier vectors.
+    /// commit takes it out together with its earlier vectors. So is a file of
+    /// `removable` the delete matched whole without reading it.
     pub(super) async fn prepare_position_based_deletions(
         &self,
         row_ids: HashMap<String, Vec<u64>>,
@@ -1167,7 +1202,7 @@ impl CayenneDeletionSink {
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
         let table_name = &self.table_metadata.table_name;
 
-        if row_ids.is_empty() {
+        if row_ids.is_empty() && removable.is_none_or(|files| files.fully_matched.is_empty()) {
             return Ok(None);
         }
 
@@ -1191,6 +1226,35 @@ impl CayenneDeletionSink {
         let mut specs: Vec<DeletionVectorWriteSpec> = Vec::new();
         let mut cache_updates: HashMap<String, Arc<PositionDeletionVector>> = HashMap::new();
         let mut removed = RemovedFiles::default();
+
+        for (removable, (file_path, &rows)) in removable.into_iter().flat_map(|removable| {
+            removable
+                .fully_matched
+                .iter()
+                .map(move |file| (removable, file))
+        }) {
+            let Some(manifest_path) = removable.manifest.paths.get(file_path) else {
+                return Err(Error::Internal {
+                    table: table_name.clone(),
+                    message: format!("Data file '{file_path}' is not in the snapshot's manifest"),
+                });
+            };
+            // The rows earlier deletes took are not this delete's.
+            let deleted = usize::try_from(rows)
+                .ok()
+                .and_then(|rows| {
+                    let deleted_before = existing_deletions
+                        .get(file_path)
+                        .map_or(0, |deletion| deletion.count_before_row(rows));
+                    rows.checked_sub(deleted_before)
+                })
+                .and_then(|deleted| new_deletion_count.checked_add(deleted));
+            new_deletion_count = deleted.ok_or_else(|| Error::Internal {
+                table: table_name.clone(),
+                message: "New position-deletion count overflowed usize".to_string(),
+            })?;
+            removed.add(removable, file_path, manifest_path);
+        }
 
         for (file_path, incoming_row_ids) in row_ids.iter().filter(|(_, ids)| !ids.is_empty()) {
             // Take an immutable snapshot of the existing deletion vector so we
@@ -1320,6 +1384,10 @@ pub(super) struct RemovableFiles {
     manifest: Arc<CommittedManifest>,
     /// How many rows each file the delete matched holds, by its location.
     row_counts: HashMap<String, u64>,
+    /// The files the delete did not read, because their recorded statistics
+    /// prove it matches every row they hold, with that number of rows, by
+    /// location. Each is in the manifest.
+    fully_matched: HashMap<String, u64>,
 }
 
 impl RemovableFiles {

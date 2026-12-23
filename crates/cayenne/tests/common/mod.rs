@@ -871,6 +871,37 @@ impl TestFixture {
         Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await
     }
 
+    /// [`Self::object_native_on_local_disk`], with the catalog and every table
+    /// going through `wrap(store)`.
+    /// # Errors
+    /// The directory or the catalog could not be created.
+    pub async fn object_native_on_local_disk_through(
+        wrap: impl FnOnce(Arc<dyn object_store::ObjectStore>) -> Arc<dyn object_store::ObjectStore>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let temp_dir = Arc::new(TempDir::new()?);
+        let mut location = ObjectNativeLocation::local(&temp_dir.path().join("state"))?;
+        location.store = wrap(location.store);
+        Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await
+    }
+
+    /// A second instance's catalog on an object-native fixture's location, which
+    /// follows the fixture's commits and writes none.
+    /// # Errors
+    /// The fixture is not object-native, or the catalog could not be opened.
+    pub async fn object_native_replica(
+        &self,
+    ) -> Result<Arc<FixtureCatalog>, Box<dyn std::error::Error>> {
+        let mut location = OBJECT_NATIVE_LOCATIONS
+            .lock()
+            .get(self.db_path().to_string_lossy().as_ref())
+            .cloned()
+            .ok_or("only an object-native fixture has a replica")?;
+        location.config.access = cayenne::metastore::object_native::Access::Replica;
+        let catalog = location.open().await?;
+        catalog.init().await?;
+        Ok(Arc::new(catalog))
+    }
+
     /// The local directory holding table `table`'s data files: the one its
     /// recorded path names, a `file://` URL on
     /// [`Self::object_native_on_local_disk`].
