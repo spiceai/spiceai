@@ -62,30 +62,58 @@ const CAPTURE_ATTEMPTS: usize = 4;
 /// entries that hold it, charged to the query memory pool for as long as any
 /// validation reads them.
 #[derive(Default)]
+///
+/// A digest whose entries all left the view keeps a count of zero rather than
+/// being removed: a removal leaves a tombstone that hides how many buckets the
+/// map holds and when it next grows, and the charge needs both.
 pub(crate) struct InlineKeys {
-    counts: HashMap<u128, u32, PrehashedBuildHasher>,
+    counts: HashMap<u128, u64, PrehashedBuildHasher>,
+    /// The digests counted above zero.
+    live: usize,
     charge: Option<MemoryReservation>,
 }
 
 impl InlineKeys {
     fn contains(&self, digest: &u128) -> bool {
-        self.counts.contains_key(digest)
+        self.counts.get(digest).is_some_and(|count| *count > 0)
     }
 
     fn is_empty(&self) -> bool {
-        self.counts.is_empty()
+        self.live == 0
     }
 }
 
-/// The pool bytes a digest map of `keys` digests may take.
+/// The pool bytes a digest map sized for `keys` digests allocates: at least
+/// four buckets, a power of two of which at most 7/8 are usable, each with a
+/// control byte, and a group of trailing control bytes. Given the capacity of
+/// a map no key was removed from, the bytes it holds.
 fn digest_map_bytes(keys: usize) -> usize {
-    keys.saturating_mul(8)
-        .div_ceil(7)
-        .max(1)
-        .checked_next_power_of_two()
-        .unwrap_or(usize::MAX)
-        .saturating_mul(size_of::<(u128, u32)>() + 1)
+    let buckets = match keys {
+        0 => return 0,
+        1..4 => 4,
+        4..8 => 8,
+        _ => keys
+            .saturating_mul(8)
+            .div_ceil(7)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX),
+    };
+    buckets
+        .saturating_mul(size_of::<(u128, u64)>() + 1)
+        .saturating_add(DIGEST_MAP_TRAILING_BYTES)
 }
+
+/// The control bytes a digest map allocates past its buckets: one group,
+/// whose width is at most 16 bytes on any target.
+const DIGEST_MAP_TRAILING_BYTES: usize = 16;
+
+/// The pool bytes each kept entry holds beyond its digests: its record in the
+/// kept state and its digest slice's header.
+const DIGESTED_ENTRY_BYTES: usize = 64;
+
+/// The pool bytes each entry, kept or new, may take while a view is digested:
+/// its slots in the lookups and lists that pair kept and new entries.
+const DIGEST_ENTRY_SCRATCH_BYTES: usize = 128;
 
 /// The pool bytes encoding a batch's key columns may take, beyond a fixed
 /// per-row share: four times their buffers, and of the bytes their string
@@ -141,9 +169,16 @@ impl InlineDigestState {
     }
 
     fn digest_bytes(&self) -> usize {
-        let digests: usize = self.entries.iter().map(|entry| entry.digests.len()).sum();
-        digests.saturating_mul(size_of::<u128>())
+        digested_bytes(&self.entries)
     }
+}
+
+/// The pool bytes `entries` hold: their digests and their records.
+fn digested_bytes(entries: &[DigestedEntry]) -> usize {
+    let digests: usize = entries.iter().map(|entry| entry.digests.len()).sum();
+    digests
+        .saturating_mul(size_of::<u128>())
+        .saturating_add(entries.len().saturating_mul(DIGESTED_ENTRY_BYTES))
 }
 
 /// The primary-key digests of `entry`'s rows; `None` when a key is NULL.
@@ -168,16 +203,16 @@ fn digest_entry(
 }
 
 /// The digests of `entries` by entry, reusing those `kept_entries` holds for
-/// the same entries, and their counts: `kept_keys` changed in place when given
-/// and some kept entry is still in the view, otherwise counted from scratch.
-/// `None` when a new entry has a NULL key. `charge` is the map's charge, sized
-/// to what it holds on return, or `None` when it may hold more than admitted.
+/// the same entries, and their counts: `kept_keys` changed in place when
+/// given, otherwise counted from scratch. `None` when a new entry has a NULL
+/// key. `charge` is the map's charge, sized to what it holds on return, or
+/// `None` when it may hold more than admitted.
 fn digest_view(
     entries: &[Arc<InlinedViewEntry>],
     columns: &[usize],
     converter: &RowConverter,
     kept_entries: &[DigestedEntry],
-    kept_keys: Option<Arc<InlineKeys>>,
+    kept_keys: Option<InlineKeys>,
     charge: MemoryReservation,
 ) -> crate::provider::Result<Option<(Vec<DigestedEntry>, InlineKeys)>> {
     let mut position: HashMap<*const InlinedViewEntry, usize> = kept_entries
@@ -209,41 +244,55 @@ fn digest_view(
             digests,
         });
     }
-    // Count from scratch when no kept entry is still in the view, as after a
-    // checkpoint, or when a validation still reads the kept counts; otherwise
-    // take out the entries that left the view and add the new ones.
-    let any_kept = kept_digests.iter().any(Option::is_none);
-    let mut counts = match kept_keys.and_then(Arc::into_inner) {
-        Some(keys) if any_kept => keys.counts,
-        _ => {
-            added = digested
-                .iter()
-                .map(|entry| Arc::clone(&entry.digests))
-                .collect();
-            kept_digests.clear();
-            HashMap::default()
-        }
+    // Take out the entries that left the view and add the new ones, or count
+    // the whole view into a map sized for it at once. Counting grows the map
+    // at most once, in `reserve`, never a key at a time.
+    let (mut counts, mut live) = if let Some(keys) = kept_keys {
+        (keys.counts, keys.live)
+    } else {
+        added = digested
+            .iter()
+            .map(|entry| Arc::clone(&entry.digests))
+            .collect();
+        kept_digests.clear();
+        let total: usize = added.iter().map(|digests| digests.len()).sum();
+        (
+            HashMap::with_capacity_and_hasher(total, PrehashedBuildHasher),
+            0,
+        )
     };
     for digest in kept_digests
         .iter()
         .flatten()
         .flat_map(|digests| digests.iter())
     {
-        if let Some(count) = counts.get_mut(digest) {
+        if let Some(count) = counts.get_mut(digest)
+            && *count > 0
+        {
             *count -= 1;
             if *count == 0 {
-                counts.remove(digest);
+                live -= 1;
             }
         }
     }
+    counts.reserve(added.iter().map(|digests| digests.len()).sum());
     for digest in added.iter().flat_map(|digests| digests.iter()) {
-        *counts.entry(*digest).or_insert(0) += 1;
+        let count = counts.entry(*digest).or_insert(0);
+        if *count == 0 {
+            live += 1;
+        }
+        *count += 1;
     }
-    let held = counts
-        .capacity()
-        .saturating_mul(size_of::<(u128, u32)>() + 1);
+    let held = digest_map_bytes(counts.capacity());
     let charge = (charge.try_resize(held).is_ok()).then_some(charge);
-    Ok(Some((digested, InlineKeys { counts, charge })))
+    Ok(Some((
+        digested,
+        InlineKeys {
+            counts,
+            live,
+            charge,
+        },
+    )))
 }
 
 pub(crate) fn supported_primary_key(data_type: &DataType) -> bool {
@@ -747,7 +796,7 @@ impl CayenneTableProvider {
         };
         let InlineDigestState {
             entries: kept_entries,
-            keys: mut kept_keys,
+            keys: kept_keys,
             reservation,
         } = kept;
         // Admit what the digesting may hold before it allocates: the kept
@@ -759,6 +808,7 @@ impl CayenneTableProvider {
         let mut total_rows = 0_usize;
         let mut new_rows = 0_usize;
         let mut scratch = 0_usize;
+        let mut survivors = false;
         {
             let kept_pointers: HashSet<*const InlinedViewEntry> = kept_entries
                 .iter()
@@ -768,6 +818,7 @@ impl CayenneTableProvider {
                 let entry_rows: usize = entry.batches.iter().map(RecordBatch::num_rows).sum();
                 total_rows = total_rows.saturating_add(entry_rows);
                 if kept_pointers.contains(&Arc::as_ptr(entry)) {
+                    survivors = true;
                     continue;
                 }
                 new_rows = new_rows.saturating_add(entry_rows);
@@ -786,46 +837,61 @@ impl CayenneTableProvider {
                 );
             }
         }
-        let kept_digest_bytes = kept_entries
-            .iter()
-            .map(|digested| digested.digests.len())
-            .sum::<usize>()
-            .saturating_mul(size_of::<u128>());
+        let kept_digest_bytes = digested_bytes(&kept_entries);
         let pool = &self.context.runtime_env().memory_pool;
         let reservation = reservation
             .unwrap_or_else(|| MemoryConsumer::new("Cayenne inline key digests").register(pool));
-        let digest_bytes = total_rows.saturating_mul(size_of::<u128>());
-        let map_bytes = digest_map_bytes(total_rows);
+        let digest_bytes = total_rows
+            .saturating_mul(size_of::<u128>())
+            .saturating_add(entries.len().saturating_mul(DIGESTED_ENTRY_BYTES));
+        // The kept map is changed in place when no validation reads it, some
+        // kept entry is still in the view, and its zero counts are no more
+        // than the view's rows; otherwise it is dropped here (or left to the
+        // validation reading it, with its charge) and the view is counted into
+        // a map of its own. In place, it grows once, beside itself, when the
+        // new rows may not fit.
+        let (kept_keys, map_charge, map_charging) = match Arc::try_unwrap(kept_keys) {
+            Ok(mut keys) if survivors && keys.counts.len() <= total_rows.saturating_mul(2) => {
+                let charge = keys.charge.take().unwrap_or_else(|| {
+                    MemoryConsumer::new("Cayenne inline key digest map").register(pool)
+                });
+                let capacity = keys.counts.capacity();
+                let needed = keys.counts.len().saturating_add(new_rows);
+                let held = charge.size();
+                let charging = if needed > capacity {
+                    held.saturating_add(digest_map_bytes(needed.max(capacity.saturating_add(1))))
+                } else {
+                    held
+                };
+                (Some(keys), charge, charging)
+            }
+            _ => {
+                let map_bytes = digest_map_bytes(total_rows);
+                let charge = MemoryConsumer::new("Cayenne inline key digest map").register(pool);
+                (None, charge, map_bytes)
+            }
+        };
         let budget = self.effective_single_keyset_budget();
         // Shrinks to the view's digests only once the digesting has dropped
         // the kept ones.
         let digesting = kept_digest_bytes
             .saturating_add(new_rows.saturating_mul(size_of::<u128>()))
+            .saturating_add(entries.len().saturating_mul(DIGESTED_ENTRY_BYTES))
+            .saturating_add(
+                kept_entries
+                    .len()
+                    .saturating_add(entries.len())
+                    .saturating_mul(DIGEST_ENTRY_SCRATCH_BYTES),
+            )
             .saturating_add(scratch);
-        if digesting.max(digest_bytes).saturating_add(map_bytes) > budget
+        if digesting.max(digest_bytes).saturating_add(map_charging) > budget
             || reservation
                 .try_resize(digesting.max(reservation.size()))
                 .is_err()
+            || map_charge.try_resize(map_charging).is_err()
         {
             return Ok(Err("inline keys over budget"));
         }
-        // The kept map is changed in place only when no validation reads it.
-        let in_place = Arc::get_mut(&mut kept_keys).is_some();
-        let map_charge = if in_place {
-            Arc::get_mut(&mut kept_keys).and_then(|keys| keys.charge.take())
-        } else {
-            None
-        }
-        .unwrap_or_else(|| MemoryConsumer::new("Cayenne inline key digest map").register(pool));
-        // A map changed in place keeps its capacity while keys leave it, so
-        // its charge only grows until the digesting has sized it.
-        if map_charge
-            .try_resize(map_bytes.max(map_charge.size()))
-            .is_err()
-        {
-            return Ok(Err("inline keys over budget"));
-        }
-        let kept_keys = if in_place { Some(kept_keys) } else { None };
         let converter = self.build_pk_converter(columns)?;
         let (entries, columns) = (Arc::clone(entries), columns.to_vec());
         // The reservations go with the digesting, so a caller that stops

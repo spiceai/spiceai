@@ -616,10 +616,10 @@ async fn indexed_upsert_position_deletes_get_no_automatic_index() -> TestResult 
     Ok(())
 }
 
-/// Digesting inline rows charges their key encoding to the memory pool
-/// before it runs. Long inline keys encode to far more than their row count
-/// suggests, so a pool with room only for that count must choose the ordinary
-/// validator.
+/// Digesting inline rows charges a bound on their key encoding to the memory
+/// pool before it runs. Long inline keys encode to far more than their row
+/// count suggests, so a pool with room only for that count must choose the
+/// ordinary validator.
 #[tokio::test]
 async fn indexed_upsert_inline_digests_charge_key_encoding() -> TestResult {
     use datafusion::execution::memory_pool::MemoryConsumer;
@@ -651,7 +651,7 @@ async fn indexed_upsert_inline_digests_charge_key_encoding() -> TestResult {
         "the fixture must validate inline writes through the index"
     );
     // Leave the pool 512 KiB: room for 200 digests and 64 bytes a row, not
-    // for the long keys' row encoding.
+    // for the bound on the long keys' encoding, four times their bytes.
     let pool = &fixture.runtime.memory_pool;
     let filler = MemoryConsumer::new("test filler").register(pool);
     filler.try_grow(512 * 1024 * 1024 - pool.reserved() - 512 * 1024)?;
