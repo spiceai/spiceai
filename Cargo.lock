@@ -14203,6 +14203,7 @@ dependencies = [
  "quick-xml 0.39.4",
  "rand 0.10.4",
  "rayon",
+ "roaring",
  "serde",
  "serde_json",
  "snafu",

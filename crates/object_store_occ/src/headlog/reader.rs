@@ -311,7 +311,7 @@ async fn load(
         } else {
             load_checkpoint_root(store, prefix, head, concurrency)
                 .await
-                .map(|c| Some((c.root, c.attempts)))
+                .map(|(checkpoint, root)| Some((root, checkpoint.attempts)))
         }
     };
     let records = async {

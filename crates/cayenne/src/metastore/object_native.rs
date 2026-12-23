@@ -331,14 +331,6 @@ impl Pending {
 /// fills first.
 pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
 
-/// How many pages a checkpoint reads at once from older checkpoint objects on
-/// a local directory, to write them again. A packed checkpoint writes its new
-/// pages as one object, so this bounds only those reads. The value was chosen
-/// when each page was its own durable write, which a local device takes one at
-/// a time; reads have not been measured, so it stays at two. An object store
-/// takes [`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`].
-pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
-
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCatalogConfig {
@@ -350,11 +342,6 @@ pub struct NativeCatalogConfig {
     /// newest one; at most half of what the head can list
     /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
-    /// How many pages a checkpoint reads at once from older checkpoint
-    /// objects to write them again ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a
-    /// catalog on a local directory). A packed checkpoint writes its new pages
-    /// in one object.
-    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -399,7 +386,6 @@ impl Default for NativeCatalogConfig {
             log: HeadLogConfig::default(),
             access: Access::Writer,
             checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
-            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),

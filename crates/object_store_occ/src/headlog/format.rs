@@ -80,9 +80,7 @@ impl HeadLogConfig {
         let fixed = field(5) // format: uint32
             + field(varint_len(INCARNATION_BYTES) + INCARNATION_BYTES)
             + 3 * field(MAX_VARINT_BYTES) // commit, floor, lease
-            + field(1 + 32) // floor_checkpoint: a BLAKE3 digest
-            + field(varint_len(super::PAGED_CHECKPOINTS.len()) + super::PAGED_CHECKPOINTS.len())
-            + field(varint_len(super::PACKED_CHECKPOINTS.len()) + super::PACKED_CHECKPOINTS.len());
+            + field(1 + 32); // floor_checkpoint: a BLAKE3 digest
         // WindowRecord { encoded } inside the head's repeated field 5.
         let inner = 1 + varint_len(self.max_record_bytes) + self.max_record_bytes;
         let envelope = 1 + varint_len(inner) + (inner - self.max_record_bytes);
@@ -163,115 +161,58 @@ pub(super) struct Batch {
     pub records: Vec<Vec<u8>>,
 }
 
+/// A checkpoint, the encoding at the end of its object
+/// ([`pack`](super::pack)). Its root is the pages its runs take from the packs
+/// it lists.
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct Checkpoint {
-    #[prost(bytes = "bytes", tag = "1")]
-    pub root: bytes::Bytes,
-    #[prost(bytes = "vec", repeated, tag = "2")]
+    #[prost(bytes = "vec", repeated, tag = "1")]
     pub attempts: Vec<Vec<u8>>,
-    #[prost(bytes = "vec", tag = "3")]
+    #[prost(bytes = "vec", tag = "2")]
     pub incarnation: Vec<u8>,
-    #[prost(uint64, tag = "4")]
+    #[prost(uint64, tag = "3")]
     pub commit: u64,
     /// For each of `attempts`, the store time (Unix milliseconds) of the batch
     /// that ends at the first checkpoint that listed it: no earlier than its
     /// acceptance, since a batch is copied from a published head. Every writer
     /// reads the same time for a given checkpoint, so its bytes are fixed.
-    #[prost(uint64, repeated, tag = "5")]
+    #[prost(uint64, repeated, tag = "4")]
     pub seen_ms: Vec<u64>,
-    /// The root as pages, in order: the root is their concatenation, and
-    /// `root` is then empty. Only a head listing `paged-checkpoints` in its
-    /// features names a checkpoint with pages.
+    /// The checkpoint objects the root's pages are in, by increasing commit;
+    /// the last may be this checkpoint's own.
+    #[prost(message, repeated, tag = "5")]
+    pub packs: Vec<PackRef>,
+    /// The root's pages, in order, as runs over `packs`.
     #[prost(message, repeated, tag = "6")]
-    pub pages: Vec<Page>,
-    /// For a packed checkpoint, each packed checkpoint object its pages are
-    /// in, with the length of the pages that object holds, so a later
-    /// checkpoint can tell how much of an object it still reads, without
-    /// fetching it, and write a sparse object's pages again.
-    #[prost(message, repeated, tag = "7")]
-    pub packs: Vec<Pack>,
+    pub runs: Vec<Run>,
 }
 
-/// A packed checkpoint object, by the commit it is named for, and the length
-/// of the pages it holds.
+/// A checkpoint object whose pages a checkpoint uses: the commit it is named
+/// for, the length and BLAKE3 digest of its index, the length of its pages,
+/// and the positions in its index of the pages used, as a serialized roaring
+/// bitmap.
 #[derive(Clone, PartialEq, Message)]
-pub struct Pack {
+pub struct PackRef {
     #[prost(uint64, tag = "1")]
     pub at: u64,
-    #[prost(uint64, tag = "2")]
-    pub body_len: u64,
-}
-
-/// A page of a checkpoint's root, written by the checkpoint at `at` that
-/// first listed it, and verified by its length and digest. Without `offset`
-/// it is its own object, `pages/<at>-<blake3 hex>`; with one, it is the bytes
-/// at that offset of the packed checkpoint object at `at`
-/// ([`PACKED_CHECKPOINTS`](super::PACKED_CHECKPOINTS)). A later checkpoint
-/// lists it again, without writing it, only while its floor checkpoint lists
-/// it: an object merely found present may be one a collector is deleting.
-#[derive(Clone, PartialEq, Message)]
-pub struct Page {
-    #[prost(bytes = "vec", tag = "1")]
-    pub digest: Vec<u8>,
-    #[prost(uint64, tag = "2")]
-    pub len: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub index_digest: Vec<u8>,
     #[prost(uint64, tag = "3")]
-    pub at: u64,
-    #[prost(uint64, optional, tag = "4")]
-    pub offset: Option<u64>,
+    pub index_len: u64,
+    #[prost(uint64, tag = "4")]
+    pub pages_len: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub live: Vec<u8>,
 }
 
-/// The last bytes of a packed checkpoint object.
-const PACKED_MAGIC: &[u8; 8] = b"SPKCKPT1";
-/// The trailer: the checkpoint's encoded length, then [`PACKED_MAGIC`].
-const PACKED_TRAILER: usize = 16;
-
-/// A packed checkpoint object: the pages it writes, concatenated from offset
-/// 0, then the checkpoint encoded, then its encoded length (8 bytes, little
-/// endian) and [`PACKED_MAGIC`]. A page this checkpoint writes is listed with
-/// its offset in `body`, which is its offset in the object, so a reader of a
-/// later checkpoint fetches it with one ranged read.
-/// The object is `body` extended in place, so the pages are not copied.
-pub(super) fn encode_packed(mut body: Vec<u8>, checkpoint: &Checkpoint) -> Vec<u8> {
-    let len = checkpoint.encoded_len();
-    body.reserve(len + PACKED_TRAILER);
-    // Encoding into a `Vec` with the room reserved cannot fail.
-    let _ = checkpoint.encode(&mut body);
-    body.extend_from_slice(&(len as u64).to_le_bytes());
-    body.extend_from_slice(PACKED_MAGIC);
-    body
-}
-
-/// The checkpoint a checkpoint object holds: the whole object, or, when
-/// `packed`, the encoding before its trailer.
-pub(super) fn decode_checkpoint(object: bytes::Bytes, packed: bool) -> Result<Checkpoint> {
-    if !packed {
-        return Ok(Checkpoint::decode(object)?);
-    }
-    let len = object.len();
-    let malformed = || Error::Invalid {
-        reason: "packed checkpoint object has no valid trailer".into(),
-    };
-    if len < PACKED_TRAILER || &object[len - 8..] != PACKED_MAGIC {
-        return Err(malformed());
-    }
-    let mut encoded_len = [0_u8; 8];
-    encoded_len.copy_from_slice(&object[len - PACKED_TRAILER..len - 8]);
-    let encoded_len = usize::try_from(u64::from_le_bytes(encoded_len)).map_err(|_| malformed())?;
-    let end = len - PACKED_TRAILER;
-    let start = end.checked_sub(encoded_len).ok_or_else(malformed)?;
-    let checkpoint = Checkpoint::decode(object.slice(start..end))?;
-    // A page this object holds lies in its body, before the encoding.
-    let body = start as u64;
-    if checkpoint.pages.iter().any(|page| {
-        page.at == checkpoint.commit
-            && page
-                .offset
-                .is_some_and(|offset| offset.checked_add(page.len).is_none_or(|e| e > body))
-    }) {
-        return Err(malformed());
-    }
-    Ok(checkpoint)
+/// The next `count` pages of the pack at `slot` of a checkpoint's `packs`, in
+/// ascending position among those its bitmap lists.
+#[derive(Clone, PartialEq, Message)]
+pub struct Run {
+    #[prost(uint32, tag = "1")]
+    pub slot: u32,
+    #[prost(uint64, tag = "2")]
+    pub count: u64,
 }
 
 /// A group commit payload containing the original caller payloads in queue order.
@@ -288,11 +229,9 @@ impl Head {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        if self.format != 1
-            || self.features.iter().any(|feature| {
-                feature != super::PAGED_CHECKPOINTS && feature != super::PACKED_CHECKPOINTS
-            })
-        {
+        // This version knows no feature: a head that lists one, as an
+        // earlier version's paged checkpoints did, is refused, not misread.
+        if self.format != 1 || !self.features.is_empty() {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),
             });

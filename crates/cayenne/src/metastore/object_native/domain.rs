@@ -1027,10 +1027,9 @@ impl Inner {
         // re-encodes only the pages whose content changed since the last one.
         let state = self.floor_state.clone();
         let encoder = Arc::clone(&self.page_encoder);
-        let page_uploads = self.config.checkpoint_page_uploads;
         let staged = self
             .writer_mut()?
-            .stage_packed_checkpoint(at, page_uploads, move || {
+            .stage_checkpoint_pages(at, move || {
                 encoder
                     .lock()
                     .encode(&state)
@@ -1054,6 +1053,13 @@ impl Inner {
                 uploaded_bytes = upload.uploaded_bytes,
                 repacked_pages = upload.repacked_pages,
                 repacked_bytes = upload.repacked_bytes,
+                repacked_sparse = upload.repacked_sparse,
+                repacked_beyond_max_packs = upload.repacked_beyond_max_packs,
+                repacked_order_break = upload.repacked_order_break,
+                packs = upload.packs,
+                runs = upload.runs,
+                index_reads = upload.index_reads,
+                cached_index_pages = upload.cached_index_pages,
                 checkpoint_bytes = upload.checkpoint_bytes,
                 encode_us = upload.encode_us,
                 floor_us = upload.floor_us,
