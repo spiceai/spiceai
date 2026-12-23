@@ -85,19 +85,7 @@ pub async fn try_to_embedding(
         Arc::new(ScopedCache::new(cache, component.name.as_str()))
             as Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>
     });
-    let string_params: HashMap<String, String> = component
-        .params
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                },
-            )
-        })
-        .collect();
+    let string_params = crate::model::provider_params(&component.params);
 
     let model_id = component.get_model_id();
     let prefix = component

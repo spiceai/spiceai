@@ -33,6 +33,14 @@ spicepod:
     - from: openai:gpt-4o-mini
       name: t
       params: { endpoint: '${sources.api.url}/t/v1', openai_api_key: test, tools: auto, zero_data_retention: true }
+  embeddings:
+    - from: openai:spice-test-embed
+      name: dense
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, zero_data_retention: true }
+  rerankers:
+    - from: '${sources.api.url}/rerank'
+      name: ranker
+      params: { zero_data_retention: true }
 
 defaults:
   spiced-args: [-vv]
@@ -40,6 +48,14 @@ defaults:
 steps:
   - source-exec:
       api:
+        - |
+          path: /v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","data":[{"object":"embedding","embedding":[0.125,0.5,0.25],"index":0}],"model":"spice-test-embed","usage":{"prompt_tokens":1,"total_tokens":1}}'
+        - |
+          path: /rerank
+          headers: { content-type: application/json }
+          body: '{"results":[{"index":0,"relevance_score":1.0}]}'
         - |
           path: /v1/chat/completions
           headers: { content-type: application/json }
@@ -53,6 +69,10 @@ steps:
       contains:
         - 'Data retention: zero\. Task history, traces, logs, and caches keep no request content\.'
         - 'runtime\.data_retention is zero, so no log line below INFO is written\.'
+        - 'Embedding Model dense ready'
+        - 'Reranker Model ranker ready'
+      lacks:
+        - 'Ignoring parameter `zero_data_retention`'
   - wait-metric: { name: data_retention_info, labels: { mode: zero }, above: 0, timeout: 30s }
 
   - spice-exec: SELECT 'zdr-canary-sql' AS c
