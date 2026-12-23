@@ -334,7 +334,7 @@ impl PhysicalOptimizerRule for CayenneTopKFileOrder {
                     .equivalence_properties()
                     .ordering_satisfy(merge.expr().clone())?
                 {
-                    return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+                    return Ok(Transformed::no(node));
                 }
                 // Each partition's top-K returns up to its limit, so one may stand in for
                 // them only where the merge keeps no more. Over an input with an order each
@@ -344,29 +344,22 @@ impl PhysicalOptimizerRule for CayenneTopKFileOrder {
                     .is_some_and(|fetch| fetch <= ONE_HEAP_MAX_FETCH)
                     && sort.fetch() == merge.fetch()
                     && sort.input().output_ordering().is_none();
-                return if fits {
-                    with_child(node, one_heap).map(Transformed::yes)
-                } else {
-                    Ok(Transformed::no(node))
-                };
+                if fits {
+                    return with_child(node, one_heap).map(Transformed::yes);
+                }
+                let input = files_best_first(merge.input(), sort)?;
+                return with_child_if_changed(node, input);
             }
             let Some(sort) = node.downcast_ref::<SortExec>() else {
                 return Ok(Transformed::no(node));
             };
-            let Some(filter) = top_k_filter(sort) else {
-                return Ok(Transformed::no(node));
-            };
-            let descending = sort.expr().first().options.descending;
-            let input = Arc::clone(sort.input()).transform_up(|scan| {
-                Ok(match with_files_best_first(&scan, filter, descending) {
-                    Some(ordered) => Transformed::yes(ordered),
-                    None => Transformed::no(scan),
-                })
-            })?;
-            if !input.transformed {
+            // Partitions that each keep a top-K share its filter, which is right only
+            // for the merge above, and that merge answers for them.
+            if node.output_partitioning().partition_count() > 1 {
                 return Ok(Transformed::no(node));
             }
-            with_child(node, input.data).map(Transformed::yes)
+            let input = files_best_first(sort.input(), sort)?;
+            with_child_if_changed(node, input)
         })
         .data()
     }
@@ -382,8 +375,47 @@ fn with_child(
     )
 }
 
-/// The id of the dynamic filter a top-K produces, or `None` for a full sort.
+fn with_child_if_changed(
+    plan: Arc<dyn ExecutionPlan>,
+    child: Transformed<Arc<dyn ExecutionPlan>>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if child.transformed {
+        with_child(plan, child.data).map(Transformed::yes)
+    } else {
+        Ok(Transformed::no(plan))
+    }
+}
+
+/// `plan` with every scan that holds the filter of the top-K `sort` reading its files
+/// best first.
+fn files_best_first(
+    plan: &Arc<dyn ExecutionPlan>,
+    sort: &SortExec,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(filter) = top_k_filter(sort) else {
+        return Ok(Transformed::no(Arc::clone(plan)));
+    };
+    let descending = sort.expr().first().options.descending;
+    Arc::clone(plan).transform_up(|scan| {
+        Ok(match with_files_best_first(&scan, filter, descending) {
+            Some(ordered) => Transformed::yes(ordered),
+            None => Transformed::no(scan),
+        })
+    })
+}
+
+/// The id of the dynamic filter a top-K produces. `None` for a full sort, and for one
+/// that sorts by a float: the filter takes -0.0 and 0.0 for equal and the sort does
+/// not, so the rows it drops would depend on the order they arrive in.
 fn top_k_filter(sort: &SortExec) -> Option<u64> {
+    let schema = sort.input().schema();
+    let by_float = sort.expr().iter().any(|by| {
+        let data_type = by.expr.data_type(&schema);
+        data_type.map_or(true, |data_type| data_type.is_floating())
+    });
+    if by_float {
+        return None;
+    }
     sort.dynamic_expressions_produced()
         .first()
         .and_then(|filter| filter.expression_id())

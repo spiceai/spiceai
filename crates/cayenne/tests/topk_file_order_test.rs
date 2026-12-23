@@ -30,11 +30,15 @@ use cayenne::optimizer_rules::CayenneTopKFileOrder;
 use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect, displayable};
@@ -58,6 +62,7 @@ fn schema() -> Arc<Schema> {
         Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
         Field::new("name", DataType::Utf8, true),
         Field::new("id", DataType::Int64, false),
+        Field::new("float", DataType::Float64, false),
     ]))
 }
 
@@ -68,10 +73,13 @@ fn batch(rows: impl IntoIterator<Item = (Option<i64>, Option<String>, i64)>) -> 
         names.push(name);
         ids.push(id);
     }
+    let ids: ArrayRef = Arc::new(Int64Array::from(ids));
+    let floats = cast(&ids, &DataType::Float64).expect("float");
     let columns: Vec<ArrayRef> = vec![
         Arc::new(TimestampNanosecondArray::from(times)),
         Arc::new(StringArray::from(names)),
-        Arc::new(Int64Array::from(ids)),
+        ids,
+        floats,
     ];
     RecordBatch::try_new(schema(), columns).expect("batch")
 }
@@ -262,14 +270,63 @@ async fn only_a_small_top_k_under_a_merge_keeps_one_heap(
         let ordered = rule.optimize(Arc::clone(&merge), &options)?;
         assert_eq!(heaps(&ordered), [!one_heap], "LIMIT {limit}");
         assert_eq!(ordered.output_partitioning().partition_count(), 1);
+        assert!(!Arc::ptr_eq(&merge, &ordered), "LIMIT {limit}: file order");
 
         assert!(merge.is::<SortPreservingMergeExec>(), "LIMIT {limit}");
         let alone = Arc::clone(merge.children()[0]);
         let partitions = alone.output_partitioning().partition_count();
         assert!(partitions > 1, "LIMIT {limit}");
-        let alone = rule.optimize(alone, &options)?;
-        assert_eq!(heaps(&alone), [true], "LIMIT {limit}, without a merge");
-        assert_eq!(alone.output_partitioning().partition_count(), partitions);
+        assert_unchanged(&alone)?;
+    }
+    Ok(())
+}
+
+fn assert_unchanged(plan: &Arc<dyn ExecutionPlan>) -> TestResult<()> {
+    let after =
+        CayenneTopKFileOrder::new().optimize(Arc::clone(plan), &ConfigOptions::default())?;
+    let shown = displayable(after.as_ref()).indent(true);
+    assert!(Arc::ptr_eq(plan, &after), "{shown}");
+    Ok(())
+}
+
+/// `plan` with a projection that keeps every column between its merge and its top-K.
+fn with_projection_below_the_merge(
+    plan: Arc<dyn ExecutionPlan>,
+) -> TestResult<Arc<dyn ExecutionPlan>> {
+    let plan = plan.transform_up(|node| {
+        let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let schema = merge.input().schema();
+        let columns = schema.fields().iter().enumerate().map(|(index, field)| {
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+            (column, field.name().clone())
+        });
+        let projection =
+            ProjectionExec::try_new(columns.collect::<Vec<_>>(), Arc::clone(merge.input()))?;
+        let above = SortPreservingMergeExec::new(merge.expr().clone(), Arc::new(projection));
+        Ok(Transformed::yes(
+            Arc::new(above.with_fetch(merge.fetch())) as _
+        ))
+    })?;
+    assert!(plan.transformed, "no merge");
+    Ok(plan.data)
+}
+
+test_on_data_store!(a_top_k_by_a_float_keeps_its_plan);
+/// The top-K's filter takes -0.0 and 0.0 for equal and the sort does not, so with more
+/// than one sort column the rows it drops would depend on the order they arrive in.
+async fn a_top_k_by_a_float_keeps_its_plan(fixture: common::TestFixture) -> TestResult<()> {
+    let ctx = session(false);
+    let table = create_table(&fixture, &ctx, vec![], 0).await?;
+    for n in 0..6_i64 {
+        common::insert_batch(&table, batch([(Some(n), None, n)])).await?;
+    }
+    for order in ["float, id", "ts DESC, float, id"] {
+        let sql = format!("SELECT id FROM {TABLE} ORDER BY {order} LIMIT 2");
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        assert_eq!(heaps(&plan), [true], "ORDER BY {order}, before the rule");
+        assert_unchanged(&plan)?;
     }
     Ok(())
 }
@@ -301,15 +358,11 @@ async fn a_merge_that_also_sorts_by_the_branch_keeps_its_plan(
     let without = session(false);
     without.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
     for limit in [2, 50, 1025] {
-        let plan = without
-            .sql(&sql(limit))
-            .await?
-            .create_physical_plan()
-            .await?;
+        let plan = without.sql(&sql(limit)).await?;
+        let plan = plan.create_physical_plan().await?;
         assert_eq!(heaps(&plan), [true], "LIMIT {limit}, before the rule");
-        let after =
-            CayenneTopKFileOrder::new().optimize(Arc::clone(&plan), &ConfigOptions::default())?;
-        assert!(Arc::ptr_eq(&plan, &after), "LIMIT {limit}");
+        assert_unchanged(&plan)?;
+        assert_unchanged(&with_projection_below_the_merge(plan)?)?;
     }
     let plan = ctx.sql(&sql(50)).await?.create_physical_plan().await?;
     let shown = displayable(plan.as_ref()).indent(true).to_string();
