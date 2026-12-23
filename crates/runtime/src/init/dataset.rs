@@ -3070,7 +3070,24 @@ impl Runtime {
             ));
         }
 
-        if ds.has_full_text_column() {
+        // Cayenne's native index needs no wrapper: the acceleration writes and
+        // reads it, and it requires no primary key. It keeps its runs in the
+        // state location, so the Tantivy storage settings do not apply.
+        if ds.has_full_text_column() && ds.uses_native_full_text(self.cayenne_vnext) {
+            for column in &ds.columns {
+                let Some(config) = column.full_text_search.as_ref().filter(|c| c.enabled) else {
+                    continue;
+                };
+                if config.index_store.is_some() || config.index_directory.is_some() {
+                    tracing::warn!(
+                        "Dataset '{}' column '{}' sets `full_text_search.index_store` or `index_directory`, which Cayenne's native full-text index ignores: it keeps its index in `runtime.state.location`. Remove these settings.",
+                        ds.name,
+                        column.name
+                    );
+                }
+            }
+        }
+        if ds.has_full_text_column() && !ds.uses_native_full_text(self.cayenne_vnext) {
             #[cfg(feature = "elasticsearch")]
             if ds.fts_engine() == Some("elasticsearch") {
                 use crate::search::full_text::elasticsearch::ElasticsearchFullTextConnector;

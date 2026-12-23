@@ -1185,13 +1185,8 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<Option<String>> {
-        self.add_new_snapshot_files_and_advance_counters_under(
-            files,
-            None,
-            &[(key, counters)],
-            None,
-        )
-        .await
+        self.add_new_snapshot_files_and_advance_counters_under(files, &[], &[(key, counters)], None)
+            .await
     }
 
     /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
@@ -1209,7 +1204,7 @@ impl ObjectNativeCatalog {
     pub async fn add_new_snapshot_files_and_advance_counters_under(
         &self,
         files: &[crate::metadata::SnapshotFile],
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         groups: &[(&str, &[(String, i64)])],
         gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
@@ -1238,7 +1233,7 @@ impl ObjectNativeCatalog {
             .add_new_snapshot_files_and_advance_counters(
                 &first.table_id,
                 files,
-                full_text_run,
+                full_text_runs,
                 groups,
                 gate,
             )

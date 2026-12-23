@@ -376,7 +376,6 @@ impl Domain {
             let slot = Arc::clone(&self.inner);
             // Spawned, so a cancelled caller cannot strand the lent writer.
             let commit = tokio::spawn(async move {
-                let _lending = lending;
                 let mut flight = flight;
                 // A panic while the commit is sent is caught here, so the lent
                 // writer is returned and the log is read back. Uncaught, the
@@ -400,13 +399,25 @@ impl Domain {
                         }
                     }
                 });
-                let mut inner = slot.take_for_flush().await;
-                inner.end_flight(flight, sent).await;
-                #[cfg(test)]
-                if let Some(hook) = slot.in_commit_return.lock().take() {
-                    hook(&slot);
+                {
+                    let mut inner = slot.take_for_flush().await;
+                    // Declared after the state, so it drops first, by a panic
+                    // too: once the state is returned the next commit can
+                    // start, and this would end that commit's lending.
+                    let _lending = lending;
+                    inner.end_flight(flight, sent).await;
+                    #[cfg(test)]
+                    if let Some(hook) = slot.in_commit_return.lock().take() {
+                        hook(&slot);
+                    }
                 }
-                drop(inner);
+                #[cfg(test)]
+                {
+                    let pause = slot.after_commit_return.lock().take();
+                    if let Some(pause) = pause {
+                        pause.await;
+                    }
+                }
             });
             if let Err(error) = commit.await {
                 return Err(invalid(format!("a commit did not finish: {error}")));

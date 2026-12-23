@@ -105,14 +105,14 @@ pub use runtime_acceleration::BootstrapStatus;
 pub use types::{AccelerationSource, AcceleratorEngineRegistry};
 
 /// The Cayenne engine's runtime-level settings.
-///
-/// Fields are named for the `runtime.params` key they come from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CayenneRuntimeConfig {
     /// `runtime.params.cayenne_footer_cache_mb`: how much the engine may spend on its
     /// Vortex footer-metadata cache. `None` when the operator set none, which is distinct
     /// from `Some(0)` — no footer cache at all.
     pub footer_cache_mb: Option<usize>,
+    /// Compression for disk spills in Cayenne maintenance sessions.
+    pub spill_compression: datafusion::config::SpillCompression,
     /// The cluster membership of the `spiced` process, from `--role`: `None` for a
     /// server or sidecar.
     pub cluster_role: Option<runtime_component::ClusterRole>,
