@@ -117,9 +117,11 @@ fn default_compressor() -> BtrBlocksCompressorBuilder {
 /// A data block is the smallest unit Vortex reads, and without a cap a string column's block holds
 /// 8,192 rows whatever their width: about 12.5 MiB for ~3 KB JSON documents, all of which a
 /// one-row lookup reads and copies (spiceai/spiceai#15323). Over the cap a block is split into
-/// power-of-two row counts; encodings are still chosen once per 8,192 rows. At 4 MiB a ~3 KB/row
-/// column reads ~7.5x fewer bytes per lookup for ~7% more bytes on disk; a column whose blocks
-/// are under the cap (rows under 512 bytes) is written exactly as without it.
+/// power-of-two row counts. Each block, split or not, replays the encodings its column chose for
+/// earlier blocks while they still fit, rather than searching again (Vortex's per-column plan
+/// reuse). At 4 MiB a ~3 KB/row column reads ~7.5x fewer bytes per lookup for ~7% more bytes on
+/// disk; a column whose blocks are under the cap (rows under 512 bytes) is written exactly as
+/// without it.
 const DATA_BLOCK_MAX_BYTES: u64 = 4 << 20;
 
 /// A write strategy that compresses with `compressor`.
