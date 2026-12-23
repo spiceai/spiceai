@@ -1341,6 +1341,100 @@ mod tests {
         assert_eq!(read_file(file_without_reuse, &batch).await, batch);
     }
 
+    /// The rows of each string array [`RecordedFsst`] compressed, other than samples.
+    static STRING_COMPRESSIONS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    /// FSST, chosen for every string array, that records what it compresses.
+    #[derive(Debug)]
+    struct RecordedFsst;
+
+    impl vortex::compressor::Scheme for RecordedFsst {
+        fn scheme_name(&self) -> &'static str {
+            "spice.test.recorded_fsst"
+        }
+
+        fn matches(&self, canonical: &vortex::array::Canonical) -> bool {
+            matches!(canonical, vortex::array::Canonical::VarBinView(_))
+        }
+
+        fn produced_encodings(&self) -> Vec<vortex::array::ArrayId> {
+            vortex::compressor::Scheme::produced_encodings(&string::FSSTScheme)
+        }
+
+        fn num_children(&self) -> usize {
+            vortex::compressor::Scheme::num_children(&string::FSSTScheme)
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> vortex_compressor::scheme::CompressionEstimate {
+            vortex_compressor::scheme::CompressionEstimate::Verdict(
+                vortex_compressor::scheme::EstimateVerdict::AlwaysUse,
+            )
+        }
+
+        fn compress(
+            &self,
+            compressor: &vortex_btrblocks::CascadingCompressor,
+            data: &vortex_btrblocks::ArrayAndStats,
+            compress_ctx: vortex_btrblocks::CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<vortex::array::ArrayRef> {
+            if !compress_ctx.is_sample() {
+                STRING_COMPRESSIONS
+                    .lock()
+                    .expect("no compression panicked")
+                    .push(data.array().len());
+            }
+            vortex::compressor::Scheme::compress(
+                &string::FSSTScheme,
+                compressor,
+                data,
+                compress_ctx,
+                exec_ctx,
+            )
+        }
+    }
+
+    /// A column searches again after 8 replays. When the search picks the encoding that was just
+    /// replayed, the write keeps the replayed block instead of compressing it a second time (the
+    /// Vortex fork's fix to its plan reuse: `docs/dev/fork_patches.md`, vortex). A write that
+    /// searches every block compresses each once, so reuse must not compress more than it does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_compresses_no_data_block_again_for_reusing_its_encoding() {
+        let blocks = 20;
+        let batch = keyed_strings(blocks * 8192, 200);
+        let mut compressions = Vec::new();
+        for reuse in [false, true] {
+            let mut strategy = write_strategy(
+                full_compressor_for(&CompressionStrategy::Btrblocks).with_new_scheme(&RecordedFsst),
+            );
+            if !reuse {
+                strategy = strategy.with_plan_reuse(None);
+            }
+            let (file, _) = write_file(Some(strategy), &batch).await;
+            assert_eq!(read_file(file, &batch).await, batch);
+            let mut rows =
+                std::mem::take(&mut *STRING_COMPRESSIONS.lock().expect("no compression panicked"));
+            rows.sort_unstable();
+            compressions.push(rows);
+        }
+        let [searching, reusing] = &compressions[..] else {
+            unreachable!("one entry per write")
+        };
+        assert!(
+            searching.iter().filter(|rows| **rows == 8192).count() >= blocks,
+            "the write that searches must compress each of the {blocks} data blocks: {searching:?}"
+        );
+        assert_eq!(
+            reusing, searching,
+            "rows of every string array compressed, with and without reuse"
+        );
+    }
+
     /// Reads a file written by [`write_file`] back as one batch with `like`'s schema.
     async fn read_file(
         file: vortex::buffer::ByteBuffer,
