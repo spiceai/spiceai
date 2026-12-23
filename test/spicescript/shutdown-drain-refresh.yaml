@@ -8,7 +8,8 @@ description: >
   reads its state back. Every shutdown drain still succeeds: no
   "Change generations remain fenced", drain timeout, or failed table cleanup.
   Restarted with the source down, so no refresh can repair them, every dataset
-  holds 100 keys once each, every row a version the writer wrote, and each full
+  holds 100 keys once each, every row in the writer's form (`initial`, or
+  `round r` at 2025-01-01 + r seconds, r in a cycle's window), and each full
   refresh one round whole. With the source back, every dataset converges to
   the source's rows. Regression test for #16656.
 
@@ -113,8 +114,8 @@ steps:
   - assert-log: { lacks: 'remain fenced|still draining|Failed to clean up' }
 
   # What the shutdowns left, with the source down so no refresh can repair it:
-  # each key once, every row a version the writer wrote, and each full refresh
-  # one round. Each dataset serves from its acceleration first (its status can
+  # each key once, every row in the writer's form, and each full refresh one
+  # round. Each dataset serves from its acceleration first (its status can
   # be Error, the source being down), then is asked once.
   # NULL-safe: a NULL column counts as a foreign version.
   - stop-source: src
