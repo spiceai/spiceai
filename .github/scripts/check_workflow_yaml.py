@@ -359,13 +359,7 @@ def check_ci_role_jobs(document: dict) -> list[str]:
             label = step.get("name") or f"step {position}"
             if STORE_DOWNLOAD.search(str(step.get("run", ""))):
                 downloaded_if = _conjuncts(step.get("if", "")) or []
-                rest = steps[position:]
-                while rest and (
-                    "actions/download-artifact" in str(rest[0].get("uses", ""))
-                    or STORE_DOWNLOAD.search(str(rest[0].get("run", "")))
-                ):
-                    rest = rest[1:]
-                if not rest or rest[0].get("uses") != VERIFY_ACTION:
+                if _step_after_downloads(steps, position).get("uses") != VERIFY_ACTION:
                     problems.append(
                         f"job `{name}` step `{label}` downloads from the CI object store, and the next step "
                         f"does not verify it with `{VERIFY_ACTION}`, so a full-role job would run a file "
@@ -378,18 +372,8 @@ def check_ci_role_jobs(document: dict) -> list[str]:
                     f"job `{name}` step `{label}` runs setup-spiced without `verify: ${{{{ steps.ci-role.outputs.full }}}}`, "
                     "so with the full roles it would run a spiced nobody checked"
                 )
-            condition = str(step.get("if", "")).strip()
-            conjuncts = _conjuncts(condition)
-            if step.get("uses") == VERIFY_ACTION and step.get("if") is not None and (
-                conjuncts is None
-                or conjuncts[0] not in ("steps.ci-role.outputs.full == 'true'", "github.ref == 'refs/heads/trunk'")
-                # Past the gate, only a test that a step produced something to verify, or a condition
-                # the download it verifies also runs only under.
-                or not all(
-                    re.fullmatch(r"steps\.[\w-]+\.outputs\.[\w-]+ != ''", c) or c in downloaded_if
-                    for c in conjuncts[1:]
-                )
-                or re.search(r"(?<![\w.-])env\s*[.\[]", condition)
+            if step.get("uses") == VERIFY_ACTION and _verification_can_be_skipped(
+                step, ("steps.ci-role.outputs.full == 'true'", REF_IS_TRUNK), downloaded_if
             ):
                 problems.append(
                     f"job `{name}` step `{label}` verifies only `if: {step.get('if')}`; gate it on "
@@ -490,6 +474,122 @@ def _chooses_a_role_for_builds_only(job: object) -> bool:
         and steps[0].get("id") == "ci-role"
         and not (steps[0].get("with") or {}).get("images")
     )
+
+
+REF_IS_TRUNK = "github.ref == 'refs/heads/trunk'"
+REF_IS_NOT_TRUNK = "github.ref != 'refs/heads/trunk'"
+# Actions that take a prebuilt tool from the CI object store, at trunk's keys on trunk, and run
+# it unverified unless the job holds the full CI roles: the ones that read it, and the ones that
+# use one of those. setup-spiced is not one: it verifies every spiced it reads at trunk's keys.
+# The first three build the tool from the checkout when their inputs say so.
+STORE_TOOL_ACTIONS_WITH_A_SWITCH = tuple(
+    f"$/.github/actions/{name}" for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator")
+)
+STORE_TOOL_ACTIONS = STORE_TOOL_ACTIONS_WITH_A_SWITCH + tuple(
+    f"$/.github/actions/{name}" for name in ("build-tool", "setup-spicescript")
+)
+
+
+def _step_after_downloads(steps: list[dict], position: int) -> dict:
+    """The step after the store download at `position` (from 1), past any other download of the
+    same file: the store's again, or the run's own artifact. Empty when the job ends there."""
+    rest = steps[position:]
+    while rest and (
+        "actions/download-artifact" in str(rest[0].get("uses", "")) or STORE_DOWNLOAD.search(str(rest[0].get("run", "")))
+    ):
+        rest = rest[1:]
+    return rest[0] if rest else {}
+
+
+def _verification_can_be_skipped(step: dict, gates: tuple[str, ...], downloaded_if: list[str]) -> bool:
+    """Whether a verification step's `if:` can turn it off where the file still runs.
+
+    It may hold one of `gates` first. Past the gate, only a test that a step produced something
+    to verify, or a condition the download it verifies also runs only under. No `env` value
+    anywhere: an earlier step can change one.
+    """
+    if step.get("if") is None:
+        return False
+    condition = str(step.get("if", "")).strip()
+    conjuncts = _conjuncts(condition)
+    return bool(
+        conjuncts is None
+        or conjuncts[0] not in gates
+        or not all(re.fullmatch(r"steps\.[\w-]+\.outputs\.[\w-]+ != ''", c) or c in downloaded_if for c in conjuncts[1:])
+        or re.search(r"(?<![\w.-])env\s*[.\[]", condition)
+    )
+
+
+def _reads_no_tool_from_the_store_on_trunk(step: dict) -> bool:
+    """Whether a step that uses one of `STORE_TOOL_ACTIONS` is kept off trunk, or builds its tool there."""
+    if _requires(step.get("if", ""), REF_IS_NOT_TRUNK):
+        return True
+    if step.get("uses") not in STORE_TOOL_ACTIONS_WITH_A_SWITCH:
+        return False
+    given = step.get("with") or {}
+    download = re.sub(r"\s+", " ", str(given.get("download_from_minio", "")).strip())
+    return (
+        str(given.get("force_rebuild", "")).strip().lower() == "true"
+        or download.lower() == "false"
+        or download == f"${{{{ {REF_IS_NOT_TRUNK} }}}}"
+    )
+
+
+def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
+    """Report a job whose token can write the repository and that takes a file from the CI
+    object store on trunk without verifying it.
+
+    Trunk's runs share their keys in the store, and the store takes writes from more than
+    trunk, so on trunk such a job runs the file only if the build that stored it attested it:
+    the next step verifies it, as a CI role job's does (`check_ci_role_jobs`, which holds those
+    jobs to it on the role they choose). A download whose `if:` keeps it off trunk reads the
+    run's own prefix, where nothing is attested, and is left alone. An action that takes its
+    tool from the store (`STORE_TOOL_ACTIONS`) has to build it from the checkout on trunk, or
+    stay off trunk.
+
+    Not followed: a download that a script file makes.
+    """
+    jobs = document.get("jobs")
+    if not isinstance(jobs, dict):
+        return []
+    role_jobs = set(ci_role_jobs(document))
+    problems = []
+    for name, job in jobs.items():
+        if not isinstance(job, dict) or name in role_jobs:
+            continue
+        if not _token_can_write_the_repository(job, document.get("permissions")):
+            continue
+        steps = _steps(job)
+        for position, step in enumerate(steps, start=1):
+            label = step.get("name") or f"step {position}"
+            if step.get("uses") in STORE_TOOL_ACTIONS and not _reads_no_tool_from_the_store_on_trunk(step):
+                switch = (
+                    f"have it build the tool there (`download_from_minio: ${{{{ {REF_IS_NOT_TRUNK} }}}}`)"
+                    if step.get("uses") in STORE_TOOL_ACTIONS_WITH_A_SWITCH
+                    else f"keep the step off trunk with `{REF_IS_NOT_TRUNK}` in its `if:`"
+                )
+                problems.append(
+                    f"job `{name}` step `{label}` uses `{step.get('uses')}` with a token that can write the "
+                    "repository; on trunk that action runs a tool it took from the CI object store without "
+                    f"verifying it, so {switch}"
+                )
+            if not STORE_DOWNLOAD.search(str(step.get("run", ""))) or _requires(step.get("if", ""), REF_IS_NOT_TRUNK):
+                continue
+            verify = _step_after_downloads(steps, position)
+            if verify.get("uses") != VERIFY_ACTION:
+                problems.append(
+                    f"job `{name}` step `{label}` downloads from the CI object store with a token that can write "
+                    f"the repository, and the next step does not verify it with `{VERIFY_ACTION}`, so on trunk the "
+                    f"job would run a file the store took from off trunk; verify it, or keep the download off "
+                    f"trunk with `{REF_IS_NOT_TRUNK}` in its `if:`"
+                )
+            elif _verification_can_be_skipped(verify, (REF_IS_TRUNK,), _conjuncts(step.get("if", "")) or []):
+                problems.append(
+                    f"job `{name}` step `{verify.get('name') or 'after ' + label}` verifies a store download only "
+                    f"`if: {verify.get('if')}`; gate it on `{REF_IS_TRUNK}` first, then only on conditions of the "
+                    "download, and on no `env` value, which an earlier step can change"
+                )
+    return problems
 
 
 def check_share_off_trunk(jobs: dict) -> list[str]:
@@ -1051,6 +1151,7 @@ def check_workflow(text: str) -> list[str]:
         problems.extend(check_untrusted_expansions(document, jobs))
         problems.extend(check_ci_role_jobs(document))
         problems.extend(check_attested_builds(jobs, document.get("permissions")))
+        problems.extend(check_store_downloads_with_a_write_token(document))
         problems.extend(check_share_off_trunk(jobs))
         problems.extend(check_app_store_credentials(jobs))
         problems.extend(check_mac_store_credentials(jobs))

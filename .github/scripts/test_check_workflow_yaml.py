@@ -890,6 +890,245 @@ class CheckAttestedBuildsTest(unittest.TestCase):
                     self.assertNotIn("id-token", job.get("permissions") or {})
 
 
+class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
+    DOC = (
+        "on: push\n{workflow}jobs:\n  test:\n    runs-on: ubuntu-24.04\n{permissions}    steps:\n"
+        "      - name: Download\n{download_if}"
+        "        run: bash .github/scripts/mc_cp.sh \"spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst\" ./x.tar.zst\n"
+        "{between}{verify}"
+        "      - name: Run\n        run: cargo nextest run --archive-file ./x.tar.zst\n"
+    )
+    WRITE = "    permissions:\n      contents: write\n"
+    READ = "    permissions:\n      contents: read\n      id-token: write\n"
+    FALLBACK = "      - name: Fallback\n        uses: actions/download-artifact@v8\n"
+
+    @staticmethod
+    def verify(condition=None):
+        gate = "" if condition is None else f"        if: {condition}\n"
+        return (
+            f"      - name: Verify\n{gate}        uses: {check_workflow_yaml.VERIFY_ACTION}\n"
+            "        with:\n          file: ./x.tar.zst\n          signer-workflow: .github/workflows/build.yml\n"
+        )
+
+    def problems(self, permissions=WRITE, download_if="", between="", verify="", workflow="", text=None):
+        text = (text or self.DOC).replace("{workflow}", workflow).replace("{permissions}", permissions)
+        text = text.replace("{download_if}", download_if).replace("{between}", between).replace("{verify}", verify)
+        return [p for p in check_workflow_yaml.check_workflow(text) if "store" in p]
+
+    def test_a_store_download_is_verified_before_a_job_with_a_write_token_runs_it(self):
+        found = self.problems()
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("job `test` step `Download` downloads from the CI object store with a token that can write", found[0])
+        for condition in (None, "github.ref == 'refs/heads/trunk'"):
+            with self.subTest(condition=condition):
+                self.assertEqual(self.problems(verify=self.verify(condition)), [])
+
+    def test_the_verification_is_the_next_step_past_the_runs_own_artifact(self):
+        self.assertEqual(self.problems(between=self.FALLBACK, verify=self.verify()), [])
+        # After the file ran is too late, and so is after a step that could change it.
+        late = self.DOC.replace("{between}{verify}", "").rstrip("\n") + "\n" + self.verify()
+        self.assertEqual(len(self.problems(text=late)), 1)
+        moved = "      - name: Rename\n        run: mv ./other.tar.zst ./x.tar.zst\n"
+        self.assertEqual(len(self.problems(between=moved, verify=self.verify())), 1)
+
+    def test_a_job_whose_token_cannot_write_is_not_held_to_it(self):
+        self.assertEqual(self.problems(permissions=self.READ), [])
+
+    def test_the_token_is_read_from_the_job_then_the_workflow_then_the_default(self):
+        for workflow, expected in (
+            ("", 1),
+            ("permissions: write-all\n", 1),
+            ("permissions:\n  contents: write\n", 1),
+            ("permissions:\n  contents: read\n", 0),
+            ("permissions: {}\n", 0),
+        ):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(len(self.problems(permissions="", workflow=workflow)), expected)
+        # The job's own permissions win over the workflow's.
+        self.assertEqual(self.problems(permissions=self.READ, workflow="permissions: write-all\n"), [])
+        self.assertEqual(len(self.problems(workflow="permissions:\n  contents: read\n")), 1)
+
+    def test_a_download_kept_off_trunk_needs_no_verification(self):
+        off_trunk = "        if: steps.share.outputs.endpoint != '' && github.ref != 'refs/heads/trunk'\n"
+        self.assertEqual(self.problems(download_if=off_trunk), [])
+        for can_run_on_trunk in (
+            "        if: steps.share.outputs.endpoint != ''\n",
+            "        if: steps.share.outputs.endpoint != '' || github.ref != 'refs/heads/trunk'\n",
+            "        if: github.ref == 'refs/heads/trunk'\n",
+        ):
+            with self.subTest(download_if=can_run_on_trunk):
+                self.assertEqual(len(self.problems(download_if=can_run_on_trunk)), 1)
+
+    def test_a_verification_an_if_can_skip_on_trunk_is_reported(self):
+        download_if = "        if: inputs.mode == 'caller' && env.HAS_STORE == 'true'\n"
+        for condition in (
+            "github.ref == 'refs/heads/trunk'",
+            "github.ref == 'refs/heads/trunk' && inputs.mode == 'caller'",
+            "github.ref == 'refs/heads/trunk' && steps.fetch.outputs.path != ''",
+        ):
+            with self.subTest(accepted=condition):
+                self.assertEqual(self.problems(download_if=download_if, verify=self.verify(condition)), [])
+        for condition in (
+            # No gate on trunk first.
+            "inputs.mode == 'caller'",
+            "inputs.mode == 'caller' && github.ref == 'refs/heads/trunk'",
+            # A role step this job does not have: the condition is never true.
+            "steps.ci-role.outputs.full == 'true'",
+            # A condition the download does not have, an `env` value, and a way around the gate.
+            "github.ref == 'refs/heads/trunk' && inputs.verify == 'true'",
+            "github.ref == 'refs/heads/trunk' && env.HAS_STORE == 'true'",
+            "github.ref == 'refs/heads/trunk' || inputs.mode == 'caller'",
+            "github.ref != 'refs/heads/trunk'",
+        ):
+            with self.subTest(reported=condition):
+                found = self.problems(download_if=download_if, verify=self.verify(condition))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("job `test` step `Verify` verifies a store download only", found[0])
+
+    TOOL = (
+        "on: push\n{workflow}jobs:\n  bench:\n    runs-on: ubuntu-24.04\n{permissions}    steps:\n"
+        "      - name: Build testoperator\n{condition}        uses: {action}\n{given}"
+        "      - run: testoperator run bench\n"
+    )
+
+    def tool_problems(self, action="$/.github/actions/build-testoperator", given="", condition="", permissions=WRITE):
+        text = self.TOOL.replace("{workflow}", "").replace("{permissions}", permissions).replace("{action}", action)
+        return [p for p in check_workflow_yaml.check_workflow(text.replace("{given}", given).replace("{condition}", condition)) if "store" in p]
+
+    def test_an_action_that_takes_its_tool_from_the_store_builds_it_on_trunk_for_a_write_token(self):
+        for action in check_workflow_yaml.STORE_TOOL_ACTIONS:
+            for given in ("", "        with:\n          install_to_system_path: 'true'\n", "        with:\n          download_from_minio: 'true'\n"):
+                with self.subTest(action=action, given=given):
+                    found = self.tool_problems(action=action, given=given)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(f"job `bench` step `Build testoperator` uses `{action}` with a token that can write", found[0])
+            with self.subTest(action=action, case="kept off trunk"):
+                self.assertEqual(self.tool_problems(action=action, condition="        if: github.ref != 'refs/heads/trunk'\n"), [])
+                self.assertEqual(len(self.tool_problems(action=action, condition="        if: github.ref == 'refs/heads/trunk'\n")), 1)
+            with self.subTest(action=action, case="a token that cannot write"):
+                self.assertEqual(self.tool_problems(action=action, permissions=self.READ), [])
+        switches = (
+            "        with:\n          download_from_minio: ${{ github.ref != 'refs/heads/trunk' }}\n",
+            "        with:\n          download_from_minio: 'false'\n",
+            "        with:\n          download_from_minio: false\n",
+            "        with:\n          force_rebuild: 'true'\n",
+        )
+        for action in check_workflow_yaml.STORE_TOOL_ACTIONS_WITH_A_SWITCH:
+            for given in switches:
+                with self.subTest(action=action, accepted=given):
+                    self.assertEqual(self.tool_problems(action=action, given=given), [])
+            for given in (
+                "        with:\n          download_from_minio: ${{ github.ref == 'refs/heads/trunk' }}\n",
+                "        with:\n          download_from_minio: ${{ inputs.fast }}\n",
+                "        with:\n          force_rebuild: ${{ inputs.rebuild }}\n",
+            ):
+                with self.subTest(action=action, reported=given):
+                    self.assertEqual(len(self.tool_problems(action=action, given=given)), 1)
+        # The other two have no such inputs, so naming one changes nothing.
+        for action in set(check_workflow_yaml.STORE_TOOL_ACTIONS) - set(check_workflow_yaml.STORE_TOOL_ACTIONS_WITH_A_SWITCH):
+            for given in switches:
+                with self.subTest(action=action, ignored=given):
+                    self.assertEqual(len(self.tool_problems(action=action, given=given)), 1)
+        # An action that reads no tool there, or verifies it, is not held.
+        self.assertEqual(self.tool_problems(action=check_workflow_yaml.SETUP_SPICED), [])
+        self.assertEqual(self.tool_problems(action="$/.github/actions/setup-rust"), [])
+
+    def test_every_action_that_names_the_stores_binaries_is_one_the_rule_knows(self):
+        actions = Path(__file__).resolve().parents[1] / "actions"
+        texts = {path.parent.name: path.read_text() for path in actions.glob("*/action.yml")}
+        # Named there: an action whose file holds a key of the artifacts or build bucket.
+        named = {name for name, text in texts.items() if re.search(r"spice-minio/(?:build|artifacts)/", text)}
+        through = set(named)
+        while True:
+            more = {
+                name for name, text in texts.items()
+                if name not in through and any(re.search(rf"uses:\s*\$/\.github/actions/{re.escape(n)}\s*$", text, re.M) for n in through)
+            }
+            if not more:
+                break
+            through |= more
+        readers = {action.rsplit("/", 1)[1] for action in check_workflow_yaml.STORE_TOOL_ACTIONS}
+        # setup-spiced verifies what it reads at trunk's keys; build-release-binaries only writes.
+        self.assertEqual(through, readers | {"setup-spiced", "build-release-binaries"})
+        self.assertNotRegex(texts["build-release-binaries"], r"\bmc\s+cp\s+(?:-\S+\s+)*[\"']?spice-minio/")
+        spiced = yaml.safe_load(texts["setup-spiced"])["runs"]["steps"]
+        verify = [step.get("if") for step in spiced if step.get("uses") == check_workflow_yaml.VERIFY_ACTION]
+        self.assertEqual(verify, ["steps.locate.outputs.trunk == 'true' || inputs.verify == 'true'"])
+        # None of the readers verifies; with the full CI roles each builds from the checkout,
+        # and the three with a switch also do when their inputs say so.
+        for name in readers:
+            self.assertNotIn("verify-attestation", texts[name], name)
+        for action in check_workflow_yaml.STORE_TOOL_ACTIONS_WITH_A_SWITCH:
+            self.assertIn(
+                "if: inputs.download_from_minio == 'true' && inputs.force_rebuild != 'true' && env.CI_ROLE_FULL != 'true'\n",
+                texts[action.rsplit("/", 1)[1]],
+                action,
+            )
+        self.assertIn("      if: env.CI_ROLE_FULL != 'true'\n", texts["build-tool"])
+        self.assertRegex(texts["setup-spicescript"], r"uses: \$/\.github/actions/build-tool\n")
+
+    def test_a_ci_role_job_is_held_by_its_own_rule_alone(self):
+        download = (
+            "      - name: Download\n"
+            "        run: bash .github/scripts/mc_cp.sh \"spice-minio/build/${CI_STORE_PREFIX?}x.tar.zst\" ./x.tar.zst\n"
+        )
+        document = REUSABLE_CI_ROLE.replace("    steps:\n", "    permissions:\n      contents: write\n      id-token: write\n    steps:\n", 1)
+        self.assertNotEqual(document, REUSABLE_CI_ROLE)
+        found = [
+            p for p in check_workflow_yaml.check_workflow(document.replace("{steps}", CHOOSE + ASSUME.format(role=CHOSEN) + download))
+            if "downloads from the CI object store" in p
+        ]
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("so a full-role job would run a file", found[0])
+
+    def test_the_github_tests_verify_the_callers_archive_on_trunk(self):
+        # integration.yml's `test-github` hands its build's archive to integration_github.yml
+        # through the store. On trunk that key is one trunk's runs share, and the job that runs
+        # the archive holds `contents: write`, the organization App token and an OIDC token.
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        text = (workflows / "integration_github.yml").read_text()
+        steps = yaml.safe_load(text)["jobs"]["integration"]["steps"]
+        names = [step.get("name") for step in steps]
+        download = names.index("Download the caller's test archive from local MinIO")
+        verify = steps[download + 1]
+        self.assertEqual(verify.get("uses"), check_workflow_yaml.VERIFY_ACTION)
+        self.assertEqual(verify.get("if"), "github.ref == 'refs/heads/trunk' && inputs.integration == 'caller'")
+        archive = "./integration_tests/github_integration_tests.tar.zst"
+        self.assertEqual(
+            verify.get("with"),
+            {"file": archive, "signer-workflow": ".github/workflows/integration.yml", "source-commit": "${{ github.sha }}"},
+        )
+        # The file it verifies is the one the download writes and the one the tests run from.
+        self.assertTrue(steps[download]["run"].rstrip().endswith(" " + archive))
+        runs = [step["run"] for step in steps if "nextest run" in str(step.get("run", ""))]
+        self.assertEqual(len(runs), 1)
+        self.assertIn(f"--archive-file {archive}", runs[0])
+        # Nothing between the verification and the run writes that file again on trunk: the
+        # artifact fallback is the only later download, and `Name the archive` moves only its file.
+        later = steps[download + 2 : names.index("Run every GitHub connector integration test")]
+        writers = [s.get("name") for s in later if "integration_tests" in str(s.get("run", "")) + str(s.get("with", ""))]
+        self.assertEqual(writers, ["Download the caller's test archive", "Name the archive"])
+        self.assertEqual(later[0].get("if"), "inputs.integration == 'caller' && env.HAS_RUSTFS_ACCESS != 'true'")
+        # The build attests that archive under the conditions it stores it at trunk's key.
+        build = yaml.safe_load((workflows / "integration.yml").read_text())["jobs"]["build"]["steps"]
+        attest = [s for s in build if str(s.get("uses", "")).startswith("actions/attest-build-provenance@")]
+        self.assertEqual([s.get("with") for s in attest], [{"subject-path": "./integration_tests.tar.zst"}])
+        self.assertTrue(check_workflow_yaml._requires(attest[0].get("if"), "env.CI_STORE_PREFIX == ''"))
+        upload = build[build.index(attest[0]) + 1]
+        self.assertIn("mc_cp.sh ./integration_tests.tar.zst ", upload["run"])
+        # Without the step the rule reports the download.
+        start = text.index("      - name: Verify the caller's test archive's build attestation\n")
+        end = text.index("      - name: Download the caller's test archive\n")
+        removed = text[:start] + text[end:]
+        found = [p for p in check_workflow_yaml.check_workflow(removed) if "store" in p]
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(
+            "job `integration` step `Download the caller's test archive from local MinIO` downloads from the CI object store",
+            found[0],
+        )
+        self.assertEqual([p for p in check_workflow_yaml.check_workflow(text) if "store" in p], [])
+
+
 class CheckShareOffTrunkTest(unittest.TestCase):
     DOC = (
         "on: push\njobs:\n  build:\n    runs-on: spiceai-macos\n    steps:\n"
