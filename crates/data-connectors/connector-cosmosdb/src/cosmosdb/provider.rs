@@ -62,6 +62,7 @@ use snafu::ResultExt;
 
 use azure_data_cosmos::clients::ContainerClient;
 use azure_data_cosmos::{PartitionKey, Query};
+use data_connector_api::declared_types::with_declared_types;
 
 use super::filter::{Parameters, Translator, property};
 use super::resilience::{CosmosResilienceConfig, ResilienceError, run_with_resilience};
@@ -84,6 +85,8 @@ pub struct CosmosDBTableProviderConfig {
     /// all-null samples that Arrow's JSON inference returns as
     /// [`DataType::Null`]). Defaults to [`UnsupportedTypeAction::Warn`].
     pub unsupported_type_action: UnsupportedTypeAction,
+    /// The types the dataset declares for its columns, applied to the inferred schema.
+    pub declared_types: Option<SchemaRef>,
     pub resilience: CosmosResilienceConfig,
 }
 
@@ -100,6 +103,7 @@ impl CosmosDBTableProviderConfig {
             query: query.into(),
             schema_infer_max_records: DEFAULT_SCHEMA_INFER_MAX_RECORDS,
             unsupported_type_action: UnsupportedTypeAction::Warn,
+            declared_types: None,
             resilience: CosmosResilienceConfig::default(),
         }
     }
@@ -113,6 +117,12 @@ impl CosmosDBTableProviderConfig {
     #[must_use]
     pub fn with_resilience(mut self, resilience: CosmosResilienceConfig) -> Self {
         self.resilience = resilience;
+        self
+    }
+
+    #[must_use]
+    pub fn with_declared_types(mut self, declared_types: Option<SchemaRef>) -> Self {
+        self.declared_types = declared_types;
         self
     }
 
@@ -176,7 +186,8 @@ impl CosmosDBTableProvider {
             .fail();
         }
 
-        let inferred = infer_schema(&samples)?;
+        let inferred =
+            with_declared_types(infer_schema(&samples)?, config.declared_types.as_deref());
         let schema = apply_unsupported_type_action(
             &inferred,
             config.unsupported_type_action,
