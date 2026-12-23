@@ -109,6 +109,25 @@ impl Index for NativeTextIndex {
     fn required_columns(&self) -> Vec<String> {
         vec![self.column.clone()]
     }
+
+    /// The accelerator records the index's runs in the commit that publishes their rows, so
+    /// nothing is left to publish outside the table.
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // Runs ride the data commit, so they show when the table publishes the write: an
+        // overwrite only after its input ends, an append possibly before.
+        if window == spice_table::WriteWindow::ReplaceAll {
+            spice_table::IndexPublication::AfterInputEnds
+        } else {
+            spice_table::IndexPublication::AsItWrites
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
