@@ -50280,6 +50280,10 @@ impl CayenneTableProvider {
         // the rows without them, and a crash then leaves both copies of each
         // replaced key, which replaying the change cannot repair.
         let durable = async {
+            // Before anything is uploaded or committed: a participant that cannot prepare
+            // keeps the write from committing. Dropped, and so abandoned, if the commit
+            // below fails or the publish never runs.
+            let publication = super::publication::prepare(&self.publication_slot).await?;
             let delete_files = match delete_seq {
                 Some(delete_seq) => self
                     .write_file_deletions_for_inlined_insert(
@@ -50299,11 +50303,11 @@ impl CayenneTableProvider {
                     delete_files,
                 )
                 .await?;
-            Ok::<_, Error>(inlined_commit)
+            Ok::<_, Error>((inlined_commit, publication))
         }
         .await;
-        let inlined_commit = match durable {
-            Ok(commit) => commit,
+        let (inlined_commit, publication) = match durable {
+            Ok(committed) => committed,
             Err(error) => {
                 self.release_replaced_inlined_entries(&awaiting_publish);
                 return Err(error);
@@ -50339,6 +50343,7 @@ impl CayenneTableProvider {
             _unpublished_deletes: unpublished_deletes,
             append_slot: Some(append_slot),
             own_append,
+            publication,
         }))
     }
 
@@ -65470,6 +65475,9 @@ pub(crate) struct InlinedWritePublish {
     /// The readers' view of the appended entry, for a pure append whose entry
     /// the inline cache may take at the publish.
     own_append: Option<DecodedInlinedEntry>,
+    /// What the write filled outside the table (its indexes), published under the
+    /// listing fence before the rows become visible.
+    publication: data_publication_api::PreparedSet,
 }
 
 impl InlinedWritePublish {
@@ -65489,6 +65497,7 @@ impl InlinedWritePublish {
             _unpublished_deletes: None,
             append_slot: None,
             own_append: None,
+            publication: data_publication_api::PreparedSet::default(),
         }
     }
 
@@ -65510,6 +65519,8 @@ impl InlinedWritePublish {
         let maintained_aggregate_insert = {
             let _visibility = table.visibility_lock_arc().lock_owned().await;
             let _fence = table.lock_listing_fence_write_owned().await;
+            // The fence holds scans back, so search shows the rows no later than SQL.
+            super::publication::publish(table.table_name(), self.publication).await;
             let _view_guard = table.scan_state_lock.write().await;
             statistics_epoch = table.statistics_epoch();
             table.release_replaced_inlined_entries(&self.awaiting_publish);
