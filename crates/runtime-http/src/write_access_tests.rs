@@ -460,23 +460,26 @@ async fn a_request_body_is_read_up_to_the_authenticated_limit() {
         (StatusCode::OK, format!("[{{\"n\":{OVER_AXUM_DEFAULT}}}]")),
     );
 
-    // `Json`: the request is parsed and reaches the handler, which knows no such model.
-    let chat = serde_json::json!({
-        "model": "missing",
-        "messages": [{"role": "user", "content": literal}],
-    });
-    assert_eq!(
-        post(
-            "/v1/chat/completions",
-            "application/json",
-            Body::from(chat.to_string()),
-        )
-        .await,
-        (
-            StatusCode::NOT_FOUND,
-            "model 'missing' not found".to_string()
-        ),
-    );
+    // `Json`: the request is parsed and reaches the handler, which knows no such model. The route
+    // exists only with the `models` feature.
+    if cfg!(feature = "models") {
+        let chat = serde_json::json!({
+            "model": "missing",
+            "messages": [{"role": "user", "content": literal}],
+        });
+        assert_eq!(
+            post(
+                "/v1/chat/completions",
+                "application/json",
+                Body::from(chat.to_string()),
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                "model 'missing' not found".to_string()
+            ),
+        );
+    }
 
     // No `Content-Length`, so only reading the body shows that it is over the limit.
     let chunk = axum::body::Bytes::from(vec![b' '; MIB]);
