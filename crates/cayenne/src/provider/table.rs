@@ -32,6 +32,7 @@ limitations under the License.
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
 mod native_fts_demo;
+pub use native_fts_demo::TextQueryHold;
 
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
@@ -4318,6 +4319,9 @@ pub struct CayenneTableProvider {
     /// The gates of the steps of every inline flush; see
     /// [`Self::hold_inline_flush_at`].
     inline_flush_gates: Arc<super::inline_flush::InlineFlushGates>,
+    /// Where a test holds native text queries; see
+    /// [`Self::hold_text_queries_after_view`].
+    text_query_gate: Arc<native_fts_demo::TextQueryGate>,
     /// Cached inlined row count. Maintained while the process is running so
     /// append-heavy inline CDC writes don't query the metastore after every
     /// burst just to decide whether to checkpoint.
@@ -18303,6 +18307,7 @@ impl CayenneTableProvider {
             mem_tier_index,
             inline_checkpoint_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             inline_flush_gates: Arc::default(),
+            text_query_gate: Arc::default(),
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
@@ -21414,6 +21419,7 @@ impl CayenneTableProvider {
             mem_tier_index: self.mem_tier_index.as_ref().map(Arc::clone),
             inline_checkpoint_state: Arc::clone(&self.inline_checkpoint_state),
             inline_flush_gates: Arc::clone(&self.inline_flush_gates),
+            text_query_gate: Arc::clone(&self.text_query_gate),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
             mem_tier_pending_superseded: Arc::clone(&self.mem_tier_pending_superseded),
@@ -47315,6 +47321,15 @@ impl CayenneTableProvider {
         step: super::inline_flush::InlineFlushStep,
     ) -> super::inline_flush::InlineFlushHold {
         self.inline_flush_gates.hold(step).await
+    }
+
+    /// Hold every native text query of this table after it captured its scan
+    /// view, before it reads the manifest rows and index runs for that view,
+    /// until the returned hold drops. Exposed for tests of what a text query
+    /// sees when a commit lands between the two.
+    #[doc(hidden)]
+    pub async fn hold_text_queries_after_view(&self) -> native_fts_demo::TextQueryHold {
+        self.text_query_gate.hold().await
     }
 
     /// How many inline flushes discarded their file because their input

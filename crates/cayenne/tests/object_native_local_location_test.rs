@@ -1362,3 +1362,138 @@ async fn text_search_across_a_compaction_in_place(location: &Location) {
         every
     );
 }
+
+/// A text query that captured its scan view before a compaction committed in
+/// place returns exactly the rows of the files it captured, in a local
+/// directory and in an `s3://` bucket. The compaction keeps the snapshot id and
+/// changes its file set, so the query must not pair its view with a file set
+/// read later under the same id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_spanning_a_compaction_in_place_returns_its_view_local() {
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    text_query_spanning_a_compaction_in_place(&Location::Local(directory.path().join("state")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_query_spanning_a_compaction_in_place_returns_its_view_in_a_bucket() {
+    text_query_spanning_a_compaction_in_place(&Location::Bucket(Arc::new(InMemory::new()))).await;
+}
+
+async fn text_query_spanning_a_compaction_in_place(location: &Location) {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+
+    // Three appends, three files, no compaction yet: maintenance is held.
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let maintenance = table
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is scheduled");
+    for append in 0..3_i64 {
+        let (first, last) = (append * 20 + 1, append * 20 + 20);
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO notes SELECT value AS id, CASE WHEN value % 3 = 0 \
+                 THEN 'fizz every' ELSE 'buzz every' END AS body \
+                 FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+    }
+    let (before, appended) = snapshot_and_files(&catalog, name).await;
+    assert_eq!(appended.len(), 3, "fixture: one file per append");
+
+    // The query captures its view, then waits.
+    let mut hold = table.hold_text_queries_after_view().await;
+    let query = {
+        let ctx = ctx.clone();
+        let provider = table.local_text_match("fizz").expect("text match");
+        tokio::spawn(async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await?;
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            Ok::<_, datafusion::error::DataFusionError>(ids)
+        })
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        hold.wait_until_reached(),
+    )
+    .await
+    .expect("the query reached its view within 30s")
+    .expect("the table is open");
+
+    // A compaction commits in place while the query waits.
+    drop(maintenance);
+    let committed = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        table.compact_current_snapshot_small_files(),
+    )
+    .await
+    .expect("the compaction finished within 60s while the query waited")
+    .expect("compact");
+    let after = snapshot_and_files(&catalog, name).await;
+    assert!(committed, "the compaction committed");
+    assert_eq!(after.0, before, "precondition: it committed in place");
+    assert!(
+        appended.is_disjoint(&after.1),
+        "precondition: it replaced the files the query captured: {appended:?} -> {:?}",
+        after.1
+    );
+
+    drop(hold);
+    let ids = query
+        .await
+        .expect("the query task ran")
+        .expect("the text query over its captured view");
+    // Expected from the rule the rows were written by.
+    let fizz: Vec<i64> = (1..=60).filter(|id| id % 3 == 0).collect();
+    assert_eq!(ids, fizz);
+}

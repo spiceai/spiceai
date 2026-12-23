@@ -45,6 +45,67 @@ use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analy
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::on_conflict::PkDeletionSnapshot;
 
+/// Where a test holds every native text query: after it captured its scan
+/// view, before it reads the manifest rows and index runs for that view. See
+/// [`CayenneTableProvider::hold_text_queries_after_view`].
+#[derive(Debug)]
+pub(crate) struct TextQueryGate {
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// How many text queries have reached the gate.
+    entered: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for TextQueryGate {
+    fn default() -> Self {
+        Self {
+            gate: Arc::new(tokio::sync::RwLock::new(())),
+            entered: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+impl TextQueryGate {
+    /// Record that a text query reached the gate, then wait while a test
+    /// holds it.
+    async fn pass(&self) {
+        self.entered.send_modify(|entered| *entered += 1);
+        drop(self.gate.read().await);
+    }
+
+    pub(crate) async fn hold(&self) -> TextQueryHold {
+        let mut entered = self.entered.subscribe();
+        let start = *entered.borrow_and_update();
+        TextQueryHold {
+            _guard: Arc::clone(&self.gate).write_owned().await,
+            entered,
+            start,
+        }
+    }
+}
+
+/// Holds every native text query of a table after it captured its scan view,
+/// until dropped.
+pub struct TextQueryHold {
+    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    entered: tokio::sync::watch::Receiver<u64>,
+    start: u64,
+}
+
+impl TextQueryHold {
+    /// Wait until a text query has reached the gate since the hold was taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table was dropped first.
+    pub async fn wait_until_reached(
+        &mut self,
+    ) -> std::result::Result<(), tokio::sync::watch::error::RecvError> {
+        let start = self.start;
+        self.entered.wait_for(|entered| *entered > start).await?;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct NativeTextQuery {
     table: Arc<CayenneTableProvider>,
@@ -288,6 +349,7 @@ impl NativeTextQuery {
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
+        table.text_query_gate.pass().await;
         let (live, runs) = self.live_files(&view, catalog, store).await?;
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
