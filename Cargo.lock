@@ -19880,6 +19880,7 @@ dependencies = [
  "snafu",
  "spice-table",
  "tantivy",
+ "tantivy-common",
  "tantivy_datafusion_filter",
  "tempfile",
  "tokio",

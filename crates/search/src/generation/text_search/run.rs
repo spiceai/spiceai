@@ -28,7 +28,8 @@ limitations under the License.
 //! | Footer | directory length, then [`MAGIC`] |
 //!
 //! A run never changes once written: the segment carries no delete file, so which of its
-//! documents are visible is decided by whoever opens it.
+//! documents are visible is decided by whoever opens it ([`OpenRun::alive`]). Tantivy then
+//! skips the others as it skips deleted documents, in every query and collector.
 
 use std::collections::HashMap;
 use std::io;
@@ -36,9 +37,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
-use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
-use tantivy::directory::{FileHandle, FileSlice, OwnedBytes, WatchCallback, WatchHandle, WritePtr};
-use tantivy::index::{SegmentId, SegmentMeta};
+use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
+use tantivy::directory::{
+    DirectoryLock, FileHandle, FileSlice, Lock, ManagedDirectory, OwnedBytes, RamDirectory, TerminatingWrite,
+    WatchCallback, WatchHandle, WritePtr,
+};
+use tantivy::index::{SegmentComponent, SegmentId, SegmentMeta};
+use tantivy_common::BitSet;
 use tantivy::schema::Schema;
 use tantivy::{Directory, Index, IndexMeta, IndexSettings};
 
@@ -47,6 +52,8 @@ pub const MAGIC: &[u8; 8] = b"SPTVRUN1";
 const WORD: usize = 8;
 const FOOTER: usize = WORD + MAGIC.len();
 const META_FILE: &str = "meta.json";
+/// The opstamp a run's alive set is listed under: runs have no operations of their own.
+const ALIVE_OPSTAMP: u64 = 1;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -65,6 +72,16 @@ pub enum Error {
     DescribeRuns { source: serde_json::Error },
     #[snafu(display("failed to open the runs as one index: {source}"))]
     OpenRuns { source: tantivy::TantivyError },
+    #[snafu(display(
+        "the alive set of segment '{segment}' covers {covers} documents, but the segment has {max_doc}"
+    ))]
+    AliveSetSize {
+        segment: String,
+        covers: u32,
+        max_doc: u32,
+    },
+    #[snafu(display("failed to write the alive set of segment '{segment}': {source}"))]
+    WriteAliveSet { segment: String, source: io::Error },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -211,12 +228,33 @@ impl SegmentRun {
     }
 }
 
-/// Opens `runs` as one read-only index with `schema` and `settings`: one segment per run.
+/// A run to open, and which of its documents to show.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRun<'a> {
+    pub run: &'a SegmentRun,
+    /// The documents to show, by document id, over the segment's [`SegmentRun::max_doc`]
+    /// documents. `None` shows every document.
+    pub alive: Option<&'a BitSet>,
+}
+
+impl<'a> From<&'a SegmentRun> for OpenRun<'a> {
+    fn from(run: &'a SegmentRun) -> Self {
+        Self { run, alive: None }
+    }
+}
+
+/// Opens `runs` as one read-only index with `schema` and `settings`: one segment per run,
+/// showing the documents each run's alive set keeps.
 ///
 /// # Errors
 ///
-/// Fails if two runs hold the same segment, or Tantivy cannot open the result.
-pub fn open_runs(schema: &Schema, settings: &IndexSettings, runs: &[SegmentRun]) -> Result<Index> {
+/// Fails if two runs hold the same segment, an alive set does not match its segment, or
+/// Tantivy cannot open the result.
+pub fn open_runs(
+    schema: &Schema,
+    settings: &IndexSettings,
+    runs: &[OpenRun<'_>],
+) -> Result<Index> {
     // A scratch index only to mint the segment metas `meta.json` lists: Tantivy tracks them
     // through the index that creates them.
     let scratch = Index::builder()
@@ -226,7 +264,8 @@ pub fn open_runs(schema: &Schema, settings: &IndexSettings, runs: &[SegmentRun])
         .context(OpenRunsSnafu)?;
     let mut files = HashMap::new();
     let mut segments = Vec::with_capacity(runs.len());
-    for run in runs {
+    for open in runs {
+        let run = open.run;
         for (path, slice) in &run.files {
             ensure!(
                 files.insert(path.clone(), slice.clone()).is_none(),
@@ -235,7 +274,28 @@ pub fn open_runs(schema: &Schema, settings: &IndexSettings, runs: &[SegmentRun])
                 }
             );
         }
-        segments.push(scratch.new_segment_meta(run.segment_id, run.max_doc));
+        let mut meta = scratch.new_segment_meta(run.segment_id, run.max_doc);
+        if let Some(alive) = open.alive {
+            let segment = run.segment_id.uuid_string();
+            ensure!(
+                alive.max_value() == run.max_doc,
+                AliveSetSizeSnafu {
+                    segment: segment.clone(),
+                    covers: alive.max_value(),
+                    max_doc: run.max_doc,
+                }
+            );
+            // `len` counts members below `max_value`, so it fits the segment's `u32`.
+            let shown = u32::try_from(alive.len()).unwrap_or(run.max_doc);
+            let hidden = run.max_doc.saturating_sub(shown);
+            if hidden > 0 {
+                meta = meta.with_delete_meta(hidden, ALIVE_OPSTAMP);
+                let path = meta.relative_path(SegmentComponent::Delete);
+                let bytes = alive_file(alive, &path).context(WriteAliveSetSnafu { segment })?;
+                files.insert(path, FileSlice::from(bytes));
+            }
+        }
+        segments.push(meta);
     }
     let meta = IndexMeta {
         index_settings: settings.clone(),
@@ -250,6 +310,17 @@ pub fn open_runs(schema: &Schema, settings: &IndexSettings, runs: &[SegmentRun])
         meta: Arc::new(meta),
     })
     .context(OpenRunsSnafu)
+}
+
+/// The bytes of the delete file Tantivy reads `alive` from, footer included, as Tantivy's own
+/// directory writes it.
+fn alive_file(alive: &BitSet, path: &Path) -> io::Result<Vec<u8>> {
+    let ram = RamDirectory::create();
+    let managed = ManagedDirectory::wrap(Box::new(ram.clone())).map_err(io::Error::other)?;
+    let mut writer = managed.open_write(path).map_err(io::Error::other)?;
+    tantivy::fastfield::write_alive_bitset(alive, &mut writer)?;
+    writer.terminate()?;
+    ram.atomic_read(path).map_err(io::Error::other)
 }
 
 /// The files of a set of runs, read-only, with a `meta.json` that lists their segments.
@@ -331,6 +402,13 @@ impl Directory for RunsDirectory {
     fn watch(&self, _watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
         // The run set never changes: a new set is a new directory.
         Ok(WatchHandle::empty())
+    }
+
+    fn acquire_lock(&self, _lock: &Lock) -> Result<DirectoryLock, LockError> {
+        // Tantivy locks `meta.json` while a reader loads it and the index while a writer runs.
+        // Nothing writes a run set, so there is nothing to exclude, and a lock file could not
+        // be written anyway.
+        Ok(DirectoryLock::from(Box::new(())))
     }
 }
 
@@ -470,7 +548,8 @@ mod tests {
         let (index, schema) = two_segment_index();
         let runs = runs_of(&index);
         assert_eq!(runs.len(), 2, "one run per committed segment");
-        let opened = open_runs(&schema, index.settings(), &runs).expect("open runs");
+        let open: Vec<OpenRun<'_>> = runs.iter().map(OpenRun::from).collect();
+        let opened = open_runs(&schema, index.settings(), &open).expect("open runs");
         for query in ["apple", "banana", "\"cherry apple\"", "fig OR grape", "-apple date"] {
             let expected = hits(&index, query);
             assert!(!expected.is_empty(), "'{query}' matches something");
@@ -488,8 +567,8 @@ mod tests {
             .iter()
             .find(|run| run.max_doc() == 4)
             .expect("the first commit's segment");
-        let opened = open_runs(&schema, index.settings(), std::slice::from_ref(first))
-            .expect("open one run");
+        let opened =
+            open_runs(&schema, index.settings(), &[OpenRun::from(first)]).expect("open one run");
         let ids: Vec<u64> = hits(&opened, "apple").into_iter().map(|(_, id)| id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -538,11 +617,102 @@ mod tests {
     fn the_same_segment_twice_is_refused() {
         let (index, schema) = two_segment_index();
         let runs = runs_of(&index);
-        let twice = [runs[0].clone(), runs[0].clone()];
+        let twice = [OpenRun::from(&runs[0]), OpenRun::from(&runs[0])];
         let error = open_runs(&schema, index.settings(), &twice).expect_err("duplicate");
         assert_eq!(
             error.to_string(),
             format!("two runs hold segment '{}'", runs[0].segment_id().uuid_string())
+        );
+    }
+    /// The document ids in `index`'s segment `segment` whose `id` is in `ids`.
+    fn docs_with_ids(index: &Index, segment: SegmentId, ids: &[u64]) -> Vec<u32> {
+        let reader = index.reader().expect("reader");
+        let searcher = reader.searcher();
+        let segment_reader = searcher
+            .segment_readers()
+            .iter()
+            .find(|reader| reader.segment_id() == segment)
+            .expect("the segment");
+        let column = segment_reader
+            .fast_fields()
+            .u64("id")
+            .expect("id fast field");
+        (0..segment_reader.max_doc())
+            .filter(|&doc| column.first(doc).is_some_and(|id| ids.contains(&id)))
+            .collect()
+    }
+
+    /// Runs opened with alive sets that leave documents out answer exactly as the same index
+    /// does after Tantivy deletes those documents itself: the same hits, order and scores.
+    #[test]
+    fn alive_sets_hide_documents_as_tantivy_deletes_do() {
+        let (index, schema) = two_segment_index();
+        let runs = runs_of(&index);
+        let hidden_ids = [2_u64, 5];
+        let alive: Vec<BitSet> = runs
+            .iter()
+            .map(|run| {
+                let hidden = docs_with_ids(&index, run.segment_id(), &hidden_ids);
+                let mut alive = BitSet::with_max_value_and_full(run.max_doc());
+                for doc in hidden {
+                    alive.remove(doc);
+                }
+                alive
+            })
+            .collect();
+        assert_eq!(
+            alive.iter().map(BitSet::len).sum::<usize>(),
+            5,
+            "two of the seven documents are hidden, one in each segment"
+        );
+        let open: Vec<OpenRun<'_>> = runs
+            .iter()
+            .zip(&alive)
+            .map(|(run, alive)| OpenRun {
+                run,
+                alive: Some(alive),
+            })
+            .collect();
+        let opened = open_runs(&schema, index.settings(), &open).expect("open with alive sets");
+
+        // The oracle: Tantivy's own deletes of the same documents.
+        let id = schema.get_field("id").expect("id");
+        let mut writer: tantivy::IndexWriter = index.writer(15_000_000).expect("writer");
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        for key in hidden_ids {
+            writer.delete_term(tantivy::Term::from_field_u64(id, key));
+        }
+        writer.commit().expect("commit the deletes");
+
+        for query in ["apple", "banana", "\"cherry apple\"", "fig OR grape", "date"] {
+            let expected = hits(&index, query);
+            assert!(!expected.is_empty(), "'{query}' matches something");
+            assert_eq!(hits(&opened, query), expected, "'{query}'");
+        }
+    }
+
+    #[test]
+    fn an_alive_set_of_another_size_is_refused() {
+        let (index, schema) = two_segment_index();
+        let runs = runs_of(&index);
+        let wrong = BitSet::with_max_value_and_full(runs[0].max_doc() + 1);
+        let error = open_runs(
+            &schema,
+            index.settings(),
+            &[OpenRun {
+                run: &runs[0],
+                alive: Some(&wrong),
+            }],
+        )
+        .expect_err("wrong size");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the alive set of segment '{}' covers {} documents, but the segment has {}",
+                runs[0].segment_id().uuid_string(),
+                runs[0].max_doc() + 1,
+                runs[0].max_doc()
+            )
         );
     }
 }
