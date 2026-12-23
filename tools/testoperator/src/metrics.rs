@@ -51,6 +51,16 @@ pub static ACCELERATION_SIZE_BYTES: LazyLock<Gauge<u64>> = LazyLock::new(|| {
         .build()
 });
 
+pub static STATE_LOCATION_SIZE_BYTES: LazyLock<Gauge<u64>> = LazyLock::new(|| {
+    meter()
+        .u64_gauge("state_location_size_bytes")
+        .with_description(
+            "Total size of the objects under the spicepod's runtime.state.location, in any object store.",
+        )
+        .with_unit("bytes")
+        .build()
+});
+
 pub static READY_DURATION: LazyLock<Gauge<u64>> = LazyLock::new(|| {
     meter()
         .u64_gauge("ready_duration_ms")

@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -990,6 +990,8 @@ pub struct Refresher {
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Shared with the drain so it waits only for this generation's refresh saves.
+    pub(super) refresh_write: Arc<Mutex<()>>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1076,6 +1078,7 @@ impl Refresher {
             resource_monitor: None,
             query_runtime_env: None,
             accelerator_write_mutex,
+            refresh_write: Arc::default(),
             bootstrap_status: BootstrapStatus::none(),
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
@@ -1742,7 +1745,8 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner = refresh_task_runner.build();
+        let mut refresh_task_runner =
+            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -2150,8 +2154,9 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
 
         let refresh_completion = self.refresh_completion.clone();
+        let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build();
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,

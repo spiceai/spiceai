@@ -29,7 +29,7 @@ use tokio::{
     runtime::Handle,
     select,
     sync::{
-        Semaphore,
+        Mutex, Semaphore,
         mpsc::{self, Sender},
     },
     task::JoinHandle,
@@ -266,6 +266,13 @@ impl RefreshTaskRunnerBuilder {
 
     #[must_use]
     pub fn build(self) -> RefreshTaskRunner {
+        self.build_with_refresh_write(Arc::default())
+    }
+
+    pub(super) fn build_with_refresh_write(
+        self,
+        refresh_write: Arc<Mutex<()>>,
+    ) -> RefreshTaskRunner {
         let mut refresh_task_builder = RefreshTask::builder(
             self.runtime_status,
             self.dataset_name.clone(),
@@ -318,7 +325,7 @@ impl RefreshTaskRunnerBuilder {
                 refresh_task_builder.with_in_flight_revalidations(in_flight_revalidations);
         }
 
-        let refresh_task = Arc::new(refresh_task_builder.build());
+        let refresh_task = Arc::new(refresh_task_builder.build_with_refresh_write(refresh_write));
 
         RefreshTaskRunner {
             dataset_name: self.dataset_name,
