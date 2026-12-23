@@ -302,8 +302,7 @@ fn with_projection_below_the_merge(
             let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
             (column, field.name().clone())
         });
-        let projection =
-            ProjectionExec::try_new(columns.collect::<Vec<_>>(), Arc::clone(merge.input()))?;
+        let projection = ProjectionExec::try_new(columns, Arc::clone(merge.input()))?;
         let above = SortPreservingMergeExec::new(merge.expr().clone(), Arc::new(projection));
         Ok(Transformed::yes(
             Arc::new(above.with_fetch(merge.fetch())) as _
@@ -313,21 +312,32 @@ fn with_projection_below_the_merge(
     Ok(plan.data)
 }
 
-test_on_data_store!(a_top_k_by_a_float_keeps_its_plan);
-/// The top-K's filter takes -0.0 and 0.0 for equal and the sort does not, so with more
-/// than one sort column the rows it drops would depend on the order they arrive in.
-async fn a_top_k_by_a_float_keeps_its_plan(fixture: common::TestFixture) -> TestResult<()> {
+test_on_data_store!(a_top_k_whose_filter_compares_unlike_its_sort_keeps_its_plan);
+/// The filter takes -0.0 and 0.0 for equal and orders a null inside a list its own way,
+/// so with such a sort column the rows it drops would depend on the order they arrive in.
+async fn a_top_k_whose_filter_compares_unlike_its_sort_keeps_its_plan(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
     let ctx = session(false);
     let table = create_table(&fixture, &ctx, vec![], 0).await?;
     for n in 0..6_i64 {
         common::insert_batch(&table, batch([(Some(n), None, n)])).await?;
     }
-    for order in ["float, id", "ts DESC, float, id"] {
+    for order in [
+        "float, id",
+        "ts DESC, float, id",
+        "ts DESC, arrow_cast(float, 'Dictionary(Int32, Float64)'), id",
+        "ts DESC, make_array(id), id",
+    ] {
         let sql = format!("SELECT id FROM {TABLE} ORDER BY {order} LIMIT 2");
         let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
         assert_eq!(heaps(&plan), [true], "ORDER BY {order}, before the rule");
         assert_unchanged(&plan)?;
     }
+    let sql = "SELECT id FROM topk ORDER BY ts DESC, arrow_cast(name, 'Dictionary(Int32, Utf8)'), id LIMIT 2";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let after = CayenneTopKFileOrder::new().optimize(plan, &ConfigOptions::default())?;
+    assert_eq!(heaps(&after), [false], "strings compare as they sort");
     Ok(())
 }
 

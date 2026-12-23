@@ -404,16 +404,27 @@ fn files_best_first(
     })
 }
 
+/// Whether a comparison orders the values of a type as a sort does. It takes -0.0 and
+/// 0.0 for equal, which a sort does not, and orders a null inside a list its own way.
+fn compares_as_it_sorts(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, values) => compares_as_it_sorts(values),
+        _ => {
+            data_type.is_integer()
+                || data_type.is_decimal()
+                || data_type.is_temporal()
+                || data_type.is_string()
+        }
+    }
+}
+
 /// The id of the dynamic filter a top-K produces. `None` for a full sort, and for one
-/// that sorts by a float: the filter takes -0.0 and 0.0 for equal and the sort does
-/// not, so the rows it drops would depend on the order they arrive in.
+/// whose filter may compare a sort column unlike the sort does: the rows it drops would
+/// then depend on the order they arrive in.
 fn top_k_filter(sort: &SortExec) -> Option<u64> {
     let schema = sort.input().schema();
-    let by_float = sort.expr().iter().any(|by| {
-        let data_type = by.expr.data_type(&schema);
-        data_type.map_or(true, |data_type| data_type.is_floating())
-    });
-    if by_float {
+    let mut types = sort.expr().iter().map(|by| by.expr.data_type(&schema));
+    if !types.all(|data_type| data_type.is_ok_and(|data_type| compares_as_it_sorts(&data_type))) {
         return None;
     }
     sort.dynamic_expressions_produced()
