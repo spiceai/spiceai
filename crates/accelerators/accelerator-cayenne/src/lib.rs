@@ -6294,32 +6294,41 @@ impl DataAccelerator for CayenneAccelerator {
                 );
             }
 
-            let creator = Arc::new(
-                CayennePartitionCreator::new(
-                    table_name.clone(),
-                    table_root.clone(),
-                    partition_by.clone(),
-                    Arc::clone(&arrow_schema),
-                    catalog,
-                    table_metadata.table_id,
-                    unsupported_type_action,
-                    retention_filters,
-                    time_retention_filter_builder,
-                    vortex_config,
-                    object_store_config,
-                    stored_primary_keys.clone(),
-                    partition_on_conflict,
-                    runtime_env,
-                )
-                // Per-partition background compaction draws on the accelerator's
-                // one budget, and an accelerated partitioned table is a target for
-                // the dual-write path.
-                .with_background_compaction(Arc::clone(&self.compaction_semaphore))
-                .with_direct_partition_writes()
-                .with_scan_view_reuse(scan_view_reuse_for(source, freshness_goal_secs))
-                .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
-                .with_secondary_indexes(secondary_index_columns(source)),
-            );
+            let creator = CayennePartitionCreator::new(
+                table_name.clone(),
+                table_root.clone(),
+                partition_by.clone(),
+                Arc::clone(&arrow_schema),
+                catalog,
+                table_metadata.table_id,
+                unsupported_type_action,
+                retention_filters,
+                time_retention_filter_builder,
+                vortex_config,
+                object_store_config,
+                stored_primary_keys.clone(),
+                partition_on_conflict,
+                runtime_env,
+            )
+            // Per-partition background compaction draws on the accelerator's
+            // one budget, and an accelerated partitioned table is a target for
+            // the dual-write path.
+            .with_background_compaction(Arc::clone(&self.compaction_semaphore))
+            .with_direct_partition_writes()
+            .with_scan_view_reuse(scan_view_reuse_for(source, freshness_goal_secs))
+            .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
+            .with_secondary_indexes(secondary_index_columns(source));
+            // Each partition validates its writes' keys as the dataset's one table
+            // would, so it takes the same automatic index. A layout of child tables
+            // is never a read-only copy.
+            let durable_write_back = source
+                .acceleration()
+                .is_some_and(Acceleration::resolves_to_durable_write_back);
+            let creator = Arc::new(if stages_transactional_writes(source, durable_write_back) {
+                creator.with_automatic_primary_key_index()
+            } else {
+                creator
+            });
 
             // Wrap the base table provider with partitioning logic, installing
             // the Cayenne-specific cross-partition insert strategy so that

@@ -60,9 +60,9 @@ async fn grouped_inline_table(
             },
             on_conflict: keyed.then(|| {
                 OnConflict::Upsert(
-                    datafusion_table_providers::util::column_reference::ColumnReference::new(
-                        vec!["id".to_string()],
-                    ),
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]),
                 )
             }),
             base_path: dir.path().join("data").to_string_lossy().into_owned(),

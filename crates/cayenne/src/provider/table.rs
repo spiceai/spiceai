@@ -22508,6 +22508,12 @@ impl CayenneTableProvider {
         if self.table_metadata.on_conflict.is_none() {
             return;
         }
+        // A table whose writes validate through its automatic primary-key index
+        // holds no keyset: an installed one would take every later write off
+        // the index and grow with every key the table stores.
+        if self.validates_through_lookup_index() {
+            return;
+        }
         if self.pk_warm_probe_done.swap(true, Ordering::AcqRel) {
             return;
         }

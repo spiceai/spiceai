@@ -97,6 +97,8 @@ pub struct CayennePartitionCreator {
     /// See [`crate::CayenneTableProviderBuilder::with_replica_view_lag`].
     replica_view_lag: std::time::Duration,
     secondary_indexes: Vec<Vec<String>>,
+    /// See [`Self::with_automatic_primary_key_index`].
+    automatic_primary_key_index: bool,
 }
 
 impl std::fmt::Debug for CayennePartitionCreator {
@@ -173,6 +175,7 @@ impl CayennePartitionCreator {
             scan_view_reuse: ScanViewReuse::UntilInvalidated,
             replica_view_lag: std::time::Duration::ZERO,
             secondary_indexes: Vec::new(),
+            automatic_primary_key_index: false,
         }
     }
 
@@ -216,6 +219,15 @@ impl CayennePartitionCreator {
         self
     }
 
+    /// Give every partition the automatic primary-key index the parent dataset
+    /// takes, so each validates its writes' keys through it. See
+    /// [`crate::CayenneTableProviderBuilder::with_automatic_primary_key_index`].
+    #[must_use]
+    pub fn with_automatic_primary_key_index(mut self) -> Self {
+        self.automatic_primary_key_index = true;
+        self
+    }
+
     /// Wire a freshly opened partition provider into the shared caches and, when
     /// the creating engine runs one, the shared compaction budget.
     fn partition_table_builder(&self) -> CayenneTableProviderBuilder {
@@ -236,6 +248,9 @@ impl CayennePartitionCreator {
         }
         if let Some(ref os) = self.object_store_config {
             builder = builder.with_object_store(os.clone());
+        }
+        if self.automatic_primary_key_index {
+            builder = builder.with_automatic_primary_key_index();
         }
         builder
     }
@@ -575,6 +590,36 @@ mod tests {
         )
     }
 
+    /// [`creator_for`] with `id` as the partitions' primary key, which an
+    /// append upserts on.
+    fn keyed_creator_for(fixture: &Fixture) -> CayennePartitionCreator {
+        CayennePartitionCreator::new(
+            TABLE.to_string(),
+            fixture.base_path.clone(),
+            vec![PartitionedBy {
+                name: "bucket".to_string(),
+                expression: col("bucket"),
+            }],
+            Arc::clone(&fixture.schema),
+            Arc::clone(&fixture.catalog),
+            fixture.table_id.clone(),
+            UnsupportedTypeAction::Error,
+            Vec::new(),
+            None,
+            crate::metadata::VortexConfig::default(),
+            None,
+            vec!["id".to_string()],
+            Some(
+                datafusion_table_providers::util::on_conflict::OnConflict::Upsert(
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]),
+                ),
+            ),
+            Arc::clone(&fixture.runtime_env),
+        )
+    }
+
     /// A table registered in the same metastore as `fixture`'s, rooted outside
     /// its data directory — the shape an operator gets by accelerating a second
     /// dataset into one metastore.
@@ -713,6 +758,48 @@ mod tests {
                     provider.replica_view_lag(),
                     expected,
                     "{name}: a partition's replica view lag"
+                );
+            }
+        }
+    }
+
+    /// Every partition, created or reopened, of a creator given the automatic
+    /// primary-key index carries a lookup index on its key, through which its
+    /// writes validate their keys; a creator given none builds no index.
+    #[tokio::test]
+    async fn partitions_take_the_automatic_primary_key_index_when_given_it() {
+        let fixture = fixture().await;
+        let cases = [
+            (keyed_creator_for(&fixture), false, "plain"),
+            (
+                keyed_creator_for(&fixture).with_automatic_primary_key_index(),
+                true,
+                "indexed",
+            ),
+        ];
+        for (creator, expected, name) in cases {
+            let created = creator
+                .create_partition(vec![bucket(name)])
+                .await
+                .expect("partition is created");
+            let reopened = creator
+                .infer_existing_partitions()
+                .await
+                .expect("partitions are inferred");
+            let reopened: Vec<_> = reopened
+                .iter()
+                .filter(|partition| partition.partition_values == [bucket(name)])
+                .collect();
+            assert_eq!(reopened.len(), 1, "{name}: the partition is reopened");
+            for partition in std::iter::once(&created).chain(reopened) {
+                let provider = partition
+                    .table_provider
+                    .downcast_ref::<CayenneTableProvider>()
+                    .expect("a Cayenne partition is backed by a CayenneTableProvider");
+                assert_eq!(
+                    provider.lookup_index_counters().is_some(),
+                    expected,
+                    "{name}: whether a partition carries a lookup index on its key"
                 );
             }
         }
