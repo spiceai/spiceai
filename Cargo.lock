@@ -4698,6 +4698,7 @@ dependencies = [
  "data-connector-api",
  "data_components",
  "datafusion",
+ "futures",
  "git2",
  "globset",
  "linkme",

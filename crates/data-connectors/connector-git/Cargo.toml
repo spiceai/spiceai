@@ -33,6 +33,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 runtime = { path = "../../runtime" }
 
 [lints]
