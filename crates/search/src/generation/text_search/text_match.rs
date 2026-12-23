@@ -358,8 +358,8 @@ impl TextMatchBackend for NativeTextMatchBackend {
     }
 
     /// The accelerator decides: it reports `Exact` for the filters it evaluates on the
-    /// matching rows, and DataFusion applies the others above the scan. With every filter
-    /// exact, DataFusion pushes a `LIMIT` into the scan, so the accelerator can stop reading
+    /// matching rows, and `DataFusion` applies the others above the scan. With every filter
+    /// exact, `DataFusion` pushes a `LIMIT` into the scan, so the accelerator can stop reading
     /// rows once enough of them pass the filters.
     fn supports_filters_pushdown(
         &self,

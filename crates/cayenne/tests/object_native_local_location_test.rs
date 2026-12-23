@@ -1187,8 +1187,8 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
     assert_eq!(ids(search).await, Vec::<i64>::new());
 }
 
-/// The native `text_match` applies row filters on table columns exactly, so DataFusion pushes
-/// a `LIMIT` into its scan. Other filters are left to DataFusion.
+/// The native `text_match` applies row filters on table columns exactly, so `DataFusion` pushes
+/// a `LIMIT` into its scan. Other filters are left to `DataFusion`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_match_applies_exact_filters_and_limits() {
     use arrow::array::AsArray;
