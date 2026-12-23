@@ -279,6 +279,24 @@ impl PageInfo {
     }
 }
 
+/// Why a page that says more rows follow gives no way to request them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaginationStall {
+    /// The page's cursor is absent, null, empty, or not a string.
+    NoCursor,
+    /// The page's cursor is the one it was itself requested with.
+    RepeatedCursor,
+}
+
+impl std::fmt::Display for PaginationStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PaginationStall::NoCursor => "returned no cursor to request them with",
+            PaginationStall::RepeatedCursor => "returned the cursor it had just been sent",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaginationArgument {
     /// paginating via `fn(first: usize, after: String)`
@@ -721,6 +739,42 @@ impl PaginationParameters {
 
         page_info.cursor_from_pagination(&self.pagination_argument)
     }
+
+    /// Whether the page says more rows follow it, in the direction the query pages.
+    ///
+    /// Read apart from the cursor, so that a `pageInfo` whose cursor cannot be used is told
+    /// from one that ends the pages.
+    fn more_rows_follow(&self, response: &Value) -> bool {
+        let flag = match self.pagination_argument {
+            PaginationArgument::First(_) => "hasNextPage",
+            PaginationArgument::Last(_) => "hasPreviousPage",
+        };
+        self.page_info_path
+            .as_ref()
+            .and_then(|path| response.pointer(&format!("/data{path}/{flag}")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// The cursor of the page after this one, or why there is none though more rows follow.
+    /// `requested` is the cursor this page was requested with.
+    fn next_page(
+        &self,
+        response: &Value,
+        requested: Option<&str>,
+    ) -> (Option<String>, Option<PaginationStall>) {
+        let next = self
+            .get_next_cursor_from_response(response)
+            .filter(|cursor| !cursor.is_empty());
+        match next {
+            Some(next) if requested == Some(next.as_str()) => {
+                (None, Some(PaginationStall::RepeatedCursor))
+            }
+            Some(next) => (Some(next), None),
+            None if self.more_rows_follow(response) => (None, Some(PaginationStall::NoCursor)),
+            None => (None, None),
+        }
+    }
 }
 
 fn unnest_json_object_duplicate_columns(
@@ -977,6 +1031,9 @@ pub(crate) struct GraphQLQueryResult {
     limit_reached: bool,
     pub(crate) schema: SchemaRef,
     cursor: Option<String>,
+    /// Set when more rows follow this page but cannot be requested. The scan fails unless
+    /// the rows it has already satisfy its limit.
+    stall: Option<PaginationStall>,
 }
 
 impl GraphQLClient {
@@ -1101,6 +1158,14 @@ impl GraphQLClient {
         }
     }
 
+    /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
+    fn dataset_label(&self) -> String {
+        self.dataset.as_deref().map_or_else(
+            || "this dataset".to_string(),
+            |name| format!("dataset '{name}'"),
+        )
+    }
+
     #[must_use]
     pub(crate) fn with_source(
         mut self,
@@ -1163,14 +1228,6 @@ impl GraphQLClient {
             dataset: self.dataset_label(),
             source,
         }
-    }
-
-    /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
-    fn dataset_label(&self) -> String {
-        self.dataset.as_deref().map_or_else(
-            || "this dataset".to_string(),
-            |name| format!("dataset '{name}'"),
-        )
     }
 
     #[must_use]
@@ -1597,6 +1654,7 @@ impl GraphQLClient {
         &self,
         schema: Option<&SchemaRef>,
         cursor: Option<String>,
+        stall: Option<PaginationStall>,
     ) -> Result<GraphQLQueryResult> {
         Ok(GraphQLQueryResult {
             records: vec![],
@@ -1604,6 +1662,7 @@ impl GraphQLClient {
             // No rows to infer from, so this resolves to the override or the configured schema.
             schema: self.json_schema(schema, &[])?,
             cursor,
+            stall,
         })
     }
 
@@ -1742,9 +1801,9 @@ impl GraphQLClient {
                     pager.connection_key
                 ),
             })?;
-            // Outer pagination stops on a repeated cursor. Nested pages must
-            // fail immediately: looping until MAX_PAGINATION_ITERATIONS would
-            // spend ~1,000 API requests on one malformed page.
+            // Fail immediately, as outer pagination does: looping until
+            // MAX_PAGINATION_ITERATIONS would spend ~1,000 API requests on one
+            // malformed page.
             if next_cursor == cursor {
                 return Err(Error::InvalidObjectAccess {
                     message: format!(
@@ -1796,30 +1855,21 @@ impl GraphQLClient {
             })?
             .to_owned();
 
+        let (next_cursor, stall) = query
+            .pagination_parameters
+            .as_ref()
+            .map_or((None, None), |pages| pages.next_page(response, cursor));
+
+        // An endpoint that repeats the cursor may have ignored it and sent the same page again,
+        // so this page's rows are not used: a `LIMIT` they filled would return duplicates.
+        if stall == Some(PaginationStall::RepeatedCursor) {
+            return self.empty_page(schema, None, stall);
+        }
+
         // Handle null data explicitly
         if extracted_data.is_null() {
             tracing::debug!("Extracted data at pointer '{json_pointer}' is null");
-            return self.empty_page(schema, None);
-        }
-
-        let next_cursor = query
-            .pagination_parameters
-            .as_ref()
-            .and_then(|x| x.get_next_cursor_from_response(response));
-
-        // Validate next cursor if present
-        if let Some(ref next_cursor_val) = next_cursor {
-            if next_cursor_val.is_empty() {
-                tracing::warn!("Empty cursor returned from pagination, stopping pagination");
-            }
-            // Detect potential infinite loop - same cursor returned
-            if cursor == Some(next_cursor_val.as_str()) {
-                tracing::warn!(
-                    "Same cursor returned from pagination, stopping to prevent infinite loop"
-                );
-                // Use limit_reached: false for loop protection exits, not data limit exhaustion
-                return self.empty_page(schema, None);
-            }
+            return self.empty_page(schema, next_cursor, stall);
         }
 
         let mut unwrapped = match extracted_data {
@@ -1833,7 +1883,7 @@ impl GraphQLClient {
         // Validate we have data to process
         if unwrapped.is_empty() {
             tracing::debug!("No data to process after extraction");
-            return self.empty_page(schema, next_cursor);
+            return self.empty_page(schema, next_cursor, stall);
         }
 
         if let Some(pager) = &self.nested_pager {
@@ -1906,6 +1956,7 @@ impl GraphQLClient {
             limit_reached,
             schema: Arc::clone(&schema),
             cursor: next_cursor,
+            stall,
         })
     }
 
@@ -1971,8 +2022,6 @@ impl GraphQLClient {
                 return Ok(());
             }
 
-            let mut previous_cursor: Option<String> = None;
-
             while let Some(next_cursor_val) = result.cursor {
                 pagination_count += 1;
 
@@ -1985,12 +2034,6 @@ impl GraphQLClient {
                     return Err(DataFusionError::Execution(format!(
                         "Maximum pagination iterations ({MAX_PAGINATION_ITERATIONS}) exceeded"
                     )));
-                }
-
-                // Detect cursor loops
-                if previous_cursor.as_ref() == Some(&next_cursor_val) {
-                    tracing::warn!("Cursor loop detected, stopping pagination");
-                    break;
                 }
 
                 // What the next page may still ask for: the rows the caller wanted, less
@@ -2011,8 +2054,6 @@ impl GraphQLClient {
                     }
                     None => None,
                 };
-
-                previous_cursor = Some(next_cursor_val.clone());
 
                 // Execute subsequent pages with retry
                 result = Self::execute_with_retry(
@@ -2048,6 +2089,17 @@ impl GraphQLClient {
                 if result.limit_reached {
                     break;
                 }
+            }
+
+            if let Some(stall) = result.stall
+                && limit.is_none_or(|requested| total_rows < requested)
+            {
+                return Err(scan_error(Error::IncompletePages {
+                    dataset: self.dataset_label(),
+                    connector: self.connector,
+                    rows: total_rows,
+                    stall,
+                }));
             }
             tracing::debug!(
                 pages = pagination_count + 1,
@@ -3487,7 +3539,7 @@ mod tests {
 
         use crate::graphql::builder::GraphQLClientBuilder;
         use crate::graphql::client::{
-            GraphQLClient, GraphQLQuery, GraphQLQueryResult, UnnestBehavior,
+            GraphQLClient, GraphQLQuery, GraphQLQueryResult, PaginationStall, UnnestBehavior,
         };
 
         const UNPAGINATED_QUERY: &str = "query { view { nodes { id } } }";
@@ -3578,34 +3630,95 @@ mod tests {
             assert_eq!(result.schema, schema);
         }
 
-        /// The pagination loop-guard exit is the third early return out of the page handler, and it
-        /// dropped the configured schema the same way the other two did.
+        /// A page that says more rows follow, but gives no usable cursor for them, reports the
+        /// stall, or the scan would end short as a success. Its rows count, unless it repeats the
+        /// cursor it was requested with: it may then be the previous page again.
         #[test]
-        fn repeated_cursor_keeps_the_configured_schema() {
+        fn a_page_without_a_usable_next_cursor_reports_the_stall() {
             let schema = configured_schema();
             let client = client_with_schema(Some(Arc::clone(&schema)));
+            let page = |page_info: serde_json::Value, nodes: serde_json::Value| {
+                let result = process(
+                    &client,
+                    PAGINATED_QUERY,
+                    None,
+                    Some("cursor-1"),
+                    &json!({"data": {"view": {"nodes": nodes, "pageInfo": page_info}}}),
+                );
+                assert_eq!(result.schema, schema);
+                let rows: usize = result.records.iter().map(RecordBatch::num_rows).sum();
+                (rows, result.cursor, result.stall)
+            };
+            let one = || json!([{"id": "1", "title": "a"}]);
+            let next = || Some("cursor-2".to_string());
+            let no_cursor = Some(PaginationStall::NoCursor);
 
-            let result = process(
-                &client,
-                PAGINATED_QUERY,
-                None,
-                Some("cursor-1"),
-                &json!({
-                    "data": {
-                        "view": {
-                            "nodes": [{"id": "1", "title": "a"}],
-                            "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"}
-                        }
-                    }
-                }),
-            );
-
-            assert!(
-                result.records.is_empty(),
-                "the loop guard stops before parsing rows"
-            );
-            assert!(result.cursor.is_none(), "the loop guard clears the cursor");
-            assert_eq!(result.schema, schema);
+            for (page_info, nodes, expected) in [
+                (
+                    json!({"hasNextPage": true, "endCursor": "cursor-1"}),
+                    one(),
+                    (0, None, Some(PaginationStall::RepeatedCursor)),
+                ),
+                (
+                    json!({"hasNextPage": true, "endCursor": null}),
+                    one(),
+                    (1, None, no_cursor),
+                ),
+                (
+                    json!({"hasNextPage": true, "endCursor": ""}),
+                    one(),
+                    (1, None, no_cursor),
+                ),
+                (
+                    json!({"hasNextPage": true, "endCursor": 7}),
+                    one(),
+                    (1, None, no_cursor),
+                ),
+                (
+                    json!({"hasNextPage": true}),
+                    json!([]),
+                    (0, None, no_cursor),
+                ),
+                (
+                    json!({"hasNextPage": true}),
+                    json!(null),
+                    (0, None, no_cursor),
+                ),
+                // Pages that can go on, with and without rows of their own.
+                (
+                    json!({"hasNextPage": true, "endCursor": "cursor-2"}),
+                    one(),
+                    (1, next(), None),
+                ),
+                (
+                    json!({"hasNextPage": true, "endCursor": "cursor-2"}),
+                    json!([]),
+                    (0, next(), None),
+                ),
+                (
+                    json!({"hasNextPage": true, "endCursor": "cursor-2"}),
+                    json!(null),
+                    (0, next(), None),
+                ),
+                // The last page, whatever its cursor.
+                (
+                    json!({"hasNextPage": false, "endCursor": "cursor-1"}),
+                    one(),
+                    (1, None, None),
+                ),
+                (
+                    json!({"hasNextPage": false, "endCursor": null}),
+                    one(),
+                    (1, None, None),
+                ),
+                (json!(null), json!(null), (0, None, None)),
+            ] {
+                assert_eq!(
+                    page(page_info.clone(), nodes),
+                    expected,
+                    "pageInfo {page_info}"
+                );
+            }
         }
 
         /// A per-query schema override outranks the client's configured schema on an empty page,

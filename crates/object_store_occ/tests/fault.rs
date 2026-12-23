@@ -142,6 +142,72 @@ async fn faults_memory_and_durable_local() {
     }
 }
 
+/// A stalled put's copies are held with it until it is delivered, and a put of
+/// other bytes is not.
+#[tokio::test]
+async fn a_stalled_put_holds_its_copies_until_it_is_delivered() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let store = Arc::new(FaultStore::new(Arc::clone(&inner)));
+    let path = Path::from("request");
+    let sent = |bytes: &'static [u8]| {
+        let store = Arc::clone(&store);
+        let path = path.clone();
+        tokio::spawn(async move { store.put(&path, Bytes::from_static(bytes).into()).await })
+    };
+    store.arm(Op::Put, |_| true, Fault::Stall);
+    let first = sent(b"write");
+    let stalled = store.wait_held(None).await;
+    let copy = sent(b"write");
+    let held_copy = store.wait_held(Some(stalled)).await;
+    sent(b"other").await.expect("join").expect("other bytes");
+    store.deliver(stalled).await.expect("the write lands");
+    sent(b"write")
+        .await
+        .expect("join")
+        .expect("a copy sent after the delivery is not held");
+    assert_eq!(store.held_ids(), vec![stalled, held_copy]);
+    for (id, call) in [(stalled, first), (held_copy, copy)] {
+        store.drop_response(id).expect("release the caller");
+        call.await.expect("join").expect_err("the response is lost");
+    }
+}
+
+/// Answering a stalled put whose caller stopped waiting fails the copies of it
+/// that are still held, so a writer waiting for one learns the stall ended. A
+/// put that a rule of its own holds stays held.
+#[tokio::test]
+async fn answering_an_abandoned_stalled_put_fails_its_held_copies() {
+    let store = Arc::new(FaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let path = Path::from("request");
+    let sent = || {
+        let store = Arc::clone(&store);
+        let path = path.clone();
+        tokio::spawn(async move { store.put(&path, Bytes::from_static(b"write").into()).await })
+    };
+    store.arm(Op::Put, |_| true, Fault::Stall);
+    let first = sent();
+    let stalled = store.wait_held(None).await;
+    first.abort();
+    first.await.expect_err("the caller stopped waiting");
+    let copy = sent();
+    let held_copy = store.wait_held(Some(stalled)).await;
+    store.arm(Op::Put, |_| true, Fault::Hold);
+    let _other = sent();
+    let held_by_rule = store.wait_held(Some(held_copy)).await;
+    store.deliver(stalled).await.expect("the write lands");
+    store.respond(stalled).expect("answer the first write");
+    tokio::time::timeout(std::time::Duration::from_secs(10), copy)
+        .await
+        .expect("the copy is answered")
+        .expect("join")
+        .expect_err("the copy's response is lost");
+    store
+        .drop_response(held_by_rule)
+        .expect("the put held by its own rule is still held");
+}
+
 #[tokio::test]
 async fn canceled_call_still_delivers_and_forwarded_operations_are_logged() {
     use futures::TryStreamExt;

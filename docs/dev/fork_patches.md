@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `84add30d561f03c48036a5f3227bb50ba6c802dc` | `spiceai-55` |
+| [vortex](#vortex) | `259d61193605d9ce65141ab20e46dbbb3a08ea6b` | `spiceai-55` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -181,6 +181,10 @@ The fork's `vortex-datafusion` is upstream's unmodified from `0.93.0`, and the
 fork's session-stored `WriteStrategyBuilder` (#6) is dropped:
 `VortexFormat::with_write_strategy` carries Cayenne's strategy explicitly.
 
+The pin's move to spiceai/vortex#115 changes only the OnPair encoding and the fork's own
+ledger, so every row below is still present at the new revision; it adds one row, the
+OnPair `LIKE` kernel backported from upstream `0.94.0`.
+
 Fork PR #33, which made the sink honour `target_file_size_mb`, is one of those
 vendored patches — it touches `vortex-datafusion` and nothing else — so it has no
 row here. Its behaviour is covered where the code lives, by
@@ -217,6 +221,7 @@ row here. Its behaviour is covered where the code lives, by
 | Exact default footer min/max for `Utf8`/`Binary` columns that fit the default byte bound, bounded (`Inexact`) otherwise (spiceai/vortex#110) | Footer min/max of every string column read back `Inexact`, so `footer_statistics` never reports an exact bound and `MIN`/`MAX` over short strings cannot be answered from file statistics | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_short_string_columns_footer_min_max_are_exact` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
 | A completed static file-statistics proof is reused without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`; spiceai/vortex#114). A polled pruning future caches the proof. Later requests reuse a completed static proof, and validate the child's mask length when the file may contain matches | Every pruning request otherwise builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_cached_file_statistics_proof_prunes_without_polling`, which checks that the second mask for the out-of-range filter is ready before polling and that the in-range filter still receives an all-true mask |
+| `LIKE` on OnPair-compressed strings runs on the codes (`vortex-onpair` `compute/like.rs`; spiceai/vortex#115, backported from upstream vortex-data/vortex#11501, which ships from `0.94.0`, so the row goes at the next upstream merge) | `LIKE '%term%'` on an OnPair string column, such as a log body, decompresses every value again before matching; under ingest load the six `LIKE` queries of a log mix ran at about twice the CPU, and query p99 rose from 6.1 s to 11.2 s | silent (perf) | **GAP** — a perf-only row; the fork's `cargo test -p vortex-onpair --lib compute::like` checks its results against the decompressing path |
 
 ## datafusion
 
@@ -1105,7 +1110,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**80 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1268,7 +1273,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism and OnPair `LIKE` on the codes; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;

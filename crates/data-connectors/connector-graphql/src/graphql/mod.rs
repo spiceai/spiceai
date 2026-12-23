@@ -110,6 +110,19 @@ pub enum Error {
         source: ArrowError,
     },
 
+    /// The endpoint says more rows follow the ones read, but gives no way to request them.
+    #[snafu(display(
+        "Failed to read every row of {dataset} ({connector}): after {rows} rows the endpoint reported that more follow, but {stall}. Check the `pageInfo` the endpoint returns for this query. See: https://spiceai.org/docs/components/data-connectors/{connector}"
+    ))]
+    IncompletePages {
+        /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
+        dataset: String,
+        /// The connector whose documentation page the error links.
+        connector: &'static str,
+        rows: usize,
+        stall: client::PaginationStall,
+    },
+
     #[snafu(display("Invalid GraphQL object access: {message}"))]
     InvalidObjectAccess { message: String },
 

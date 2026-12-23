@@ -1,0 +1,26 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q63"
+---
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                         |
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: minute ASC NULLS LAST                                                                                                                                                  |
+|               |   Projection: date_trunc(Utf8("minute"),otel_logs.Timestamp) AS minute, count(Int64(1)) AS cnt                                                                               |
+|               |     Aggregate: groupBy=[[date_trunc(Utf8("minute"), otel_logs.Timestamp)]], aggr=[[count(Int64(1))]]                                                                         |
+|               |       TableScan: otel_logs projection=[Timestamp]                                                                                                                            |
+| physical_plan | SortPreservingMergeExec: [minute@0 ASC NULLS LAST]                                                                                                                           |
+|               |   ProjectionExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as minute, count(Int64(1))@1 as cnt]                                                                |
+|               |     SortExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 ASC NULLS LAST], preserve_partitioning=[true]                                                           |
+|               |       AggregateExec: mode=FinalPartitioned, gby=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as date_trunc(Utf8("minute"),otel_logs.Timestamp)], aggr=[count(Int64(1))] |
+|               |         RepartitionExec: partitioning=Hash([date_trunc(Utf8("minute"),otel_logs.Timestamp)@0], 32), input_partitions=32                                                      |
+|               |           AggregateExec: mode=Partial, gby=[date_trunc(minute, Timestamp@0) as date_trunc(Utf8("minute"),otel_logs.Timestamp)], aggr=[count(Int64(1))]                       |
+|               |             HashJoinExec: mode=CollectLeft, join_type=RightSemi, accumulator=MinMaxLeftAccumulator, on=[(_id@0, _id@1)], projection=[Timestamp@0]                            |
+|               |               BytesProcessedExec                                                                                                                                             |
+|               |                 TextMatchExec q="failed to place order", unscored                                                                                                            |
+|               |               SchemaCastScanExec                                                                                                                                             |
+|               |                 CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>                                                                                            |
+|               |                   BytesProcessedExec                                                                                                                                         |
+|               |                     DataSourceExec: file_groups={32 groups: [<redacted>]}, projection=[Timestamp, _id], file_type=vortex, predicate: DynamicFilter [ empty ]                 |
+|               |                                                                                                                                                                              |
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

@@ -1086,7 +1086,7 @@ mod passive {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn count_or_2_reuses_the_whole_predicate_for_one_tenant() -> TestResult {
+    async fn count_or_2_fills_and_reuses_each_branch_for_one_tenant() -> TestResult {
         let batch = tenant_rows()?;
         let mut fixture = Fixture::with_schema("pc_or", batch.schema(), vec![]).await?;
         fixture.insert(batch).await?;
@@ -1099,22 +1099,264 @@ mod passive {
         assert_eq!(fixture.counters().fills, 0);
         fixture.check(&count).await?;
         let filled = fixture.counters();
-        assert_eq!(filled.fills, 1, "one entry for the entire disjunction");
-        assert_eq!(filled.rows_evaluated, u64::try_from(TENANT_ROWS)?);
-        let entries = fixture.table.predicate_cache_entries();
-        assert_eq!(entries.len(), 1);
         let n = u64::try_from(TENANT_ROWS)?;
-        let expected: Vec<u64> = (16 * n..17 * n)
-            .filter(|id| matches!(id % 64, 1 | 2))
-            .collect();
-        assert_eq!(entries[0].3, expected);
+        assert_eq!(filled.fills, 2, "one entry for each branch");
+        assert_eq!(filled.rows_evaluated, 2 * n);
+        let entries = fixture.table.predicate_cache_entries();
+        assert_eq!(entries.len(), 2);
+        for (pattern, remainder) in [("retry\\_1", 1), ("retry-2", 2)] {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.2.contains(pattern))
+                .ok_or(pattern)?;
+            let expected: Vec<u64> = (16 * n..17 * n).filter(|id| id % 64 == remainder).collect();
+            assert_eq!(entry.3, expected, "{pattern}");
+        }
 
         assert_eq!(fixture.check(&rows).await?, cold);
         fixture.check(&count).await?;
         let warm = fixture.counters();
         assert_eq!(warm.rows_evaluated, filled.rows_evaluated);
-        assert_eq!(warm.rows_reused - filled.rows_reused, 2 * n);
+        assert_eq!(warm.rows_reused - filled.rows_reused, 4 * n);
         assert_eq!(warm.files_decided, 0);
+
+        // A search for one branch alone reuses the rows the `OR` evaluated.
+        let one = r#"SELECT "RowId" FROM t WHERE "ScopeName" = 'tenant-16'
+            AND "Body" LIKE '%retry-2%' ESCAPE '\' ORDER BY "RowId""#;
+        fixture.check(one).await?;
+        let single = fixture.counters();
+        assert_eq!(single.rows_evaluated, warm.rows_evaluated);
+        assert_eq!(single.rows_reused - warm.rows_reused, n);
+        Ok(())
+    }
+
+    fn like(pattern: &str) -> String {
+        format!("SELECT id FROM t WHERE body LIKE '{pattern}' ORDER BY id")
+    }
+
+    const EITHER: &str = "SELECT id, body FROM t \
+         WHERE body LIKE '%timeout%' OR body LIKE '%time-out%' ORDER BY id";
+
+    /// The first use of `A OR B` is answered by the rows searches for `A` and
+    /// for `B` matched: it evaluates no row and adds no entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_or_of_cached_branches_evaluates_no_row() -> TestResult {
+        let mut fixture = Fixture::new("pc_or_hit").await?;
+        for part in 0..3 {
+            fixture
+                .insert(rows(part * 2_000..(part + 1) * 2_000)?)
+                .await?;
+        }
+        for pattern in ["%timeout%", "%time-out%"] {
+            fixture.check(&like(pattern)).await?;
+            fixture.check(&like(pattern)).await?;
+        }
+        let cached = fixture.counters();
+        assert_eq!(
+            (cached.resident_entries, cached.rows_evaluated),
+            (6, 12_000),
+            "precondition: both branches are cached for every row of every file"
+        );
+        fixture.check(EITHER).await?;
+        let either = fixture.counters();
+        assert_eq!(
+            either.files_decided,
+            cached.files_decided + 3,
+            "no file evaluates the disjunction"
+        );
+        assert_eq!(either.hits, cached.hits + 6);
+        assert_eq!(either.rows_evaluated, cached.rows_evaluated);
+        assert_eq!(either.resident_entries, 6);
+
+        // Nor does an `OR` beside another conjunct, which prunes one file here, or
+        // one with a branch no row matches.
+        for _ in 0..2 {
+            fixture.cayenne(&like("%absent%")).await?;
+        }
+        for (sql, files) in [
+            (
+                "SELECT id FROM t WHERE (body LIKE '%time-out%' OR body LIKE '%timeout%') AND ts > 3000 ORDER BY id",
+                2,
+            ),
+            (
+                "SELECT id FROM t WHERE body LIKE '%absent%' OR body LIKE '%timeout%' ORDER BY id",
+                3,
+            ),
+        ] {
+            let before = fixture.counters();
+            fixture.check(sql).await?;
+            let after = fixture.counters();
+            assert_eq!(after.files_decided - before.files_decided, files, "{sql}");
+            assert_eq!(after.hits - before.hits, 2 * files, "{sql}");
+            assert_eq!(after.rows_evaluated, before.rows_evaluated, "{sql}");
+        }
+        Ok(())
+    }
+
+    /// Of an `OR` with one cached branch, only the other branch is evaluated, and
+    /// what it evaluates answers a later search for that branch alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_or_evaluates_only_the_rows_each_branch_is_missing() -> TestResult {
+        let mut fixture = Fixture::new("pc_or_mixed").await?;
+        for part in 0..3 {
+            fixture
+                .insert(rows(part * 2_000..(part + 1) * 2_000)?)
+                .await?;
+        }
+        fixture.check(&like("%timeout%")).await?;
+        fixture.check(&like("%timeout%")).await?;
+        let one = fixture.counters();
+        assert_eq!((one.resident_entries, one.rows_evaluated), (3, 6_000));
+
+        // The other branch is new, so its first use stores nothing.
+        fixture.check(EITHER).await?;
+        let first = fixture.counters();
+        assert_eq!(first.rows_reused - one.rows_reused, 6_000);
+        assert_eq!(first.resident_entries, 3);
+        assert_eq!(first.rows_evaluated, one.rows_evaluated);
+
+        fixture.check(EITHER).await?;
+        let second = fixture.counters();
+        assert_eq!(second.rows_reused - first.rows_reused, 6_000);
+        assert_eq!(second.rows_evaluated - first.rows_evaluated, 6_000);
+        assert_eq!(second.resident_entries, 6);
+
+        fixture.check(&like("%time-out%")).await?;
+        fixture.check(EITHER).await?;
+        let cached = fixture.counters();
+        assert_eq!(cached.rows_evaluated, second.rows_evaluated);
+        assert_eq!(cached.files_decided - second.files_decided, 6);
+
+        // Each branch covers different rows: `retry` the INFO rows, `done` the rest.
+        let part =
+            |pattern: &str, sev: &str| like(pattern).replace("ORDER", &format!("AND {sev} ORDER"));
+        for _ in 0..2 {
+            fixture.check(&part("%retry%", "sev = 'INFO'")).await?;
+            fixture.check(&part("%done%", "sev <> 'INFO'")).await?;
+        }
+        let partial = fixture.counters();
+        assert_eq!(partial.rows_evaluated - cached.rows_evaluated, 6_000);
+        let both = "SELECT id FROM t WHERE body LIKE '%retry%' OR body LIKE '%done%' ORDER BY id";
+        fixture.check(both).await?;
+        let filled = fixture.counters();
+        assert_eq!(filled.rows_evaluated - partial.rows_evaluated, 6_000);
+        assert_eq!(filled.rows_reused - partial.rows_reused, 6_000);
+        fixture.check(both).await?;
+        let complete = fixture.counters();
+        assert_eq!(complete.rows_evaluated, filled.rows_evaluated);
+        assert_eq!(complete.files_decided - filled.files_decided, 3);
+        Ok(())
+    }
+
+    /// `TRUE OR NULL` is TRUE and `FALSE OR NULL` is not: rows whose body or
+    /// attributes are NULL are kept exactly when the other branch is TRUE,
+    /// from evaluated and from cached branches alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_or_keeps_a_null_branch_unknown() -> TestResult {
+        let mut fixture = Fixture::new("pc_or_null").await?;
+        fixture.insert(rows(0..4_000)?).await?;
+        let sql = "SELECT id, body, attrs FROM t \
+             WHERE body NOT LIKE '%timeout%' OR attrs LIKE '%v1%' ORDER BY id";
+        let expected = fixture.check(sql).await?;
+        // Row 7 has no body and matches by its attributes, row 14 has no body
+        // and does not match, and row 4 has no attributes and matches by its body.
+        assert!(expected.contains("| 7 ") && !expected.contains("| 14 "));
+        assert!(expected.contains("| 4 "));
+        assert_eq!(fixture.check(sql).await?, expected);
+        let filled = fixture.counters();
+        assert_eq!((filled.resident_entries, filled.rows_evaluated), (2, 8_000));
+        assert_eq!(fixture.check(sql).await?, expected);
+        let cached = fixture.counters();
+        assert_eq!(cached.rows_evaluated, filled.rows_evaluated);
+        assert_eq!(cached.files_decided, filled.files_decided + 1);
+        Ok(())
+    }
+
+    /// Generated predicates over a few terms, so that each search finds its
+    /// terms cached in part, in full or not at all, by earlier searches in any
+    /// shape: alone, under `OR`, nested, negated, and over different rows.
+    /// Every answer is the oracle's, also after deletes, appends and evictions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn generated_disjunctions_return_the_oracle_rows() -> TestResult {
+        const TERMS: [&str; 8] = [
+            "body LIKE '%timeout%'",
+            "body LIKE '%time-out%'",
+            "body ILIKE '%TIMEOUT%'",
+            "body NOT LIKE '%1%'",
+            "body LIKE '%absent%'",
+            "attrs LIKE '%v1%'",
+            "attrs NOT LIKE '%v2%'",
+            "sev = 'WARN'",
+        ];
+        const SEED: u64 = 0x5eed_0f0a_ab1e_0012;
+
+        let mut state = SEED;
+        let mut pick = move |bound: usize| -> TestResult<usize> {
+            // SplitMix64.
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            Ok(usize::try_from((z ^ (z >> 31)) % u64::try_from(bound)?)?)
+        };
+
+        let mut fixture = Fixture::new("pc_or_generated").await?;
+        for part in 0..3 {
+            fixture.insert(rows(part * 700..(part + 1) * 700)?).await?;
+        }
+        let mut next = 2_100;
+        let (mut answered, mut decided) = (0, 0);
+        for step in 0..240 {
+            match step {
+                80 => {
+                    let predicate = (col("id") % lit(17_i64)).eq(lit(3_i64));
+                    fixture.delete(predicate, "id % 17 = 3").await?;
+                }
+                120 | 200 => {
+                    fixture.insert(rows(next..next + 700)?).await?;
+                    next += 700;
+                }
+                160 => fixture.table.drop_predicate_cache_entries(),
+                _ => {}
+            }
+            let mut any = |terms: usize| -> TestResult<String> {
+                let mut branches = Vec::with_capacity(terms);
+                for _ in 0..terms {
+                    branches.push(TERMS[pick(TERMS.len())?]);
+                }
+                Ok(format!("({})", branches.join(" OR ")))
+            };
+            let mut predicate = match step % 8 {
+                0 | 1 => any(1)?,
+                2 | 3 => any(2)?,
+                4 => any(3)?,
+                5 => format!("{} AND {}", any(2)?, any(2)?),
+                6 => format!("(({} AND {}) OR {})", any(1)?, any(1)?, any(1)?),
+                _ => format!("NOT {}", any(2)?),
+            };
+            if pick(3)? == 0 {
+                let start = pick(2_000)?;
+                write!(predicate, " AND ts >= {start} AND ts < {}", start + 900)?;
+            }
+            let sql = format!("SELECT id FROM t WHERE {predicate} ORDER BY id");
+            let expected = fixture.expected(&sql).await?;
+            let before = fixture.counters();
+            assert_eq!(
+                fixture.cayenne(&sql).await?,
+                expected,
+                "seed {SEED:#x}, step {step}: {sql}"
+            );
+            let after = fixture.counters();
+            if step % 8 != 0 && step % 8 != 1 {
+                answered += u64::from(expected.lines().count() > 4);
+                decided += after.files_decided - before.files_decided;
+            }
+        }
+        assert!(
+            answered > 100 && decided > 50,
+            "the disjunctions must have rows and use the cache: {answered} had rows, \
+             {decided} files were answered"
+        );
         Ok(())
     }
 
