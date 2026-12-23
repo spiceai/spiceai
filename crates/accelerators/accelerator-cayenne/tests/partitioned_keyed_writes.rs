@@ -75,28 +75,11 @@ async fn try_partitioned_table(
     keyed: bool,
     params: &[(&str, &str)],
 ) -> Result<Arc<dyn TableProvider>, String> {
-    let source = TestAccelerationSource::new("t").with_acceleration(partitioned_acceleration(
-        dir,
-        keyed,
-        RefreshMode::Changes,
-        params,
-    ));
-    create_table(ctx, &source).await
-}
-
-/// The file-mode acceleration of `t` partitioned on `w`, keyed on `id` when
-/// `keyed`, with extra `params`.
-fn partitioned_acceleration(
-    dir: &Path,
-    keyed: bool,
-    refresh_mode: RefreshMode,
-    params: &[(&str, &str)],
-) -> Acceleration {
-    Acceleration {
+    let source = TestAccelerationSource::new("t").with_acceleration(Acceleration {
         enabled: true,
         engine: Engine::Cayenne,
         mode: Mode::File,
-        refresh_mode: Some(refresh_mode),
+        refresh_mode: Some(RefreshMode::Changes),
         primary_key: keyed.then(|| ColumnReference::new(vec!["id".to_string()])),
         partition_by: vec![spicepod::partitioning::PartitionedBy {
             name: "w".to_string(),
@@ -120,14 +103,7 @@ fn partitioned_acceleration(
         )
         .collect(),
         ..Default::default()
-    }
-}
-
-/// Create `source`'s acceleration through the runtime's own path.
-async fn create_table(
-    ctx: &SessionContext,
-    source: &TestAccelerationSource,
-) -> Result<Arc<dyn TableProvider>, String> {
+    });
     let registry = AcceleratorEngineRegistry::new();
     registry
         .register_accelerator_engine(Engine::Cayenne, Arc::new(CayenneAccelerator::new()))
@@ -140,7 +116,7 @@ async fn create_table(
             None,
             &acceleration,
             source.secrets(),
-            Some(source),
+            Some(&source),
             Arc::new(ctx.clone()),
         )
         .await
@@ -259,55 +235,6 @@ async fn an_insert_of_a_stored_key_replaces_its_row() {
 
     reopen(&ctx, dir.path(), true, table).await;
     assert_eq!(rows(&ctx).await, [(1, 1, 2), (2, 0, 2), (3, 1, 0)]);
-}
-
-/// A keyed, partitioned sink dataset (as an OTLP metrics dataset is) validates
-/// every write's keys through each partition's automatic primary-key index,
-/// from a partition's first write on, and still keeps one row per key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_partitioned_sink_validates_every_write_through_the_index() {
-    let dir = tempfile::tempdir().expect("dir");
-    let ctx = SessionContext::new();
-    let source = TestAccelerationSource::new("t")
-        .with_connector_name(runtime_acceleration::acceleration::SINK_CONNECTOR)
-        .with_allows_write(true)
-        .with_acceleration(partitioned_acceleration(
-            dir.path(),
-            true,
-            RefreshMode::Append,
-            &[],
-        ));
-    let table = create_table(&ctx, &source)
-        .await
-        .expect("partitioned sink table");
-    ctx.register_table("t", Arc::clone(&table))
-        .expect("register");
-
-    sql(&ctx, "INSERT INTO t VALUES (1, 0, 0), (2, 0, 0)").await;
-    sql(&ctx, "INSERT INTO t VALUES (1, 0, 1), (3, 0, 1)").await;
-    sql(&ctx, "INSERT INTO t VALUES (2, 0, 2), (4, 1, 2)").await;
-    assert_eq!(
-        rows(&ctx).await,
-        [(1, 0, 1), (2, 0, 2), (3, 0, 1), (4, 1, 2)]
-    );
-
-    let validated: Vec<(i64, u64)> = children(&table)
-        .await
-        .into_iter()
-        .map(|(w, child)| {
-            let provider = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
-                child.as_ref(),
-                spice_table::LayerWalk::Write,
-            )
-            .expect("a Cayenne partition");
-            (w, provider.indexed_upsert_batches())
-        })
-        .collect();
-    assert_eq!(
-        validated,
-        [(0, 3), (1, 1)],
-        "each partition validates every write it takes through its index"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

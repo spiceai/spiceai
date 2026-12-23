@@ -950,54 +950,31 @@ impl CayenneTableProvider {
         None
     }
 
-    /// Why this table's shape keeps its writes off the automatic primary-key
-    /// index, or `None` when its writes validate through the index whenever
-    /// the stored rows allow it.
-    fn indexed_validation_shape_decline(&self) -> crate::provider::Result<Option<&'static str>> {
-        if !self.indexed_upsert_validation {
-            return Ok(Some("disabled"));
-        }
+    pub(super) async fn capture_indexed_upsert_validation(
+        &self,
+    ) -> crate::provider::Result<Option<IndexedUpsertValidation>> {
         if !matches!(self.table_metadata.on_conflict, Some(OnConflict::Upsert(_)))
             || self.pk_deletion_mode.uses_positions()
             || self.is_memory_resident_mode()
             || self.table_metadata.partition_column.is_some()
         {
-            return Ok(Some("table shape"));
-        }
-        let Some(columns) = self.primary_key_indices()? else {
-            return Ok(Some("no primary key"));
-        };
-        let schema = self.table_schema();
-        if columns.iter().any(|column| {
-            let field = schema.field(*column);
-            !supported_primary_key(field.data_type()) || field.is_nullable()
-        }) {
-            return Ok(Some("key column type"));
-        }
-        // Without a configured index there is nothing to capture for.
-        if self.lookup_index.is_none() {
-            return Ok(Some("no lookup index"));
-        }
-        Ok(None)
-    }
-
-    /// Whether this table's writes validate their keys through the automatic
-    /// primary-key index rather than a keyset held in memory.
-    pub(crate) fn validates_through_lookup_index(&self) -> bool {
-        matches!(self.indexed_validation_shape_decline(), Ok(None))
-    }
-
-    pub(super) async fn capture_indexed_upsert_validation(
-        &self,
-    ) -> crate::provider::Result<Option<IndexedUpsertValidation>> {
-        if let Some(reason) = self.indexed_validation_shape_decline()? {
-            return Ok(self.indexed_validation_declined(reason));
+            return Ok(self.indexed_validation_declined("table shape"));
         }
         let Some(columns) = self.primary_key_indices()? else {
             return Ok(self.indexed_validation_declined("no primary key"));
         };
         let schema = self.table_schema();
         let fields: Vec<&Field> = columns.iter().map(|column| schema.field(*column)).collect();
+        if fields
+            .iter()
+            .any(|field| !supported_primary_key(field.data_type()) || field.is_nullable())
+        {
+            return Ok(self.indexed_validation_declined("key column type"));
+        }
+        // Without a configured index there is nothing to capture for.
+        if self.lookup_index.is_none() {
+            return Ok(self.indexed_validation_declined("no lookup index"));
+        }
         // A publish that lands between the capture and the fence (a checkpoint,
         // a compaction, another write's files) advances the version; capture
         // again rather than give this write to a keyset rebuild.
