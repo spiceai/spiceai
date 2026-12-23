@@ -1446,6 +1446,24 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   and hide the row. A vector that holds more deletes than all the
   smaller inputs together stays out of the merge, so each delete is rewritten
   about log2(deletes) times. The record retires the inputs like any removal.
+  - *No cutoff falls inside a merged vector.* A bake prunes the in-memory index
+    by each key's sequence, but the deletion-vector sweep and a tombstone clear
+    remove a vector by its recorded sequence, the highest of its keys. A cutoff
+    between a merged vector's lowest and highest key would drop the lower keys
+    from memory and keep them on disk: an insert of such a key then finds no
+    tombstone and records no re-insert, and the next open hides the row. So the
+    merge reads, under the writer's lock, every sequence a cutoff is taken from
+    (protected snapshot tags, each data file's sequence range, each inline
+    entry, insert records, and the other vectors' sequences), and merges only
+    vectors between the same two of them; a vector whose own keys span one is
+    not merged. Each inline entry counts, not only the oldest, because the
+    inline floor rises when the oldest entry leaves. No vector at or above the
+    oldest delete still in the mem tier is merged, as those deletes cap a
+    cutoff one below each in turn. Every other cutoff is
+    a delete fence or a sequence high-water mark, at or above every listed
+    vector, and a write that commits later takes a higher sequence. A table
+    with a cold tier does not merge: its tombstone clear takes cutoffs from
+    single keys' sequences. Each group commits as its own record.
 - **Sealed rows stay inline in the log.** A seal makes the mem-tier's rows
   durable as an inline record. Writing them as a data file instead makes the
   log smaller but the reopen and the commits slower (measured below), and a
