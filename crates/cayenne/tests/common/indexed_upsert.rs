@@ -43,6 +43,8 @@ pub struct Fixture {
     pub runtime: Arc<RuntimeEnv>,
     pub key_budget_mb: Option<usize>,
     pub deletion_mode: DeletionMode,
+    /// Keep small writes inline, under the default inline limits.
+    pub inline: bool,
 }
 
 pub fn schema() -> SchemaRef {
@@ -86,6 +88,7 @@ impl Fixture {
             runtime,
             key_budget_mb: None,
             deletion_mode: DeletionMode::Auto,
+            inline: false,
         })
     }
 
@@ -116,16 +119,18 @@ impl Fixture {
         word_bits: Option<u32>,
         automatic: bool,
     ) -> TestResult<Arc<CayenneTableProvider>> {
-        let config = VortexConfig {
+        let mut config = VortexConfig {
             deletion_mode: self.deletion_mode,
             pk_keyset_cache_mb: self.key_budget_mb,
-            inline_max_rows: 0,
-            inline_max_bytes: 0,
-            inline_max_buffer_bytes: 0,
             cdc_mem_tier_max_bytes: 0,
             compaction_background_interval_ms: 0,
             ..Default::default()
         };
+        if !self.inline {
+            config.inline_max_rows = 0;
+            config.inline_max_bytes = 0;
+            config.inline_max_buffer_bytes = 0;
+        }
         let context = CayenneContext::new(&config, Arc::clone(&self.runtime), name);
         let mut builder = super::table_builder_on_store(
             Arc::clone(&self.catalog) as Arc<dyn MetadataCatalog>,

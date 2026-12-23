@@ -87,8 +87,20 @@ fn digest_map_bytes(keys: usize) -> usize {
         .saturating_mul(size_of::<(u128, u32)>() + 1)
 }
 
-/// The pool bytes digesting a new inline row may take while it runs, beyond
-/// its digest: the key's row encoding.
+/// The pool bytes encoding a batch's key columns may take, beyond a fixed
+/// per-row share: four times their buffers, and of the bytes their string
+/// views expand to.
+fn key_column_bytes(batch: &RecordBatch, columns: &[usize]) -> usize {
+    columns.iter().fold(0_usize, |bytes, column| {
+        let column = batch.column(*column);
+        bytes
+            .saturating_add(column.get_array_memory_size().saturating_mul(4))
+            .saturating_add(expanded_view_bytes(column.as_ref()).saturating_mul(4))
+    })
+}
+
+/// The per-row share of [`key_column_bytes`] for a digested batch: the
+/// encoding's offsets and per-value framing.
 const DIGEST_ROW_SCRATCH_BYTES: usize = 64;
 
 /// The primary-key digests of the inline view's rows, kept by entry so a write
@@ -331,17 +343,10 @@ impl IndexedUpsertValidation {
     ) -> Option<MemoryReservation> {
         let reservation = MemoryConsumer::new("Cayenne indexed upsert batch")
             .register(&table.context.runtime_env().memory_pool);
-        let bytes = self.columns.iter().fold(
-            batch
-                .num_rows()
-                .saturating_mul(pk_keyset_entry_overhead_bytes().saturating_add(128)),
-            |bytes, column| {
-                let column = batch.column(*column);
-                bytes
-                    .saturating_add(column.get_array_memory_size().saturating_mul(4))
-                    .saturating_add(expanded_view_bytes(column.as_ref()).saturating_mul(4))
-            },
-        );
+        let bytes = batch
+            .num_rows()
+            .saturating_mul(pk_keyset_entry_overhead_bytes().saturating_add(128))
+            .saturating_add(key_column_bytes(batch, &self.columns));
         (bytes <= table.effective_single_keyset_budget() && reservation.try_grow(bytes).is_ok())
             .then_some(reservation)
     }
@@ -745,40 +750,61 @@ impl CayenneTableProvider {
             keys: mut kept_keys,
             reservation,
         } = kept;
-        // Admit what the digesting may hold before it allocates: every row's
-        // digest, the new rows' encodings, and a digest map for every row,
-        // which is a second map while a validation still reads the kept one.
-        let rows = |entry: &InlinedViewEntry| -> usize {
-            entry.batches.iter().map(RecordBatch::num_rows).sum()
-        };
-        let (total_rows, new_rows) = {
+        // Admit what the digesting may hold before it allocates: the kept
+        // digests, which stay allocated until it ends; the new rows' digests;
+        // one new entry's scratch at a time (its digest vector, copied once
+        // into the kept slice, and its largest batch's key encoding); and a
+        // digest map for every row, which is a second map while a validation
+        // still reads the kept one.
+        let mut total_rows = 0_usize;
+        let mut new_rows = 0_usize;
+        let mut scratch = 0_usize;
+        {
             let kept_pointers: HashSet<*const InlinedViewEntry> = kept_entries
                 .iter()
                 .map(|digested| digested.entry.as_ptr())
                 .collect();
-            entries
-                .iter()
-                .fold((0_usize, 0_usize), |(total, new), entry| {
-                    let entry_rows = rows(entry);
-                    let new = if kept_pointers.contains(&Arc::as_ptr(entry)) {
-                        new
-                    } else {
-                        new.saturating_add(entry_rows)
-                    };
-                    (total.saturating_add(entry_rows), new)
-                })
-        };
+            for entry in entries.iter() {
+                let entry_rows: usize = entry.batches.iter().map(RecordBatch::num_rows).sum();
+                total_rows = total_rows.saturating_add(entry_rows);
+                if kept_pointers.contains(&Arc::as_ptr(entry)) {
+                    continue;
+                }
+                new_rows = new_rows.saturating_add(entry_rows);
+                let encoding = entry.batches.iter().fold(0_usize, |largest, batch| {
+                    largest.max(
+                        batch
+                            .num_rows()
+                            .saturating_mul(DIGEST_ROW_SCRATCH_BYTES)
+                            .saturating_add(key_column_bytes(batch, columns)),
+                    )
+                });
+                scratch = scratch.max(
+                    entry_rows
+                        .saturating_mul(size_of::<u128>())
+                        .saturating_add(encoding),
+                );
+            }
+        }
+        let kept_digest_bytes = kept_entries
+            .iter()
+            .map(|digested| digested.digests.len())
+            .sum::<usize>()
+            .saturating_mul(size_of::<u128>());
         let pool = &self.context.runtime_env().memory_pool;
         let reservation = reservation
             .unwrap_or_else(|| MemoryConsumer::new("Cayenne inline key digests").register(pool));
         let digest_bytes = total_rows.saturating_mul(size_of::<u128>());
         let map_bytes = digest_map_bytes(total_rows);
         let budget = self.effective_single_keyset_budget();
-        if digest_bytes.saturating_add(map_bytes) > budget
+        // Shrinks to the view's digests only once the digesting has dropped
+        // the kept ones.
+        let digesting = kept_digest_bytes
+            .saturating_add(new_rows.saturating_mul(size_of::<u128>()))
+            .saturating_add(scratch);
+        if digesting.max(digest_bytes).saturating_add(map_bytes) > budget
             || reservation
-                .try_resize(
-                    digest_bytes.saturating_add(new_rows.saturating_mul(DIGEST_ROW_SCRATCH_BYTES)),
-                )
+                .try_resize(digesting.max(reservation.size()))
                 .is_err()
         {
             return Ok(Err("inline keys over budget"));
@@ -791,7 +817,12 @@ impl CayenneTableProvider {
             None
         }
         .unwrap_or_else(|| MemoryConsumer::new("Cayenne inline key digest map").register(pool));
-        if map_charge.try_resize(map_bytes).is_err() {
+        // A map changed in place keeps its capacity while keys leave it, so
+        // its charge only grows until the digesting has sized it.
+        if map_charge
+            .try_resize(map_bytes.max(map_charge.size()))
+            .is_err()
+        {
             return Ok(Err("inline keys over budget"));
         }
         let kept_keys = if in_place { Some(kept_keys) } else { None };

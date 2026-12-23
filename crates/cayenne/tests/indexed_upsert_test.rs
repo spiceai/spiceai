@@ -616,6 +616,58 @@ async fn indexed_upsert_position_deletes_get_no_automatic_index() -> TestResult 
     Ok(())
 }
 
+/// Digesting inline rows charges their key encoding to the memory pool
+/// before it runs. Long inline keys encode to far more than their row count
+/// suggests, so a pool with room only for that count must choose the ordinary
+/// validator.
+#[tokio::test]
+async fn indexed_upsert_inline_digests_charge_key_encoding() -> TestResult {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    let mut fixture = Fixture::new().await?;
+    fixture.inline = true;
+    let schema = typed_schema(arrow_schema::DataType::Utf8);
+    let table = fixture
+        .open_typed(
+            "inline_encoding",
+            Arc::clone(&schema),
+            false,
+            true,
+            None,
+            true,
+        )
+        .await?;
+    let mut model = BTreeMap::from([("small-0".to_string(), 0)]);
+    seed(&table, typed_rows(&schema, &[("small-0".to_string(), 0)])?).await?;
+    table.catch_up_lookup_index().await;
+    // One inline entry of 200 keys of 2 KB each: about 400 KB of key bytes.
+    let long: Vec<(String, i64)> = (0..200)
+        .map(|n| (format!("{n:04}-{}", "k".repeat(2048)), n))
+        .collect();
+    let before = table.indexed_upsert_batches();
+    seed(&table, typed_rows(&schema, &long)?).await?;
+    model.extend(long);
+    assert!(
+        table.indexed_upsert_batches() > before,
+        "the fixture must validate inline writes through the index"
+    );
+    // Leave the pool 512 KiB: room for 200 digests and 64 bytes a row, not
+    // for the long keys' row encoding.
+    let pool = &fixture.runtime.memory_pool;
+    let filler = MemoryConsumer::new("test filler").register(pool);
+    filler.try_grow(512 * 1024 * 1024 - pool.reserved() - 512 * 1024)?;
+    let before = table.indexed_upsert_batches();
+    seed(&table, typed_rows(&schema, &[("small-1".to_string(), 1)])?).await?;
+    model.insert("small-1".to_string(), 1);
+    assert_eq!(
+        table.indexed_upsert_batches(),
+        before,
+        "digesting the long inline keys must not be admitted past the pool"
+    );
+    drop(filler);
+    assert_typed_model(&table, &model).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn indexed_upsert_string_view_budget_counts_logical_key_bytes() -> TestResult {
     use arrow::array::{Array, Int64Array, StringViewBuilder};
