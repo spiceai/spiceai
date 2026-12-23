@@ -1329,14 +1329,16 @@ async fn test_composite_key_promotion_keeps_only_tombstones_that_hide_datalake_r
     Ok(())
 }
 
-/// Records `/tmp/contracts_warm.vortex` in the current snapshot of
-/// `table_id`, so a position-based deletion vector can name it: a delete names
-/// a live file, as one the engine plans does, and the catalog refuses a
-/// position delete of a file no live snapshot holds.
+/// Records the data file `file_path` in the current snapshot of `table_id`, so
+/// a position-based deletion vector can name it: a delete names a live file, as
+/// one the engine plans does, and the catalog refuses a position delete of a
+/// file no live snapshot holds. A promotion retires the file, and a retired
+/// file never becomes live again, so each step records a file of its own.
 async fn record_contracts_warm_file(
     catalog: &Arc<dyn MetadataCatalog>,
     table_id: &str,
     table_name: &str,
+    file_path: &str,
 ) -> TestResult<()> {
     let snapshot_id = catalog.get_table(table_name).await?.current_snapshot_id;
     catalog
@@ -1346,7 +1348,7 @@ async fn record_contracts_warm_file(
             &[cayenne::metadata::SnapshotFile {
                 table_id: table_id.to_string(),
                 snapshot_id: snapshot_id.clone(),
-                file_path: "/tmp/contracts_warm.vortex".to_string(),
+                file_path: file_path.to_string(),
                 row_count: 10,
                 file_size_bytes: 100,
                 min_sequence: 0,
@@ -1458,7 +1460,13 @@ async fn datalake_catalog_contracts(
     // A promotion keeping the tombstones above 10: only the key-based vector
     // above the cutoff and the insert record above it survive, in the commit
     // that registers the manifest. The position-based vector goes regardless.
-    record_contracts_warm_file(&catalog, &table_id, "datalake_contracts_t").await?;
+    record_contracts_warm_file(
+        &catalog,
+        &table_id,
+        "datalake_contracts_t",
+        "/tmp/contracts_warm.vortex",
+    )
+    .await?;
     for (path, sequence, source) in [
         ("/tmp/contracts_k5.arrow", 5, None),
         ("/tmp/contracts_k10.arrow", 10, None),
@@ -1509,13 +1517,19 @@ async fn datalake_catalog_contracts(
 
     // The merge's tombstone clear removes key-based vectors and insert records
     // at or below its cutoff and leaves every position-based vector.
-    record_contracts_warm_file(&catalog, &table_id, "datalake_contracts_t").await?;
+    record_contracts_warm_file(
+        &catalog,
+        &table_id,
+        "datalake_contracts_t",
+        "/tmp/contracts_warm_2.vortex",
+    )
+    .await?;
     catalog
         .add_delete_file(deletion_vector(
             &table_id,
             "/tmp/contracts_p9.arrow",
             9,
-            Some("/tmp/contracts_warm.vortex"),
+            Some("/tmp/contracts_warm_2.vortex"),
         ))
         .await?;
     catalog
