@@ -6,7 +6,7 @@
 //! table holds row `a`, and the UPDATE turns it into `b`.
 //!
 //! The UPDATE holds both changes back and hands them to the log as one record
-//! (a conditional publication of the head); queries of the table on this
+//! (a publication of the head conditional on the revision the UPDATE read); queries of the table on this
 //! instance answer what it has published. While it runs it takes in-memory
 //! holds (rows hidden from its own reads, entries awaiting publication), and
 //! each hold releases when it is dropped. The UPDATE can be cancelled at any
@@ -40,8 +40,11 @@
 //! answer the head does not hold. `retry-after-lost-answer` runs the UPDATE
 //! again after its answer was lost, and `retry-after-leaked-hold` after a
 //! refusal that leaked a hold; both skip the retry's outcome check and the
-//! attempt's own, and each must report success for an UPDATE applied other
-//! than once.
+//! attempt's own. After a lost answer the publication's condition still
+//! applies the UPDATE at most once: the retry read a revision the landed
+//! record moved, and a copy in flight fails its condition once the retry
+//! lands. After a leaked hold the retry reads a table missing the matched row
+//! and must report success without applying the UPDATE.
 
 use stateright::{Model, Property};
 
@@ -107,7 +110,12 @@ pub struct State {
     /// A hold was never released: it hides `a` from every read of this
     /// instance, the UPDATE's own included, until the table reloads.
     leaked: bool,
-    /// The log's length (the table's revision) when the attempt staged.
+    /// The log's length this instance has seen: what it read last, or
+    /// committed itself with a known answer. A record that landed without an
+    /// answer is not in it until a reload.
+    known: usize,
+    /// The log's length (the table's revision) the attempt read when it
+    /// staged; its record is published only if the log still has this length.
     base: usize,
     /// The record the current attempt commits.
     pending: Record,
@@ -115,9 +123,10 @@ pub struct State {
     attempts: u8,
     /// Maintenance records committed.
     maintained: u8,
-    /// The UPDATE's requests still on their way to the store, with the record
-    /// each carries. Only the retry controls leave more than one.
-    in_flight: Vec<Record>,
+    /// The UPDATE's requests still on their way to the store, each with the
+    /// record it carries and the log length it is conditional on. Only the
+    /// retry controls leave more than one.
+    in_flight: Vec<(Record, usize)>,
     /// What the table published to queries on this instance.
     published: Rows,
     /// The outcome is marked unknown: queries are refused until a reload.
@@ -280,6 +289,7 @@ impl Model for Protocol {
             reached_log: false,
             hold: false,
             leaked: false,
+            known: 0,
             base: 0,
             pending: Record::Update,
             attempts: 0,
@@ -312,9 +322,14 @@ impl Model for Protocol {
                 actions.extend([Action::HandOver, Action::Cancel, Action::CancelLeakingHold]);
             }
             Stage::HandedOver => {
+                // The publication is conditional on the revision the attempt
+                // read: a log that moved refuses it, with nothing applied.
+                if state.log.len() == state.base {
+                    actions.extend([Action::Accept, Action::LostLanded]);
+                } else {
+                    actions.extend([Action::Refuse, Action::RefuseLeakingHold]);
+                }
                 actions.extend([
-                    Action::Accept,
-                    Action::LostLanded,
                     Action::LostInFlight,
                     Action::Cancel,
                     Action::CancelLeakingHold,
@@ -328,7 +343,12 @@ impl Model for Protocol {
         if state.marked && state.in_flight.is_empty() {
             actions.push(Action::Reload);
         }
-        if state.maintained < MAINTENANCE && state.stage != Stage::Done {
+        // Maintenance commits on this instance, conditional on the log it has
+        // seen.
+        if state.maintained < MAINTENANCE
+            && state.stage != Stage::Done
+            && state.log.len() == state.known
+        {
             actions.push(Action::Maintain);
         }
     }
@@ -348,8 +368,8 @@ impl Model for Protocol {
                 state.stage = Stage::Staged;
                 state.hold = true;
                 state.attempts += 1;
-                state.base = state.log.len();
                 // The attempt reads the table as this instance sees it.
+                state.base = state.known;
                 let sees_a = state.published.0 && !state.leaked;
                 state.pending = if self.two_commits() {
                     Record::Add
@@ -361,6 +381,7 @@ impl Model for Protocol {
             }
             Action::Maintain => {
                 state.log.push(Record::Maintain);
+                state.known = state.log.len();
                 state.maintained += 1;
             }
             Action::Refuse | Action::RefuseLeakingHold => {
@@ -384,6 +405,7 @@ impl Model for Protocol {
             Action::CommitRemoval => {
                 // Its own record, acknowledged; the removal is published.
                 state.log.push(Record::Remove);
+                state.known = state.log.len();
                 state.published = head(&state.log);
                 state.stage = Stage::Removed;
             }
@@ -393,6 +415,7 @@ impl Model for Protocol {
             }
             Action::Accept => {
                 state.log.push(record);
+                state.known = state.log.len();
                 state.published = head(&state.log);
                 state.hold = false;
                 state.stage = Stage::Done;
@@ -407,7 +430,7 @@ impl Model for Protocol {
                 }
             }
             Action::LostInFlight => {
-                state.in_flight.push(record);
+                state.in_flight.push((record, state.base));
                 state.hold = false;
                 self.end_unknown(&mut state);
                 if self.mode("retry-after-lost-answer") {
@@ -418,7 +441,7 @@ impl Model for Protocol {
                 // A cancellation after the hand-over may leave the request in
                 // flight; it lands or is dropped later.
                 if state.stage == Stage::HandedOver {
-                    state.in_flight.push(record);
+                    state.in_flight.push((record, state.base));
                 }
                 state.hold = false;
                 if action == Action::CancelLeakingHold {
@@ -427,14 +450,19 @@ impl Model for Protocol {
                 self.end_unknown(&mut state);
             }
             Action::Deliver(i) => {
-                let landed = state.in_flight.remove(i);
-                state.log.push(landed);
+                // The copy lands only if the log still has the length it is
+                // conditional on; otherwise its condition fails.
+                let (landed, condition) = state.in_flight.remove(i);
+                if state.log.len() == condition {
+                    state.log.push(landed);
+                }
             }
             Action::Drop(i) => {
                 state.in_flight.remove(i);
             }
             Action::Reload => {
                 state.published = head(&state.log);
+                state.known = state.log.len();
                 state.leaked = false;
                 state.marked = false;
                 state.reloaded = true;
