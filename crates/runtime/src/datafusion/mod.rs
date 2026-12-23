@@ -965,6 +965,17 @@ fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
     )
 }
 
+/// The catalog, schema and table `name` reads as, with the defaults for the parts it leaves
+/// out, as [`resolve_table_reference`] fills them in. Nothing is allocated, so a check made
+/// for every export can compare each table that takes writes this way.
+fn resolved_parts(name: &TableReference) -> (&str, &str, &str) {
+    (
+        name.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+        name.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+        name.table(),
+    )
+}
+
 /// Ends the write access of the table `table` names, under every form of its name: `t`,
 /// `public.t` and `spice.public.t` name one table.
 fn withdraw_write_access(writers: &mut HashSet<TableReference>, table: &TableReference) {
@@ -2557,12 +2568,10 @@ impl DataFusion {
     /// writable because one of the same name in another schema is.
     #[must_use]
     pub fn is_writable(&self, table_reference: &TableReference) -> bool {
-        let resolved = resolve_table_reference(table_reference.clone());
-        self.data_writers.read().is_ok_and(|writers| {
-            writers
-                .iter()
-                .any(|name| resolve_table_reference(name.clone()) == resolved)
-        })
+        let asked = resolved_parts(table_reference);
+        self.data_writers
+            .read()
+            .is_ok_and(|writers| writers.iter().any(|name| resolved_parts(name) == asked))
     }
 
     #[must_use]

@@ -144,20 +144,24 @@ pub fn refused_export_message(error: &StoreError) -> Option<String> {
     }
 }
 
-/// The batches of `request`, with an error of the export as the `InvalidArgumentError`
-/// [`run_batch_builder`] answers `INVALID_ARGUMENT` for.
+/// The error of an export as [`run_batch_builder`] answers it: `INVALID_ARGUMENT`, with what
+/// the sender can change, for an export refused for what it holds, and `INTERNAL` for a
+/// failure to assemble its batches, whatever kind of error Arrow reports that as. The
+/// export is not at fault for the second, and its sender is not told that it is.
+fn export_error(error: StoreError) -> ArrowError {
+    match refused_export_message(&error) {
+        Some(message) => ArrowError::InvalidArgumentError(message),
+        None => ArrowError::ComputeError(error.to_string()),
+    }
+}
+
+/// The batches of `request`, or its error as [`export_error`] gives it.
 fn build_batches(
     request: &ExportProfilesServiceRequest,
     received_unix_nano: u64,
     limits: &Limits,
 ) -> Result<Batches, ArrowError> {
-    export_to_batches(request, received_unix_nano, limits).map_err(|error| {
-        match (refused_export_message(&error), error) {
-            (Some(message), _) => ArrowError::InvalidArgumentError(message),
-            (None, StoreError::Batch { source }) => source,
-            (None, error) => ArrowError::ComputeError(error.to_string()),
-        }
-    })
+    export_to_batches(request, received_unix_nano, limits).map_err(export_error)
 }
 
 /// Most development versions whose refusal is logged. Each is logged once, and a sender

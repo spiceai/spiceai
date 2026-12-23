@@ -114,6 +114,16 @@ steps:
   - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, below: 1, timeout: 30s }
   - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: hot_functions }, below: 1, timeout: 30s }
   - mark-metrics: before-exports
+  # Each dataset's first load is over, and it counted no schema change: the text columns
+  # are string views, and a load reads them as the large strings a query's output gives a
+  # view as.
+  - assert-log:
+      contains:
+        - 'Loaded 0 rows for dataset profiles in'
+        - 'Loaded 0 rows for dataset hot_functions in'
+    eventually: 30s
+  - wait-metric: { name: schema_evolution_detected, labels: { dataset: profiles }, absent: true, timeout: 10s }
+  - wait-metric: { name: schema_evolution_detected, labels: { dataset: hot_functions }, absent: true, timeout: 10s }
 
   # One export, as a sender writes OTLP/JSON: 64-bit integers as strings, ids in
   # hexadecimal, and no field that holds its default. Three profiles: CPU time
@@ -457,3 +467,11 @@ steps:
     when: { vnext: enabled }
   - assert-log: { lacks: 'Staging OpenTelemetry profile exports of dataset' }
     when: { vnext: disabled }
+  # The last datasets' loads are over too, and no load of the script told a dataset that its
+  # stored schema is behind what it is given.
+  - assert-log:
+      contains:
+        - 'Loaded 0 rows for dataset Mixed in'
+        - 'Loaded 0 rows for dataset Staged in'
+    eventually: 30s
+  - assert-log: { lacks: 'is behind the incoming data' }

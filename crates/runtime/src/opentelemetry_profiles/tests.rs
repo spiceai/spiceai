@@ -319,6 +319,32 @@ fn an_export_that_cannot_be_stored_is_told_why() {
     );
 }
 
+/// A failure to assemble an export's batches is not the sender's: it is answered `INTERNAL`,
+/// also when Arrow reports it as an invalid argument, which an export refused for what it
+/// holds is answered with.
+#[tokio::test]
+async fn a_batch_that_cannot_be_assembled_is_not_the_senders_error() {
+    let status = crate::opentelemetry_logs::run_batch_builder(OtlpSignal::Profiles, (), |()| {
+        Err::<(), _>(export_error(StoreError::Batch {
+            source: ArrowError::InvalidArgumentError("columns differ".to_string()),
+        }))
+    })
+    .await
+    .expect_err("the export is not stored");
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(
+        status.message(),
+        "Failed to convert the OTLP profiles export: Compute error: Invalid argument error: columns differ"
+    );
+    // An export refused for what it holds is the sender's to change.
+    let status = crate::opentelemetry_logs::run_batch_builder(OtlpSignal::Profiles, (), |()| {
+        Err::<(), _>(export_error(StoreError::TooManyRows { limit: 7 }))
+    })
+    .await
+    .expect_err("the export is not stored");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+}
+
 /// P2 and the message for an export of which nothing was stored.
 #[test]
 fn the_rejection_messages_name_the_count_and_the_first_reason() {
