@@ -1,0 +1,206 @@
+name: cayenne-native-fts-restart
+duration: 7s
+description: >
+  The native full-text index of a Cayenne dataset lives in its object-native
+  local state location, so `text_search` answers right after a restart, after
+  SIGKILL, and after the instance loses its local directory, with the rows and
+  scores it gave before and without loading the source again: the source
+  changed while spiced was stopped, and the answers keep the old rows until a
+  refresh. Enabling full-text search on a dataset that already holds data
+  keeps its rows, and its search asks for a full refresh until one writes
+  those rows as data files with index runs; then its search matches the
+  source. The removed
+  `index_store` and `index_directory` settings are ignored with a warning and
+  write no local index.
+
+sources:
+  src: { kind: files }
+  # Outside the instance's directory, so `wipe-instance-dir` keeps it.
+  state: { kind: files }
+  duck: { kind: duckdb }
+
+variants:
+  native: { env: { SPICED_LOG: 'info,cayenne::native_fts=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-restart
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    # No full-text search until a later restart enables it.
+    - from: file:${sources.src.path}/notes.csv
+      name: notes
+      params: { file_format: csv }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        primary_key: NoteId
+
+defaults:
+  expect: { oracle: duck }
+
+steps:
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,apple tart with apple sauce
+          4,green apple
+          5,pear tart
+          6,
+        notes.csv: |
+          NoteId,Text
+          1,red apple
+          2,blue plum
+  - source-exec:
+      duck: |
+        CREATE VIEW docs AS SELECT * FROM read_csv('${sources.src.path}/docs.csv', header = true, columns = {'DocId': 'BIGINT', 'Body': 'VARCHAR'});
+        CREATE VIEW notes AS SELECT * FROM read_csv('${sources.src.path}/notes.csv', header = true, columns = {'NoteId': 'BIGINT', 'Text': 'VARCHAR'});
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        CREATE MACRO phrase(s, p) AS coalesce((' ' || array_to_string(toks(s), ' ') || ' ') LIKE ('% ' || p || ' %'), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+
+  - start: {}
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+    id: apple
+  - query: SELECT "DocId" FROM text_search(docs, '"apple pie" OR tart') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE phrase("Body", 'apple pie') OR has("Body", 'tart') ORDER BY "DocId"
+    id: phrase
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    oracle-sql: SELECT id, score FROM bm25('apple')
+    id: scores
+  - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
+    id: notes_before
+  - assert-log: { count: { 'Loaded \d+ rows .* for dataset docs': 1 } }
+
+  # The source changes while spiced is stopped: every later answer, until the
+  # refresh, comes from the acceleration and its index in the state location.
+  - stop: {}
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          2,banana bread
+          7,apple crumble
+          8,tart
+  - start: {}
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    expect: { same-as: apple }
+  - query: SELECT "DocId" FROM text_search(docs, '"apple pie" OR tart') ORDER BY "DocId"
+    expect: { same-as: phrase }
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    expect: { same-as: scores }
+
+  - kill-spiced: {}
+  - start: {}
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    expect: { same-as: apple }
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    expect: { same-as: scores }
+
+  # The instance loses its local directory (`.spice/`, caches); the state
+  # location keeps the data and the index runs.
+  - stop: {}
+  - wipe-instance-dir: {}
+  - start: {}
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    expect: { same-as: apple }
+  - query: SELECT "DocId" FROM text_search(docs, '"apple pie" OR tart') ORDER BY "DocId"
+    expect: { same-as: phrase }
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    expect: { same-as: scores }
+  # The native index answered every query, and no start loaded `docs` again.
+  - assert-log:
+      count:
+        'Loaded \d+ rows .* for dataset docs': 1
+        'Executed native Cayenne full-text search dataset="docs"': '>=11'
+  # No instance builds a Tantivy index of its own: the index is the runs in
+  # the state location.
+  - assert-log: { lacks: ['tantivy::indexer'] }
+
+  # A refresh loads the changed source, and search follows it.
+  - refresh: docs
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple OR tart')
+    oracle-sql: SELECT id, sum(score) FROM (SELECT * FROM bm25('apple') UNION ALL SELECT * FROM bm25('tart')) GROUP BY id
+
+  # Full-text search enabled on `notes`, which already holds data written
+  # before it: those rows have no index runs until they are written again as
+  # data files. A full refresh does that (the dataset then writes only data
+  # files), and search then matches the source, which changed while spiced
+  # was stopped.
+  - stop: {}
+  - source-exec:
+      src: |
+        notes.csv: |
+          NoteId,Text
+          1,red apple
+          2,blue plum
+          3,apple and plum
+  - start:
+      patch:
+        datasets:
+          notes:
+            columns:
+              - name: Text
+                full_text_search: { enabled: true, row_id: [NoteId] }
+  # Enabling it does not load the dataset again: it keeps the rows written
+  # before, and its search, with no index runs for them, asks for a full
+  # refresh.
+  - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
+    expect: { same-as: notes_before }
+  - query: SELECT "NoteId" FROM text_search(notes, 'plum')
+    expect-error: Run a full refresh
+  - refresh: notes
+  - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
+  - query: SELECT "NoteId" FROM text_search(notes, 'plum') ORDER BY "NoteId"
+    oracle-sql: SELECT "NoteId" FROM notes WHERE has("Text", 'plum') ORDER BY "NoteId"
+  - assert-log:
+      count:
+        'Loaded \d+ rows .* for dataset notes': 2
+        'Executed native Cayenne full-text search dataset="notes"': '>=1'
+
+  # The removed settings: ignored with a warning, and no index directory.
+  - restart:
+      patch:
+        datasets:
+          docs:
+            columns:
+              - name: Body
+                full_text_search: { enabled: true, row_id: [DocId], index_store: file, index_directory: '${instance.dir}/fts-index' }
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+  - assert-log: { contains: ['WARN.*index_store'] }
+  - assert-files: { lacks: ['^fts-index/'] }
+  - assert-log:
+      count: { 'Loaded \d+ rows .* for dataset docs': 2 }

@@ -1,0 +1,327 @@
+# Identities and failures on both sides of a sidecar (`spiced --role
+# sidecar`). The application's callers present API keys to the sidecar, whose
+# results cache keeps each key's answers in a namespace of its own
+# (`Results-Cache-Scope: user`). Each sidecar dataset presents its own
+# credential to the upstream, which checks it: a dataset with a wrong key, or
+# none, fails to load with the upstream's refusal, and never borrows another
+# dataset's credential, cache entry or fragment. The sidecar's catalog holds
+# only what it declares, so an upstream table it does not declare cannot be
+# named through it.
+#
+# Then the upstream refuses, stalls and dies, and no failure leaves an answer
+# in the sidecar's results cache, which keeps entries for 10 minutes, so a
+# failure kept as a result would be served on the next try. A cache HIT
+# answers from the sidecar alone, also with the upstream killed. `slow_big` is
+# a PostgreSQL view that sleeps briefly per row, so its answer streams from
+# PostgreSQL through the upstream to the sidecar for a few seconds, long
+# enough to kill the upstream while it streams. (A restart of the upstream
+# under load: sidecar-cluster.yaml. An async `/v1/queries` job is not
+# cancelled here: a sidecar refuses that API, as it runs only on a
+# scheduler. Cache MISS and HIT, `no-cache`, `item_ttl` and `Spice-Cache-Key`
+# on a sidecar: results-cache.yaml, `role: sidecar`.)
+name: sidecar-isolation
+duration: 99s
+tags: [long]
+description: >
+  A sidecar with two application keys and its results cache on never serves
+  one key's cached answer to the other key, or to a caller with no key or a
+  wrong key, even under the same `Spice-Cache-Key`. A sidecar dataset with a
+  wrong upstream key, or none, is refused by the upstream, errors on every
+  query and in every join, and is never answered from a valid dataset's cache
+  entry or fragment. A failed query is not cached. An upstream table the
+  sidecar does not declare cannot be read through it. A refused dataset loads
+  once the upstream accepts its key; a revoked key fails queries with the
+  authentication failure, every time, and once the key is accepted again the
+  same SQL is a cache MISS that answers as PostgreSQL does. A cache HIT sends
+  no request to the upstream, and still answers with exact rows with the
+  upstream killed. With PostgreSQL paused under the upstream, a query fails
+  at the sidecar's `runtime.query.timeout`, the upstream ends its part of the
+  query while PostgreSQL is still paused, and once PostgreSQL answers the
+  same SQL is a cache MISS with PostgreSQL's answer. When the upstream is
+  killed while large answers stream, the queries fail, no client is given a
+  short answer, and after the restart every answer is PostgreSQL's, also
+  from the cache.
+
+sources:
+  src: { kind: postgres }
+
+# The upstream requires one of its keys, and has a table, `payroll`, that the
+# sidecar does not declare. The runner presents a key of its own, so the
+# sidecar's keys can be revoked while the runner still reads the upstream.
+# `isolation-upstream-late` is not accepted until a later restart adds it.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-isolation-upstream
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [isolation-runner, isolation-upstream-one, isolation-upstream-two]
+  datasets:
+    - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.payroll', name: payroll, params: '${sources.src.params}' }
+    - { from: 'postgres:public.slow_big', name: slow_big, params: '${sources.src.params}' }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-isolation-app
+    runtime:
+      query: { timeout: 10s }
+      auth:
+        api-key:
+          enabled: true
+          keys: [isolation-app-a, isolation-app-b]
+      caching:
+        sql_results:
+          enabled: true
+          max_size: 256MiB
+          item_ttl: 10m
+    datasets:
+      - from: spice.ai:orders
+        name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-one }
+      - from: spice.ai:orders
+        name: orders_two
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-two }
+      - from: spice.ai:orders
+        name: orders_bad
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-late }
+      - from: spice.ai:orders
+        name: orders_nokey
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:slow_big
+        name: slow_big
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}', spiceai_api_key: isolation-upstream-one }
+  api-key: isolation-app-a
+
+defaults:
+  api-key: isolation-runner
+  expect: { oracle: src }
+
+steps:
+  - generate:
+      src:
+        table: orders
+        rows: 2000
+        seed: 41
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: customer_id, int: [1, 200], nulls: 0.05 }
+          - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
+          - { name: status, choice: [open, shipped, returned] }
+  - generate:
+      src:
+        table: big
+        rows: 10000
+        seed: 15708
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: note, text: [40, 120] }
+  - source-exec:
+      src: |
+        CREATE TABLE payroll (id integer PRIMARY KEY, salary integer NOT NULL);
+        INSERT INTO payroll VALUES (1, 100000), (2, 250000);
+        CREATE VIEW orders_two AS SELECT * FROM orders;
+        CREATE FUNCTION slow_id(i bigint) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF i % 10 = 0 THEN PERFORM pg_sleep(0.002); END IF; RETURN i; END $$;
+        CREATE VIEW slow_big AS SELECT slow_id(id) AS id, note FROM big;
+  # Two of the sidecar's datasets never load, so the sidecar is never ready.
+  - start: { ready: false }
+  - wait-ready: {}
+
+  # The upstream refuses the wrong key and the missing one, and the sidecar
+  # reports why each of those datasets failed.
+  - assert-status: { dataset: orders, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: orders_two, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: orders_bad, status: Error, message-contains: Invalid credentials }
+    eventually: 30s
+  - assert-status: { dataset: orders_nokey, status: Error, message-contains: Missing authorization header }
+    eventually: 30s
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: '/*/error/code', equals: dataset.auth, count: 2 }
+
+  # Results cache: each application key has its own namespace. Key B's first
+  # read is a miss, though key A has the same SQL cached.
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS, results-cache-scope: user }, body-contains: shipped }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: HIT, results-cache-scope: user }, body-contains: shipped }
+  - http: { path: /v1/sql, api-key: isolation-app-b, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS, results-cache-scope: user }, body-contains: shipped }
+  - http: { path: /v1/sql, api-key: isolation-app-b, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: HIT, results-cache-scope: user }, body-contains: shipped }
+  # A caller with no key or a wrong key gets no cached answer.
+  - http: { path: /v1/sql, api-key: none, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 401, lacks-headers: [results-cache-status], body-lacks: shipped }
+  - http: { path: /v1/sql, api-key: isolation-app-wrong, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n FROM orders GROUP BY status' }
+    expect: { status: 401, lacks-headers: [results-cache-status], body-lacks: shipped }
+  # A client-chosen cache key names an entry within the caller's namespace,
+  # never one shared across callers.
+  - http: { path: /v1/sql, headers: { content-type: text/plain, Spice-Cache-Key: isolation-shared }, body: 'SELECT count(*) AS n FROM orders WHERE amount > 500' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { path: /v1/sql, headers: { content-type: text/plain, Spice-Cache-Key: isolation-shared }, body: 'SELECT count(*) AS n FROM orders WHERE amount > 500' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { path: /v1/sql, api-key: isolation-app-b, headers: { content-type: text/plain, Spice-Cache-Key: isolation-shared }, body: 'SELECT count(*) AS n FROM orders WHERE amount > 500' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+
+  # Upstream credentials: the dataset with the second valid key answers as
+  # PostgreSQL does; those with a wrong key or none error on every query, in
+  # a join with a valid dataset too, and are never answered from the valid
+  # dataset's cached answer to the same query.
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders_two GROUP BY status
+  - query: SELECT count(*) AS n FROM orders o JOIN orders_two t ON o.id = t.id
+    oracle-sql: SELECT count(*) AS n FROM orders
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders' }
+    expect: { status: 200, body-contains: '"n":2000' }
+  - query: SELECT count(*) AS n FROM orders_bad
+    expect-error: orders_bad
+  - query: SELECT count(*) AS n FROM orders_nokey
+    expect-error: orders_nokey
+  - query: SELECT count(*) AS n FROM orders o JOIN orders_bad b ON o.id = b.id
+    expect-error: orders_bad
+  - query: SELECT count(*) AS n FROM orders o JOIN orders_nokey k ON o.id = k.id
+    expect-error: orders_nokey
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders_bad' }
+    expect: { status: 400, lacks-headers: [results-cache-status], body-lacks: '"n"' }
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders_bad' }
+    expect: { status: 400, lacks-headers: [results-cache-status], body-lacks: '"n"' }
+
+  # A failed query is not cached: a read that fails while the upstream cannot
+  # reach its source answers once the source is back, as a miss.
+  - stop-source: src
+  # The upstream's error or the sidecar's 10s `runtime.query.timeout`, which
+  # comes first depends on how long the upstream waits for PostgreSQL. Either
+  # way the query fails, and the MISS below shows the failure was not cached.
+  - query: SELECT count(*) AS n FROM orders WHERE amount < 100
+    expect-error: true
+  - start-source: src
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE amount < 100' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":' }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM orders WHERE amount < 100
+
+  # Only declared tables are reachable: the upstream has `payroll`, and the
+  # sidecar does not, under any name.
+  - query: SELECT id, salary FROM payroll
+    on: upstream
+  - query: SELECT id, salary FROM payroll
+    expect-error: payroll
+  - query: SELECT id, salary FROM spice.public.payroll
+    expect-error: payroll
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: SHOW TABLES }
+    expect: { status: 200, body-contains: orders_two, body-lacks: payroll }
+
+  # The steps below restart and kill the upstream, so they come after every
+  # check above that needs `orders_bad` refused.
+
+  # Permission denial at query time: the upstream stops accepting the key of
+  # the sidecar's `orders`.
+  - restart: { ready: false, patch: { spicepod: { runtime: { auth: { api-key: { keys: [isolation-runner, isolation-upstream-two] } } } } } }
+  - query: SELECT id, amount FROM orders WHERE customer_id = 17
+    expect-error: 'authentication credentials'
+  - query: SELECT id, amount FROM orders WHERE customer_id = 17
+    expect-error: 'authentication credentials'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT id, amount FROM orders WHERE customer_id = 17' }
+    expect: { status: 400, body-contains: 'authentication credentials', lacks-headers: [results-cache-status] }
+  # Every key accepted, the late one too: the refused SQL reaches the upstream
+  # again (no cached failure), and `orders_bad`, refused at load, loads.
+  - restart: { ready: false, patch: { spicepod: { runtime: { auth: { api-key: { keys: [isolation-runner, isolation-upstream-one, isolation-upstream-two, isolation-upstream-late] } } } } } }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT id, amount FROM orders WHERE customer_id = 17' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    eventually: 30s
+  - query: SELECT id, amount FROM orders WHERE customer_id = 17
+  - query: SELECT id, status FROM orders_bad WHERE id <= 20
+    oracle-sql: SELECT id, status FROM orders WHERE id <= 20
+    eventually: 120s
+
+  # A cache HIT answers from the sidecar alone: after the MISS, the upstream
+  # counts no Flight `DoGet` for HITs over HTTP or Flight, and the entry still
+  # answers, exactly, with the upstream killed. The ids run from 1 to 2000.
+  - mark-metrics: cache-miss
+    on: upstream
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE id > 0' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":2000' }
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-by: 1, since: cache-miss, timeout: 30s }
+    on: upstream
+  - mark-metrics: cache-hits
+    on: upstream
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE id > 0' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":2000' }
+  - query: SELECT count(*) AS n FROM orders WHERE id > 0
+    id: cached-count
+  - wait-metric: { name: flight_requests, labels: { method: do_get }, increased-at-most: 0, since: cache-hits }
+    on: upstream
+  - kill-spiced: {}
+  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE id > 0' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":2000' }
+  - query: SELECT count(*) AS n FROM orders WHERE id > 0
+    expect: { same-as: cached-count }
+  - start: {}
+
+  # Deadline: PostgreSQL stops answering under the upstream. The sidecar
+  # fails the query at its own timeout, and the upstream, which has no
+  # timeout of its own, ends its part while PostgreSQL is still paused.
+  - mark-metrics: before-deadline
+    on: upstream
+  - pause-source: src
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status
+    expect-error: 'exceeded the configured timeout of 10s and was cancelled'
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get }
+      increased-by: 1
+      since: before-deadline
+      timeout: 10s
+    on: upstream
+  - wait-metric: { name: query_active_count, labels: { protocol: flightsql }, below: 1, timeout: 20s }
+    on: upstream
+  # The same while it is watched: the upstream counts the fragment as active
+  # while it waits on PostgreSQL, and stops at the sidecar's deadline. The
+  # second query, after PostgreSQL answers again, succeeds.
+  - background: { id: stalled, query: 'SELECT status, max(amount) AS largest FROM orders GROUP BY status', every: 12s }
+  - wait-metric: { name: query_active_count, labels: { protocol: flightsql }, above: 0, timeout: 8s }
+    on: upstream
+  - wait-metric: { name: query_active_count, labels: { protocol: flightsql }, below: 1, timeout: 20s }
+    on: upstream
+  - unpause-source: src
+  - wait-metric:
+      name: flight_requests
+      labels: { method: do_get }
+      increased-by: 3
+      since: before-deadline
+      timeout: 30s
+    on: upstream
+  - stop-background: { id: stalled, allow: ['exceeded the configured timeout of 10s and was cancelled'] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    eventually: 30s
+  - query: SELECT status, count(*) AS n, sum(amount) AS total FROM orders GROUP BY status
+
+  # Mid-stream loss: the upstream is killed while both clients' answers
+  # stream, and started again. Each answer is PostgreSQL's whole answer or an
+  # error, never a short one; once one answer is complete the rest come from
+  # the cache, so a short answer kept there would show as wrong too.
+  - load:
+      queries: ['SELECT id, note FROM slow_big']
+      clients: 2
+      duration: 40s
+      query-timeout: 30s
+      recover-within: 20s
+      faults:
+        - { at: 1500ms, restart: { kill: KILL } }
+  # The kill did land while an answer streamed.
+  - query: >
+      SELECT count(*) > 0 AS lost FROM runtime.task_history
+      WHERE task = 'sql_query' AND input = 'SELECT id, note FROM slow_big'
+        AND error_message LIKE '%error reading a body from connection%'
+    expect: { rows: [['true']] }
+    eventually: 30s
