@@ -7711,6 +7711,15 @@ fn subset_rewrite_row_count_mismatch(
     )
 }
 
+/// A small-file subset rewrite's merge groups as planned: the plans to write,
+/// each group's deletion filter, and whether the key deletions those filters
+/// were planned from held any (see `CayenneTableProvider::plan_subset_merge_groups`).
+type PlannedMergeGroups = (
+    Vec<Arc<dyn ExecutionPlan>>,
+    Vec<Arc<dyn ExecutionPlan>>,
+    bool,
+);
+
 /// Rows the key deletion filters anywhere in `plan` removed, once it has run:
 /// what a reclaim's tombstones actually hid (see [`super::deletion_yield`]).
 ///
@@ -32015,7 +32024,7 @@ impl CayenneTableProvider {
                 planned
             };
             match planned {
-                Ok((plans, _)) if plans.iter().any(plan_sorts) => {
+                Ok((plans, _, _)) if plans.iter().any(plan_sorts) => {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = %self.table_metadata.table_name,
@@ -32065,7 +32074,7 @@ impl CayenneTableProvider {
             }
         };
         #[cfg_attr(not(test), expect(unused_mut, reason = "a test drops a planned group"))]
-        let (mut to_write, deletion_plans) = match planned {
+        let (mut to_write, deletion_plans, key_deletions) = match planned {
             Ok(planned) => planned,
             Err(e) => {
                 self.cleanup_failed_subset_snapshots(
@@ -32202,7 +32211,7 @@ impl CayenneTableProvider {
         // deletion may have, so neither has any: a scan offers the cache under the
         // same two rules.
         let merged_states = if captured_position_deletes
-            || deletion_snapshot.has_deletions()
+            || key_deletions
             || picked_for_cache.len() != candidate.paths.len()
         {
             None
@@ -33041,10 +33050,12 @@ impl CayenneTableProvider {
 
     /// Plans each of `groups`' merge for a small-file subset rewrite: its scan
     /// of `scan_snapshot_id`, its deletion filter, and its rows put in `order`.
-    /// Returns the plans to write and, apart, each group's deletion filter, whose
-    /// metrics count the rows it dropped. The groups share the scan parallelism
-    /// one scan of the pick would use, so splitting a pass does not multiply the
-    /// reads it runs at once.
+    /// Returns the plans to write, apart from them each group's deletion filter,
+    /// whose metrics count the rows it dropped, and whether the key deletions
+    /// those filters were planned from held any: with none, no filter is planned
+    /// and the pass drops no row to a key deletion. The groups share the scan
+    /// parallelism one scan of the pick would use, so splitting a pass does not
+    /// multiply the reads it runs at once.
     async fn plan_subset_merge_groups(
         &self,
         state: &datafusion::execution::SessionState,
@@ -33052,7 +33063,7 @@ impl CayenneTableProvider {
         scan_ordering: &SortedScanOrdering,
         order: &RewriteOrder,
         groups: &[CapturedSnapshotFiles],
-    ) -> Result<(Vec<Arc<dyn ExecutionPlan>>, Vec<Arc<dyn ExecutionPlan>>)> {
+    ) -> Result<PlannedMergeGroups> {
         let deletion_snapshot = self.pk_deletion_snapshot();
         let pk_indices = self.pk_column_indices.clone();
         let scan_config = state.config().clone().with_target_partitions(
@@ -33093,7 +33104,7 @@ impl CayenneTableProvider {
             // keeps each key's files in its order.
             to_write.push(self.order_rewrite_plan(with_deletes, order, &state.task_ctx())?);
         }
-        Ok((to_write, deletion_plans))
+        Ok((to_write, deletion_plans, deletion_snapshot.has_deletions()))
     }
 
     /// For a flat table's subset compaction: the source snapshot's committed
