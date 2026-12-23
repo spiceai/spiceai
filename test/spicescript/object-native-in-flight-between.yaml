@@ -1,13 +1,8 @@
-# Known failing (#17494): while a change-capture dataset's schema changes, a
-# query in flight on the instance that writes it can fail with HTTP 400 "Table
-# 't' changed schema while planning the query, so no result rows were
-# returned." Spice plans such a query again only when every expression in it is
-# on a short list, and `BETWEEN` is not; the same query with `>=` and `<=` is
-# planned again and succeeds. Once this is fixed, use `BETWEEN` in the
-# in-flight query of `object-native-schema-changes.yaml`, which found the
-# failure, and delete this script and its ledger entry.
+# Regression test for #17494: a query in flight across a schema change on the
+# instance that writes the dataset failed when it used `BETWEEN`, because the
+# runtime planned it again only for a short list of expressions.
 name: object-native-in-flight-between
-duration: 12s
+duration: 26s
 description: >
   A query running while the schema of the object-native Cayenne dataset it
   reads changes (a column added, a column widened) answers with the rows from
@@ -69,16 +64,13 @@ steps:
   - query: SELECT id, v, s, a1, a2, a3 FROM t
     eventually: 60s
 
-  # Every answer is right and the only error is the known one, so a wrong
-  # answer or any other error fails here rather than hiding behind it.
-  - stop-background:
-      id: in-flight
-      allow: ["Table 't' changed schema while planning the query, so no result rows were returned"]
+  # Every answer is right and no query failed.
+  - stop-background: { id: in-flight }
 
-  # The known failure: a query failed because the schema changed while it was
-  # planned. The marker query runs after every in-flight query has returned,
-  # and the history records queries in the order they finish, so once the
-  # marker is there, so are they.
+  # The query history holds no query that failed because the schema changed
+  # while it was planned. The marker query runs after every in-flight query
+  # has returned, and the history records queries in the order they finish,
+  # so once the marker is there, so are they.
   - query: SELECT 'in-flight-between-marker' AS marker
     expect: { rows: [[in-flight-between-marker]] }
   - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT ''in-flight-between-marker'' AS marker'
