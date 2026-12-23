@@ -92,6 +92,31 @@ Example create:
 
 `op` values: `c` create, `u` update, `d` delete, `r` snapshot read, `t` truncate. Internal `m` messages are skipped.
 
+### Column types and JSON values
+
+A value is stored only when it has a JSON type its declared column is read from. Spice does not convert between JSON types: it does not parse a number from a string, read `0` or `1` as a boolean, or round a number to an integer.
+
+| Declared column type | JSON value |
+|----------------------|------------|
+| `utf8`, `text` | A string |
+| `int16`, `int32`, `int64` | An integer within the range of the type; `2.0` and `1e3` are not integers |
+| `float32`, `float64` | A number. An integer is accepted when the column holds it exactly (every integer up to 2^53 in magnitude for `float64`, 2^24 for `float32`), or when it is the digits the float prints as, such as `1234567890123456800`. An integer written beyond the 64-bit range is read as a floating-point number and takes the nearest value. The strings `"NaN"`, `"Infinity"` and `"-Infinity"` are strings, so a float column does not take them |
+| `boolean` | `true` or `false` |
+| `numeric(p, s)` | A number, a base64 string of the unscaled value, or an object with `scale` and `value` |
+| `date` | An integer count of days since 1970-01-01 |
+| `time` | An integer count of microseconds since midnight, or a string such as `02:12:51.219026Z` |
+| `timestamp`, `timestamptz` | An ISO 8601 string or an integer |
+| `bytea` | A base64 string |
+| `T[]` | An array whose elements are each a value of `T` or `null` |
+
+A JSON `null`, or a column the event does not carry, is stored as `NULL`. A column declared `nullable: false` accepts neither.
+
+A change event with a value its column cannot hold is refused with `400`, and nothing from the request is stored, including the other events of a batch. The message names the dataset, the column, the declared type and the kind of value received, never the value:
+
+```text
+Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest
+```
+
 ### Avro
 
 | Mode | How |
@@ -110,7 +135,7 @@ The request **blocks until the batch is applied** (ack). Debezium Server / Embed
 | Status | Meaning |
 |--------|---------|
 | 200 | Applied |
-| 400 | Bad body / decode / apply failure |
+| 400 | Bad body or a decode failure, such as a value its column cannot hold: nothing from the request is stored. Also an apply failure |
 | 404 | Dataset not registered for CDC ingest (not ready or wrong `from:`) |
 | 403 | Write access required (auth) |
 | 503 | Change stream stopped (dataset unloaded or reloading) — retry once ready |
