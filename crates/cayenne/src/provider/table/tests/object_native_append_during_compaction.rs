@@ -1704,6 +1704,8 @@ async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
     assert!(provider.has_pending_deletions(), "in place drops none");
 
     pace.forget();
+    let started = Instant::now();
+    assert!(pace.due(started), "premise: nothing recorded");
     assert!(
         provider
             .compact_current_snapshot_small_files()
@@ -1711,6 +1713,7 @@ async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
             .expect("the reclaim runs"),
         "the reclaim is due"
     );
+    assert!(!pace.due(started), "the reclaim records the time it took");
     assert!(!provider.has_pending_deletions(), "it drops the deletes");
     let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     for (id, v) in &mut expected {
