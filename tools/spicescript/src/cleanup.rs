@@ -19,7 +19,8 @@ limitations under the License.
 //! script removes them as it ends; this is for the ways a run can end early. A
 //! container dropped while still running (a failed start, a panic, a cancelled
 //! future) is removed in its `Drop`, and SIGINT or SIGTERM removes everything
-//! still here before the runner exits. Only SIGKILL escapes both; the next
+//! still here before the runner exits. Only SIGKILL, or a second signal that
+//! cuts the teardown short, escapes both; the next
 //! runner's reaper (`reap.rs`) covers its processes and containers, and a base
 //! release's directory stays in `RUNNER_TEMP`, which the runner empties after
 //! each job, or in the system temporary directory.
@@ -35,6 +36,7 @@ use std::{
         LazyLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use nix::{sys::signal::Signal, unistd::Pid};
@@ -55,6 +57,10 @@ static KEEP_CONTAINERS: AtomicBool = AtomicBool::new(false);
 /// on starting containers and processes until the runner exits, and those are
 /// removed as they start rather than missed.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// How long a second signal waits for a directory removal already in progress
+/// before it exits anyway, leaving what that removal had not reached. A base
+/// release's directory holds a few files and is gone in milliseconds.
+const SECOND_SIGNAL_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether a signal has started the teardown: nothing new should start.
 pub fn shutting_down() -> bool {
@@ -126,7 +132,8 @@ pub fn untrack_process(pid: u32) {
 /// [`Dirs::remove`], or by a signal's teardown through [`Dirs::remove_all`],
 /// whichever comes first. The lock is held while removing, so the two never
 /// walk one directory together, and a teardown waits for a removal in progress
-/// rather than exiting halfway through it.
+/// rather than exiting halfway through it. A second signal waits for it too,
+/// within [`SECOND_SIGNAL_WAIT`].
 #[derive(Default)]
 struct Dirs(Mutex<HashSet<PathBuf>>);
 
@@ -151,10 +158,12 @@ impl Dirs {
         remove_each(&mut self.0.lock())
     }
 
-    /// [`Dirs::remove_all`], or `None` without waiting while a removal is in
-    /// progress.
-    fn try_remove_all(&self) -> Option<Vec<(PathBuf, std::io::Error)>> {
-        self.0.try_lock().map(|mut dirs| remove_each(&mut dirs))
+    /// [`Dirs::remove_all`], waiting at most `bound` for a removal in
+    /// progress: `None` when that removal is still going on after it.
+    fn remove_all_within(&self, bound: Duration) -> Option<Vec<(PathBuf, std::io::Error)>> {
+        self.0
+            .try_lock_for(bound)
+            .map(|mut dirs| remove_each(&mut dirs))
     }
 }
 
@@ -247,7 +256,8 @@ fn remove_all() {
 }
 
 /// On SIGINT or SIGTERM, tears down what is left and exits (130 or 143); a
-/// second signal exits at once.
+/// second signal exits at once, or within [`SECOND_SIGNAL_WAIT`] when a
+/// directory is being removed at that moment.
 pub fn install_signal_handler() {
     tokio::spawn(async {
         use tokio::signal::unix::{SignalKind, signal};
@@ -275,10 +285,18 @@ pub fn install_signal_handler() {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
-            // Unlike containers, these take milliseconds; but a removal already
-            // in progress is not waited for.
-            if let Some(failed) = DIRS.try_remove_all() {
-                report_dirs_left(failed);
+            // Unlike containers, these take milliseconds, so a removal already
+            // in progress is waited for, within a bound: exiting in the middle
+            // of one leaves the rest of its directory behind.
+            let removed =
+                tokio::task::spawn_blocking(|| DIRS.remove_all_within(SECOND_SIGNAL_WAIT)).await;
+            match removed {
+                Ok(Some(failed)) => report_dirs_left(failed),
+                Ok(None) => eprintln!(
+                    "warning: a base release's directory was still being removed after {} s; part of it may remain in the temporary directory",
+                    SECOND_SIGNAL_WAIT.as_secs()
+                ),
+                Err(_) => {}
             }
             std::process::exit(code);
         });
@@ -289,6 +307,8 @@ pub fn install_signal_handler() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::Dirs;
 
     fn release_dir(path: &std::path::Path) {
@@ -333,8 +353,8 @@ mod tests {
     }
 
     // A directory that cannot be removed is reported and kept for the next
-    // try, never dropped as if it were gone; and the second signal's removal
-    // does not wait for one in progress.
+    // try, never dropped as if it were gone, whichever signal's removal finds
+    // it.
     #[test]
     fn a_directory_that_cannot_be_removed_stays_tracked_and_is_reported() {
         let base = tempfile::tempdir().expect("base dir");
@@ -360,12 +380,50 @@ mod tests {
         }
         assert!(stuck.exists());
 
-        let removing = dirs.0.lock();
-        assert!(
-            dirs.try_remove_all().is_none(),
-            "does not wait for the lock"
+        assert_eq!(
+            dirs.remove_all_within(Duration::ZERO)
+                .map(|failed| failed.len()),
+            Some(1)
         );
-        drop(removing);
-        assert_eq!(dirs.try_remove_all().map(|failed| failed.len()), Some(1));
+    }
+
+    // A second signal waits for a removal in progress, since an exit in the
+    // middle of one leaves the rest of its directory behind; and for no longer
+    // than its bound, so it still exits when a removal cannot finish.
+    #[test]
+    fn a_removal_in_progress_is_waited_for_within_the_bound() {
+        let base = tempfile::tempdir().expect("base dir");
+        let dir = base.path().join("release");
+        release_dir(&dir);
+        let dirs = Dirs::default();
+        dirs.track(&dir);
+
+        // A removal in progress holds the lock.
+        let removing = dirs.0.lock();
+        let bound = Duration::from_millis(50);
+        let begun = Instant::now();
+        assert!(
+            dirs.remove_all_within(bound).is_none(),
+            "gives up while the removal goes on"
+        );
+        let waited = begun.elapsed();
+        assert!(waited >= bound, "waited {waited:?}, less than the bound");
+        assert!(
+            waited < Duration::from_secs(5),
+            "waited {waited:?}, far past the bound"
+        );
+        assert!(dir.exists(), "{} is not removed meanwhile", dir.display());
+
+        // Once that removal is over, the wait ends and the rest is removed.
+        std::thread::scope(|scope| {
+            let second_signal = scope.spawn(|| dirs.remove_all_within(Duration::from_secs(60)));
+            drop(removing);
+            let failed = second_signal
+                .join()
+                .expect("the second signal's thread")
+                .expect("the removal ended inside the bound");
+            assert!(failed.is_empty(), "{failed:?}");
+        });
+        assert!(!dir.exists(), "{} is removed", dir.display());
     }
 }

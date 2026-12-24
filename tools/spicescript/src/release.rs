@@ -536,7 +536,8 @@ async fn scratch_dir(name: &str) -> Result<Scratch> {
 /// `<base>/spicescript-<random>/<name>`, a directory of this process's own. It
 /// is removed when this is dropped, or on SIGINT or SIGTERM just before the
 /// runner exits ([`crate::cleanup`]), since exiting on a signal runs no `Drop`.
-/// Only a run killed outright (SIGKILL) leaves it behind.
+/// A run killed outright (SIGKILL) leaves it behind, and a second signal can
+/// leave part of it when its removal outlasts that signal's wait.
 struct Scratch {
     /// `<base>/spicescript-<random>`, tracked by [`crate::cleanup`].
     root: PathBuf,
