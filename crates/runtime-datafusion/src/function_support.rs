@@ -2505,6 +2505,49 @@ mod tests {
         }
     }
 
+    /// `DuckDB` keeps other NULLs in these arrays, so the unparser refuses a plan that has one
+    /// of them and `= ANY (array)`, wherever each is. A plan that federates would then fail.
+    #[test]
+    fn duckdb_keeps_an_array_function_with_other_nulls_local() {
+        use datafusion::functions_nested::expr_fn::{
+            array_concat, array_distinct, array_eq_any, array_intersect, array_resize, make_array,
+        };
+        use datafusion::prelude::random;
+        let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)));
+        let fields = || {
+            vec![
+                Field::new("a", list.clone(), true),
+                Field::new("b", list.clone(), true),
+                Field::new("x", DataType::Int64, true),
+            ]
+        };
+        let other_nulls = [
+            array_concat(vec![col("a"), col("b")]),
+            array_distinct(col("a")),
+            array_intersect(col("a"), col("b")),
+            array_resize(col("a"), lit(3_i64), lit(ScalarValue::Int64(None))),
+        ];
+        for support in [
+            deny_spice_functions_for_duckdb_table_providers(),
+            deny_spice_functions_for_duckdb_dialect_without_carve_out(),
+        ] {
+            for array in &other_nulls {
+                for call in [array.clone(), array_eq_any(array.clone(), col("x"))] {
+                    assert!(
+                        !pushes(&plan_over(fields(), None, call.clone()), &support),
+                        "{call} must stay local"
+                    );
+                }
+            }
+            let volatile = array_eq_any(make_array(vec![random()]), lit(0.5));
+            assert!(!pushes(&plan_over(fields(), None, volatile), &support));
+            assert!(pushes(
+                &plan_over(fields(), None, array_eq_any(col("a"), col("x"))),
+                &support
+            ));
+        }
+    }
+
     /// Regression: `DuckDB` has no `to_char` or `to_unixtime`, and its
     /// `cardinality` takes a map, so each failed the query on `DuckDB` where
     /// `DataFusion` answers it; they stay local there. `PostgreSQL`, whose

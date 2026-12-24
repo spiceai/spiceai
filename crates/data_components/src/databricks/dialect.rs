@@ -72,6 +72,12 @@ impl Dialect for DatabricksDialect {
         Some(backslash_escaped_string_literal(s, QuoteEscape::Unicode))
     }
 
+    /// Spark keeps the NULLs of `array_distinct` and `array_intersect` as `DataFusion` does,
+    /// and has no `array_concat` or `array_resize`.
+    fn array_function_has_same_nulls(&self, _func_name: &str) -> bool {
+        true
+    }
+
     /// Override scalar functions to translate `DataFusion` functions to Spark SQL equivalents.
     fn scalar_function_to_sql_overrides(
         &self,

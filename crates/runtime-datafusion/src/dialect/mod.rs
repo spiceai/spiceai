@@ -245,6 +245,11 @@ pub fn duckdb_can_translate(call: &ScalarFunction, scope: Option<&DFSchema>) -> 
     {
         return false;
     }
+    // `DuckDB` drops or adds NULLs in these. The unparser also refuses a whole plan that has
+    // one beside `= ANY (array)`, which this check of a single call cannot see.
+    if !DUCKDB_DIALECT.array_function_has_same_nulls(call.func.name()) {
+        return false;
+    }
     let unparser = Unparser::new(DUCKDB_DIALECT.as_ref());
     DUCKDB_DIALECT
         .scalar_function_to_sql_overrides(&unparser, call.func.name(), &call.args)

@@ -235,6 +235,11 @@ impl Dialect for SpiceCloudPlatformDialect {
     fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
         PostgreSqlDialect {}.identifier_quote_style(identifier)
     }
+
+    /// The remote is Spice, which runs the same functions.
+    fn array_function_has_same_nulls(&self, _func_name: &str) -> bool {
+        true
+    }
 }
 #[derive(Default, Copy, Clone)]
 pub struct SpiceAIFactory {}

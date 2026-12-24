@@ -159,10 +159,6 @@ impl ScalarUDFImpl for ReservedOutput {
         self.inner.schema_name(args)
     }
 
-    fn display_name(&self) -> &str {
-        self.inner.display_name()
-    }
-
     fn signature(&self) -> &Signature {
         self.inner.signature()
     }

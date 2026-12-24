@@ -31,6 +31,7 @@ spicepod:
     - { from: 'duckdb:v', name: v, params: '${sources.src.params}' }
     - { from: 'duckdb:regions', name: regions, params: '${sources.src.params}' }
     - { from: 'duckdb:json_test', name: json_test, params: '${sources.src.params}' }
+    - { from: 'duckdb:arrs', name: arrs, params: '${sources.src.params}' }
     - { from: 'duckdb:regions', name: local_regions, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: memory } }
 defaults:
   expect: { oracle: src }
@@ -82,6 +83,10 @@ steps:
           (1, '{"name":"alice","age":30,"score":95.5,"active":true,"tags":["a","b"]}'),
           (2, '{"name":"bob","age":25,"score":88.2,"active":false,"tags":["c"]}'),
           (3, '{"name":"charlie","age":35,"score":92.0,"active":true,"tags":[]}');
+        CREATE TABLE arrs (id INTEGER, a INTEGER[], b INTEGER[], x INTEGER);
+        INSERT INTO arrs VALUES
+          (1, [1, NULL], [2, NULL], 3), (2, [1, 2], [2, 3], 2), (3, [1, 2], [2, 3], 5),
+          (4, [], [1], NULL), (5, NULL, [1], 1), (6, [3], [3, NULL], 3);
   - source-query:
       src: SELECT count(*) FROM diff_items
     expect: { rows: [[16]] }
@@ -123,6 +128,22 @@ steps:
     expect: { rows: [[1, 32], [2, null], [3, null], [4, null], [5, null], [6, 0]] }
   - explain: SELECT id, inner_product(emb, q) AS ip FROM vecs
     contains: [array_inner_product, isfinite, VirtualExecutionPlan]
+    only: federated
+  # `x = ANY (a)` is NULL for a value that is not found beside a NULL, and false over an
+  # empty array. The rows are worked out by hand from that rule of SQL.
+  - query: SELECT id, x = ANY (a) AS r FROM arrs ORDER BY id
+    sent: [{ place: [federated], fragment: array_position, sent: true }]
+    expect: { rows: [[1, null], [2, true], [3, false], [4, false], [5, null], [6, true]] }
+  # DuckDB drops the NULLs of array_distinct and array_intersect. A query with one of them
+  # and `= ANY` has no SQL for DuckDB, so it runs in Spice above the scan.
+  - query: SELECT id FROM arrs WHERE NOT (3 = ANY (array_intersect(a, b))) ORDER BY id
+    sent: [{ place: [federated], fragment: array_intersect, sent: false }]
+    expect: { rows: [[2], [3], [4]] }
+  - query: SELECT id, x = ANY (a) AS r, array_length(array_distinct(b)) AS n FROM arrs ORDER BY id
+    sent: [{ place: [federated], fragment: array_distinct, sent: false }]
+    expect: { rows: [[1, null, 2], [2, true, 2], [3, false, 2], [4, false, 1], [5, null, 1], [6, true, 2]] }
+  - explain: SELECT id, x = ANY (a) AS r, array_length(array_distinct(b)) AS n FROM arrs
+    contains: [VirtualExecutionPlan, array_eq_any]
     only: federated
   - corpus: corpus/duckdb-connector-unions.sql
   # The identities can vary at the random / unspecified cutoff, but every

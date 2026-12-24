@@ -1716,6 +1716,10 @@ impl Dialect for SpiceBigQueryDialect {
         self.inner.string_concat_to_sql(lhs, rhs)
     }
 
+    fn array_function_has_same_nulls(&self, func_name: &str) -> bool {
+        self.inner.array_function_has_same_nulls(func_name)
+    }
+
     fn binary_operator_to_sql(
         &self,
         op: Operator,

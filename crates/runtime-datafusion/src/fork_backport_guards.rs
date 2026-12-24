@@ -1541,6 +1541,14 @@ async fn eq_any_over_an_array_with_a_null_is_null_when_the_value_is_not_found() 
             "SELECT id FROM eq_any WHERE NOT array_has(a, x) AND x IS NOT NULL",
             &["2", "4"][..],
         ),
+        (
+            "SELECT count(x = ANY (a)), count(array_has(a, x)) FROM eq_any WHERE x IS NOT NULL",
+            &["3,4"][..],
+        ),
+        (
+            "SELECT -0.0::DOUBLE = ANY ([0.0::DOUBLE, NULL])",
+            &["true"][..],
+        ),
     ] {
         assert_eq!(
             sorted_answer(&ctx, sql).await,
@@ -1552,9 +1560,9 @@ async fn eq_any_over_an_array_with_a_null_is_null_when_the_value_is_not_found() 
 
 /// spiceai/datafusion#357. `DISTINCT ON` computes each selected value on its own, so a
 /// volatile sort chose a different row for each, and the result mixed values of several
-/// rows. One selected value beside the keys is still answered.
+/// rows.
 #[tokio::test(flavor = "multi_thread")]
-async fn distinct_on_with_a_volatile_sort_does_not_mix_rows() {
+async fn distinct_on_with_a_volatile_sort_is_refused() {
     let ctx = spice_session(|_| {});
     run_statements(
         &ctx,
@@ -1562,21 +1570,22 @@ async fn distinct_on_with_a_volatile_sort_does_not_mix_rows() {
     )
     .await;
 
-    let error = answer(
-        &ctx,
-        "SELECT DISTINCT ON (k) k, i, j FROM distinct_on_volatile ORDER BY k, random()",
-    )
-    .await
-    .expect_err("several selected values under a volatile sort must be refused");
-    assert!(error.contains("DISTINCT ON"), "{error}");
-
+    for values in ["k, i", "k, i, j"] {
+        let sql = format!(
+            "SELECT DISTINCT ON (k) {values} FROM distinct_on_volatile ORDER BY k, random()"
+        );
+        let error = answer(&ctx, &sql)
+            .await
+            .expect_err("a volatile sort under DISTINCT ON must be refused");
+        assert!(error.contains("DISTINCT ON"), "{sql}: {error}");
+    }
     assert_eq!(
         answer(
             &ctx,
-            "SELECT count(*) FROM (SELECT DISTINCT ON (k) k, i FROM distinct_on_volatile ORDER BY k, random())",
+            "SELECT DISTINCT ON (k) k, i, j FROM distinct_on_volatile ORDER BY k, i DESC",
         )
         .await,
-        Ok(vec!["1".to_string()])
+        Ok(vec!["1,2,2".to_string()])
     );
 }
 
