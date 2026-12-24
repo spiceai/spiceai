@@ -1548,8 +1548,9 @@ A protected snapshot can name a file under an input's path, and retiring the
 applied vectors table-wide would drop its deletes. A table without a primary
 key publishes none (its staged writes clone into a new snapshot, which the
 first check catches), and the pass is not picked while one exists; the last
-check keeps that true if a write path ever publishes one during an encode. It withdraws the sorted-run claim and the
-maintained aggregates of the current file set, buffers the record and commits
+check keeps that true if a write path ever publishes one during an encode. It
+withdraws the sorted-run claim, but not the maintained aggregates, since the
+outputs hold the rows the inputs showed. Then it buffers the record and commits
 it by its own head CAS. It holds the writers through the commit, as the
 snapshot commit did: a delete that planned against an input while the CAS was
 in flight would be refused as lost, and the delete path does not yet plan

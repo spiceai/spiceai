@@ -33242,8 +33242,11 @@ impl CayenneTableProvider {
             }
         }
         // Before the record is buffered: once buffered, any commit of the log may
-        // carry it, and a scan may then list the outputs.
-        self.withdraw_file_set_claims_before_files_added();
+        // carry it, and a scan may then list the outputs. Only the claim that the
+        // files form one sorted run is withdrawn: the outputs hold the rows the
+        // inputs showed, so the maintained aggregates still describe the table.
+        // Compaction passes, which alone set the claim, run one at a time.
+        self.current_sorted_snapshot.store(Arc::new(None));
         let outcome = CommitOutcomeGuard::arm(self);
         let receipts = crate::catalog::CommitReceipts::default();
         let buffered = receipts
@@ -46058,8 +46061,6 @@ impl CayenneTableProvider {
             })?;
         }
 
-        self.mark_maintained_aggregates_stale();
-
         // Fold `now()` before the predicate reaches physical planning: `create_physical_expr`
         // never runs `ExprSimplifier`, and `NowFunc::invoke` is an unconditional error, so an
         // unsimplified `retention_sql` predicate fails the whole pass. This has to happen per
@@ -46121,6 +46122,9 @@ impl CayenneTableProvider {
             }
         };
         let write_guard = self.write_lock.lock().await;
+        // Under the lock, which a rebuild takes to start: one that started before
+        // may have scanned the rows this pass deletes, and is abandoned here.
+        self.mark_maintained_aggregates_stale();
         self.checkpoint_mem_tier_for_delete()
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
