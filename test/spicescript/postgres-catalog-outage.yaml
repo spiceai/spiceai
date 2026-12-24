@@ -39,17 +39,20 @@ steps:
   - query: SELECT * FROM pg.public.t
     expect-error: true
   - start-source: src
+  # The wait between tries grows for as long as the database is down.
   - query: SELECT * FROM pg.public.t
     oracle-sql: SELECT * FROM t
-    eventually: 60s
+    eventually: 240s
   - http: { path: /v1/ready }
     expect: { status: 200 }
     eventually: 30s
 
   # The database stops while the catalog is loaded, for longer than one refresh.
   - stop-source: src
-  - query: SELECT * FROM pg.public.t
-    expect-error: true
+  # Not asked before, so no cached result can answer it. The text is Spice's own,
+  # so a query that hangs until the runner gives up does not pass.
+  - query: SELECT max(id) FROM pg.public.t
+    expect-error: PostgreSQL connection failed
   - assert-log: { contains: ["Failed to refresh catalog 'pg'"] }
     eventually: 120s
   - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'pg' AND table_schema = 'public'
