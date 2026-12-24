@@ -226,6 +226,10 @@ async fn run_probe(
 /// every request that ran side by side, as when many datasets open at once.
 const RESENDS: usize = 32;
 
+/// How long after its first request [`landed`] may still start another. The client
+/// resends a cut read by itself, so one request here can take several of its own.
+const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Why no copy of a [`put`] is known to have landed.
 enum NotWritten {
     /// The store refused the write because its condition did not hold.
@@ -314,10 +318,15 @@ async fn landed(
         };
         Ok((object.bytes().await? == body.as_bytes()).then_some(version))
     };
+    let started = tokio::time::Instant::now();
     let mut resends = 0;
     loop {
         match read().await {
-            Err(err) if resends < RESENDS && connection_was_cut(&err) => {
+            Err(err)
+                if resends < RESENDS
+                    && started.elapsed() < READ_BACK_WAIT
+                    && connection_was_cut(&err) =>
+            {
                 resends += 1;
                 tracing::debug!(
                     "Reading the conditional-write probe {location} again ({resends} of {RESENDS}): {err}"
@@ -347,6 +356,7 @@ mod tests {
         PutMultipartOptions, PutPayload, PutResult, RenameOptions,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn prefix() -> Path {
         Path::from("state")
@@ -416,6 +426,8 @@ mod tests {
         ignores_condition_of: Option<usize>,
         /// The read that fails, by its number from 1, and its error.
         failing_read: Option<(usize, fn() -> ObjectStoreError)>,
+        /// How long each read takes before its connection is cut.
+        cut_reads_after: Option<Duration>,
         reads: AtomicUsize,
         /// The puts whose connection is cut, by their number from 1.
         cuts: Vec<(usize, Cut)>,
@@ -496,6 +508,10 @@ mod tests {
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
             let number = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(wait) = self.cut_reads_after {
+                tokio::time::sleep(wait).await;
+                return Err(cut_connection());
+            }
             if let Some((failing, error)) = self.failing_read
                 && failing == number
             {
@@ -603,6 +619,26 @@ mod tests {
         );
         assert!(error.as_ref().is_some_and(connection_was_cut), "{error:?}");
         assert_eq!(store.puts.load(Ordering::SeqCst), 2 + 1 + RESENDS);
+    }
+
+    /// The client resends a read over and over before it reports the connection cut, so
+    /// a store that cuts every read is given up on after a time, not a number of reads.
+    #[tokio::test(start_paused = true)]
+    async fn reads_cut_every_time_are_given_up_on_in_time() {
+        for (wait, reads) in [(Duration::from_secs(20), 2), (Duration::ZERO, 1 + RESENDS)] {
+            let store = FaultyStore {
+                cut_reads_after: Some(wait),
+                ..FaultyStore::default()
+            };
+            let (support, error) = probe_conditional_writes_with_error(&store, &prefix()).await;
+            assert!(
+                matches!(support.create, Enforcement::Unknown(_)),
+                "{support:?}"
+            );
+            assert!(error.as_ref().is_some_and(connection_was_cut), "{error:?}");
+            // Two refused writes are read back.
+            assert_eq!(store.reads.load(Ordering::SeqCst), 2 * reads, "{wait:?}");
+        }
     }
 
     /// A refusal of a write that was sent again proves nothing when no earlier copy
