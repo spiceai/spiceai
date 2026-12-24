@@ -538,9 +538,13 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
 
     Any run on trunk can write another trunk run's objects in the store, and the store takes
     writes from more than trunk, so on trunk such a job runs the file only if the build that stored it attested it:
-    the next step verifies it, as a CI role job's does (`check_ci_role_jobs`, which holds those
-    jobs to it on the role they choose). A download whose `if:`, or whose job's, keeps it off
-    trunk reads the run's own prefix, where nothing is attested, and is left alone.
+    the next step verifies it. A download whose `if:`, or whose job's, keeps it off trunk reads
+    the run's own prefix, where nothing is attested, and is left alone.
+
+    A CI role job is left to `check_ci_role_jobs` when it chooses its role by builds alone: on
+    trunk such a job has the full roles, verifies what it downloads and builds its tools from
+    the checkout. A role job that runs an image has the read-only role on every ref, so on
+    trunk it takes its tools from the store like any other job, and is held here.
 
     A download is a step whose script names one of the store's keys (`STORE_DOWNLOAD`), also
     when it only puts a file there or prints the name: the two are not told apart for certain,
@@ -559,7 +563,7 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
     role_jobs = set(ci_role_jobs(document))
     problems = []
     for name, job in jobs.items():
-        if not isinstance(job, dict) or name in role_jobs:
+        if not isinstance(job, dict) or (name in role_jobs and _chooses_a_role_for_builds_only(job)):
             continue
         if not _token_can_write_the_repository(job, document.get("permissions")):
             continue

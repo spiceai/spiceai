@@ -162,15 +162,14 @@ jobs:
       group: testoperator-cluster-bench-${{ inputs.custom_image_tag || github.run_id }}-${{ inputs.query_set || 'tpch' }}-sf${{ inputs.scale_factor || '1' }}-${{ inputs.spicepod_path || 'federated/s3-public[parquet].yaml' }}-${{ inputs.scenario_query_file }}
       cancel-in-progress: false
     permissions:
-      # `write` on contents + pull-requests so the "Open snapshot-update PR" step
-      # can push a branch and open a PR. `packages: read` covers the spidapter
-      # GHCR image pull.
-      contents: write
+      # No scope that can write the repository: this job runs an image, so it has the
+      # read-only role on every ref, and on trunk the build actions give it the store's
+      # tools unverified. The "Open snapshot-update PR" step needs the full roles, which this
+      # job never gets; with them it would also need `contents`, `pull-requests` and
+      # `actions` (.github/scripts/approve_bot_pr_runs.sh) to write.
+      # `packages: read` covers the spidapter GHCR image pull.
+      contents: read
       packages: read
-      pull-requests: write
-      # `actions: write` approves the PR's held pull_request runs
-      # (.github/scripts/approve_bot_pr_runs.sh).
-      actions: write
       # `compute: ec2` assumes the sandbox benchmark role over OIDC.
       id-token: write
     name: Run cluster benchmark

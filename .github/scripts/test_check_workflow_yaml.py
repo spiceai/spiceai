@@ -1169,6 +1169,32 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         self.assertIn("      if: env.CI_ROLE_FULL != 'true'\n", texts["build-tool"])
         self.assertRegex(texts["setup-spicescript"], r"uses: \$/\.github/actions/build-tool\n")
 
+    def test_a_ci_role_job_that_runs_an_image_is_held_like_any_other(self):
+        # Such a job has the read-only role on every ref, so on trunk the build actions give
+        # it the store's tools unverified: testoperator_run_cluster_bench_aws.yml's shape.
+        tool = "      - name: Build Testoperator\n        uses: $/.github/actions/build-testoperator\n"
+        with_images = CHOOSE + "          images: |\n            channel=${{ inputs.channel || 'nightly' }}\n"
+
+        def found(choose, permissions):
+            document = REUSABLE_CI_ROLE.replace("    steps:\n", permissions + "    steps:\n", 1)
+            self.assertNotEqual(document, REUSABLE_CI_ROLE)
+            steps = choose + ASSUME.format(role=CHOSEN) + tool
+            return [p for p in check_workflow_yaml.check_workflow(document.replace("{steps}", steps)) if "took from the CI object store" in p]
+
+        write = "    permissions:\n      contents: write\n      id-token: write\n"
+        read = "    permissions:\n      contents: read\n      id-token: write\n"
+        reported = found(with_images, write)
+        self.assertEqual(len(reported), 1, reported)
+        self.assertIn("job `bench` step `Build Testoperator` uses", reported[0])
+        self.assertEqual(found(with_images, read), [])
+        # A job that chooses its role by builds alone has the full roles on trunk and builds the tool there.
+        self.assertEqual(found(CHOOSE, write), [])
+        # The cluster benchmark is such a job, and holds no token that can write the repository.
+        workflow = Path(__file__).resolve().parents[1] / "workflows" / "testoperator_run_cluster_bench_aws.yml"
+        job = yaml.safe_load(workflow.read_text())["jobs"]["run-cluster-bench"]
+        self.assertTrue((job["steps"][0].get("with") or {}).get("images"))
+        self.assertEqual(job["permissions"], {"contents": "read", "packages": "read", "id-token": "write"})
+
     def test_a_ci_role_job_is_held_by_its_own_rule_alone(self):
         download = (
             "      - name: Download\n"
