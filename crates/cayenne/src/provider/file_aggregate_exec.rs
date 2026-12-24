@@ -53,7 +53,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::Field;
+use arrow::datatypes::{DataType, Field};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::functions_aggregate::count::count_udaf;
@@ -82,7 +82,7 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion_physical_expr::utils::split_conjunction;
+use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr};
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
@@ -95,6 +95,7 @@ use vortex::layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
+use super::delta_encoding::text_data_block_bytes;
 use super::file_aggregate_cache::{
     FileAggregateCache, Fill, Lookup, Part, Reducer, RowCount, ShapeKey, Tracked, Unprovable,
     file_name,
@@ -1340,29 +1341,49 @@ fn take_from_cache(
 /// `bytes` and what a value of `field` takes, with a byte for its validity bit;
 /// `None` when it has no fixed width.
 fn add_width(bytes: usize, field: &Field) -> Option<usize> {
-    bytes.checked_add(field.data_type().primitive_width()? + 1)
+    let width = match field.data_type() {
+        DataType::Boolean => 1,
+        other => other.primitive_width()?,
+    };
+    bytes.checked_add(width + 1)
+}
+
+/// About what one split of `config`'s files holds of the string or binary column
+/// `column`, from the size of its rows in the files' statistics.
+fn text_split_bytes(config: &FileScanConfig, column: usize) -> usize {
+    let row_bytes = config
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .map(|file| {
+            let statistics = file.statistics.as_ref()?;
+            let column = statistics.column_statistics.get(column)?;
+            let rows = *statistics.num_rows.get_value()?;
+            (rows > 0).then_some(column.byte_size.get_value()?.div_ceil(rows))
+        })
+        .try_fold(0, |widest, row_bytes| Some(row_bytes?.max(widest)));
+    text_data_block_bytes(row_bytes.filter(|row_bytes| *row_bytes > 0))
 }
 
 /// The splits each of `streams` streams may have in flight while it waits for a
 /// remote store, or 0 when the scan's own count stands: without a filter, on a local
 /// store, or with a count the user set. A scan whose output reads columns without a
-/// fixed width is also left out: every split in flight is charged like the largest one
-/// returned so far, and only fixed widths bound that beforehand.
+/// fixed width is also left out: the pool is charged for what splits return, and only
+/// fixed widths bound that beforehand. A column that only the filter reads is never
+/// charged, so what a split holds of it is estimated here.
 fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) -> usize {
     let source = &matched.source;
-    if source.options().scan_concurrency != ScanConcurrency::Auto
-        || source.filter().is_none()
-        || !matched.remote_store
-    {
+    let (Some(filter), Some(projection)) = (source.filter(), source.projection()) else {
+        return 0;
+    };
+    if source.options().scan_concurrency != ScanConcurrency::Auto || !matched.remote_store {
         return 0;
     }
     let table = source.table_schema().table_schema();
-    let read = source.projection().and_then(|projection| {
-        projection
-            .column_indices()
-            .into_iter()
-            .try_fold(0, |bytes, column| add_width(bytes, table.field(column)))
-    });
+    let output = projection.column_indices();
+    let read = output
+        .iter()
+        .try_fold(0, |bytes, column| add_width(bytes, table.field(*column)));
     let returned = matched
         .scan
         .schema()
@@ -1372,9 +1393,29 @@ fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) ->
     let (Some(read), Some(returned)) = (read, returned) else {
         return 0;
     };
-    let split_bytes = usize::try_from(DEFAULT_MAX_SPLIT_ROWS)
-        .unwrap_or(usize::MAX)
+    let rows = usize::try_from(DEFAULT_MAX_SPLIT_ROWS).unwrap_or(usize::MAX);
+    // A split ends where a data block of any column it reads ends.
+    let filtered = collect_columns(&filter)
+        .iter()
+        .filter_map(|column| table.index_of(column.name()).ok())
+        .filter(|column| !output.contains(column))
+        .try_fold(0_usize, |bytes, column| {
+            let field = table.field(column);
+            let split = match add_width(0, field) {
+                Some(width) => rows.saturating_mul(width),
+                None if field.data_type().is_string() || field.data_type().is_binary() => {
+                    text_split_bytes(&matched.config, column)
+                }
+                None => return None,
+            };
+            Some(bytes.saturating_add(split))
+        });
+    let Some(filtered) = filtered else {
+        return 0;
+    };
+    let split_bytes = rows
         .saturating_mul(read.max(returned))
+        .saturating_add(filtered)
         .max(INITIAL_BATCH_ESTIMATE_BYTES);
     let pool = &context.runtime_env().memory_pool;
     let free = match pool.memory_limit() {
@@ -1488,12 +1529,13 @@ fn replace_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{DataType, Schema};
+    use arrow::datatypes::Schema;
     use datafusion::config::ConfigOptions;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::scalar::ScalarValue;
+    use datafusion_common::stats::Precision;
     use datafusion_datasource::TableSchema;
     use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
     use datafusion_execution::object_store::ObjectStoreUrl;
@@ -1669,17 +1711,20 @@ mod tests {
             Field::new("time", DataType::Int64, false),
             Field::new("body", DataType::Utf8, false),
         ]));
-        let in_flight = |remote: bool, setting, filter: bool, output: &[&PhysicalExprRef], pool| {
+        let in_flight = |remote: bool,
+                         setting,
+                         filter: Option<&PhysicalExprRef>,
+                         output: &[&PhysicalExprRef],
+                         body_bytes: Option<usize>,
+                         pool| {
             let mut source = VortexSource::new(
                 TableSchema::from(Arc::clone(&schema)),
                 crate::provider::delta_encoding::write_session(),
             )
             .with_scan_concurrency(setting);
-            if filter {
-                let id_is: PhysicalExprRef =
-                    Arc::new(BinaryExpr::new(col("id"), Operator::Eq, lit(1)));
+            if let Some(filter) = filter {
                 source = source
-                    .try_pushdown_filters(vec![id_is], &ConfigOptions::default())
+                    .try_pushdown_filters(vec![Arc::clone(filter)], &ConfigOptions::default())
                     .expect("push the filter")
                     .updated_node
                     .and_then(|source| source.downcast_ref::<VortexSource>().cloned())
@@ -1694,7 +1739,16 @@ mod tests {
                 .expect("push the projection")
                 .expect("the projected source");
             let url = ObjectStoreUrl::parse("cayenne://logs").expect("store");
-            let config = FileScanConfigBuilder::new(url, source).build();
+            let mut statistics = Statistics::new_unknown(&schema);
+            statistics.num_rows = Precision::Exact(1000);
+            if let Some(bytes) = body_bytes {
+                statistics.column_statistics[2].byte_size = Precision::Exact(1000 * bytes);
+            }
+            let file =
+                PartitionedFile::new("new.vortex", 100).with_statistics(Arc::new(statistics));
+            let config = FileScanConfigBuilder::new(url, source)
+                .with_file(file)
+                .build();
             let mut matched = matched(
                 DataSourceExec::from_data_source(config.clone()),
                 config,
@@ -1713,28 +1767,53 @@ mod tests {
         let (id, time, body) = (column("id", 0), column("time", 1), column("body", 2));
         let number: PhysicalExprRef =
             Arc::new(CastExpr::new(Arc::clone(&body), DataType::Int64, None));
+        let equals = |column: &PhysicalExprRef, value: PhysicalExprRef| {
+            Arc::new(BinaryExpr::new(Arc::clone(column), Operator::Eq, value)) as PhysicalExprRef
+        };
+        let id_is = equals(&id, Arc::new(Literal::new(ScalarValue::from(1_i64))));
+        let body_is = equals(&body, Arc::new(Literal::new(ScalarValue::from("x"))));
         let [large, small, tiny] = [7168, 512, 64];
 
-        for (expected, output, mib) in [
-            (SPLITS_IN_FLIGHT, &[][..], large),
-            (SPLITS_IN_FLIGHT, &[&id], large),
-            (4, &[&id], small),
-            // 18 bytes a row: a split of 100,000 rows is charged 1.8 MB.
-            (2, &[&id, &time], small),
-            (0, &[&id], tiny),
+        for (expected, filter, output, body_bytes, mib) in [
+            (SPLITS_IN_FLIGHT, &id_is, &[][..], None, large),
+            (SPLITS_IN_FLIGHT, &id_is, &[&id], None, large),
+            (4, &id_is, &[&id], None, small),
+            // 18 bytes a row: 1.8 MB for a split of 100,000 rows.
+            (2, &id_is, &[&id, &time], None, small),
+            (2, &id_is, &[&time], None, small),
+            (0, &id_is, &[&id], None, tiny),
+            // Text that only the filter reads: a block of 1 MiB and 8,192 rows more,
+            // of at most 4 MiB, or of one row.
+            (SPLITS_IN_FLIGHT, &body_is, &[], Some(200), large),
+            (1, &body_is, &[], Some(200), small),
+            (14, &body_is, &[], Some(3000), large),
+            (14, &body_is, &[], None, large),
+            (3, &body_is, &[], Some(16 * MIB), large),
             // Text that is returned, and text a number is read from.
-            (0, &[&body], large),
-            (0, &[&number], large),
+            (0, &id_is, &[&body], Some(200), large),
+            (0, &id_is, &[&number], Some(200), large),
         ] {
-            assert_eq!(in_flight(true, auto, true, output, pool(mib)), expected);
+            assert_eq!(
+                in_flight(true, auto, Some(filter), output, body_bytes, pool(mib)),
+                expected
+            );
         }
-        assert_eq!(in_flight(true, auto, false, &[&id], pool(large)), 0);
-        assert_eq!(in_flight(false, auto, true, &[&id], pool(large)), 0);
+        let read_id =
+            |remote, setting, filter| in_flight(remote, setting, filter, &[&id], None, pool(large));
+        assert_eq!(read_id(true, auto, None), 0);
+        assert_eq!(read_id(false, auto, Some(&id_is)), 0);
         for set in [ScanConcurrency::Off, ScanConcurrency::Explicit(2)] {
-            assert_eq!(in_flight(true, set, true, &[&id], pool(large)), 0);
+            assert_eq!(read_id(true, set, Some(&id_is)), 0);
         }
         assert_eq!(
-            in_flight(true, auto, true, &[&id], Arc::new(NoLimitKnown)),
+            in_flight(
+                true,
+                auto,
+                Some(&id_is),
+                &[&id],
+                None,
+                Arc::new(NoLimitKnown)
+            ),
             0
         );
     }
