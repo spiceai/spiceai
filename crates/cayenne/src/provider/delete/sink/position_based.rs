@@ -22,7 +22,7 @@ limitations under the License.
 
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
 use super::{
-    CayenneDeletionSink, CommittedManifest, DeleteScanTable, DeletionRequestSource,
+    CayenneDeletionSink, CommittedManifest, DeleteScanTable, DeletionRequestSource, MatchingFiles,
     PreparedDeletionCache, PreparedDeletionPublish,
 };
 use crate::metadata::RecordedFileStatistics;
@@ -253,7 +253,10 @@ impl CayenneDeletionSink {
         for (table_index, table) in tables.iter().enumerate() {
             let table_scan_start = std::time::Instant::now();
 
-            let files = table.files(&ctx.state()).await?;
+            let MatchingFiles {
+                files,
+                skipped: table_files_skipped,
+            } = table.files_matching(&ctx.state(), &self.filters).await?;
 
             // Get the object store URL for this table
             let object_store_url = table.object_store_url().ok_or_else(|| Error::Internal {
@@ -336,9 +339,12 @@ impl CayenneDeletionSink {
                 }
             }
 
+            #[cfg(test)]
+            self.tally_delete_scan_files(table_files_scanned, table_files_skipped);
             tracing::debug!(
                 table_path = %table.path(),
                 files_scanned = table_files_scanned,
+                files_skipped = table_files_skipped,
                 rows_matched = table_rows_matched,
                 elapsed = ?table_scan_start.elapsed(),
                 "Retention scan completed for table"

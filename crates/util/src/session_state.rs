@@ -57,8 +57,8 @@ pub struct CurrentScanView;
 /// A storage engine that filters expired rows on every scan may leave rows this
 /// delete matches stored: it can remove only the data files that hold nothing
 /// else, or defer a partition until all of it expires. A delete without the
-/// marker is a statement. It removes every row its predicate matches, whatever
-/// the predicate looks like.
+/// marker removes every row its predicate matches, whatever the predicate
+/// looks like.
 #[derive(Debug, Clone, Copy)]
 pub struct TimeRetentionDelete;
 
@@ -74,6 +74,31 @@ pub fn with_time_retention_delete(config: SessionConfig) -> SessionConfig {
 #[must_use]
 pub fn is_time_retention_delete(config: &SessionConfig) -> bool {
     config.get_extension::<TimeRetentionDelete>().is_some()
+}
+
+/// Marks the delete of a SQL `DELETE` statement, whose row count is reported to
+/// the statement's user. A storage engine that hides rows from every scan while
+/// it still stores them (rows past a retention period) leaves those rows out of
+/// this delete's count: the statement affects the rows a query shows. The rows
+/// removed are the same with or without the marker, every stored row the
+/// predicate matches. A delete without the marker reports the rows it removed
+/// from storage, which is what a change stream, a refresh and a retention check
+/// account for.
+#[derive(Debug, Clone, Copy)]
+pub struct StatementDelete;
+
+/// `config` for the session that plans a SQL `DELETE` statement
+/// ([`StatementDelete`]).
+#[must_use]
+pub fn with_statement_delete(config: SessionConfig) -> SessionConfig {
+    config.with_extension(Arc::new(StatementDelete))
+}
+
+/// Whether `config` is the session of a SQL `DELETE` statement
+/// ([`with_statement_delete`]). No SQL setting can make it so.
+#[must_use]
+pub fn is_statement_delete(config: &SessionConfig) -> bool {
+    config.get_extension::<StatementDelete>().is_some()
 }
 
 /// Why a write did not keep a row it received.

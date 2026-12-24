@@ -53,6 +53,7 @@ use super::super::deletion_strategy::{
     Int64PkDeletionSnapshot, PkDeletionStrategyWithCache, PositionDeletionVector,
     RowConverterDeletionSnapshot,
 };
+use super::super::file_pruning::{FooterStatistics, UnmatchedFiles};
 use super::super::memory_account::CayenneMemoryAccount;
 use super::super::on_conflict::{PkDeletionSnapshot, pk_deletion_snapshot_for_strategy};
 use super::super::pk_validation::null_primary_key_message;
@@ -90,7 +91,8 @@ use datafusion_common::DFSchema;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::utils::project_schema;
 use datafusion_datasource::file_groups::FileGroup;
-use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
+use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_expr::Expr;
 use datafusion_expr::execution_props::ExecutionProps;
@@ -739,23 +741,84 @@ impl DeleteScanTable {
             .collect())
     }
 
-    /// A plan reading `projection` of every row of the snapshot's files, with
-    /// the position deletes its file format applies. `filters` may prune what
-    /// is read; the caller re-applies them exactly.
+    /// The snapshot's data files that may hold a row `filters` match: all of
+    /// them but the ones whose statistics prove the filters true for none of
+    /// their rows ([`UnmatchedFiles`]).
+    pub(crate) async fn files_matching(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+    ) -> datafusion_common::Result<MatchingFiles> {
+        let files = self.files(state).await?;
+        Ok(match self.unmatched_files(state, filters) {
+            Some(unmatched) => MatchingFiles::of(&unmatched, files).await,
+            None => MatchingFiles { files, skipped: 0 },
+        })
+    }
+
+    /// Decides the files a delete by `filters` need not read. The statistics of
+    /// a snapshot's files are laid out as its listing's schema: the ones its
+    /// listing read from each footer, or the ones its committed state recorded
+    /// with each file it names.
+    fn unmatched_files(&self, state: &dyn Session, filters: &[Expr]) -> Option<UnmatchedFiles> {
+        let schema = self.listing.schema();
+        let source = if self.committed_files.is_some() {
+            FooterStatistics::Recorded
+        } else {
+            let format = Arc::clone(&self.listing.options().format);
+            let runtime_env = Arc::clone(state.runtime_env());
+            let schema = Arc::clone(&schema);
+            FooterStatistics::Listed {
+                stored_as_table: Arc::new(move |file, columns| {
+                    let format: &dyn std::any::Any = format.as_ref();
+                    format
+                        .downcast_ref::<vortex_datafusion::VortexFormat>()
+                        .and_then(|format| {
+                            format.cached_footer_stores_columns_as(
+                                &runtime_env,
+                                &file.object_meta,
+                                &schema,
+                                columns,
+                            )
+                        })
+                        == Some(true)
+                }),
+            }
+        };
+        UnmatchedFiles::new(&schema, filters, source)
+    }
+
+    /// A plan reading `projection` of every row of the snapshot's files that
+    /// may hold a row `filters` match ([`Self::files_matching`]), with the
+    /// position deletes its file format applies. The caller applies `filters`
+    /// to the rows it reads.
     pub(crate) async fn scan(
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    ) -> datafusion_common::Result<DeleteScan> {
         let Some(files) = &self.committed_files else {
-            return self.listing.scan(state, projection, filters, None).await;
+            let plan = self.listing.scan(state, projection, filters, None).await?;
+            return Ok(match self.unmatched_files(state, filters) {
+                Some(unmatched) => DeleteScan::of_matching_files(&unmatched, plan).await,
+                None => DeleteScan::of(plan),
+            });
+        };
+        let MatchingFiles { files, skipped } = match self.unmatched_files(state, filters) {
+            Some(unmatched) => MatchingFiles::of(&unmatched, files.to_vec()).await,
+            None => MatchingFiles {
+                files: files.to_vec(),
+                skipped: 0,
+            },
         };
         let schema = self.listing.schema();
         if files.is_empty() {
-            return Ok(Arc::new(EmptyExec::new(project_schema(
-                &schema, projection,
-            )?)));
+            return Ok(DeleteScan {
+                plan: Arc::new(EmptyExec::new(project_schema(&schema, projection)?)),
+                files_read: 0,
+                files_skipped: skipped,
+            });
         }
         let Some(object_store_url) = self.object_store_url() else {
             return Err(datafusion_common::DataFusionError::Internal(
@@ -764,13 +827,111 @@ impl DeleteScanTable {
         };
         let format = &self.listing.options().format;
         let file_source = format.file_source(TableSchema::builder(schema).build());
-        let file_groups =
-            FileGroup::new(files.to_vec()).split_files(state.config().target_partitions());
+        let files_read = files.len();
+        let file_groups = FileGroup::new(files).split_files(state.config().target_partitions());
         let config = FileScanConfigBuilder::new(object_store_url, file_source)
             .with_file_groups(file_groups)
             .with_projection_indices(projection.cloned())?
             .build();
-        format.create_physical_plan(state, config).await
+        Ok(DeleteScan {
+            plan: format.create_physical_plan(state, config).await?,
+            files_read,
+            files_skipped: skipped,
+        })
+    }
+}
+
+/// How many files one call decides on before it lets other tasks run.
+const UNMATCHED_FILES_BATCH: usize = 1024;
+
+/// The files of a snapshot a delete reads, and how many more it skips because
+/// their statistics prove its filters true for none of their rows.
+pub(crate) struct MatchingFiles {
+    pub(crate) files: Vec<PartitionedFile>,
+    pub(crate) skipped: usize,
+}
+
+impl MatchingFiles {
+    async fn of(unmatched: &UnmatchedFiles, files: Vec<PartitionedFile>) -> Self {
+        let mut skip = Vec::with_capacity(files.len());
+        for (batch_index, batch) in files.chunks(UNMATCHED_FILES_BATCH).enumerate() {
+            if batch_index > 0 {
+                tokio::task::yield_now().await;
+            }
+            skip.extend(unmatched.among(batch));
+        }
+        let listed = files.len();
+        let files: Vec<PartitionedFile> = files
+            .into_iter()
+            .zip(skip)
+            .filter_map(|(file, skip)| (!skip).then_some(file))
+            .collect();
+        Self {
+            skipped: listed - files.len(),
+            files,
+        }
+    }
+}
+
+/// A plan reading the files of a snapshot a delete reads, with how many it
+/// reads and how many it skips ([`MatchingFiles`]).
+pub(crate) struct DeleteScan {
+    pub(crate) plan: Arc<dyn ExecutionPlan>,
+    pub(crate) files_read: usize,
+    pub(crate) files_skipped: usize,
+}
+
+impl DeleteScan {
+    /// `plan` as it is, reading every file it lists.
+    fn of(plan: Arc<dyn ExecutionPlan>) -> Self {
+        let files_read = plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+            .map_or(0, |config| {
+                config.file_groups.iter().map(FileGroup::len).sum()
+            });
+        Self {
+            plan,
+            files_read,
+            files_skipped: 0,
+        }
+    }
+
+    /// `plan`, a scan of a snapshot's listed files, without the files
+    /// `unmatched` lets a delete skip. A plan of another shape is read as it is.
+    async fn of_matching_files(unmatched: &UnmatchedFiles, plan: Arc<dyn ExecutionPlan>) -> Self {
+        let Some((scan, config)) = plan.downcast_ref::<DataSourceExec>().and_then(|scan| {
+            let config = scan.data_source().downcast_ref::<FileScanConfig>()?;
+            Some((scan, config))
+        }) else {
+            return Self::of(plan);
+        };
+        let mut file_groups = Vec::with_capacity(config.file_groups.len());
+        let (mut files_read, mut files_skipped) = (0, 0);
+        for group in &config.file_groups {
+            let MatchingFiles { files, skipped } =
+                MatchingFiles::of(unmatched, group.files().to_vec()).await;
+            files_read += files.len();
+            files_skipped += skipped;
+            if !files.is_empty() {
+                file_groups.push(FileGroup::new(files));
+            }
+        }
+        if files_skipped == 0 {
+            return Self::of(plan);
+        }
+        let plan: Arc<dyn ExecutionPlan> = if file_groups.is_empty() {
+            Arc::new(EmptyExec::new(plan.schema()))
+        } else {
+            let mut config = config.clone();
+            config.file_groups = file_groups;
+            Arc::new(scan.clone().with_data_source(Arc::new(config)))
+        };
+        Self {
+            plan,
+            files_read,
+            files_skipped,
+        }
     }
 }
 
@@ -1476,9 +1637,8 @@ impl CayenneDeletionSink {
                 )?;
 
                 for source in tables {
-                    let scan_plan = source
-                        .table
-                        .scan(&ctx.state(), Some(&scan_projection), &coerced_filters)
+                    let scan_plan = self
+                        .scan_matching_files(ctx, source, &scan_projection, &coerced_filters)
                         .await?;
                     let mut stream = execute_stream(scan_plan, ctx.task_ctx())?;
 
@@ -1555,9 +1715,8 @@ impl CayenneDeletionSink {
                 )?;
 
                 for source in tables {
-                    let scan_plan = source
-                        .table
-                        .scan(&ctx.state(), Some(&scan_projection), &coerced_filters)
+                    let scan_plan = self
+                        .scan_matching_files(ctx, source, &scan_projection, &coerced_filters)
                         .await?;
                     let mut stream = execute_stream(scan_plan, ctx.task_ctx())?;
 
@@ -1721,6 +1880,39 @@ impl CayenneDeletionSink {
         }
 
         Ok(coerced_filters)
+    }
+
+    /// A plan reading `projection` of the files of `source` that may hold a row
+    /// `filters` match ([`DeleteScanTable::scan`]).
+    async fn scan_matching_files(
+        &self,
+        ctx: &SessionContext,
+        source: &DeleteScanSource,
+        projection: &Vec<usize>,
+        filters: &[Expr],
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let scan = source
+            .table
+            .scan(&ctx.state(), Some(projection), filters)
+            .await?;
+        tracing::debug!(
+            table_path = %source.table.path(),
+            files_read = scan.files_read,
+            files_skipped = scan.files_skipped,
+            "Key delete scan planned for table"
+        );
+        #[cfg(test)]
+        self.tally_delete_scan_files(scan.files_read, scan.files_skipped);
+        Ok(scan.plan)
+    }
+
+    /// Count the files a delete reads and skips, for tests of the table that
+    /// owns this sink.
+    #[cfg(test)]
+    pub(super) fn tally_delete_scan_files(&self, read: usize, skipped: usize) {
+        if let Some(owner) = &self.owner {
+            owner.tally_delete_scan_files(read, skipped);
+        }
     }
 
     /// Projection for a filtered delete scan: key columns first, then any other

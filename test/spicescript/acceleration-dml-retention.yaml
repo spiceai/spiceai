@@ -19,7 +19,20 @@ description: >
   time, while statements run on that table; a statement then deletes the live
   rows it matches from the files the check kept. On a table with full-text
   search, a row a statement deletes by time leaves the search results with it,
-  and a row it rewrites matches on the text it holds afterwards.
+  and a row it rewrites matches on the text it holds afterwards. On a table
+  where nothing removes the rows whose period has passed, so that they stay
+  stored and no query shows them, a DELETE reports the rows a query shows
+  among the rows it removes: over Flight, HTTP, a Flight SQL prepared
+  statement, PREPARE and EXECUTE in a session, a Flight SQL statement query,
+  and Flight SQL ExecuteUpdate;
+  by a key, a list of keys, a predicate on other columns, and for every row;
+  with the rows in data files and inline in the log; while statements run on
+  a table with the same rows whose period no row is older than, which reports
+  every row it removes, as a table with no period does. An UPDATE changes and
+  counts the rows a query shows. A DELETE inside a transaction is refused. A
+  DELETE by `random()` counts none of the rows no query shows.
+  After a restart with a longer period, the rows no statement matched are
+  read again and the rows the statements deleted are not.
 
 sources:
   src: { kind: postgres }
@@ -33,20 +46,20 @@ matrix:
 variants:
   # The SQLite metastore, with the data files in the instance's directory.
   none-file: { when: { key: none, layout: plain }, datasets: {} }
-  keep-file: { when: { key: keep, layout: plain }, datasets: { ev: &keep { acceleration: { primary_key: Id } }, none_yet: *keep, expiring: *keep } }
-  upsert-file: { when: { key: upsert, layout: plain }, datasets: { ev: &upsert { acceleration: { primary_key: Id, on_conflict: { Id: upsert } } }, none_yet: *upsert, expiring: *upsert } }
-  none-partitioned-file: { when: { key: none, layout: partitioned }, datasets: { ev: &none-p { acceleration: { partition_by: ['"Region"'] } }, none_yet: *none-p, expiring: *none-p } }
-  keep-partitioned-file: { when: { key: keep, layout: partitioned }, datasets: { ev: &keep-p { acceleration: { primary_key: Id, partition_by: ['"Region"'] } }, none_yet: *keep-p, expiring: *keep-p } }
-  upsert-partitioned-file: { when: { key: upsert, layout: partitioned }, datasets: { ev: &upsert-p { acceleration: { primary_key: Id, on_conflict: { Id: upsert }, partition_by: ['"Region"'] } }, none_yet: *upsert-p, expiring: *upsert-p } }
+  keep-file: { when: { key: keep, layout: plain }, datasets: { ev: &keep { acceleration: { primary_key: Id } }, none_yet: *keep, expiring: *keep, hidden: *keep, hidden_inline: *keep, hidden_all: *keep, shown: *keep, no_period: *keep } }
+  upsert-file: { when: { key: upsert, layout: plain }, datasets: { ev: &upsert { acceleration: { primary_key: Id, on_conflict: { Id: upsert } } }, none_yet: *upsert, expiring: *upsert, hidden: *upsert, hidden_inline: *upsert, hidden_all: *upsert, shown: *upsert, no_period: *upsert } }
+  none-partitioned-file: { when: { key: none, layout: partitioned }, datasets: { ev: &none-p { acceleration: { partition_by: ['"Region"'] } }, none_yet: *none-p, expiring: *none-p, hidden: *none-p, hidden_inline: *none-p, hidden_all: *none-p, shown: *none-p, no_period: *none-p } }
+  keep-partitioned-file: { when: { key: keep, layout: partitioned }, datasets: { ev: &keep-p { acceleration: { primary_key: Id, partition_by: ['"Region"'] } }, none_yet: *keep-p, expiring: *keep-p, hidden: *keep-p, hidden_inline: *keep-p, hidden_all: *keep-p, shown: *keep-p, no_period: *keep-p } }
+  upsert-partitioned-file: { when: { key: upsert, layout: partitioned }, datasets: { ev: &upsert-p { acceleration: { primary_key: Id, on_conflict: { Id: upsert }, partition_by: ['"Region"'] } }, none_yet: *upsert-p, expiring: *upsert-p, hidden: *upsert-p, hidden_inline: *upsert-p, hidden_all: *upsert-p, shown: *upsert-p, no_period: *upsert-p } }
   # Memory mode. A partitioned memory acceleration is refused at start, so
   # `by_day` is not partitioned here.
   none-memory: { when: { key: none, layout: plain }, datasets: { '*': &memory { acceleration: { mode: memory } }, by_day: &plain-day { acceleration: { partition_by: null } } } }
-  keep-memory: { when: { key: keep, layout: plain }, datasets: { '*': *memory, by_day: *plain-day, ev: *keep, none_yet: *keep, expiring: *keep } }
-  upsert-memory: { when: { key: upsert, layout: plain }, datasets: { '*': *memory, by_day: *plain-day, ev: *upsert, none_yet: *upsert, expiring: *upsert } }
+  keep-memory: { when: { key: keep, layout: plain }, datasets: { '*': *memory, by_day: *plain-day, ev: *keep, none_yet: *keep, expiring: *keep, hidden: *keep, hidden_inline: *keep, hidden_all: *keep, shown: *keep, no_period: *keep } }
+  upsert-memory: { when: { key: upsert, layout: plain }, datasets: { '*': *memory, by_day: *plain-day, ev: *upsert, none_yet: *upsert, expiring: *upsert, hidden: *upsert, hidden_inline: *upsert, hidden_all: *upsert, shown: *upsert, no_period: *upsert } }
   # The prototype object-native Cayenne metastore.
   none-object-native: { when: { key: none, layout: plain }, spicepod: &vnext { runtime: { params: { cayenne_vnext: enabled } } } }
-  keep-object-native: { when: { key: keep, layout: plain }, spicepod: *vnext, datasets: { ev: *keep, none_yet: *keep, expiring: *keep } }
-  upsert-object-native: { when: { key: upsert, layout: plain }, spicepod: *vnext, datasets: { ev: *upsert, none_yet: *upsert, expiring: *upsert } }
+  keep-object-native: { when: { key: keep, layout: plain }, spicepod: *vnext, datasets: { ev: *keep, none_yet: *keep, expiring: *keep, hidden: *keep, hidden_inline: *keep, hidden_all: *keep, shown: *keep, no_period: *keep } }
+  upsert-object-native: { when: { key: upsert, layout: plain }, spicepod: *vnext, datasets: { ev: *upsert, none_yet: *upsert, expiring: *upsert, hidden: *upsert, hidden_inline: *upsert, hidden_all: *upsert, shown: *upsert, no_period: *upsert } }
   # The same with the data in an S3 state location (`object-native-s3` in variants.yaml).
   none-object-native-s3:
     when: { key: none, layout: plain }
@@ -62,16 +75,23 @@ variants:
             s3_key: ${sources.lake.key}
             s3_secret: ${sources.lake.secret}
             allow_http: 'true'
-  keep-object-native-s3: { when: { key: keep, layout: plain }, spicepod: *s3, datasets: { ev: *keep, none_yet: *keep, expiring: *keep } }
-  upsert-object-native-s3: { when: { key: upsert, layout: plain }, spicepod: *s3, datasets: { ev: *upsert, none_yet: *upsert, expiring: *upsert } }
-  none-partitioned-object-native-s3: { when: { key: none, layout: partitioned }, spicepod: *s3, datasets: { ev: *none-p, none_yet: *none-p, expiring: *none-p } }
-  keep-partitioned-object-native-s3: { when: { key: keep, layout: partitioned }, spicepod: *s3, datasets: { ev: *keep-p, none_yet: *keep-p, expiring: *keep-p } }
-  upsert-partitioned-object-native-s3: { when: { key: upsert, layout: partitioned }, spicepod: *s3, datasets: { ev: *upsert-p, none_yet: *upsert-p, expiring: *upsert-p } }
+  keep-object-native-s3: { when: { key: keep, layout: plain }, spicepod: *s3, datasets: { ev: *keep, none_yet: *keep, expiring: *keep, hidden: *keep, hidden_inline: *keep, hidden_all: *keep, shown: *keep, no_period: *keep } }
+  upsert-object-native-s3: { when: { key: upsert, layout: plain }, spicepod: *s3, datasets: { ev: *upsert, none_yet: *upsert, expiring: *upsert, hidden: *upsert, hidden_inline: *upsert, hidden_all: *upsert, shown: *upsert, no_period: *upsert } }
+  none-partitioned-object-native-s3: { when: { key: none, layout: partitioned }, spicepod: *s3, datasets: { ev: *none-p, none_yet: *none-p, expiring: *none-p, hidden: *none-p, hidden_inline: *none-p, hidden_all: *none-p, shown: *none-p, no_period: *none-p } }
+  keep-partitioned-object-native-s3: { when: { key: keep, layout: partitioned }, spicepod: *s3, datasets: { ev: *keep-p, none_yet: *keep-p, expiring: *keep-p, hidden: *keep-p, hidden_inline: *keep-p, hidden_all: *keep-p, shown: *keep-p, no_period: *keep-p } }
+  upsert-partitioned-object-native-s3: { when: { key: upsert, layout: partitioned }, spicepod: *s3, datasets: { ev: *upsert-p, none_yet: *upsert-p, expiring: *upsert-p, hidden: *upsert-p, hidden_inline: *upsert-p, hidden_all: *upsert-p, shown: *upsert-p, no_period: *upsert-p } }
 
 spicepod:
   version: v1
   kind: Spicepod
   name: acceleration-dml-retention
+  # A Flight SQL session is kept for the client a key names, and `EXECUTE`
+  # needs the session that ran its `PREPARE`.
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: ['one:rw']
   datasets:
     - from: postgres:public.ev_src
       name: ev
@@ -163,8 +183,43 @@ spicepod:
       columns:
         - name: Val
           full_text_search: { enabled: true, row_id: [Id] }
+    # Nothing removes the rows of this dataset whose period has passed: every
+    # read hides them, and they stay stored.
+    - &hidden
+      from: postgres:public.hidden_src
+      name: hidden
+      params: ${sources.src.params}
+      access: read_write
+      time_column: EventTime
+      time_format: timestamptz
+      acceleration: &hidden-acceleration
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        retention_period: 30d
+        retention_check_enabled: false
+        params: { cayenne_inline_max_rows: '0' }
+    # The same, with its rows inline in the log and not in data files.
+    - { <<: *hidden, from: postgres:public.hidden_inline_src, name: hidden_inline, acceleration: { <<: *hidden-acceleration, params: {} } }
+    - { <<: *hidden, from: postgres:public.hidden_all_src, name: hidden_all }
+    # `hidden` with a period no row is older than: a read shows every row.
+    - { <<: *hidden, from: postgres:public.shown_src, name: shown, acceleration: { <<: *hidden-acceleration, retention_period: 36500d } }
+    # No period.
+    - <<: *hidden
+      from: postgres:public.no_period_src
+      name: no_period
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params: { cayenne_inline_max_rows: '0' }
 
 defaults:
+  api-key: one
   expect: { oracle: src }
   single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
 
@@ -188,6 +243,23 @@ steps:
         INSERT INTO notes_src VALUES (1, 'eu', '2020-01-01 00:00Z', 'apple pie'), (2, 'eu', NULL, 'apple tart'), (3, 'eu', '2020-01-03 00:00Z', 'green apple'),
           (4, 'us', '2020-01-05 00:00Z', 'pear cake');
         CREATE TABLE notes_model AS SELECT * FROM notes_src;
+        CREATE TABLE hidden_src (LIKE ev_src);
+        INSERT INTO hidden_src VALUES (1, 'eu', now() - interval '1 hour', 'a'), (2, 'eu', NULL, 'b');
+        CREATE TABLE hidden_inline_src AS SELECT * FROM hidden_src;
+        CREATE TABLE hidden_all_src AS SELECT * FROM hidden_src;
+        CREATE TABLE shown_src AS SELECT * FROM hidden_src;
+        CREATE TABLE no_period_src AS SELECT * FROM hidden_src;
+        -- The rows `hidden`, `shown` and `no_period` store, with the statements below applied.
+        CREATE TABLE stored_model AS SELECT * FROM hidden_src;
+        INSERT INTO stored_model VALUES (103, 'us', now() - interval '60 days', 'x'), (104, 'us', now() - interval '1 hour', 'y'), (105, 'us', NULL, 'z'),
+          (101, 'eu', now() - interval '60 days', 'p'), (102, 'eu', now() - interval '61 days', 'q'), (106, 'eu', now() - interval '62 days', 'r'),
+          (107, 'eu', now() - interval '63 days', 's'), (108, 'eu', now() - interval '64 days', 't'), (109, 'eu', now() - interval '2 hours', 'v'),
+          (111, 'eu', now() - interval '65 days', 'w'),
+          (112, 'eu', now() - interval '66 days', 'k');
+        CREATE VIEW hidden_model AS SELECT * FROM stored_model WHERE "EventTime" >= now() - interval '30 days' OR "EventTime" IS NULL;
+        CREATE TABLE inline_stored_model AS SELECT * FROM hidden_src;
+        INSERT INTO inline_stored_model VALUES (103, 'us', now() - interval '60 days', 'x'), (104, 'us', now() - interval '1 hour', 'y'), (105, 'us', NULL, 'z');
+        CREATE VIEW inline_model AS SELECT * FROM inline_stored_model WHERE "EventTime" >= now() - interval '30 days' OR "EventTime" IS NULL;
   - start: {}
   - query: SELECT "Id", "Region", "EventTime", "Val" FROM ev
     oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM model
@@ -359,10 +431,189 @@ steps:
     oracle-sql: SELECT "Id", "Val" FROM expiring_model WHERE "EventTime" >= now() - interval '30 days' OR "EventTime" IS NULL
   # A statement deletes the rows it matches from the files the checks kept:
   # the live rows 1 and 104. Rows 2 and 105 have no time.
-  - spice-exec: DELETE FROM expiring WHERE "EventTime" < '2100-01-01T00:00:00Z'
+  - flight-exec: DELETE FROM expiring WHERE "EventTime" < '2100-01-01T00:00:00Z'
+    count: 2
   - source-exec: { src: "DELETE FROM expiring_model WHERE \"EventTime\" < '2100-01-01T00:00:00Z'" }
   - *expiring
   - query: SELECT "Id" FROM expiring ORDER BY "Id"
     expect: { rows: [['2'], ['105']] }
   - stop-background: statements
   - assert-log: { lacks: ['Error running retention check'] }
+
+  # A DELETE reports the rows it removed that a query shows. `hidden` stores
+  # rows whose period has passed, which no query shows: a statement removes
+  # the ones its predicate matches and does not count them. `shown` and
+  # `no_period` hide no row, so each statement on them counts every row it
+  # removes. One model holds the rows the three store.
+  - spice-exec: INSERT INTO hidden VALUES (103, 'us', now() - INTERVAL '60 days', 'x'), (104, 'us', now() - INTERVAL '1 hour', 'y'), (105, 'us', NULL, 'z')
+  - spice-exec: INSERT INTO hidden VALUES (101, 'eu', now() - INTERVAL '60 days', 'p'), (102, 'eu', now() - INTERVAL '61 days', 'q'), (106, 'eu', now() - INTERVAL '62 days', 'r'), (107, 'eu', now() - INTERVAL '63 days', 's'), (108, 'eu', now() - INTERVAL '64 days', 't'), (109, 'eu', now() - INTERVAL '2 hours', 'v'), (111, 'eu', now() - INTERVAL '65 days', 'w'), (112, 'eu', now() - INTERVAL '66 days', 'k')
+  - spice-exec: INSERT INTO shown VALUES (103, 'us', now() - INTERVAL '60 days', 'x'), (104, 'us', now() - INTERVAL '1 hour', 'y'), (105, 'us', NULL, 'z')
+  - spice-exec: INSERT INTO shown VALUES (101, 'eu', now() - INTERVAL '60 days', 'p'), (102, 'eu', now() - INTERVAL '61 days', 'q'), (106, 'eu', now() - INTERVAL '62 days', 'r'), (107, 'eu', now() - INTERVAL '63 days', 's'), (108, 'eu', now() - INTERVAL '64 days', 't'), (109, 'eu', now() - INTERVAL '2 hours', 'v'), (111, 'eu', now() - INTERVAL '65 days', 'w'), (112, 'eu', now() - INTERVAL '66 days', 'k')
+  - spice-exec: INSERT INTO no_period VALUES (103, 'us', now() - INTERVAL '60 days', 'x'), (104, 'us', now() - INTERVAL '1 hour', 'y'), (105, 'us', NULL, 'z')
+  - spice-exec: INSERT INTO no_period VALUES (101, 'eu', now() - INTERVAL '60 days', 'p'), (102, 'eu', now() - INTERVAL '61 days', 'q'), (106, 'eu', now() - INTERVAL '62 days', 'r'), (107, 'eu', now() - INTERVAL '63 days', 's'), (108, 'eu', now() - INTERVAL '64 days', 't'), (109, 'eu', now() - INTERVAL '2 hours', 'v'), (111, 'eu', now() - INTERVAL '65 days', 'w'), (112, 'eu', now() - INTERVAL '66 days', 'k')
+  - &hidden-rows
+    query: SELECT "Id", "Val" FROM hidden
+    oracle-sql: SELECT "Id", "Val" FROM hidden_model
+  - &shown-rows
+    query: SELECT "Id", "Val" FROM shown
+    oracle-sql: SELECT "Id", "Val" FROM stored_model
+  - &no-period-rows
+    query: SELECT "Id", "Val" FROM no_period
+    oracle-sql: SELECT "Id", "Val" FROM stored_model
+  # A statement on each of the two datasets that differ only in their period,
+  # again and again while the statements below run on the other.
+  - background: { id: hidden-statements, query: DELETE FROM hidden WHERE "Val" = 'no such row', every: 50ms, expect: { count: '0' } }
+  - background: { id: shown-statements, query: DELETE FROM shown WHERE "Val" = 'no such row', every: 50ms, expect: { count: '0' } }
+  # Over Flight, a row no query shows, by its key.
+  - query: SELECT "Id" FROM hidden WHERE "Id" = 101
+    oracle-sql: SELECT "Id" FROM hidden_model WHERE "Id" = 101
+    expect-empty: true
+  - query: DELETE FROM hidden WHERE "Id" = 101
+    expect: { rows: [['0']] }
+  - flight-exec: DELETE FROM shown WHERE "Id" = 101
+    count: 1
+  - flight-exec: DELETE FROM no_period WHERE "Id" = 101
+    count: 1
+  # Over HTTP, a predicate that matches a row no query shows (103) and one a
+  # query shows (104).
+  - query: SELECT "Id" FROM hidden WHERE "Region" = 'us' AND "EventTime" <= '2100-01-01T00:00:00Z'
+    oracle-sql: SELECT "Id" FROM hidden_model WHERE "Region" = 'us' AND "EventTime" <= '2100-01-01T00:00:00Z'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: "DELETE FROM hidden WHERE \"Region\" = 'us' AND \"EventTime\" <= '2100-01-01T00:00:00Z'" }
+    expect: { status: 200, body-contains: '"count":1' }
+  - flight-exec: DELETE FROM shown WHERE "Region" = 'us' AND "EventTime" <= '2100-01-01T00:00:00Z'
+    count: 2
+  - flight-exec: DELETE FROM no_period WHERE "Region" = 'us' AND "EventTime" <= '2100-01-01T00:00:00Z'
+    count: 2
+  # A Flight SQL prepared statement with a parameter.
+  - query: DELETE FROM hidden WHERE "Id" = $1
+    parameters: [106]
+    expect: { rows: [['0']] }
+  - flight-exec: DELETE FROM shown WHERE "Id" = 106
+    count: 1
+  - flight-exec: DELETE FROM no_period WHERE "Id" = 106
+    count: 1
+  # PREPARE and EXECUTE in one Flight SQL session.
+  - query: PREPARE gone(BIGINT) AS DELETE FROM hidden WHERE "Id" = $1
+    flight-session: prepared
+    expect: { rows: [] }
+    expect-empty: true
+  - query: EXECUTE gone(107)
+    flight-session: prepared
+    expect: { rows: [['0']] }
+  - flight-exec: DELETE FROM shown WHERE "Id" = 107
+    count: 1
+  - flight-exec: DELETE FROM no_period WHERE "Id" = 107
+    count: 1
+  # A Flight SQL statement query, which answers with the count as a row.
+  - query: DELETE FROM hidden WHERE "Id" = 112
+    protocols: [flightsql]
+    expect: { rows: [['0']] }
+  - flight-exec: DELETE FROM shown WHERE "Id" = 112
+    count: 1
+  - flight-exec: DELETE FROM no_period WHERE "Id" = 112
+    count: 1
+  # Flight SQL ExecuteUpdate, a list of keys: one of a row no query shows
+  # (108) and one of a row a query shows (109).
+  - query: SELECT "Id" FROM hidden WHERE "Id" IN (108, 109)
+    oracle-sql: SELECT "Id" FROM hidden_model WHERE "Id" IN (108, 109)
+  - flight-exec: DELETE FROM hidden WHERE "Id" IN (108, 109)
+    count: 1
+  - flight-exec: DELETE FROM shown WHERE "Id" IN (108, 109)
+    count: 2
+  - flight-exec: DELETE FROM no_period WHERE "Id" IN (108, 109)
+    count: 2
+  # A transaction refuses a DELETE, and changes nothing.
+  - spice-exec: 'BEGIN; DELETE FROM hidden WHERE "Id" = 1; COMMIT;'
+    expect-error: true
+  - source-exec: { src: "DELETE FROM stored_model WHERE \"Id\" IN (101, 106, 107, 108, 109, 112) OR (\"Region\" = 'us' AND \"EventTime\" <= '2100-01-01T00:00:00Z')" }
+  - *hidden-rows
+  - *shown-rows
+  - *no-period-rows
+  - stop-background: hidden-statements
+  - stop-background: shown-statements
+
+  # Rows inline in the log: a predicate that matches a row no query shows
+  # (103) and two a query shows (1, 104).
+  - spice-exec: INSERT INTO hidden_inline VALUES (103, 'us', now() - INTERVAL '60 days', 'x'), (104, 'us', now() - INTERVAL '1 hour', 'y'), (105, 'us', NULL, 'z')
+  - &inline-rows
+    query: SELECT "Id", "Val" FROM hidden_inline
+    oracle-sql: SELECT "Id", "Val" FROM inline_model
+  - flight-exec: DELETE FROM hidden_inline WHERE "EventTime" <= '2100-01-01T00:00:00Z'
+    count: 2
+  - source-exec: { src: "DELETE FROM inline_stored_model WHERE \"EventTime\" <= '2100-01-01T00:00:00Z'" }
+  - *inline-rows
+  # An UPDATE changes and counts the rows a query shows, as it did: 107, and
+  # not 106.
+  - spice-exec: INSERT INTO hidden_inline VALUES (106, 'ap', now() - INTERVAL '62 days', 'r'), (107, 'ap', now() - INTERVAL '1 hour', 's')
+  - flight-exec: UPDATE hidden_inline SET "Val" = 'u' WHERE "Id" IN (106, 107)
+    count: 1
+  - source-exec: { src: "INSERT INTO inline_stored_model VALUES (107, 'ap', now() - interval '1 hour', 'u')" }
+  - *inline-rows
+  # Every row: the three rows a query shows (2, 105, 107). With no predicate
+  # where the table has a primary key; a table with none refuses that form.
+  - flight-exec: DELETE FROM hidden_inline
+    count: 3
+    except: &no-key [none-file, none-partitioned-file, none-memory, none-object-native, none-object-native-s3, none-partitioned-object-native-s3]
+  - flight-exec: DELETE FROM hidden_inline WHERE "Id" > 0
+    count: 3
+    only: *no-key
+  - query: SELECT "Id" FROM hidden_inline
+    expect: { rows: [] }
+    expect-empty: true
+
+  # Rows in data files: the four rows a query shows (1, 2, 104, 105), and not
+  # 103.
+  - spice-exec: INSERT INTO hidden_all VALUES (103, 'us', now() - INTERVAL '60 days', 'x'), (104, 'us', now() - INTERVAL '1 hour', 'y'), (105, 'us', NULL, 'z')
+  - query: SELECT "Id" FROM hidden_all ORDER BY "Id"
+    expect: { rows: [['1'], ['2'], ['104'], ['105']] }
+  - flight-exec: DELETE FROM hidden_all
+    count: 4
+    except: *no-key
+  - flight-exec: DELETE FROM hidden_all WHERE "Id" > 0
+    count: 4
+    only: *no-key
+  - query: SELECT "Id" FROM hidden_all
+    expect: { rows: [] }
+    expect-empty: true
+  # A predicate that answers anew each time it is asked is asked once of each
+  # row. Of 40 rows no query shows it matches about half, which the statement
+  # removes, and it counts none. Asked again of the rows it had passed over,
+  # it would count about ten of them, and none one time in 100,000. The rows
+  # have a region of their own: an append into a partition a statement
+  # deleted from is the case of
+  # known-failing/cayenne/partitioned-keyless-delete-then-insert.yaml.
+  - spice-exec: "INSERT INTO hidden_all SELECT CAST(1000 + value AS BIGINT), 'ap', now() - INTERVAL '90 days', 'h' FROM generate_series(1, 40)"
+  - flight-exec: DELETE FROM hidden_all WHERE random() < 0.5
+    count: 0
+  - flight-exec: DELETE FROM hidden_all WHERE "Id" > 1000
+    count: 0
+  - query: SELECT "Id" FROM hidden_all
+    expect: { rows: [] }
+    expect-empty: true
+  # With no period, every stored row: the five the model holds (1, 2, 102,
+  # 105, 111).
+  - query: SELECT count(*) FROM no_period
+    oracle-sql: SELECT count(*) FROM stored_model
+  - flight-exec: DELETE FROM no_period
+    count: 5
+    except: *no-key
+  - flight-exec: DELETE FROM no_period WHERE "Id" > 0
+    count: 5
+    only: *no-key
+  - query: SELECT "Id" FROM no_period
+    expect: { rows: [] }
+    expect-empty: true
+
+  # With a period no row is older than, the rows no statement matched return
+  # (102 and 111), and the rows the statements deleted while no query showed
+  # them do not. Memory mode keeps no row over a restart.
+  - restart: { patch: { datasets: { hidden: &century { acceleration: { retention_period: 36500d } }, hidden_all: *century } } }
+    except: &memory-mode [none-memory, keep-memory, upsert-memory]
+  - query: SELECT "Id", "Val" FROM hidden
+    oracle-sql: SELECT "Id", "Val" FROM stored_model
+    eventually: 30s
+    except: *memory-mode
+  - query: SELECT "Id" FROM hidden_all
+    expect: { rows: [] }
+    expect-empty: true
+    except: *memory-mode

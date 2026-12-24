@@ -54,7 +54,11 @@ test_with_backends!(test_file_based_retention_deletes_expired_files_impl);
 test_with_backends!(test_file_based_retention_no_eligible_files_impl);
 test_with_backends!(test_file_based_retention_deletes_all_files_impl);
 test_with_backends!(test_file_based_retention_mixed_file_not_deleted_impl);
-test_with_backends!(test_statement_with_the_retention_comparison_deletes_rows_impl);
+test_on_data_store!(test_statement_with_the_retention_comparison_deletes_rows_impl);
+test_on_data_store!(test_statement_delete_counts_the_rows_a_scan_shows_impl);
+test_on_data_store!(test_keyed_statement_delete_counts_the_rows_a_scan_shows_impl);
+test_on_data_store!(test_statement_delete_counts_the_inline_rows_a_scan_shows_impl);
+test_on_data_store!(test_statement_delete_in_a_commit_scope_counts_the_rows_a_scan_shows_impl);
 
 // PK-based file retention tests
 test_with_backends!(test_pk_file_based_retention_main_table_only_impl);
@@ -156,6 +160,249 @@ async fn test_statement_with_the_retention_comparison_deletes_rows_impl(
     let deleted = execute_statement_delete(&table, filter).await?;
     assert_eq!(deleted, 2, "The statement matches ids 1 and 3");
     assert_table_contents(&ctx, &table, table_name, &[2], "After the statement").await?;
+
+    Ok(())
+}
+
+/// Test: a `DELETE` statement reports the rows it removed that a scan shows. It
+/// removes the rows its predicate matches that the retention period hides too,
+/// and a delete that is not a statement reports every row it removed.
+///
+/// Setup (1-hour retention, no primary key; "old" is two hours ago, which every
+/// scan hides):
+///   - file 1: id 1 old, id 2 now
+///   - file 2: id 3 old, id 4 old
+///   - file 3: id 5 old, id 6 now
+///
+/// What is stored is read through the table opened with no retention period.
+async fn test_statement_delete_counts_the_rows_a_scan_shows_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    let table_name = "statement_count_position";
+    let ctx = SessionContext::new();
+    let table = create_retention_table(&fixture, table_name, 3600, ctx.runtime_env()).await?;
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    insert_rows(&table, &[(1, old_us), (2, now_us)]).await?;
+    insert_rows(&table, &[(3, old_us), (4, old_us)]).await?;
+    insert_rows(&table, &[(5, old_us), (6, now_us)]).await?;
+    assert_table_contents(
+        &ctx,
+        &table,
+        table_name,
+        &[2, 6],
+        "A scan shows the live rows",
+    )
+    .await?;
+    assert_stored(&fixture, &ctx, table_name, "before", &[1, 2, 3, 4, 5, 6]).await?;
+
+    // A row no scan shows, by another column: the statement affects no row, and
+    // the row is removed.
+    assert_eq!(
+        execute_statement_delete(&table, col("id").eq(lit(3_i64))).await?,
+        0
+    );
+    assert_stored(&fixture, &ctx, table_name, "hidden_by_id", &[1, 2, 4, 5, 6]).await?;
+
+    // A delete that is not a statement reports the hidden row it removes.
+    assert_eq!(
+        execute_unmarked_delete(&table, col("id").eq(lit(4_i64))).await?,
+        1
+    );
+    assert_stored(&fixture, &ctx, table_name, "unmarked", &[1, 2, 5, 6]).await?;
+
+    // One hidden row and one a scan shows, in one file.
+    assert_eq!(
+        execute_statement_delete(&table, col("id").lt_eq(lit(2_i64))).await?,
+        1,
+        "A scan shows id 2 and not id 1"
+    );
+    assert_table_contents(&ctx, &table, table_name, &[6], "After the statement").await?;
+    // Row 5 is hidden and no delete matched it: it is still stored.
+    assert_stored(&fixture, &ctx, table_name, "mixed", &[5, 6]).await?;
+
+    // The comparison a retention check deletes by, matching both rows left.
+    let filter = col("event_time").lt(lit(ScalarValue::TimestampMicrosecond(
+        Some(now_us + 3_600_000_000),
+        Some("UTC".into()),
+    )));
+    assert_eq!(execute_statement_delete(&table, filter).await?, 1);
+    assert_table_contents(&ctx, &table, table_name, &[], "After the last statement").await?;
+    assert_stored(&fixture, &ctx, table_name, "last", &[]).await?;
+
+    Ok(())
+}
+
+/// Test: on a table that deletes by key and upserts, a `DELETE` statement by a
+/// list of keys, by one key and with no predicate reports the rows it removed
+/// that a scan shows, and removes the hidden rows it matches.
+///
+/// Setup (1-hour retention, `id` primary key, upsert; "old" is two hours ago):
+///   - file 1: id 1 old, id 2 now
+///   - file 2: id 3 old, id 4 now
+async fn test_keyed_statement_delete_counts_the_rows_a_scan_shows_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    let table_name = "statement_count_keyed";
+    let ctx = SessionContext::new();
+    let table =
+        create_pk_retention_table(&fixture, table_name, 3600, true, ctx.runtime_env()).await?;
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    insert_rows(&table, &[(1, old_us), (2, now_us)]).await?;
+    insert_rows(&table, &[(3, old_us), (4, now_us)]).await?;
+    assert_table_contents(
+        &ctx,
+        &table,
+        table_name,
+        &[2, 4],
+        "A scan shows the live rows",
+    )
+    .await?;
+    assert_stored(&fixture, &ctx, table_name, "before", &[1, 2, 3, 4]).await?;
+
+    // A key list that names a hidden row and a row a scan shows.
+    let keys = col("id").in_list(vec![lit(1_i64), lit(2_i64)], false);
+    assert_eq!(execute_statement_delete(&table, keys).await?, 1);
+    assert_table_contents(&ctx, &table, table_name, &[4], "After the key list").await?;
+    assert_stored(&fixture, &ctx, table_name, "key_list", &[3, 4]).await?;
+
+    // The key of a hidden row.
+    assert_eq!(
+        execute_statement_delete(&table, col("id").eq(lit(3_i64))).await?,
+        0
+    );
+    assert_stored(&fixture, &ctx, table_name, "hidden_key", &[4]).await?;
+
+    // A change stream's delete is no statement. It removes the hidden row and
+    // the row a scan shows, and reports what it reports on a table whose
+    // period hides neither.
+    let twin_name = "statement_count_keyed_twin";
+    let twin = create_pk_retention_table(&fixture, twin_name, 315_360_000, true, ctx.runtime_env())
+        .await?;
+    insert_rows(&twin, &[(4, now_us)]).await?;
+    insert_rows(&twin, &[(7, old_us), (8, now_us)]).await?;
+    insert_rows(&table, &[(7, old_us), (8, now_us)]).await?;
+    assert_table_contents(&ctx, &table, table_name, &[4, 8], "Before the change").await?;
+    assert_table_contents(
+        &ctx,
+        &twin,
+        twin_name,
+        &[4, 7, 8],
+        "The twin shows every row",
+    )
+    .await?;
+    let change = [col("id").in_list(vec![lit(7_i64), lit(8_i64)], false)];
+    let counted = table.delete_from_cdc_fast(&change).await?;
+    assert!(
+        counted.is_some(),
+        "The change stream's delete handles a keyed table"
+    );
+    assert_eq!(counted, twin.delete_from_cdc_fast(&change).await?);
+    assert_stored(&fixture, &ctx, table_name, "change", &[4]).await?;
+    assert_stored(&fixture, &ctx, twin_name, "change", &[4]).await?;
+
+    // Every row: one hidden, two a scan shows.
+    insert_rows(&table, &[(5, old_us), (6, now_us)]).await?;
+    assert_stored(&fixture, &ctx, table_name, "refilled", &[4, 5, 6]).await?;
+    assert_eq!(execute_statement_delete(&table, lit(true)).await?, 2);
+    assert_table_contents(&ctx, &table, table_name, &[], "After deleting every row").await?;
+    assert_stored(&fixture, &ctx, table_name, "every_row", &[]).await?;
+
+    Ok(())
+}
+
+/// Test: the same count for rows held inline in the log and not in a data file.
+///
+/// Setup (1-hour retention, no primary key, rows kept inline; "old" is two hours
+/// ago): id 1 old, id 2 now, id 3 old.
+async fn test_statement_delete_counts_the_inline_rows_a_scan_shows_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    let table_name = "statement_count_inline";
+    let ctx = SessionContext::new();
+    let table = create_retention_table_with(
+        &fixture,
+        table_name,
+        3600,
+        ctx.runtime_env(),
+        cayenne::metadata::VortexConfig::default(),
+    )
+    .await?;
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    insert_rows(&table, &[(1, old_us), (2, now_us), (3, old_us)]).await?;
+    assert_eq!(
+        count_vortex_files(&fixture, &table).await,
+        0,
+        "The rows are inline, in no data file"
+    );
+    assert_table_contents(&ctx, &table, table_name, &[2], "A scan shows the live row").await?;
+
+    assert_eq!(
+        execute_statement_delete(&table, col("id").lt_eq(lit(2_i64))).await?,
+        1,
+        "A scan shows id 2 and not id 1"
+    );
+    assert_table_contents(&ctx, &table, table_name, &[], "After the statement").await?;
+    assert_stored(&fixture, &ctx, table_name, "inline", &[3]).await?;
+
+    Ok(())
+}
+
+/// Test: a statement whose caller commits its changes later.
+///
+/// Where the caller commits them at its next commit, each of the statement's
+/// two deletes is published as it ends, and the count is the rows a scan shows.
+/// Where the caller commits and publishes them in one record of its own, the
+/// second delete would not see what the first removed: the statement is
+/// refused, and changes nothing.
+///
+/// Setup (1-hour retention, no primary key; "old" is two hours ago):
+///   - file 1: id 1 old, id 2 now
+///   - file 2: id 3 old, id 4 old
+async fn test_statement_delete_in_a_commit_scope_counts_the_rows_a_scan_shows_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    let table_name = "statement_count_scope";
+    let ctx = SessionContext::new();
+    let table = create_retention_table(&fixture, table_name, 3600, ctx.runtime_env()).await?;
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    insert_rows(&table, &[(1, old_us), (2, now_us)]).await?;
+    insert_rows(&table, &[(3, old_us), (4, old_us)]).await?;
+
+    let (refused, after_commit) = cayenne::catalog::with_same_record_commits(
+        execute_statement_delete(&table, col("id").lt_eq(lit(3_i64))),
+    )
+    .await;
+    let error = refused.expect_err("the statement is refused").to_string();
+    assert_eq!(
+        error,
+        "This feature is not implemented: Failed to delete from table 'statement_count_scope' \
+         (cayenne): a DELETE on a table with `retention_period` cannot run inside a \
+         transaction. Run the DELETE outside the transaction."
+    );
+    after_commit
+        .commit_pending_for(table.catalog().as_ref(), table.table_id())
+        .await?;
+    after_commit.run().await;
+    assert_table_contents(&ctx, &table, table_name, &[2], "After the refusal").await?;
+    assert_stored(&fixture, &ctx, table_name, "refused", &[1, 2, 3, 4]).await?;
+
+    let count = cayenne::catalog::with_deferred_commits(execute_statement_delete(
+        &table,
+        col("id").lt_eq(lit(3_i64)),
+    ))
+    .await?;
+    table.catalog().commit_pending().await?;
+    assert_eq!(count, 1, "A scan shows id 2, and not id 1 or id 3");
+    assert_table_contents(&ctx, &table, table_name, &[], "After the statement").await?;
+    assert_stored(&fixture, &ctx, table_name, "deferred", &[4]).await?;
 
     Ok(())
 }
@@ -650,8 +897,6 @@ async fn create_retention_table(
     retention_seconds: u64,
     runtime_env: Arc<RuntimeEnv>,
 ) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
-    let schema = retention_schema();
-
     // Single-row inserts must materialize as physical Vortex files because
     // these tests assert on per-file retention semantics
     // (`count_vortex_files`, file-based delete cache, etc.). Disable
@@ -660,6 +905,25 @@ async fn create_retention_table(
         inline_max_rows: 0,
         ..cayenne::metadata::VortexConfig::default()
     };
+    create_retention_table_with(
+        fixture,
+        table_name,
+        retention_seconds,
+        runtime_env,
+        vortex_config,
+    )
+    .await
+}
+
+/// [`create_retention_table`] with `vortex_config`.
+async fn create_retention_table_with(
+    fixture: &TestFixture,
+    table_name: &str,
+    retention_seconds: u64,
+    runtime_env: Arc<RuntimeEnv>,
+    vortex_config: cayenne::metadata::VortexConfig,
+) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
+    let schema = retention_schema();
 
     let table_options = CreateTableOptions {
         table_name: table_name.to_string(),
@@ -850,7 +1114,40 @@ async fn execute_statement_delete(
     table: &CayenneTableProvider,
     filter: Expr,
 ) -> Result<u64, Box<dyn std::error::Error>> {
+    let ctx = SessionContext::new_with_config(util::session_state::with_statement_delete(
+        SessionConfig::new(),
+    ));
+    delete_in(&ctx, table, filter).await
+}
+
+/// Execute `delete_from` on the table as a caller that is neither a statement
+/// nor the retention pass does (a change stream, a refresh) and return the
+/// reported deleted-row count.
+async fn execute_unmarked_delete(
+    table: &CayenneTableProvider,
+    filter: Expr,
+) -> Result<u64, Box<dyn std::error::Error>> {
     delete_in(&SessionContext::new(), table, filter).await
+}
+
+/// Asserts the ids `table_name` stores, whatever its retention period hides:
+/// the table is opened with no period, as `view`.
+async fn assert_stored(
+    fixture: &TestFixture,
+    ctx: &SessionContext,
+    table_name: &str,
+    view: &str,
+    expected_ids: &[i64],
+) -> TestResult {
+    let stored = reopen_table(fixture, table_name, ctx.runtime_env()).await?;
+    assert_table_contents(
+        ctx,
+        &stored,
+        &format!("{table_name}_{view}"),
+        expected_ids,
+        &format!("Stored rows ({view})"),
+    )
+    .await
 }
 
 async fn delete_in(

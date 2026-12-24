@@ -1836,9 +1836,7 @@ impl Query {
                     // copy of the session state, so the session's own state stays unmarked.
                     let dataframe = if plan_writes(dataframe.logical_plan()) {
                         let (mut state, logical) = dataframe.into_parts();
-                        state
-                            .config_mut()
-                            .set_extension(Arc::new(util::session_state::CurrentScanView));
+                        mark_write_statement(state.config_mut(), &logical);
                         datafusion::dataframe::DataFrame::new(state, logical)
                     } else {
                         dataframe
@@ -1886,9 +1884,7 @@ impl Query {
                     // A write statement reads each table as it is now, so it never
                     // writes from a view older than a commit acknowledged before it.
                     if plan_writes(&plan) {
-                        session
-                            .config_mut()
-                            .set_extension(Arc::new(util::session_state::CurrentScanView));
+                        mark_write_statement(session.config_mut(), &plan);
                     }
                     let engine = ctx.df.accelerator_engine.as_deref();
                     let mut template_attempted = false;
@@ -4029,6 +4025,32 @@ fn plan_writes(plan: &LogicalPlan) -> bool {
     })
     // A plan that cannot be walked is treated as a write: a strict read is never wrong.
     .unwrap_or(true)
+}
+
+/// Marks `config` as the session that plans the write statement `plan`: each
+/// scan reads its table as it is now
+/// ([`util::session_state::CurrentScanView`]), and the delete of a `DELETE`
+/// statement is known as one ([`util::session_state::StatementDelete`]), so its
+/// count is the rows the statement affects as a query shows them.
+fn mark_write_statement(config: &mut datafusion::prelude::SessionConfig, plan: &LogicalPlan) {
+    config.set_extension(Arc::new(util::session_state::CurrentScanView));
+    if plan_deletes(plan) {
+        config.set_extension(Arc::new(util::session_state::StatementDelete));
+    }
+}
+
+/// Whether any node of `plan` is a SQL `DELETE`. An `UPDATE`, whose delete of
+/// the rows it replaces reports no count to the user, is not one.
+fn plan_deletes(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Dml(dml) if matches!(dml.op, datafusion::logical_expr::WriteOp::Delete)
+        ))
+    })
+    // A plan that cannot be walked keeps the count every other caller gets.
+    .unwrap_or(false)
 }
 
 /// `plan` cut to its first `fetch` rows when it is a query, or `plan` itself when `fetch` is
@@ -8223,7 +8245,55 @@ mod plan_writes_tests {
     use datafusion::datasource::MemTable;
     use datafusion::prelude::SessionContext;
 
-    use super::plan_writes;
+    use super::{mark_write_statement, plan_deletes, plan_writes};
+
+    async fn plan_of(sql: &str) -> datafusion::logical_expr::LogicalPlan {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        for name in ["s", "t"] {
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("memtable should build");
+            ctx.register_table(name, Arc::new(table))
+                .expect("table should register");
+        }
+        ctx.state()
+            .create_logical_plan(sql)
+            .await
+            .expect("statement should plan")
+    }
+
+    /// Only a `DELETE` statement's session says its delete is a statement's;
+    /// every write statement's session reads each table as it is now.
+    #[tokio::test]
+    async fn marks_only_a_delete_statement_as_a_statement_delete() {
+        for (sql, deletes) in [
+            ("DELETE FROM t WHERE id < 3", true),
+            ("DELETE FROM t", true),
+            ("EXPLAIN ANALYZE DELETE FROM t WHERE id < 3", true),
+            ("UPDATE t SET id = 1 WHERE id < 3", false),
+            ("INSERT INTO t SELECT * FROM s", false),
+            ("CREATE TABLE u AS SELECT * FROM s", false),
+            ("SELECT * FROM s", false),
+        ] {
+            let plan = plan_of(sql).await;
+            assert_eq!(plan_deletes(&plan), deletes, "{sql}");
+
+            let mut config = datafusion::prelude::SessionConfig::new();
+            assert!(!util::session_state::is_statement_delete(&config));
+            mark_write_statement(&mut config, &plan);
+            assert_eq!(
+                util::session_state::is_statement_delete(&config),
+                deletes,
+                "{sql}"
+            );
+            assert!(
+                config
+                    .get_extension::<util::session_state::CurrentScanView>()
+                    .is_some(),
+                "{sql}"
+            );
+        }
+    }
 
     async fn writes(sql: &str) -> bool {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));

@@ -37,11 +37,13 @@ use datafusion_expr::{Expr, ident, lit};
 use super::delete::{InsertRecordHandling, is_pk_visible_i64};
 use super::deletion_index::DeletionIndex;
 use datafusion_physical_expr::execution_props::ExecutionProps;
-use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_physical_expr::expressions::{CastExpr, TryCastExpr};
+use datafusion_physical_expr::{PhysicalExpr, create_physical_expr, split_conjunction};
 use datafusion_physical_plan::metrics::Count;
-use datafusion_pruning::{FilePruner, build_pruning_predicate};
+use datafusion_pruning::{FilePruner, PruningPredicate, build_pruning_predicate};
 
 use super::column_stats::ColumnStatsAccumulator;
+use crate::metadata::RecordedFileStatistics;
 
 /// Build a physical conjunction from data-column scan filters for file/segment pruning.
 ///
@@ -198,6 +200,26 @@ pub fn statistics_may_match(
     schema: &SchemaRef,
     predicate: &Arc<dyn PhysicalExpr>,
 ) -> Vec<bool> {
+    if stats
+        .iter()
+        .all(|container| container.column_statistics.is_empty())
+    {
+        return vec![true; stats.len()];
+    }
+    let Some(pruning_predicate) =
+        build_pruning_predicate(Arc::clone(predicate), schema, &Count::default())
+    else {
+        return vec![true; stats.len()];
+    };
+    containers_may_match(stats, schema, &pruning_predicate)
+}
+
+/// [`statistics_may_match`] for a pruning predicate already built.
+fn containers_may_match(
+    stats: &[&Arc<Statistics>],
+    schema: &SchemaRef,
+    pruning_predicate: &PruningPredicate,
+) -> Vec<bool> {
     let mut may_match = vec![true; stats.len()];
     let known: Vec<usize> = (0..stats.len())
         .filter(|&i| !stats[i].column_statistics.is_empty())
@@ -205,11 +227,6 @@ pub fn statistics_may_match(
     if known.is_empty() {
         return may_match;
     }
-    let Some(pruning_predicate) =
-        build_pruning_predicate(Arc::clone(predicate), schema, &Count::default())
-    else {
-        return may_match;
-    };
     let prunable = TypedPrunableStatistics::new(
         known.iter().map(|&i| Arc::clone(stats[i])).collect(),
         schema,
@@ -228,6 +245,273 @@ pub fn statistics_may_match(
         }
     }
     may_match
+}
+
+/// Whether a listed file stores each of the given columns of the table's
+/// schema that it has as the table's type.
+pub(crate) type StoredAsTable = Arc<dyn Fn(&PartitionedFile, &[usize]) -> bool + Send + Sync>;
+
+/// The conjuncts of `predicate` that cast no column, joined again, and `None`
+/// when every one casts a column.
+///
+/// `PruningPredicate` takes the cast of a file's min and max for bounds of the
+/// cast of its values. That holds only for a cast that keeps the order of the
+/// values it is given, and a timestamp's time of day or a number as a boolean
+/// does not: a file whose times run from 23:00 to 22:00 a day later holds
+/// 03:00. A conjunct left out can only match more rows, so a delete reads the
+/// files it alone would have skipped.
+fn conjuncts_that_cast_no_column(
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let kept: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
+        .into_iter()
+        .filter(|conjunct| !casts_a_column(conjunct))
+        .map(Arc::clone)
+        .collect();
+    (!kept.is_empty()).then(|| datafusion_physical_expr::conjunction(kept))
+}
+
+/// Whether `expr` holds a cast of anything that reads a column.
+fn casts_a_column(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let is_cast =
+        expr.downcast_ref::<CastExpr>().is_some() || expr.downcast_ref::<TryCastExpr>().is_some();
+    if is_cast && !datafusion_physical_expr::utils::collect_columns(expr).is_empty() {
+        return true;
+    }
+    expr.children().into_iter().any(casts_a_column)
+}
+
+/// Where the statistics of a snapshot's files come from. A delete reads a min
+/// or max as a bound that lies outside every value of a file only from one of
+/// these: each is the file's Vortex footer, which no cast has touched.
+///
+/// `DataFusion` reads an `Inexact` statistic as an estimate, which says nothing
+/// of where the values lie. A producer of statistics that is not named here
+/// gives a delete no bound until it is, with the reason its bounds are outer.
+#[derive(Clone)]
+pub(crate) enum FooterStatistics {
+    /// [`PartitionedFile::statistics`] of a file the snapshot's listing found:
+    /// the footer as `VortexFormat::infer_stats` reads it, lowered by the
+    /// file's position deletes ([`super::vortex_format::statistics_under_deletes`]).
+    ///
+    /// A footer's min or max is `Inexact` when a long string was cut short:
+    /// the min is the cut prefix, at or below every value, and the max is the
+    /// prefix rounded up, above every value. A file with deleted rows keeps its
+    /// footer's bounds, marked `Inexact`: they cover the rows left and the rows
+    /// deleted. A float column's bounds leave NaN out, and `infer_stats`
+    /// reports none unless the footer counts no NaN.
+    ///
+    /// `infer_stats` casts the bounds of a column the file stores as another
+    /// type than the table's (a column widened after the file was written).
+    /// `stored_as_table` says whether a file stores each of the given columns
+    /// of the schema that it has as the table's type; a file that does not, or
+    /// may not, is read.
+    Listed { stored_as_table: StoredAsTable },
+    /// [`RecordedFileStatistics`] of a file the snapshot's committed state
+    /// names: the footer as the writer of the file computed it, laid out as the
+    /// table schema of that time, with no deletion applied. A file recorded
+    /// under another schema than the delete's is read.
+    Recorded,
+}
+
+/// The files a delete need not read: those whose statistics prove its filters
+/// true for none of their rows.
+///
+/// A file skipped in error keeps rows the delete should have removed, so every
+/// doubt reads the file. A file is read when it has no statistics from its
+/// snapshot's [`FooterStatistics`], statistics laid out as another schema (a
+/// file written before a column was added or widened), or none for a column
+/// the filters test, such as a column the file was written without or a float
+/// column's bounds in a file that holds NaN.
+///
+/// A min or max from the footer decides whether it is `Exact` or `Inexact`, as
+/// it does for a scan ([`should_prune_partitioned_file`]). A null count or row
+/// count decides only when `Exact`: with rows deleted neither says how many of
+/// the rows left are null.
+pub(crate) struct UnmatchedFiles {
+    /// The schema the files' statistics are laid out as.
+    schema: SchemaRef,
+    /// [`crate::stats::schema_identity`] of `schema`, by which the statistics a
+    /// writer recorded with a file name the schema they are laid out as.
+    identity: Option<u64>,
+    /// The columns of `schema` the filters test.
+    columns: Vec<usize>,
+    source: FooterStatistics,
+    predicate: Arc<PruningPredicate>,
+}
+
+impl UnmatchedFiles {
+    /// `None` when statistics cannot decide `filters`: they do not plan against
+    /// `schema`, or no statistics could prove them false. Every file is then
+    /// read.
+    pub(crate) fn new(
+        schema: &SchemaRef,
+        filters: &[Expr],
+        source: FooterStatistics,
+    ) -> Option<Self> {
+        let predicate = build_listing_pruning_predicate(schema, filters)
+            .ok()
+            .flatten()?;
+        let predicate = conjuncts_that_cast_no_column(&predicate)?;
+        let mut columns: Vec<usize> = datafusion_physical_expr::utils::collect_columns(&predicate)
+            .iter()
+            .map(datafusion_physical_expr::expressions::Column::index)
+            .collect();
+        columns.sort_unstable();
+        Some(Self {
+            predicate: build_pruning_predicate(predicate, schema, &Count::default())?,
+            identity: crate::stats::schema_identity(schema),
+            schema: Arc::clone(schema),
+            columns,
+            source,
+        })
+    }
+
+    /// For each of `files`, whether its statistics prove the filters true for
+    /// none of its rows.
+    pub(crate) fn among(&self, files: &[PartitionedFile]) -> Vec<bool> {
+        let statistics: Vec<Option<Arc<Statistics>>> = files
+            .iter()
+            .map(|file| self.statistics(file).map(|footer| footer.bounds))
+            .collect();
+        let unmatched = self.unmatched(&statistics);
+        #[cfg(test)]
+        self.tally_skips_on_inexact_bounds(files, &unmatched);
+        unmatched
+    }
+
+    /// For each of `statistics`, whether they prove the filters true for no
+    /// row; `None` proves nothing.
+    fn unmatched(&self, statistics: &[Option<Arc<Statistics>>]) -> Vec<bool> {
+        let known: Vec<&Arc<Statistics>> = statistics.iter().flatten().collect();
+        let mut may_match = containers_may_match(&known, &self.schema, &self.predicate).into_iter();
+        statistics
+            .iter()
+            .map(|statistics| statistics.is_some() && may_match.next() == Some(false))
+            .collect()
+    }
+
+    /// The footer statistics of `file` from the snapshot's
+    /// [`FooterStatistics`], laid out as [`Self::schema`]; `None` reads the
+    /// file.
+    fn statistics(&self, file: &PartitionedFile) -> Option<FileFooterStatistics> {
+        let as_produced = match &self.source {
+            FooterStatistics::Listed { stored_as_table } => {
+                let statistics = file.statistics.as_ref()?;
+                if !stored_as_table(file, &self.columns) {
+                    return None;
+                }
+                Arc::clone(statistics)
+            }
+            FooterStatistics::Recorded => {
+                let recorded = file.extensions.get::<RecordedFileStatistics>()?;
+                if Some(recorded.schema) != self.identity {
+                    return None;
+                }
+                crate::stats::restore_persisted_statistics(
+                    &recorded.blob,
+                    &self.schema,
+                    recorded.rows,
+                )?
+                .statistics
+            }
+        };
+        if as_produced.column_statistics.len() != self.schema.fields().len() {
+            return None;
+        }
+        Some(FileFooterStatistics {
+            bounds: footer_bounds(&as_produced),
+            as_produced,
+        })
+    }
+}
+
+/// The footer statistics of one file a delete may skip.
+struct FileFooterStatistics {
+    /// The statistics with each `Inexact` min and max marked `Exact`, which is
+    /// how a pruning predicate reads a bound.
+    bounds: Arc<Statistics>,
+    /// The statistics as their producer gave them.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the test-only tally"))]
+    as_produced: Arc<Statistics>,
+}
+
+/// `statistics` with each `Inexact` min and max marked `Exact`. Only for
+/// statistics a [`FooterStatistics`] names, whose bounds lie outside every
+/// value whichever they are.
+fn footer_bounds(statistics: &Arc<Statistics>) -> Arc<Statistics> {
+    use datafusion_common::stats::Precision;
+    let inexact = |bound: &Precision<ScalarValue>| matches!(bound, Precision::Inexact(_));
+    if !statistics
+        .column_statistics
+        .iter()
+        .any(|column| inexact(&column.min_value) || inexact(&column.max_value))
+    {
+        return Arc::clone(statistics);
+    }
+    let mut bounds = statistics.as_ref().clone();
+    for column in &mut bounds.column_statistics {
+        for bound in [&mut column.min_value, &mut column.max_value] {
+            if let Precision::Inexact(value) = &*bound {
+                *bound = Precision::Exact(value.clone());
+            }
+        }
+    }
+    Arc::new(bounds)
+}
+
+/// The skips of this process's deletes that an `Inexact` min or max decided:
+/// the file would have been read on its `Exact` statistics alone.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SkipsOnInexactBounds {
+    /// Listed files with no deleted row: a bound cut from a long string.
+    pub(crate) cut_strings: u64,
+    /// Listed files with deleted rows, whose bounds are all `Inexact`.
+    pub(crate) under_deletes: u64,
+    /// Files with recorded statistics: a bound cut from a long string.
+    pub(crate) recorded: u64,
+}
+
+#[cfg(test)]
+static SKIPS_ON_INEXACT_BOUNDS: parking_lot::Mutex<SkipsOnInexactBounds> =
+    parking_lot::Mutex::new(SkipsOnInexactBounds {
+        cut_strings: 0,
+        under_deletes: 0,
+        recorded: 0,
+    });
+
+/// Takes the tally of [`SkipsOnInexactBounds`] of this process.
+#[cfg(test)]
+pub(crate) fn take_skips_on_inexact_bounds() -> SkipsOnInexactBounds {
+    std::mem::take(&mut *SKIPS_ON_INEXACT_BOUNDS.lock())
+}
+
+#[cfg(test)]
+impl UnmatchedFiles {
+    fn tally_skips_on_inexact_bounds(&self, files: &[PartitionedFile], unmatched: &[bool]) {
+        use datafusion_common::stats::Precision;
+        let as_produced: Vec<Option<Arc<Statistics>>> = files
+            .iter()
+            .map(|file| self.statistics(file).map(|footer| footer.as_produced))
+            .collect();
+        let on_exact = self.unmatched(&as_produced);
+        let mut tally = SKIPS_ON_INEXACT_BOUNDS.lock();
+        for ((skipped, on_exact), statistics) in unmatched.iter().zip(on_exact).zip(&as_produced) {
+            let (true, false, Some(statistics)) = (*skipped, on_exact, statistics) else {
+                continue;
+            };
+            let deleted_rows = statistics
+                .column_statistics
+                .iter()
+                .any(|column| matches!(column.null_count, Precision::Inexact(_)));
+            match (&self.source, deleted_rows) {
+                (FooterStatistics::Recorded, _) => tally.recorded += 1,
+                (FooterStatistics::Listed { .. }, true) => tally.under_deletes += 1,
+                (FooterStatistics::Listed { .. }, false) => tally.cut_strings += 1,
+            }
+        }
+    }
 }
 
 /// [`PrunableStatistics`] with each min/max array built at the schema's column
@@ -635,6 +919,286 @@ mod tests {
             statistics_may_match(&[&stats], &schema, &string_eq(&schema, "zebra")),
             vec![true]
         );
+    }
+
+    fn delete_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, true),
+            Field::new("added", DataType::Int64, true),
+        ]))
+    }
+
+    /// Statistics of a ten-row file: one `(min, max, nulls)` per column, a
+    /// column without one having no statistics.
+    fn delete_statistics(columns: &[Option<(i64, i64, usize)>]) -> Arc<Statistics> {
+        use datafusion_common::stats::Precision;
+        Arc::new(Statistics {
+            num_rows: Precision::Exact(10),
+            total_byte_size: Precision::Absent,
+            column_statistics: columns
+                .iter()
+                .map(|column| match column {
+                    Some((min, max, nulls)) => datafusion_common::ColumnStatistics {
+                        null_count: Precision::Exact(*nulls),
+                        min_value: Precision::Exact(ScalarValue::Int64(Some(*min))),
+                        max_value: Precision::Exact(ScalarValue::Int64(Some(*max))),
+                        ..Default::default()
+                    },
+                    None => datafusion_common::ColumnStatistics::default(),
+                })
+                .collect(),
+        })
+    }
+
+    fn listed(statistics: Arc<Statistics>) -> PartitionedFile {
+        let mut file = PartitionedFile::new("f.vortex", 100);
+        file.statistics = Some(statistics);
+        file
+    }
+
+    /// The statistics of files a snapshot lists, each of which stores the
+    /// filters' columns as the table does but the one at `retyped.vortex`.
+    fn listed_statistics() -> FooterStatistics {
+        FooterStatistics::Listed {
+            stored_as_table: Arc::new(|file, columns| {
+                assert!(!columns.is_empty(), "the filters test a column");
+                file.object_meta.location.as_ref() != "retyped.vortex"
+            }),
+        }
+    }
+
+    /// A file as a snapshot's committed state names it: no listed statistics,
+    /// the ones its writer recorded under `identity`.
+    fn recorded(statistics: &Statistics, schema: &SchemaRef, identity: u64) -> PartitionedFile {
+        let mut file = PartitionedFile::new("f.vortex", 100);
+        file.extensions.insert(RecordedFileStatistics {
+            rows: 10,
+            blob: crate::stats::statistics_to_persisted_blob(statistics, schema)
+                .expect("blob")
+                .into(),
+            schema: identity,
+            dictionary_columns: None,
+        });
+        file
+    }
+
+    /// A delete skips a file only when the statistics its snapshot's source
+    /// names prove the filter true for none of its rows, and reads it on every
+    /// doubt: no statistics, statistics laid out for fewer columns than the
+    /// schema has (a file listed before a column was added), no statistics for
+    /// the column the filter tests, a file that stores that column as another
+    /// type, and statistics a writer recorded under another schema or that do
+    /// not decode. Statistics from the other source prove nothing: a listed
+    /// snapshot does not read recorded ones, and a snapshot whose committed
+    /// state names its files reads no others. An inexact bound from either
+    /// source lies outside the file's values, so it decides as an exact one
+    /// does.
+    #[test]
+    fn a_delete_skips_only_a_file_its_statistics_prove_unmatched() {
+        use datafusion_common::stats::Precision;
+        let schema = delete_schema();
+        let identity = crate::stats::schema_identity(&schema).expect("identity");
+        let filter = [col("id").gt(lit(100_i64))];
+        let of_listed =
+            UnmatchedFiles::new(&schema, &filter, listed_statistics()).expect("decidable");
+        let of_recorded =
+            UnmatchedFiles::new(&schema, &filter, FooterStatistics::Recorded).expect("decidable");
+        assert_eq!(of_listed.columns, vec![0], "the filter tests `id`");
+
+        let below = delete_statistics(&[Some((1, 50, 0)), Some((1, 9, 0)), Some((1, 9, 0))]);
+        let across = delete_statistics(&[Some((90, 150, 0)), Some((1, 9, 0)), Some((1, 9, 0))]);
+        let mut inexact = (*below).clone();
+        inexact.column_statistics[0].max_value = Precision::Inexact(ScalarValue::Int64(Some(50)));
+        let mut inexact_across = (*across).clone();
+        inexact_across.column_statistics[0].max_value =
+            Precision::Inexact(ScalarValue::Int64(Some(150)));
+        let mut undecodable = recorded(&below, &schema, identity);
+        undecodable.extensions.insert(RecordedFileStatistics {
+            rows: 10,
+            blob: bytes::Bytes::from_static(b"not statistics"),
+            schema: identity,
+            dictionary_columns: None,
+        });
+        let mut retyped = listed(Arc::clone(&below));
+        retyped.object_meta.location = "retyped.vortex".into();
+        let mut both = recorded(&across, &schema, identity);
+        both.statistics = Some(Arc::clone(&below));
+
+        // Each file, and whether it is skipped as a listed file and as a file
+        // the committed state names.
+        let files = [
+            (
+                "listed statistics below the filter",
+                listed(Arc::clone(&below)),
+                true,
+                false,
+            ),
+            (
+                "listed statistics across the filter",
+                listed(across),
+                false,
+                false,
+            ),
+            (
+                "no statistics",
+                PartitionedFile::new("f.vortex", 100),
+                false,
+                false,
+            ),
+            (
+                "listed statistics for fewer columns than the schema",
+                listed(delete_statistics(&[Some((1, 50, 0)), Some((1, 9, 0))])),
+                false,
+                false,
+            ),
+            (
+                "an inexact listed bound below the filter",
+                listed(Arc::new(inexact.clone())),
+                true,
+                false,
+            ),
+            (
+                "an inexact listed bound across the filter",
+                listed(Arc::new(inexact_across.clone())),
+                false,
+                false,
+            ),
+            (
+                "no listed statistics for the filter's column",
+                listed(delete_statistics(&[None, Some((1, 9, 0)), Some((1, 9, 0))])),
+                false,
+                false,
+            ),
+            (
+                "a listed file that stores the filter's column as another type",
+                retyped,
+                false,
+                false,
+            ),
+            (
+                "recorded statistics below the filter",
+                recorded(&below, &schema, identity),
+                false,
+                true,
+            ),
+            (
+                "an inexact recorded bound below the filter",
+                recorded(&inexact, &schema, identity),
+                false,
+                true,
+            ),
+            (
+                "an inexact recorded bound across the filter",
+                recorded(&inexact_across, &schema, identity),
+                false,
+                false,
+            ),
+            (
+                "statistics recorded under another schema",
+                recorded(&below, &schema, identity.wrapping_add(1)),
+                false,
+                false,
+            ),
+            (
+                "recorded statistics that do not decode",
+                undecodable,
+                false,
+                false,
+            ),
+            (
+                "listed statistics below the filter, recorded ones across it",
+                both,
+                true,
+                false,
+            ),
+        ];
+        let all: Vec<PartitionedFile> = files.iter().map(|(_, file, ..)| file.clone()).collect();
+        let (as_listed, as_recorded) = (of_listed.among(&all), of_recorded.among(&all));
+        assert_eq!(as_listed.len(), files.len());
+        assert_eq!(as_recorded.len(), files.len());
+        for (((case, _, listed, recorded), as_listed), as_recorded) in
+            files.iter().zip(&as_listed).zip(&as_recorded)
+        {
+            assert_eq!(
+                as_listed, listed,
+                "{case}, in a snapshot that lists its files"
+            );
+            assert_eq!(
+                as_recorded, recorded,
+                "{case}, in a snapshot whose committed state names its files"
+            );
+        }
+    }
+
+    /// A filter on whether a column is null is decided by the exact null and
+    /// row counts alone: a file written before the column was added has no
+    /// statistics for it and is read, where every row is null for it, and so
+    /// is a file whose null count is inexact, as a listed file's is once it has
+    /// deleted rows.
+    #[test]
+    fn a_delete_reads_a_file_with_no_null_count_for_a_null_test() {
+        use datafusion_common::stats::Precision;
+        let schema = delete_schema();
+        let before_added = listed(delete_statistics(&[
+            Some((1, 50, 0)),
+            Some((1, 9, 0)),
+            None,
+        ]));
+        let none_null = listed(delete_statistics(&[
+            Some((1, 50, 0)),
+            Some((1, 9, 0)),
+            Some((1, 9, 0)),
+        ]));
+        let all_null = listed(delete_statistics(&[
+            Some((1, 50, 0)),
+            Some((1, 9, 0)),
+            Some((1, 9, 10)),
+        ]));
+        let mut uncounted =
+            (*delete_statistics(&[Some((1, 50, 0)), Some((1, 9, 0)), Some((1, 9, 10))])).clone();
+        uncounted.num_rows = Precision::Absent;
+        let mut inexact_none_null =
+            (*delete_statistics(&[Some((1, 50, 0)), Some((1, 9, 0)), Some((1, 9, 0))])).clone();
+        inexact_none_null.column_statistics[2].null_count = Precision::Inexact(0);
+        let mut inexact_all_null =
+            (*delete_statistics(&[Some((1, 50, 0)), Some((1, 9, 0)), Some((1, 9, 10))])).clone();
+        inexact_all_null.column_statistics[2].null_count = Precision::Inexact(10);
+        let files = [
+            before_added,
+            none_null,
+            all_null,
+            listed(Arc::new(uncounted)),
+            listed(Arc::new(inexact_none_null)),
+            listed(Arc::new(inexact_all_null)),
+        ];
+
+        let is_null = UnmatchedFiles::new(&schema, &[col("added").is_null()], listed_statistics())
+            .expect("decidable");
+        assert_eq!(
+            is_null.among(&files),
+            vec![false, true, false, false, false, false]
+        );
+        let is_not_null =
+            UnmatchedFiles::new(&schema, &[col("added").is_not_null()], listed_statistics())
+                .expect("decidable");
+        assert_eq!(
+            is_not_null.among(&files),
+            vec![false, false, true, false, false, false]
+        );
+    }
+
+    /// Filters statistics cannot decide skip no file: a column the schema does
+    /// not have, and a filter no bound can prove false.
+    #[test]
+    fn a_delete_skips_no_file_for_a_filter_statistics_cannot_decide() {
+        let schema = delete_schema();
+        for source in [listed_statistics(), FooterStatistics::Recorded] {
+            let missing = [col("missing").gt(lit(100_i64))];
+            assert!(UnmatchedFiles::new(&schema, &missing, source.clone()).is_none());
+            assert!(UnmatchedFiles::new(&schema, &[lit(true)], source.clone()).is_none());
+            assert!(UnmatchedFiles::new(&schema, &[], source).is_none());
+        }
     }
 
     #[test]

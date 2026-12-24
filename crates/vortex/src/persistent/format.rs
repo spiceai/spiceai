@@ -581,6 +581,53 @@ impl VortexFormat {
         &self.opts
     }
 
+    /// Whether the Vortex file `object` stores each of `columns` of
+    /// `table_schema` that it has as that column's own Vortex type, nullability
+    /// aside, by the footer `DataFusion`'s file metadata cache in `runtime_env`
+    /// holds for it. `infer_stats` leaves the footer of each file it reads
+    /// there.
+    ///
+    /// A file that stores a column as another type has the column's values
+    /// cast when it is read, and `infer_stats` casts the footer's bounds of the
+    /// column to match. A caller that needs bounds no cast has touched asks
+    /// here first.
+    ///
+    /// `None` when the cache holds no footer valid for `object`, the file is
+    /// not a struct, or one of `columns` is not a column of `table_schema` with
+    /// a Vortex type.
+    #[must_use]
+    pub fn cached_footer_stores_columns_as(
+        &self,
+        runtime_env: &RuntimeEnv,
+        object: &ObjectMeta,
+        table_schema: &Schema,
+        columns: &[usize],
+    ) -> Option<bool> {
+        let entry = runtime_env
+            .cache_manager
+            .get_file_metadata_cache()
+            .get(&object.location)?;
+        if !entry.is_valid_for(object) {
+            return None;
+        }
+        let cached = entry
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedVortexMetadata>()?;
+        let stored = cached.footer().dtype().as_struct_fields_opt()?;
+        for &column in columns {
+            let field = table_schema.fields().get(column)?;
+            let Some(stored) = stored.field(field.name()) else {
+                continue;
+            };
+            let own = self.session.arrow().from_arrow_field(field.as_ref()).ok()?;
+            if !stored.eq_ignore_nullability(&own) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// The footer of the Vortex file `object`: the one `DataFusion`'s file
     /// metadata cache in `runtime_env` holds for it when that entry is valid for
     /// `object`, else read from the file in `store`. A footer read here is not

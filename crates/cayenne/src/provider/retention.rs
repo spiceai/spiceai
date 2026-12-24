@@ -21,7 +21,10 @@ limitations under the License.
 //! supported time column types.
 
 use arrow_schema::SchemaRef;
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
+use datafusion::logical_expr::utils::{
+    conjunction, disjunction, split_binary_owned, split_conjunction_owned,
+};
+use datafusion::logical_expr::{BinaryExpr, Expr, Operator, binary_expr, lit};
 use datafusion_common::ScalarValue;
 use snafu::prelude::*;
 use util::timestamp_filter::{TimestampFilterConvert, data_type_to_timestamp_format};
@@ -67,6 +70,9 @@ pub struct TimeRetentionFilterBuilder {
     retention_seconds: u64,
     /// Name of the time column used for retention filtering.
     column_name: String,
+    /// The time the cutoff is counted back from, in place of the clock.
+    #[cfg(test)]
+    now_nanos: Option<i64>,
 }
 
 impl TimeRetentionFilterBuilder {
@@ -116,7 +122,18 @@ impl TimeRetentionFilterBuilder {
             converter,
             retention_seconds,
             column_name: time_column,
+            #[cfg(test)]
+            now_nanos: None,
         })
+    }
+
+    /// Counts the cutoff back from `now_nanos`, not from the clock, so a test
+    /// can write a row at the cutoff.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn at(mut self, now_nanos: i64) -> Self {
+        self.now_nanos = Some(now_nanos);
+        self
     }
 
     /// Returns the name of the time column used for retention filtering.
@@ -148,8 +165,96 @@ impl TimeRetentionFilterBuilder {
     /// negative when the retention period reaches before 1970.
     fn cutoff_nanos(&self) -> i128 {
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+        #[cfg(test)]
+        let now_nanos = self.now_nanos.unwrap_or(now_nanos);
         let retention_nanos = i128::from(self.retention_seconds).saturating_mul(1_000_000_000);
         i128::from(now_nanos).saturating_sub(retention_nanos)
+    }
+}
+
+/// The filter that holds for the rows `filter` is not TRUE for.
+///
+/// It is `filter IS NOT TRUE`, written without that test where `filter` is
+/// built of comparisons, null tests, `AND` and `OR`: a delete's scan evaluates
+/// those itself and skips the files and chunks whose statistics rule them out,
+/// while it reads every row to evaluate `IS NOT TRUE`. A part of `filter` of
+/// another kind stays `<part> IS NOT TRUE`.
+///
+/// Each step is an identity of three-valued logic:
+/// - `(a OR b) IS NOT TRUE` is `(a IS NOT TRUE) AND (b IS NOT TRUE)`, and
+///   `(a AND b) IS NOT TRUE` is `(a IS NOT TRUE) OR (b IS NOT TRUE)`.
+/// - `(x IS NULL) IS NOT TRUE` is `x IS NOT NULL`, and the reverse.
+/// - A comparison is NULL where an operand is, and elsewhere the opposite of
+///   the reverse comparison: `(x >= y) IS NOT TRUE` is
+///   `x < y OR x IS NULL OR y IS NULL`.
+/// - Where a conjunct is `x IS NOT NULL`, `x IS NULL` holds for no row the
+///   conjunction holds for, so the other conjuncts lose it from their
+///   disjunctions.
+///
+/// The filter a scan keeps rows by, `time >= cutoff OR time IS NULL`, gives
+/// `time < cutoff AND time IS NOT NULL`.
+pub(crate) fn not_true(filter: Expr) -> Expr {
+    let conjuncts = split_conjunction_owned(not_true_of(filter));
+    let never_null: Vec<Expr> = conjuncts
+        .iter()
+        .filter_map(|conjunct| match conjunct {
+            Expr::IsNotNull(operand) => Some(operand.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    let conjuncts = conjuncts.into_iter().map(|conjunct| {
+        let disjuncts = split_binary_owned(conjunct, Operator::Or)
+            .into_iter()
+            .filter(|disjunct| {
+                !matches!(disjunct, Expr::IsNull(operand) if never_null.contains(operand))
+            });
+        disjunction(disjuncts).unwrap_or_else(|| lit(false))
+    });
+    conjunction(conjuncts).unwrap_or_else(|| lit(true))
+}
+
+/// [`not_true`] before a null test beside its opposite is dropped.
+fn not_true_of(filter: Expr) -> Expr {
+    match filter {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Or,
+            right,
+        }) => not_true_of(*left).and(not_true_of(*right)),
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) => not_true_of(*left).or(not_true_of(*right)),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match reverse_comparison(op) {
+            Some(reverse) => [*left.clone(), *right.clone()]
+                .into_iter()
+                // A literal that is not NULL is never NULL; any other operand
+                // may be, a NULL literal included.
+                .filter(|operand| !matches!(operand, Expr::Literal(value, _) if !value.is_null()))
+                .fold(binary_expr(*left, reverse, *right), |not_true, operand| {
+                    not_true.or(operand.is_null())
+                }),
+            None => Expr::IsNotTrue(Box::new(binary_expr(*left, op, *right))),
+        },
+        Expr::IsNull(operand) => Expr::IsNotNull(operand),
+        Expr::IsNotNull(operand) => Expr::IsNull(operand),
+        other => Expr::IsNotTrue(Box::new(other)),
+    }
+}
+
+/// The comparison that holds for exactly the operands `op` does not hold for,
+/// none of them NULL. `None` for an operator that is not one of the six
+/// comparisons.
+fn reverse_comparison(op: Operator) -> Option<Operator> {
+    match op {
+        Operator::Eq => Some(Operator::NotEq),
+        Operator::NotEq => Some(Operator::Eq),
+        Operator::Lt => Some(Operator::GtEq),
+        Operator::LtEq => Some(Operator::Gt),
+        Operator::Gt => Some(Operator::LtEq),
+        Operator::GtEq => Some(Operator::Lt),
+        _ => None,
     }
 }
 
@@ -240,6 +345,176 @@ mod tests {
             filter_str.contains("IS NULL"),
             "keep filter must retain NULL-timestamp rows via an `IS NULL` disjunct: {filter_str}"
         );
+    }
+
+    /// [`not_true`] holds for exactly the rows `IS NOT TRUE` holds for, which
+    /// `DataFusion` evaluates here for both: for the filter a scan keeps rows by,
+    /// on each kind of time column a retention period accepts, over a time
+    /// before the cutoff, one after it and none; and for filters of other
+    /// shapes, with a NULL on either side of a comparison.
+    #[tokio::test]
+    async fn not_true_holds_for_the_rows_is_not_true_holds_for() {
+        use arrow::array::{
+            Array, BooleanArray, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+        };
+        use arrow::record_batch::RecordBatch;
+        use datafusion::prelude::SessionContext;
+        use datafusion_common::tree_node::TreeNode;
+
+        // 2000-01-01, 2100-01-01 and no time.
+        let (old, future) = (946_684_800_i64, 4_102_444_800_i64);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("secs", DataType::Int64, true),
+            Field::new("fraction", DataType::Float64, true),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        Some(old * 1_000_000),
+                        Some(future * 1_000_000),
+                        None,
+                        Some(old * 1_000_000),
+                    ])
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(vec![Some(old), Some(future), None, None])),
+                Arc::new(Float64Array::from(vec![
+                    Some(0.5),
+                    Some(f64::NAN),
+                    None,
+                    Some(4_102_444_800.5),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("2000-01-01T00:00:00Z"),
+                    Some("2100-01-01T00:00:00Z"),
+                    None,
+                    Some("2100-01-01T00:00:00Z"),
+                ])),
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(4)])),
+            ],
+        )
+        .expect("batch");
+
+        let seconds = Some(1_000_000_000);
+        let keep = |column: &str, scale| {
+            let builder =
+                TimeRetentionFilterBuilder::try_new_with_unix_scale(column, 3600, &schema, scale)
+                    .expect("builder");
+            util::expr::simplify_expr(builder.keep_filter(), &schema).expect("simplified")
+        };
+        let kept_by_time = [
+            keep("ts", None),
+            keep("secs", seconds),
+            keep("fraction", seconds),
+            keep("text", None),
+        ];
+        for filter in &kept_by_time {
+            assert!(
+                !not_true(filter.clone())
+                    .exists(|part| Ok(matches!(part, Expr::IsNotTrue(_))))
+                    .expect("walked"),
+                "a scan evaluates every part of {}",
+                not_true(filter.clone())
+            );
+        }
+        let Expr::BinaryExpr(BinaryExpr {
+            left: after_cutoff, ..
+        }) = &kept_by_time[0]
+        else {
+            panic!("the filter is a disjunction: {}", kept_by_time[0]);
+        };
+        let Expr::BinaryExpr(BinaryExpr { right: cutoff, .. }) = after_cutoff.as_ref() else {
+            panic!("the filter compares the time: {after_cutoff}");
+        };
+        assert_eq!(
+            not_true(kept_by_time[0].clone()),
+            col("ts")
+                .lt(cutoff.as_ref().clone())
+                .and(col("ts").is_not_null())
+        );
+
+        let null = || lit(ScalarValue::Int64(None));
+        let other_shapes = [
+            col("n").eq(lit(1_i64)),
+            col("n").not_eq(lit(1_i64)).and(col("ts").is_not_null()),
+            col("n").gt(null()),
+            null().lt_eq(col("n")),
+            col("n").lt(lit(3_i64)).or(col("text").is_null()),
+            col("n")
+                .lt(lit(3_i64))
+                .or(col("text").is_null())
+                .and(Expr::Not(Box::new(col("n").eq(lit(1_i64))))),
+            col("n").is_null(),
+            col("n").is_not_null().or(col("n").eq(lit(1_i64))),
+            col("n").gt_eq(col("secs")),
+            col("n").is_null().or(col("n").is_null()),
+            col("fraction").gt_eq(lit(1.0_f64)),
+            lit(true),
+            lit(ScalarValue::Boolean(None)),
+        ];
+
+        let ctx = SessionContext::new();
+        for filter in kept_by_time.iter().chain(&other_shapes) {
+            let batches = ctx
+                .read_batch(batch.clone())
+                .expect("frame")
+                .select(vec![
+                    not_true(filter.clone()).alias("rewritten"),
+                    Expr::IsNotTrue(Box::new(filter.clone())).alias("is_not_true"),
+                ])
+                .expect("select")
+                .collect()
+                .await
+                .expect("evaluated");
+            let column = |index: usize| -> Vec<Option<bool>> {
+                batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(index)
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .expect("boolean")
+                            .iter()
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            };
+            assert_eq!(column(0).len(), 4, "{filter}");
+            assert_eq!(
+                column(0),
+                column(1),
+                "{} for {filter}",
+                not_true(filter.clone())
+            );
+        }
+        // The filter a scan keeps rows by hides the old row only, and not the
+        // row with no time.
+        let batches = ctx
+            .read_batch(batch.clone())
+            .expect("frame")
+            .select(vec![not_true(kept_by_time[0].clone())])
+            .expect("select")
+            .collect()
+            .await
+            .expect("evaluated");
+        let hidden: Vec<Option<bool>> = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("boolean")
+            .iter()
+            .collect();
+        assert_eq!(hidden, [Some(true), Some(false), Some(false), Some(true)]);
     }
 
     #[test]

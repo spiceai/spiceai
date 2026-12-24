@@ -470,6 +470,117 @@ pub(crate) struct InlineAwareDeletionSink {
     pub(crate) filters: Vec<Expr>,
 }
 
+/// The delete of a SQL `DELETE` statement on a table with a retention period.
+///
+/// Every scan of such a table hides the rows the period has expired, whether or
+/// not anything has removed them, so they are no part of what the statement
+/// affects: its count is the rows it removed that a scan at its time shows. It
+/// still removes every stored row its predicate matches, as any other delete
+/// does. A hidden row left stored would return, although a statement deleted
+/// it, once a longer period is configured.
+///
+/// So the statement runs as two deletes in one `write_lock` hold. The first
+/// removes the matching rows a scan does not show: the predicate and the rows
+/// the filter scans apply is not TRUE for
+/// ([`CayenneTableProvider::retention_keep_filter`],
+/// [`not_true`](super::retention::not_true)), built once. Its count is
+/// dropped. The second is the statement's delete as it is on any other table,
+/// predicate unchanged, so a key list or a delete of every row costs what it
+/// always did. Every stored row it can still match is one a scan shows, so its
+/// count is the statement's. A volatile predicate could match a hidden row the
+/// second time it is asked, so with one the second delete is narrowed to the
+/// rows a scan shows, and each row is asked once.
+///
+/// When the first delete fails the statement fails and no scan sees a change.
+/// When the second fails, the hidden rows the first removed stay removed, which
+/// no scan can tell.
+///
+/// The second delete counts right only once the first is published. Inside
+/// [`crate::catalog::with_same_record_commits`] nothing is until the caller
+/// commits, so there the statement is refused before it changes anything.
+pub(crate) struct StatementDeletionSink {
+    pub(crate) table: CayenneTableProvider,
+    pub(crate) filters: Vec<Expr>,
+}
+
+impl StatementDeletionSink {
+    /// The statement's delete, narrowed to the rows `restriction` holds for
+    /// when there is one.
+    fn delete_where(&self, restriction: Option<Expr>) -> InlineAwareDeletionSink {
+        let mut filters = self.filters.clone();
+        filters.extend(restriction);
+        InlineAwareDeletionSink {
+            table: self.table.clone_for_write(),
+            file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
+            filters,
+        }
+    }
+
+    async fn delete_hidden_then_shown(
+        &self,
+        context: Arc<TaskContext>,
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let shown = self.table.retention_keep_filter()?;
+        if let Some(shown) = &shown {
+            // Not TRUE, and not `NOT`: a row whose time the filter cannot judge
+            // is one a scan does not show, and the statement still deletes it.
+            self.delete_where(Some(super::retention::not_true(shown.clone())))
+                .delete_from(Arc::clone(&context))
+                .await?;
+        }
+        // A volatile predicate (`random() < 0.5`) answers anew each time it is
+        // asked, so left unchanged it would match, and count, hidden rows the
+        // first delete had asked about and passed over. It is asked once of
+        // each row: of the hidden rows above, and here of the rows a scan
+        // shows.
+        let only_shown = shown.filter(|_| self.filters.iter().any(Expr::is_volatile));
+        self.delete_where(only_shown).delete_from(context).await
+    }
+}
+
+#[async_trait]
+impl DeletionSink for StatementDeletionSink {
+    async fn delete_from(
+        &self,
+        context: Arc<TaskContext>,
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        // Where the caller commits and publishes what the statement changes,
+        // the second delete would run before the first is published: it would
+        // count the rows the first removed. No statement runs there.
+        if crate::catalog::commit_left_to_scope_owner() {
+            return Err(Box::new(
+                datafusion_common::DataFusionError::NotImplemented(
+                    statement_delete_in_a_transaction(&self.table.metadata().table_name),
+                ),
+            ));
+        }
+        if super::write_lock_held::is_held() {
+            return self.delete_hidden_then_shown(context).await;
+        }
+        // One hold for both deletes, taken as each would take its own
+        // (`InlineAwareDeletionSink::delete_from`), so no write of this process
+        // lands between them.
+        let write_guard = Arc::new(if self.table.key_tombstones_wait_for_staged_appends() {
+            self.table
+                .lock_write_after_staged_appends("the delete or update")
+                .await?
+        } else {
+            self.table.write_lock_arc().lock_owned().await
+        });
+        super::write_lock_held::scope(write_guard, self.delete_hidden_then_shown(context)).await
+    }
+}
+
+/// The error of a `DELETE` statement on `table`, which has a retention period,
+/// whose changes its caller would commit with others in one record.
+fn statement_delete_in_a_transaction(table: &str) -> String {
+    format!(
+        "Failed to delete from table '{table}' (cayenne): a DELETE on a table with \
+         `retention_period` cannot run inside a transaction. Run the DELETE outside the \
+         transaction."
+    )
+}
+
 /// `true` when the delete targets every row — an empty filter list, or every
 /// filter being the always-true literal `true` (a TRUNCATE / `DELETE … WHERE
 /// TRUE`, which the CDC truncate path emits as `vec![lit(true)]`).
