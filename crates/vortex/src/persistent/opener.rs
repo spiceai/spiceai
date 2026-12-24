@@ -137,6 +137,7 @@ pub(crate) struct VortexOpener {
     /// key: `ObjectMeta::location` is store-relative, and the cache is shared by
     /// every table, so two stores could otherwise collide on the same path.
     pub object_store_url: Arc<str>,
+    pub pinned_store_url: Option<Arc<str>>,
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
     pub scan_concurrency: Option<usize>,
@@ -170,7 +171,7 @@ impl FileOpener for VortexOpener {
 
         let reader = self
             .vortex_reader_factory
-            .create_reader(file.path().as_ref(), &session)?;
+            .create_reader(&file.object_meta, &session)?;
 
         let reader =
             InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
@@ -179,7 +180,12 @@ impl FileOpener for VortexOpener {
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
         let file_metadata_cache = self.file_metadata_cache.as_ref().map(Arc::clone);
         let segment_cache = self.segment_cache.as_ref().map(Arc::clone);
-        let object_store_url = Arc::clone(&self.object_store_url);
+        let object_store_url = Arc::clone(
+            self.pinned_store_url
+                .as_ref()
+                .filter(|_| file.object_meta.e_tag.is_some())
+                .unwrap_or(&self.object_store_url),
+        );
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let batch_size = self.batch_size;
@@ -1467,7 +1473,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store, false)),
             projection: ProjectionExprs::from_indices(&[0], table_schema.file_schema()),
             filter,
             file_pruning_predicate: None,
@@ -1483,6 +1489,7 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
+            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2320,7 +2327,10 @@ mod tests {
         let make_opener = |filter| VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store.clone())),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(
+                object_store.clone(),
+                false,
+            )),
             projection: ProjectionExprs::from_indices(&[0], table_schema.file_schema()),
             filter: Some(filter),
             file_pruning_predicate: None,
@@ -2336,6 +2346,7 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
+            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2400,7 +2411,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store, false)),
             projection: ProjectionExprs::from_indices(&[0, 1, 2], &table_schema),
             filter: None,
             file_pruning_predicate: None,
@@ -2416,6 +2427,7 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
+            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2548,7 +2560,10 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store.clone())),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(
+                object_store.clone(),
+                false,
+            )),
             projection: ProjectionExprs::from_indices(
                 projection.as_ref(),
                 table_schema.file_schema(),
@@ -2567,6 +2582,7 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
+            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2612,7 +2628,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store, false)),
             projection,
             filter: None,
             file_pruning_predicate: None,
@@ -2628,6 +2644,7 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
+            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2844,7 +2861,10 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store.clone())),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(
+                object_store.clone(),
+                false,
+            )),
             projection,
             filter: None,
             file_pruning_predicate: None,
@@ -2860,6 +2880,7 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
+            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -3247,14 +3268,15 @@ mod tests {
         }
     }
 
+    #[deny(clippy::missing_trait_methods)]
     impl VortexReaderFactory for CountingReaderFactory {
         fn create_reader(
             &self,
-            path: &str,
+            object: &object_store::ObjectMeta,
             session: &VortexSession,
         ) -> DFResult<crate::persistent::reader::VortexReader> {
-            let inner = DefaultVortexReaderFactory::new(Arc::clone(&self.object_store))
-                .create_reader(path, session)?;
+            let inner = DefaultVortexReaderFactory::new(Arc::clone(&self.object_store), false)
+                .create_reader(object, session)?;
             Ok(Arc::new(CountingReadAt {
                 inner,
                 bytes: Arc::clone(&self.bytes),

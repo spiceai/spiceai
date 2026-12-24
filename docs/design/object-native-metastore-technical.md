@@ -807,7 +807,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   still the expected one), so a racing or stale writer has no effect.
   `AdvanceSeq` moves the high-water mark forward only.
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
-  digest, and the footer statistics its writer recorded (`FileEntry`).
+  digest, optional ETag from the write, and the footer statistics its writer
+  recorded (`FileEntry`). Reads use `If-Match` when the ETag is present, except
+  on read-only copies or with `cayenne_integrity_checksums: false`.
   `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
   files. A file's statistics live only in its entry: no scan saves any apart
   from it, so they leave with the entry. A file recorded without them (its

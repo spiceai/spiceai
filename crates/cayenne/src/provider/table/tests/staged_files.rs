@@ -1412,6 +1412,31 @@ async fn an_encoded_batch_commits_on_the_writer_with_its_statistics() {
         "the decoded batch is the batch declared"
     );
     fixture.commit(decoded).await;
+    let committed_files = fixture
+        .provider
+        .snapshot_rows_by_name(&fixture.provider.get_current_snapshot_id())
+        .await
+        .expect("committed files");
+    assert_eq!(committed_files.len(), declared.2.len());
+    assert_eq!(
+        declared
+            .2
+            .iter()
+            .map(|file| file.statistics.as_ref().expect("staged statistics").rows)
+            .sum::<i64>(),
+        10
+    );
+    for file in &declared.2 {
+        let tag = fixture
+            .bucket
+            .head(&fixture.file_key(file))
+            .await
+            .expect("staged object")
+            .e_tag
+            .expect("store ETag");
+        assert_eq!(file.e_tag.as_ref(), Some(&tag));
+        assert_eq!(committed_files[&file.name].e_tag.as_ref(), Some(&tag));
+    }
     let expected = rows_of(staged_ids.iter().copied());
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, name).await,
@@ -2691,6 +2716,7 @@ fn redeclared(bytes: &[u8], slice: &str, number: u64) -> StagedBatch {
 /// the store does not hold it.
 async fn stored_size(fixture: &Fixture, relative: &str) -> Option<u64> {
     let key = fixture.file_key(&StagedFile {
+        e_tag: None,
         name: relative.to_string(),
         size: 0,
         statistics: None,
@@ -2754,6 +2780,7 @@ async fn a_refused_declaration_deletes_no_file() {
         .bucket
         .put(
             &fixture.file_key(&StagedFile {
+                e_tag: None,
                 name: staging_log.to_string(),
                 size: 0,
                 statistics: None,

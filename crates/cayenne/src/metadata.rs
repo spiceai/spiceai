@@ -2465,6 +2465,8 @@ pub struct SnapshotFile {
     /// when `integrity_checksums` is enabled. See
     /// [`crate::provider::file_digest`].
     pub digest: Option<String>,
+    /// The write's `ETag`, absent for earlier files and stores that return none.
+    pub e_tag: Option<String>,
     /// The file's footer statistics as its writer recorded them; `None` for a
     /// file written without them, or in the SQLite metastore, which keeps none.
     /// With them, `row_count` is their `rows`.

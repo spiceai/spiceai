@@ -1284,15 +1284,5 @@
       "signature": "still failing after <n> attempts over <duration>: the oracle returned 4 columns (id, name, price, ?column?) but Spice returned 3 (id, name, price)",
       "group": "cayenne"
     }
-  ],
-  "object-native-data-file-damage": [
-    {
-      "run": "object-native-data-file-damage",
-      "who": "local",
-      "key": "query: SELECT * FROM facts #2",
-      "kind": "error",
-      "signature": "the query succeeded, but the script expected an error:",
-      "group": "cayenne"
-    }
   ]
 }

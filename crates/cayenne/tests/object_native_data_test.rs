@@ -839,7 +839,9 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
         .expect("truncate the data file");
 
     drop((table, ctx, catalog));
-    let (_catalog, _table, ctx) = reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    let (reopened, reopened_table, ctx) =
+        reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    setup.counting.forbid(&victim);
     let result = ctx
         .sql("SELECT id, v FROM truncated")
         .await
@@ -860,6 +862,47 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
     let object = victim
         .strip_prefix(&format!("{}/", setup.data_prefix))
         .expect("the file is under the data prefix");
+    let expected = format!(
+        "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it changed after Spice wrote it), so {PARTIAL}. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        setup.data_url
+    );
+    assert!(
+        message.contains(&expected),
+        "expected {expected}, got {message}"
+    );
+
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        1,
+        "a 412 must not be retried"
+    );
+
+    // Without If-Match the range check must still catch the short read.
+    drop((ctx, reopened_table, reopened));
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        data_file_digests: false,
+        ..vortex_config()
+    };
+    let table = builder(&setup, Arc::new(open_catalog(&setup.store).await), &ctx)
+        .with_context(cayenne::CayenneContext::new(
+            &config,
+            ctx.runtime_env(),
+            "truncated",
+        ))
+        .open("truncated")
+        .await
+        .expect("reopen without version checks");
+    ctx.register_table("truncated", Arc::new(table))
+        .expect("register");
+    let message = ctx
+        .sql("SELECT id, v FROM truncated")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect_err("a short read must still fail")
+        .to_string();
     let head = format!(
         "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it has {kept} bytes, fewer than the ",
         setup.data_url

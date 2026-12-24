@@ -98,6 +98,18 @@ async fn writer() -> (
     SessionContext,
     Arc<CayenneTableProvider>,
 ) {
+    writer_with_offset(0, VortexConfig::default()).await
+}
+
+async fn writer_with_offset(
+    offset: i64,
+    config: VortexConfig,
+) -> (
+    Arc<dyn ObjectStore>,
+    String,
+    SessionContext,
+    Arc<CayenneTableProvider>,
+) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer_catalog = open_catalog(&bucket, Access::Writer).await;
     let data_url = format!(
@@ -118,7 +130,7 @@ async fn writer() -> (
                 compaction_background_interval_ms: 0,
                 inline_max_rows: 0,
                 inline_max_bytes: 0,
-                ..VortexConfig::default()
+                ..config
             },
         })
         .await
@@ -129,7 +141,7 @@ async fn writer() -> (
         .expect("register the writer's table");
     writer
         .sql(&format!(
-            "INSERT INTO {TABLE} SELECT value AS id, value * 10 AS v FROM generate_series(1, {ROWS})"
+            "INSERT INTO {TABLE} SELECT value AS id, value * 10 + {offset} AS v FROM generate_series(1, {ROWS})"
         ))
         .await
         .expect("plan the insert")
@@ -867,16 +879,14 @@ async fn mirror_copy_objects(source: &Arc<dyn ObjectStore>, copy: &Arc<dyn Objec
     }
 }
 
-#[tokio::test]
-async fn a_copy_confirms_the_published_revision_after_a_query_arrives() {
+async fn open_copy(
+    copy_store: &Arc<dyn ObjectStore>,
+) -> (SessionContext, Arc<CayenneTableProvider>) {
     use crate::metastore::object_native::ReplicatedLocation;
 
-    let (writer_store, _, writer, _) = writer().await;
-    let copy_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    mirror_copy_objects(&writer_store, &copy_store).await;
     let replica = SessionContext::new();
     let catalog = ObjectNativeCatalog::open_read_replica_at(
-        Arc::clone(&copy_store),
+        Arc::clone(copy_store),
         ObjectStorePath::from(CATALOG_PREFIX),
         ReplicatedLocation {
             recorded_address: Arc::from("s3://bucket/state"),
@@ -888,7 +898,7 @@ async fn a_copy_confirms_the_published_revision_after_a_query_arrives() {
     .expect("open the copy's catalog");
     let data_url = catalog.get_table(TABLE).await.expect("copy metadata").path;
     let table = Arc::new(
-        builder(&copy_store, &data_url, catalog, &replica)
+        builder(copy_store, &data_url, catalog, &replica)
             .open(TABLE)
             .await
             .expect("open the copy's table"),
@@ -898,6 +908,163 @@ async fn a_copy_confirms_the_published_revision_after_a_query_arrives() {
     replica
         .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register the copy's table");
+    (replica, table)
+}
+
+async fn data_file(store: &Arc<dyn ObjectStore>) -> (ObjectStorePath, bytes::Bytes) {
+    let files: Vec<_> = store
+        .list(None)
+        .try_filter(|meta| futures::future::ready(meta.location.as_ref().ends_with(".vortex")))
+        .try_collect()
+        .await
+        .expect("list data files");
+    let [file] = files.as_slice() else {
+        panic!("expected one data file, got {files:?}")
+    };
+    let bytes = store
+        .get(&file.location)
+        .await
+        .expect("read file")
+        .bytes()
+        .await
+        .expect("read bytes");
+    (file.location.clone(), bytes)
+}
+
+async fn values(ctx: &SessionContext) -> datafusion_common::Result<Vec<i64>> {
+    let batches = ctx
+        .sql("SELECT v FROM orders ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("integer values")
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect())
+}
+
+#[tokio::test]
+async fn changed_data_file_is_refused_except_on_a_copy_or_with_checks_disabled() {
+    let (store, data_url, writer, _table) = writer().await;
+    let config = VortexConfig {
+        data_file_digests: false,
+        ..VortexConfig::default()
+    };
+    let (other, _, _other_writer, other_table) = writer_with_offset(1, config.clone()).await;
+    let (path, original) = data_file(&store).await;
+    let (other_path, replacement) = data_file(&other).await;
+    let recorded = other_table
+        .snapshot_rows_by_name(&other_table.get_current_snapshot_id())
+        .await
+        .expect("unchecked writer's manifest");
+    let tag = other
+        .head(&other_path)
+        .await
+        .expect("other file")
+        .e_tag
+        .expect("other ETag");
+    assert_eq!(
+        recorded[other_path.filename().expect("other name")]
+            .e_tag
+            .as_ref(),
+        Some(&tag)
+    );
+    assert_eq!(original.len(), replacement.len());
+    assert_ne!(original, replacement);
+    let written = store
+        .head(&path)
+        .await
+        .expect("original file")
+        .e_tag
+        .expect("writer ETag");
+    let replaced = store
+        .put(&path, replacement.into())
+        .await
+        .expect("replace the file outside Spice");
+    assert_ne!(replaced.e_tag.as_deref(), Some(written.as_str()));
+    let changed = (1..=100).map(|id| id * 10 + 1).collect::<Vec<_>>();
+    let result = values(&writer).await;
+
+    let unchecked = SessionContext::new();
+    let catalog = open_catalog(&store, Access::Replica).await;
+    let table = builder(&store, &data_url, catalog, &unchecked)
+        .with_context(CayenneContext::new(&config, unchecked.runtime_env(), TABLE))
+        .open(TABLE)
+        .await
+        .expect("open with checks disabled");
+    unchecked
+        .register_table(TABLE, Arc::new(table))
+        .expect("register unchecked table");
+    assert_eq!(values(&unchecked).await.expect("unchecked scan"), changed);
+
+    // Re-enable checks with the same runtime caches the unchecked scan just filled.
+    let checked = SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new(),
+        unchecked.runtime_env(),
+    );
+    let catalog = open_catalog(&store, Access::Replica).await;
+    let table = builder(&store, &data_url, catalog, &checked)
+        .open(TABLE)
+        .await
+        .expect("reopen with checks enabled");
+    checked
+        .register_table(TABLE, Arc::new(table))
+        .expect("register checked table");
+    let error = values(&checked)
+        .await
+        .expect_err("a checked scan must refuse the replacement");
+    assert!(
+        error.to_string().contains("changed after Spice wrote it"),
+        "{error}"
+    );
+
+    let copy: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    mirror_copy_objects(&store, &copy).await;
+    let copied = copy
+        .get(&path)
+        .await
+        .expect("copied file")
+        .bytes()
+        .await
+        .expect("copied bytes");
+    let version = copy
+        .put(&path, copied.into())
+        .await
+        .expect("assign the copy its own ETag");
+    assert_ne!(version.e_tag.as_deref(), Some(written.as_str()));
+    let (replica, _table) = open_copy(&copy).await;
+    assert_eq!(values(&replica).await.expect("read-only copy"), changed);
+
+    let error = result
+        .expect_err("the writer must refuse the changed data file")
+        .to_string();
+    for part in [
+        "dataset 'orders'",
+        path.filename().expect("file name"),
+        "changed after Spice wrote it",
+        "acceleration.mode: file_create",
+        "cayenne_integrity_checksums: false",
+        "rows held only in the acceleration",
+    ] {
+        assert!(error.contains(part), "expected {part} in {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_confirms_the_published_revision_after_a_query_arrives() {
+    let (writer_store, _, writer, _) = writer().await;
+    let copy_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    mirror_copy_objects(&writer_store, &copy_store).await;
+    let (replica, table) = open_copy(&copy_store).await;
     table.set_replica_view_lag(Duration::ZERO);
     assert_eq!(
         run(&replica, &plan_scan(&replica).await)

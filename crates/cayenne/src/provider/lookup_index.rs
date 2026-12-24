@@ -2931,6 +2931,7 @@ impl vortex_datafusion::VortexWriteObserver for RunObserver {
         _footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
     }
 
