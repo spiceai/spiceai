@@ -731,6 +731,8 @@ const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
 const PUBLISHER_SERVER: &str = "publisher_server";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
+#[cfg(feature = "models")]
+const CLUSTER_MODEL_PLACER: &str = "cluster_model_placer";
 const HTTP_SERVER: &str = "http_server";
 const METRICS_SERVER: &str = "metrics_server";
 const FLIGHT_SERVER: &str = "flight_server";
@@ -1182,6 +1184,16 @@ impl Runtime {
         Arc::clone(&self.schedulers)
     }
 
+    /// Wakes the model placer of a scheduler, to place the app's models again.
+    pub(crate) fn wake_model_placer(&self) {
+        if let Some(DistributedNode::Scheduler {
+            executor_registry, ..
+        }) = self.distributed.as_ref()
+        {
+            executor_registry.wake_model_placer();
+        }
+    }
+
     #[must_use]
     pub fn scheduler_peers(&self) -> Option<Arc<RwLock<SchedulerPeers>>> {
         match self.distributed.as_ref() {
@@ -1199,6 +1211,91 @@ impl Runtime {
             }) => Some(Arc::clone(partition_assignments)),
             _ => None,
         }
+    }
+
+    /// Where the scheduler placed `model` on this executor, if it did. `None` on a process
+    /// that is no cluster executor.
+    #[must_use]
+    pub fn model_placement(
+        &self,
+        model: &str,
+    ) -> Option<crate::cluster::model_placement::ModelPlacement> {
+        self.model_placements()?.get(model)
+    }
+
+    /// The models the scheduler placed on this executor. `None` on a process that is no cluster
+    /// executor.
+    fn model_placements(&self) -> Option<&crate::cluster::model_placement::ModelPlacements> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(model_placements),
+            _ => None,
+        }
+    }
+
+    /// The models the scheduler placed on this executor, shared with the Flight server that
+    /// serves the scheduler's forwarded requests. `None` on a process that is no cluster
+    /// executor.
+    #[cfg(feature = "models")]
+    pub(crate) fn model_placements_handle(
+        &self,
+    ) -> Option<Arc<crate::cluster::model_placement::ModelPlacements>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(Arc::clone(model_placements)),
+            _ => None,
+        }
+    }
+
+    /// The executors connected to this scheduler. `None` on a process that is no cluster
+    /// scheduler.
+    pub(crate) fn scheduler_executor_registry(
+        &self,
+    ) -> Option<Arc<runtime_cluster::ExecutorRegistry>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler {
+                executor_registry, ..
+            }) => Some(Arc::clone(executor_registry)),
+            _ => None,
+        }
+    }
+
+    /// Whether this node forwards each request for `model` in place of loading its weights: a
+    /// scheduler to the executor that holds it as rank 0, and an executor to the scheduler.
+    #[must_use]
+    pub(crate) fn forwards_model(&self, model: &str) -> bool {
+        self.llm_runtime_stores.forwarded().read().contains(model)
+    }
+
+    /// On a cluster scheduler, the placement of each model it forwards to the executors: each
+    /// rank, with the executor that reports holding it and its state. Empty on any other node.
+    #[must_use]
+    pub fn forwarded_model_placements(
+        &self,
+    ) -> HashMap<String, runtime_api_types::v1::ModelPlacement> {
+        #[cfg(feature = "models")]
+        if let Some(registry) = self.scheduler_executor_registry() {
+            let forwarded = self.llm_runtime_stores.forwarded().read().clone();
+            return forwarded
+                .into_iter()
+                .filter_map(|model| {
+                    let group = registry.model_group(&model)?;
+                    let ranks = group
+                        .ranks
+                        .iter()
+                        .map(|rank| runtime_api_types::v1::ModelRank {
+                            rank: u64::try_from(rank.rank).unwrap_or(u64::MAX),
+                            executor: rank.executor.clone(),
+                            status: rank.state().as_str().to_string(),
+                        })
+                        .collect();
+                    Some((model, runtime_api_types::v1::ModelPlacement { ranks }))
+                })
+                .collect();
+        }
+        HashMap::new()
     }
 
     /// Returns the executor outbound broadcaster used to send

@@ -6276,10 +6276,21 @@ impl DataFusion {
         // under `refresh_mode: full` (`allow_recreate`). Anything the in-place policy did
         // not evolve falls back to snapshot + drop + recreate with the new schema (under
         // `block`, this is `file_update`'s today's-behavior-verbatim contract).
-        if allow_recreate
-            && let Some(diff) =
-                arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
-        {
+        //
+        // A changed type parameter (a vector's length, a decimal's scale) counts only when a
+        // full refresh reloads every row. The other modes can hold rows the source no longer
+        // has, or resume a change stream from a saved position the drop does not clear, so a
+        // rebuild would lose rows the table can still serve.
+        let difference = if refresh_mode == RefreshMode::Full {
+            arrow_tools::schema::stored_schema_difference(
+                &comparison_schema,
+                refresh_schema,
+                accelerator.type_rewrite_rules(),
+            )
+        } else {
+            arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
+        };
+        if allow_recreate && let Some(diff) = difference {
             refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
             let trigger = if is_file_update {

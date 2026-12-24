@@ -188,6 +188,11 @@ pub(crate) async fn get(
 
     let limits = chat_token_limits(&rt).await;
     let node_ranks = rt.model_node_ranks().read().await.clone();
+    let mut placements = if params.status {
+        rt.forwarded_model_placements()
+    } else {
+        HashMap::default()
+    };
     let app = app.read().await.clone();
     let mut models = match app.as_ref() {
         Some(a) => a
@@ -235,6 +240,7 @@ pub(crate) async fn get(
                     node_rank: node_ranks
                         .get(&m.name)
                         .and_then(|&rank| u64::try_from(rank).ok()),
+                    placement: placements.remove(&m.name),
                     route: m.route.as_ref().map(|route| route_info(route, &statuses)),
                 }
             })
@@ -288,6 +294,7 @@ pub(crate) async fn get(
             context_window: limits.context_window,
             max_output_tokens: limits.max_output_tokens,
             node_rank: None,
+            placement: None,
             route: app
                 .as_ref()
                 .and_then(|app| app.workers.iter().find(|worker| &worker.name == name))
