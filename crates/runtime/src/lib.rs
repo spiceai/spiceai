@@ -683,10 +683,8 @@ pub enum Error {
         name: String,
     },
 
-    #[snafu(display(
-        "Failed to infer the worker type for the worker '{name}'. Ensure the worker has a valid configuration, and try again. For details, visit: https://spiceai.org/docs/components/workers"
-    ))]
-    FailedToInferWorkerType { name: String },
+    #[snafu(display("{message}"))]
+    InvalidWorker { message: String },
 
     #[snafu(display(
         "Dataset {dataset_name}: acceleration is required for full text search. Ensure the dataset has an acceleration configuration, and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#acceleration"
@@ -1034,7 +1032,7 @@ impl Runtime {
         );
         let through_chat = match &own {
             Err(Refusal::Unsupported(found)) => found.has(Capability::Chat),
-            // A worker router serves chat completions without a capability entry of its own.
+            // A chat model may have no capability entry.
             Err(Refusal::NotFound) => true,
             Ok(_) | Err(Refusal::Unavailable) => false,
         };
@@ -1048,7 +1046,7 @@ impl Runtime {
     }
 
     /// The models `/v1/responses` serves: those [`Self::responses_model`] answers for, of the
-    /// models and the worker routers that serve chat completions.
+    /// models and routes that serve chat completions.
     pub async fn responses_supported_model_names(&self) -> HashSet<String> {
         let names: HashSet<String> = {
             let capabilities = self.llm_runtime_stores.capabilities();

@@ -427,14 +427,11 @@ impl ComponentOwners {
     }
 }
 
-/// The namespace the runtime keeps a component of `kind` in: datasets and views
-/// are tables; workers and rerankers share model names (a worker can be served
-/// as a model, and `rerank()` looks a name up among rerankers and models);
-/// scalar functions are also tools.
+/// Components that resolve through a common lookup share a namespace.
 fn namespace(kind: &'static str) -> &'static str {
     match kind {
         "view" => "dataset",
-        "worker" | "reranker" => "model",
+        "reranker" => "model",
         "function" => "tool",
         kind => kind,
     }
@@ -2248,6 +2245,7 @@ mod tests {
                 [
                     ("dataset", "orders"),
                     ("model", "assistant"),
+                    ("worker", "daily"),
                     ("tool", "lookup"),
                 ],
             )
@@ -2255,15 +2253,19 @@ mod tests {
         owners
             .claim(
                 "Spicepod dependency 'a'",
-                [("embedding", "assistant"), ("tool", "fetch")],
+                [
+                    ("embedding", "assistant"),
+                    ("worker", "assistant"),
+                    ("tool", "fetch"),
+                ],
             )
-            .expect("a free name, or a name only an embedding uses, is free");
+            .expect("workers, models and embeddings have separate names");
 
         for (kind, name, first_kind, first_name) in [
             ("view", "public.orders", "dataset", "orders"),
             ("dataset", "ORDERS", "dataset", "orders"),
             ("view", "\"orders\"", "dataset", "orders"),
-            ("worker", "assistant", "model", "assistant"),
+            ("worker", "Daily", "worker", "daily"),
             ("reranker", "Assistant", "model", "assistant"),
             ("function", "LOOKUP", "tool", "lookup"),
         ] {

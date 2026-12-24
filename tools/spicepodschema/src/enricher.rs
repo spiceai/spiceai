@@ -959,6 +959,14 @@ fn update_model_to_use_conditional_schemas(
 
     // Create base model schema
     let mut base_model = create_base_model_schema(defs_obj.get("Model"));
+    if let Some(worker) = defs_obj.get_mut("Worker") {
+        let text = json!({"type":"string","pattern":r"\S"});
+        worker["oneOf"] = json!([
+            {"required":["sql"],"properties":{"sql":{"type":"string"}},"not":{"required":["model"]}},
+            {"required":["model","cron","params"],"not":{"required":["sql"]},
+             "properties":{"model":text,"cron":text,"params":{"type":"object","required":["prompt"],"properties":{"prompt":text}}}}
+        ]);
+    }
     let source = json!([{"required": ["from"]}, {"required": ["route"]}]);
     base_model["oneOf"] = source.clone();
     if let Some(embeddings) = defs_obj.get_mut("Embeddings") {

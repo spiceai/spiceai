@@ -4529,26 +4529,32 @@
     },
     "RouteTarget": {
       "description": "One model a route sends requests to.",
-      "type": "object",
-      "properties": {
-        "model": {
-          "description": "The name of a model in the same Spicepod.",
+      "anyOf": [
+        {
           "type": "string",
           "pattern": "\\S"
         },
-        "weight": {
-          "description": "The target's share of requests under the `weighted` strategy, relative to the weights of\nthe other targets. A target with weight 0 gets a request only when the others fail.\nDefault: 1.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+        {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "weight": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
         }
-      },
-      "additionalProperties": false,
-      "required": [
-        "model"
       ]
     },
     "ComponentOrReference5": {
@@ -4861,14 +4867,10 @@
           "type": "object",
           "additionalProperties": true
         },
-        "load_balance": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/LoadBalanceParams"
-            },
-            {
-              "type": "null"
-            }
+        "model": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "sql": {
@@ -4887,65 +4889,56 @@
       "additionalProperties": false,
       "required": [
         "name"
-      ]
-    },
-    "LoadBalanceParams": {
-      "type": "object",
-      "properties": {
-        "routing": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RouterConfig"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "sql": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sql"
+          ],
+          "not": {
+            "required": [
+              "model"
+            ]
           }
-        }
-      }
-    },
-    "RouterConfig": {
-      "anyOf": [
-        {
-          "type": "object",
-          "properties": {
-            "from": {
-              "type": "string"
-            },
-            "order": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            }
-          },
-          "required": [
-            "from",
-            "order"
-          ]
         },
         {
-          "type": "object",
           "properties": {
-            "from": {
-              "type": "string"
+            "model": {
+              "type": "string",
+              "pattern": "\\S"
             },
-            "weight": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
+            "cron": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "prompt": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              "required": [
+                "prompt"
+              ]
             }
           },
           "required": [
-            "from",
-            "weight"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "from": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "from"
-          ]
+            "model",
+            "cron",
+            "params"
+          ],
+          "not": {
+            "required": [
+              "sql"
+            ]
+          }
         }
       ]
     },

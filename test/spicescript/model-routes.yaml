@@ -17,8 +17,7 @@ description: >
   a missing model, set `from` beside `route`, or lead back to themselves fail
   to load with a message that names the problem, and the other models still
   load. `/v1/models` lists each route with its strategy and its targets, each
-  with its status. A `workers` load balancer still routes, logs that it is
-  deprecated with the equivalent `models` entry, and is listed as a route too.
+  with its status. Ordered target names select fallback by default.
   A lowest_latency route tries each target once, then sends each request to
   the fastest. The `model_route_*` metrics and the task history record each
   request's target. A mock server stands in for both providers, one path each.
@@ -103,12 +102,8 @@ spicepod:
         targets:
           - model: tooled
       params: { system_prompt: Answer in French. }
-  workers:
-    - name: legacy
-      load_balance:
-        routing:
-          - { from: local, order: 1 }
-          - { from: hosted, order: 2 }
+    - name: ordered
+      route: { targets: [local, hosted] }
 
 steps:
   - source-exec:
@@ -164,7 +159,7 @@ steps:
         - { pointer: /data/12/route/strategy, equals: lowest_latency }
         - { pointer: /data/14/id, equals: briefed }
         - { pointer: /data/14/route/targets/0/model, equals: tooled }
-        - { pointer: /data/15/id, equals: legacy }
+        - { pointer: /data/15/id, equals: ordered }
         - { pointer: /data/15/route/strategy, equals: fallback }
         - { pointer: /data/15/route/targets/1/model, equals: hosted }
     eventually: 30s
@@ -253,23 +248,18 @@ steps:
   - *spill
   - *spill
 
-  # A workers load balancer still routes, and says how to write it as a model.
   - http:
       method: POST
       path: /v1/chat/completions
       headers: { content-type: application/json }
-      body: '{"model": "legacy", "messages": [{"role": "user", "content": "hi"}]}'
+      body: '{"model": "ordered", "messages": [{"role": "user", "content": "hi"}]}'
     expect:
       status: 200
       json:
         - { pointer: /choices/0/message/content, equals: answered by local }
-        - { pointer: /model, equals: legacy }
-  - assert-log:
-      contains:
-        - "Worker 'legacy' sets load_balance, which is deprecated. Define the route as a model instead"
-        - "  - name: legacy"
+        - { pointer: /model, equals: ordered }
 
-  # `local` answers after 300ms. A lowest_latency route tries each target once, in list order,
+  # The local model answers after 300ms. A lowest_latency route tries each target once, in list order,
   # then sends each request to the faster one.
   - source-exec:
       api:

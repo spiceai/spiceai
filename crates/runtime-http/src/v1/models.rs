@@ -194,7 +194,7 @@ pub(crate) async fn get(
         HashMap::default()
     };
     let app = app.read().await.clone();
-    let mut models = match app.as_ref() {
+    let models = match app.as_ref() {
         Some(a) => a
             .models
             .iter()
@@ -253,60 +253,6 @@ pub(crate) async fn get(
                 .into_response();
         }
     };
-
-    let worker_statuses = if params.status {
-        rt.status().get_worker_statuses()
-    } else {
-        HashMap::default()
-    };
-    let routers: Vec<(String, Arc<dyn llms::chat::Chat>)> = {
-        let workers = rt.workers();
-        let worker_registry = workers.read().await;
-        worker_registry
-            .iter()
-            .filter_map(|(name, worker)| Some((name.clone(), Arc::clone(worker).as_model()?)))
-            .collect()
-    };
-    models.extend(token_limits_of(routers).await.iter().map(|(name, limits)| {
-        let status = worker_statuses.get(name).cloned();
-        let error = status.as_ref().and_then(|s| {
-            if s.is_error() {
-                Some(runtime_api_types::v1::ComponentError::from_status_message(
-                    runtime_api_types::v1::ComponentErrorCategory::Worker,
-                    s.error_message(),
-                ))
-            } else {
-                None
-            }
-        });
-        let error_message = status
-            .as_ref()
-            .and_then(|s| s.error_message().map(String::from));
-        OpenAIModel {
-            id: name.clone(),
-            object: "model".to_string(),
-            owned_by: "spiceai".to_string(),
-            datasets: None,
-            status,
-            error,
-            error_message,
-            metadata: generate_metadata(name, &metadata_keys, &responses_models),
-            context_window: limits.context_window,
-            max_output_tokens: limits.max_output_tokens,
-            node_rank: None,
-            placement: None,
-            route: app
-                .as_ref()
-                .and_then(|app| app.workers.iter().find(|worker| &worker.name == name))
-                .and_then(|worker| worker.load_balance.as_ref())
-                .map(|load_balance| {
-                    route_info(
-                        &ModelRoute::from_load_balance(&load_balance.routing),
-                        &statuses,
-                    )
-                }),
-        }
-    }));
 
     match params.format {
         Format::Json => (

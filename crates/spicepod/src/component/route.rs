@@ -23,8 +23,6 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::worker::RouterConfig;
-
 /// How a route picks the target that gets a request.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
@@ -80,7 +78,8 @@ pub struct ModelRoute {
 /// One model a route sends requests to.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
-#[serde(deny_unknown_fields)]
+#[serde(from = "TargetSpec", into = "TargetSpec")]
+#[cfg_attr(feature = "schemars", schemars(with = "TargetSpec"))]
 pub struct RouteTarget {
     /// The name of a model in the same Spicepod.
     #[cfg_attr(feature = "schemars", schemars(extend("pattern" = r"\S")))]
@@ -91,6 +90,46 @@ pub struct RouteTarget {
     /// Default: 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(JsonSchema))]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a model name or a target with model and optional weight"
+)]
+enum TargetSpec {
+    Name(#[cfg_attr(feature = "schemars", schemars(extend("pattern" = r"\S")))] String),
+    Weighted {
+        #[cfg_attr(feature = "schemars", schemars(extend("pattern" = r"\S")))]
+        model: String,
+        weight: Option<u32>,
+    },
+}
+
+impl From<TargetSpec> for RouteTarget {
+    fn from(value: TargetSpec) -> Self {
+        match value {
+            TargetSpec::Name(model) => Self {
+                model,
+                weight: None,
+            },
+            TargetSpec::Weighted { model, weight } => Self { model, weight },
+        }
+    }
+}
+
+impl From<RouteTarget> for TargetSpec {
+    fn from(value: RouteTarget) -> Self {
+        match value.weight {
+            None => Self::Name(value.model),
+            weight => Self::Weighted {
+                model: value.model,
+                weight,
+            },
+        }
+    }
 }
 
 impl RouteTarget {
@@ -158,79 +197,6 @@ impl ModelRoute {
             problems.push(format!("Route '{name}': {problem}"));
         }
         problems
-    }
-
-    /// The `models` entry that defines the model `name` as this route, as Spicepod YAML.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the YAML cannot be serialized or contains unescaped control characters.
-    pub fn models_entry(&self, name: &str) -> yaml::Result<String> {
-        #[derive(Serialize)]
-        struct Entry<'a> {
-            name: &'a str,
-            route: &'a ModelRoute,
-        }
-
-        #[derive(Serialize)]
-        struct Routes<'a> {
-            models: [Entry<'a>; 1],
-        }
-
-        let entry = yaml::to_string(&Routes {
-            models: [Entry { name, route: self }],
-        })?;
-        if entry.chars().any(|c| c != '\n' && c.is_control()) {
-            return Err(serde::ser::Error::custom(
-                "The model entry contains an unescaped control character.",
-            ));
-        }
-        Ok(entry)
-    }
-
-    /// The route that a worker's `load_balance.routing` list describes: entries with `order` are
-    /// fallback targets in ascending order, entries with `weight` are weighted targets, and
-    /// entries with only `from` are round robin targets.
-    #[must_use]
-    pub fn from_load_balance(routing: &[RouterConfig]) -> Self {
-        let strategy = match routing.first() {
-            Some(RouterConfig::Weighted { .. }) => RouteStrategy::Weighted,
-            Some(RouterConfig::RoundRobin { .. }) => RouteStrategy::RoundRobin,
-            Some(RouterConfig::Fallback { .. }) | None => RouteStrategy::Fallback,
-        };
-        let mut ordered: Vec<(u32, RouteTarget)> = routing
-            .iter()
-            .map(|config| match config {
-                RouterConfig::Fallback { from, order } => (
-                    *order,
-                    RouteTarget {
-                        model: from.clone(),
-                        weight: None,
-                    },
-                ),
-                RouterConfig::Weighted { from, weight } => (
-                    0,
-                    RouteTarget {
-                        model: from.clone(),
-                        weight: Some(*weight),
-                    },
-                ),
-                RouterConfig::RoundRobin { from } => (
-                    0,
-                    RouteTarget {
-                        model: from.clone(),
-                        weight: None,
-                    },
-                ),
-            })
-            .collect();
-        // A stable sort, so fallback targets with the same order keep their list order.
-        ordered.sort_by_key(|(order, _)| *order);
-        Self {
-            strategy,
-            timeout: None,
-            targets: ordered.into_iter().map(|(_, target)| target).collect(),
-        }
     }
 }
 
@@ -321,117 +287,25 @@ mod tests {
     }
 
     #[test]
-    fn the_models_entry_reads_back_as_the_same_route() {
-        let original = route(
-            "strategy: weighted\ntimeout: 20s\ntargets:\n  - model: a\n    weight: 3\n  - model: b\n",
-        );
-        let entry = original.models_entry("chat").expect("valid entry");
-        assert!(
-            entry.starts_with("models:\n  - name: chat\n    route:\n"),
-            "{entry}"
-        );
-        let mut parsed: serde_json::Value = yaml::from_str(&entry).expect("valid YAML");
-        parsed["models"][0]["description"] = serde_json::json!("A route");
-        let reread: crate::component::model::Model =
-            serde_json::from_value(parsed["models"][0].clone()).expect("a model");
-        assert_eq!(reread.description.as_deref(), Some("A route"));
-        assert_eq!(reread.route, Some(original), "{entry}");
-    }
-
-    #[test]
-    fn a_models_entry_preserves_names_that_yaml_would_parse_as_other_values() {
-        let mut original = route("targets: [{ model: hosted }]");
-        for name in [
-            "",
-            "true",
-            "42",
-            "null",
-            "~",
-            "1.5",
-            "- x",
-            " chat ",
-            "west: chat",
-            "chat #1",
-            "a\nb",
-        ] {
-            original.targets[0].model = name.to_string();
-            let entry = original.models_entry(name).expect("valid entry");
-            let parsed: serde_json::Value = yaml::from_str(&entry).expect("valid YAML");
-            let model = &parsed["models"][0];
-            assert_eq!(model["name"], name, "{entry}");
-            assert_eq!(model["route"]["targets"][0]["model"], name, "{entry}");
-            assert_eq!(entry.lines().count(), 6, "{entry}");
-        }
-    }
-
-    #[test]
-    fn a_models_entry_never_emits_raw_terminal_controls() {
-        let mut original = route("targets: [{ model: hosted }]");
-        let check = |result: yaml::Result<String>| match result {
-            Ok(entry) => assert!(!entry.contains('\x1b')),
-            Err(error) => assert!(error.to_string().contains("unescaped control character")),
-        };
-        check(original.models_entry("a\x1bb"));
-        original.targets[0].model = "a\x1bb".to_string();
-        check(original.models_entry("chat"));
-    }
-
-    #[test]
-    fn a_load_balance_list_becomes_the_same_route() {
-        let fallback = ModelRoute::from_load_balance(&[
-            RouterConfig::Fallback {
-                from: "hosted".to_string(),
-                order: 2,
-            },
-            RouterConfig::Fallback {
-                from: "local".to_string(),
-                order: 1,
-            },
-            RouterConfig::Fallback {
-                from: "backup".to_string(),
-                order: 2,
-            },
-        ]);
-        assert_eq!(fallback.strategy, RouteStrategy::Fallback);
+    fn named_targets_round_trip_as_strings_and_preserve_weights() {
+        let parsed = route("targets: [local, hosted]");
+        assert_eq!(parsed.strategy, RouteStrategy::Fallback);
+        assert_eq!(parsed.targets[0].model, "local");
         assert_eq!(
-            fallback
-                .targets
-                .iter()
-                .map(|t| t.model.as_str())
-                .collect::<Vec<_>>(),
-            vec!["local", "hosted", "backup"]
+            serde_json::to_value(&parsed).expect("serialize")["targets"],
+            serde_json::json!(["local", "hosted"])
         );
-        assert_eq!(fallback.problems("chat"), Vec::<String>::new());
-
-        let weighted = ModelRoute::from_load_balance(&[
-            RouterConfig::Weighted {
-                from: "a".to_string(),
-                weight: 3,
-            },
-            RouterConfig::Weighted {
-                from: "b".to_string(),
-                weight: 1,
-            },
-        ]);
-        assert_eq!(weighted.strategy, RouteStrategy::Weighted);
+        let weighted = route("strategy: weighted\ntargets: [{model: a, weight: 3}, b]");
+        assert_eq!(weighted.targets[1].weight(), 1);
         assert_eq!(
+            route(&yaml::to_string(&weighted).expect("serialize")),
             weighted
-                .targets
-                .iter()
-                .map(|t| (t.model.as_str(), t.weight()))
-                .collect::<Vec<_>>(),
-            vec![("a", 3), ("b", 1)]
         );
-
-        let round_robin = ModelRoute::from_load_balance(&[
-            RouterConfig::RoundRobin {
-                from: "a".to_string(),
-            },
-            RouterConfig::RoundRobin {
-                from: "b".to_string(),
-            },
-        ]);
-        assert_eq!(round_robin.strategy, RouteStrategy::RoundRobin);
-        assert_eq!(round_robin.problems("chat"), Vec::<String>::new());
+        let error = yaml::from_str::<ModelRoute>("targets: [{model: a, order: 1}]")
+            .expect_err("order is not a target field");
+        assert!(
+            error.to_string().contains("model and optional weight"),
+            "{error}"
+        );
     }
 }
