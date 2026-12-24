@@ -103540,7 +103540,7 @@ mod tests {
                 assert_eq!(before.len() + hidden.len(), rows.num_rows());
 
                 let half = datafusion::functions::math::expr_fn::random().lt(lit(0.5_f64));
-                assert!(half.is_volatile());
+                assert!(crate::provider::on_conflict::answers_anew(&half));
                 let (counted, _read, _skipped) = pruned_statement_delete(&provider, half).await;
 
                 let after: BTreeSet<i64> = scan_ids(&provider).await.into_iter().collect();
@@ -103557,6 +103557,217 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A filter answers anew when it calls a function that is not immutable
+    /// anywhere in its tree, or holds a subquery, and only then.
+    #[test]
+    fn a_filter_answers_anew_for_a_call_that_is_not_immutable_or_a_subquery() {
+        use crate::provider::on_conflict::answers_anew;
+        use datafusion::functions::datetime::expr_fn::now;
+        use datafusion::functions::math::expr_fn::{abs, random};
+        use datafusion_expr::{
+            LogicalPlanBuilder, Volatility, cast, col, create_udf, exists, in_subquery, lit,
+            scalar_subquery, when,
+        };
+
+        let one_row = Arc::new(
+            LogicalPlanBuilder::empty(true)
+                .project(vec![lit(1_i64)])
+                .expect("projection")
+                .build()
+                .expect("plan"),
+        );
+        let flip = create_udf(
+            "flip",
+            vec![DataType::Int64],
+            DataType::Boolean,
+            Volatility::Volatile,
+            Arc::new(|_| datafusion_common::not_impl_err!("never called")),
+        );
+        let anew = [
+            random().lt(lit(0.5_f64)),
+            abs(random()).lt(lit(0.5_f64)),
+            when(random().lt(lit(0.5_f64)), lit(true))
+                .otherwise(lit(false))
+                .expect("case"),
+            col("id").eq(lit(1_i64)).and(random().lt(lit(0.5_f64))),
+            flip.call(vec![col("id")]),
+            col("t").lt(now()),
+            col("id").eq(scalar_subquery(Arc::clone(&one_row))),
+            in_subquery(col("id"), Arc::clone(&one_row)),
+            exists(one_row),
+        ];
+        for filter in anew {
+            assert!(answers_anew(&filter), "`{filter}` answers anew");
+        }
+        let the_same = [
+            col("id").eq(lit(1_i64)),
+            col("id").in_list(vec![lit(1_i64), lit(2_i64)], false),
+            abs(col("f")).gt(lit(1.0_f64)),
+            cast(col("n"), DataType::Int32).eq(lit(1_i32)),
+            col("s").is_null().or(col("s").like(lit("a%"))),
+        ];
+        for filter in the_same {
+            assert!(!answers_anew(&filter), "`{filter}` answers the same");
+        }
+    }
+
+    /// The filters a `DELETE` statement hands the table it deletes from.
+    #[derive(Debug)]
+    struct RecordedDeleteFilters {
+        table: Arc<dyn TableProvider>,
+        filters: parking_lot::Mutex<Vec<Expr>>,
+    }
+
+    #[async_trait]
+    impl TableProvider for RecordedDeleteFilters {
+        fn schema(&self) -> SchemaRef {
+            self.table.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            self.table.table_type()
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+            self.table.scan(state, projection, filters, limit).await
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> datafusion_common::Result<Vec<TableProviderFilterPushDown>> {
+            self.table.supports_filters_pushdown(filters)
+        }
+
+        async fn delete_from(
+            &self,
+            state: &dyn Session,
+            filters: Vec<Expr>,
+        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+            self.filters.lock().extend(filters.iter().cloned());
+            self.table.delete_from(state, filters).await
+        }
+    }
+
+    /// A `DELETE` statement's `now()` is a literal by the time its filters
+    /// reach the table, so both deletes of a statement on a table with a
+    /// retention period compare with one instant, and neither answers anew.
+    /// The comparison removes the rows an hour old or older that a scan shows,
+    /// and counts them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_statement_hands_its_table_no_call_to_now() {
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::lit;
+        use std::collections::BTreeSet;
+        use util::session_state::with_statement_delete;
+
+        let time = PrunedDeleteTime::TimestampMicrosUtc;
+        let mut random = PrunedDeleteRandom(pruned_delete_seed());
+        let ctx = SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+        let (provider, _catalog, _dir) = create_pruned_delete_table(
+            "stable_calls",
+            time,
+            PrunedDeleteStore::Listed,
+            false,
+            true,
+            &ctx,
+        )
+        .await;
+        let rows = insert_pruned_delete_files(&provider, &mut random, time, &[0, 2, 4]).await;
+        let before: BTreeSet<i64> = scan_ids(&provider).await.into_iter().collect();
+        assert!(!before.is_empty() && before.len() < rows.num_rows());
+
+        let recorded = Arc::new(RecordedDeleteFilters {
+            table: Arc::new(provider.clone_for_write()),
+            filters: parking_lot::Mutex::new(Vec::new()),
+        });
+        ctx.register_table(
+            "stable_calls_sql",
+            Arc::clone(&recorded) as Arc<dyn TableProvider>,
+        )
+        .expect("registered");
+        let deleted = ctx
+            .sql("DELETE FROM stable_calls_sql WHERE t < now() - INTERVAL '1 hour' AND id % 2 = 0")
+            .await
+            .expect("planned")
+            .collect()
+            .await
+            .expect("deleted");
+
+        let filters = recorded.filters.lock().clone();
+        assert!(
+            !filters.is_empty(),
+            "the statement's filters reached the table"
+        );
+        for filter in &filters {
+            assert!(
+                !filter
+                    .exists(|expr| Ok(matches!(expr, Expr::ScalarFunction(_))))
+                    .expect("walked"),
+                "`{filter}` holds a call"
+            );
+            assert!(
+                !crate::provider::on_conflict::answers_anew(filter),
+                "`{filter}` answers anew"
+            );
+        }
+        let after: BTreeSet<i64> = scan_ids(&provider).await.into_iter().collect();
+        let removed: Vec<i64> = before.difference(&after).copied().collect();
+        // Every time in the files is years old, so the comparison holds for
+        // each row that has one.
+        let old_and_even = ids_matching(
+            &rows,
+            &datafusion_expr::col("t")
+                .is_not_null()
+                .and((datafusion_expr::col("id") % lit(2_i64)).eq(lit(0_i64))),
+        )
+        .await;
+        let expected: Vec<i64> = before
+            .iter()
+            .copied()
+            .filter(|id| old_and_even.contains(id))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(removed, expected, "the rows `{filters:?}` removed");
+        assert_eq!(
+            usize::try_from(update_count(&deleted)).expect("count"),
+            expected.len()
+        );
+
+        // A call that cannot be folded does reach the table, so the check
+        // above can see one: `random()` is never below zero, and removes no
+        // row.
+        recorded.filters.lock().clear();
+        let deleted = ctx
+            .sql("DELETE FROM stable_calls_sql WHERE random() < 0.0")
+            .await
+            .expect("planned")
+            .collect()
+            .await
+            .expect("deleted");
+        let filters = recorded.filters.lock().clone();
+        assert!(
+            filters
+                .iter()
+                .any(crate::provider::on_conflict::answers_anew),
+            "`{filters:?}` holds the call to random()"
+        );
+        assert_eq!(update_count(&deleted), 0);
+        assert_eq!(
+            scan_ids(&provider)
+                .await
+                .into_iter()
+                .collect::<BTreeSet<i64>>(),
+            after
+        );
     }
 
     /// A scan of a table with a retention period hides the rows its filter is
@@ -104862,8 +105073,10 @@ mod tests {
     /// A delete skips no file on a filter that casts a column. A cast need not
     /// keep the order of the values it is given (a timestamp's time of day, a
     /// number as a boolean), so the cast of a file's bounds says nothing of
-    /// the cast of the values between them. A filter on the column itself,
-    /// beside one that casts, still decides.
+    /// the cast of the values between them, and no cast is taken to keep it. A
+    /// filter on the column itself, beside one that casts, still decides, and
+    /// so does a comparison of a 32-bit column with a 64-bit literal in a
+    /// statement, where the planner narrows the literal.
     ///
     /// File 0's times run from 23:00 to 22:00 a day later with 03:00 between,
     /// and its numbers from -5 to 7 with 0 between. Its row 4 matches no
@@ -104872,7 +105085,7 @@ mod tests {
     /// filter removes are worked out here from the values.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_skips_no_file_on_a_filter_that_casts_a_column() {
-        use arrow::array::{Int64Array, TimestampMicrosecondArray};
+        use arrow::array::{Int32Array, Int64Array, TimestampMicrosecondArray};
         use arrow::datatypes::TimeUnit;
         use datafusion_expr::{cast, col, lit, try_cast};
 
@@ -104887,6 +105100,7 @@ mod tests {
                 true,
             ),
             Field::new("v", DataType::Int64, true),
+            Field::new("w", DataType::Int32, true),
         ]));
         let files: [Vec<(i64, i64, i64)>; 2] = [
             vec![
@@ -104926,6 +105140,9 @@ mod tests {
                                 .with_timezone("UTC"),
                             ),
                             Arc::new(Int64Array::from_iter_values(file.iter().map(|row| row.2))),
+                            Arc::new(Int32Array::from_iter_values(
+                                file.iter().map(|row| i32::try_from(row.2).expect("small")),
+                            )),
                         ],
                     )
                     .expect("file");
@@ -104937,13 +105154,6 @@ mod tests {
                 // Each filter, the ids it removes, and the files it reads and
                 // skips.
                 let deletes = [
-                    // A time of day before 06:00: the row at 03:00, between a
-                    // min at 23:00 and a max at 22:00.
-                    (
-                        cast(col("t"), DataType::Time64(TimeUnit::Microsecond)).lt(time_of_day(6)),
-                        vec![1],
-                        (2, 0),
-                    ),
                     // A number that is false as a boolean: the 0, between a
                     // min and a max that are both true.
                     (
@@ -104951,10 +105161,24 @@ mod tests {
                         vec![2],
                         (2, 0),
                     ),
+                    // A time of day before 06:00: the row at 03:00, between a
+                    // min at 23:00 and a max at 22:00.
+                    (
+                        cast(col("t"), DataType::Time64(TimeUnit::Microsecond)).lt(time_of_day(6)),
+                        vec![1],
+                        (2, 0),
+                    ),
                     // A cast that fails for no value decides no more.
                     (
                         try_cast(col("v"), DataType::Int8).eq(lit(-5_i8)),
                         vec![0],
+                        (2, 0),
+                    ),
+                    // A cast that keeps order, above every value: the bounds
+                    // of both files would decide, and no file is skipped.
+                    (
+                        cast(col("w"), DataType::Int64).gt(lit(1_000_000_i64)),
+                        vec![],
                         (2, 0),
                     ),
                     // The filter on `id` skips file 1, whatever the cast
@@ -104996,6 +105220,32 @@ mod tests {
                         "{case}: the files `{filter}` read and skipped"
                     );
                 }
+
+                // A statement that compares the 32-bit column with a 64-bit
+                // literal: the planner narrows the literal and casts no
+                // column, so the comparison skips file 0.
+                let table = format!("{name}_sql");
+                ctx.register_table(table.as_str(), Arc::new(provider.clone_for_write()))
+                    .expect("registered");
+                let deleted = ctx
+                    .sql(&format!("DELETE FROM {table} WHERE w = 13"))
+                    .await
+                    .expect("planned")
+                    .collect()
+                    .await
+                    .expect("deleted");
+                assert_eq!(update_count(&deleted), 1, "{case}: the count of `w = 13`");
+                stored.remove(&103);
+                assert_eq!(
+                    scan_ids(&provider).await,
+                    stored.iter().copied().collect::<Vec<_>>(),
+                    "{case}: the rows left by `w = 13`"
+                );
+                assert_eq!(
+                    provider.take_delete_scan_files(),
+                    (1, 1),
+                    "{case}: the files `w = 13` read and skipped"
+                );
             }
         }
     }

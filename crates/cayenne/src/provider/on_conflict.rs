@@ -487,9 +487,10 @@ pub(crate) struct InlineAwareDeletionSink {
 /// dropped. The second is the statement's delete as it is on any other table,
 /// predicate unchanged, so a key list or a delete of every row costs what it
 /// always did. Every stored row it can still match is one a scan shows, so its
-/// count is the statement's. A volatile predicate could match a hidden row the
-/// second time it is asked, so with one the second delete is narrowed to the
-/// rows a scan shows, and each row is asked once.
+/// count is the statement's. A predicate that answers anew ([`answers_anew`])
+/// could match a hidden row the second time it is asked, so with one the
+/// second delete is narrowed to the rows a scan shows, and each row is asked
+/// once.
 ///
 /// When the first delete fails the statement fails and no scan sees a change.
 /// When the second fails, the hidden rows the first removed stay removed, which
@@ -528,12 +529,12 @@ impl StatementDeletionSink {
                 .delete_from(Arc::clone(&context))
                 .await?;
         }
-        // A volatile predicate (`random() < 0.5`) answers anew each time it is
-        // asked, so left unchanged it would match, and count, hidden rows the
-        // first delete had asked about and passed over. It is asked once of
-        // each row: of the hidden rows above, and here of the rows a scan
-        // shows.
-        let only_shown = shown.filter(|_| self.filters.iter().any(Expr::is_volatile));
+        // A predicate that answers anew each time it is asked
+        // (`random() < 0.5`) would, left unchanged, match and count hidden
+        // rows the first delete had asked about and passed over. It is asked
+        // once of each row: of the hidden rows above, and here of the rows a
+        // scan shows.
+        let only_shown = shown.filter(|_| self.filters.iter().any(answers_anew));
         self.delete_where(only_shown).delete_from(context).await
     }
 }
@@ -569,6 +570,34 @@ impl DeletionSink for StatementDeletionSink {
         });
         super::write_lock_held::scope(write_guard, self.delete_hidden_then_shown(context)).await
     }
+}
+
+/// Whether `filter`, asked a second time of a row, could answer otherwise than
+/// the first.
+///
+/// It could when it calls, anywhere in its tree, a function that is not
+/// immutable: a volatile one (`random()`), or a stable one (`now()`), which
+/// each delete's plan would evaluate at its own instant. A statement's stable
+/// calls are folded to literals before its filters reach the table, so none is
+/// expected here. It could too when it holds a subquery, whose answer the
+/// first delete may change.
+pub(crate) fn answers_anew(filter: &Expr) -> bool {
+    use datafusion_common::tree_node::TreeNode;
+
+    filter
+        .exists(|expr| {
+            Ok(match expr {
+                Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_) => true,
+                Expr::ScalarFunction(call) => {
+                    call.func.signature().volatility != datafusion_expr::Volatility::Immutable
+                }
+                other => other.is_volatile_node(),
+            })
+        })
+        .unwrap_or(true)
 }
 
 /// The error of a `DELETE` statement on `table`, which has a retention period,
