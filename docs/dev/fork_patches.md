@@ -242,7 +242,7 @@ Upstream `56.0.0` has the patches of these pull requests, so their rows are drop
 spiceai/datafusion#235, #252, #262, #273, #277, #296, #312, #326, #335 and #338, with the
 `DataFusion` fixes backported beside #235. Their tests in this repository stay, most of them in
 `crates/runtime-datafusion/src/fork_backport_guards.rs`, and now guard the release. The fixes of
-#347, #348, #350 and #356, which no pin here carried, are upstream too.
+#347, #348, #350 and #356 are upstream too.
 
 Two patches have no row below: #315 supports `Decimal256` in `avg`, Parquet bloom filters and hash
 join keys, and #337 adds `Dialect::timestamp_at_time_zone_to_sql_with_input_type`, a
@@ -398,7 +398,6 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Statistics through a cast that only changes dictionary encoding keep NULL and distinct counts, bounds and a byte-size estimate, exact only where the keys index every value; projection statistics recognise a lossless cast by the input schema (spiceai/datafusion#325; apache/datafusion#25517, the part for casts without bounds, is upstream in `56.0.0`) | Losing all of it drops a column's statistics at such a cast, so plans that read them get worse. Losing only the exactness restriction would let an exact statistic answer a `COUNT` over a cast that runs out of keys | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
 | `HashTableAllocExt::insert_accounted` is `#[inline]` (spiceai/datafusion#325; not upstream) | Whether it inlines into the group-by hash tables that call it once per new group (`ArrowBytesMap::insert_if_new` for `GroupValuesBytes` and `GroupValuesBytesView`, `GroupValuesRows::intern`) depends again on how `datafusion-physical-plan` is split into codegen units: a release `spiced` at fork `27290ffca` called it out of line from all of those, where one at `1fbad07b10` inlined it, so a single-column string `GROUP BY` makes a call per new group: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table of a release `spiced` (`nm -C` lists no `insert_accounted` instantiated for `ArrowBytesMap` or `ArrowBytesViewMap`) and ClickBench q13 |
 | `GroupValuesPacked::intern` inserts a new group through `insert_group`, which is `#[cold]` and `#[inline(never)]` (spiceai/datafusion#325; not upstream) | With `insert_accounted` `#[inline]` (row above), the insert and its table growth inline into the per-row lookup loop, which grows (`GroupValuesPacked<u64>::intern` 484 → 820 bytes) and runs slower for every row that finds its group, so a packed `GROUP BY` of few groups over many rows costs more CPU: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table (an out-of-line `insert_group` instantiated for the packed keys) and the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs` |
-| A join reports only the input ordering it keeps (backport of apache/datafusion#25053; spiceai/datafusion#349) | Duplicate join keys restart the other side's order, but the join still reports it, so the sort above the join is left out and rows come back out of order | silent (wrong order) | **GAP** — no guard here yet; in the fork, the sort cases it adds to `joins.slt` |
 | A limit does not pass a window that reads all of its input, nor a window over a sort that keeps several partitions (backports of apache/datafusion#27532 and #26719; spiceai/datafusion#351 and #352) | The window sees only the rows of the limit: `count(*) OVER ()` returns the limit, and a group's later rows are numbered from 1 | silent (wrong data) | **GAP** — no guard here yet; in the fork, `window_limits.slt` |
 | A sort without a fetch over several partitions also keeps a key that is constant in each partition but differs between them (spiceai/datafusion#353). The grouping-set half is upstream (apache/datafusion#24422), as is the same rule for a sort with a fetch | A limit set on that sort later lets its partitions share one threshold without the constant, so a `UNION ALL` arm loses rows that sort first | silent (wrong data) | **GAP** — no guard here yet; in the fork, `partitioned_sort_without_fetch_keeps_a_constant_that_differs_between_partitions` and `union_topk_partition_constant.slt`. `test/spicescript/union-all-topk-arm-constant.yaml` guards the upstream half |
 | A TopK limit reaches only the aggregate it is for: not through a window, not into an aggregate below that one, and by the index of the sort column, not its name (ports of apache/datafusion#25066 and #27430; spiceai/datafusion#354) | An inner aggregate drops groups the query needs: `count(*) OVER ()` returns the limit, and `SELECT DISTINCT` over a `MIN` per group returns too few rows | silent (wrong data) | **GAP** — no guard here yet; in the fork, `aggregates_topk.slt` |
@@ -1003,7 +1002,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**111 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**110 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1037,8 +1036,8 @@ They are not equal in consequence; this is the order to close them in.
    [#14738](https://github.com/spiceai/spiceai/issues/14738)) have none: each needs
    a federated query whose pushed SQL a real engine answers differently without
    the patch, as the other unparser guards in `crates/data_components/src/federation.rs` do.
-4. `datafusion` fixes that came with the move to `56.0.0`, seventeen rows, all covered by the
-   fork's tests only: join orderings (spiceai/datafusion#349), limits and windows (#351, #352),
+4. `datafusion` fixes that came with the move to `56.0.0`, sixteen rows, all covered by the
+   fork's tests only: limits and windows (spiceai/datafusion#351, #352),
    the sort key of a `UNION ALL` arm (#353), TopK aggregation (#354), `TRY_CAST` filters (#355),
    a mark join passed up (#250), and #357's null-aware joins and parentheses in the unparser,
    null-aware keys in eager aggregation, correlated aggregates, `ANY`/`ALL`, filters above
