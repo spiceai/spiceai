@@ -756,7 +756,7 @@ impl Runtime {
     async fn remove_model(&self, m: &SpicepodModel) {
         // First, so a request never finds the capabilities without the handlers.
         let model_capabilities = self.model_capabilities();
-        let was_loaded = model_capabilities.write().await.remove(&m.name).is_some();
+        let had_capabilities = model_capabilities.write().await.remove(&m.name).is_some();
         if let Some(placements) = self.model_placements() {
             placements.stop_serving(&m.name);
         }
@@ -764,7 +764,7 @@ impl Runtime {
 
         let completion_llms = self.completion_llms();
         let mut llm_map = completion_llms.write().await;
-        llm_map.remove(&m.name);
+        let had_chat_handler = llm_map.remove(&m.name).is_some();
         drop(llm_map);
         self.chat_models_without_tools()
             .write()
@@ -793,7 +793,8 @@ impl Runtime {
 
         self.model_node_ranks().write().await.remove(&m.name);
 
-        // A model that failed to load was never counted.
+        // Routes register a chat handler without provider capabilities.
+        let was_loaded = had_capabilities || (m.route.is_some() && had_chat_handler);
         if !was_loaded {
             return;
         }
@@ -993,7 +994,7 @@ impl Runtime {
         // A load can take minutes: the control stream that brought the placement keeps serving.
         let rt = Arc::clone(self);
         tokio::spawn(async move {
-            rt.update_model(&model).await;
+            rt.update_model(&model, &model).await;
             rt.report_gpus().await;
         });
     }
@@ -1032,13 +1033,13 @@ impl Runtime {
             .await;
     }
 
-    async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {
+    async fn update_model(self: &Arc<Self>, current: &SpicepodModel, next: &SpicepodModel) {
         // First, so a load of the old configuration cannot register after it is removed.
-        self.model_loads.stop(&m.name).await;
+        self.model_loads.stop(&current.name).await;
         self.status
-            .update_model(&m.name, status::ComponentStatus::Refreshing);
-        self.remove_model(m).await;
-        self.load_model(m).await;
+            .update_model(&current.name, status::ComponentStatus::Refreshing);
+        self.remove_model(current).await;
+        self.load_model(next).await;
     }
 
     /// Returns the names of the models it loaded or reloaded.
@@ -1051,7 +1052,7 @@ impl Runtime {
         for model in &new_app.models {
             if let Some(current_model) = current_app.models.iter().find(|m| m.name == model.name) {
                 if current_model != model {
-                    self.update_model(model).await;
+                    self.update_model(current_model, model).await;
                     loaded.insert(model.name.clone());
                 }
             } else {
@@ -1116,7 +1117,7 @@ impl Runtime {
                     "Reloading model [{}] to apply a change to its tools",
                     model.name
                 );
-                self.update_model(model).await;
+                self.update_model(model, model).await;
             }
         }
     }

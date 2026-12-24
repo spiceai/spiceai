@@ -136,7 +136,7 @@ pub struct ModelRank {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct ModelRouteInfo {
-    /// How the route picks a target: `fallback`, `weighted` or `round_robin`.
+    /// The selection strategy is `fallback`, `weighted`, `round_robin` or `lowest_latency`.
     pub strategy: String,
 
     /// The route's targets, in the order the Spicepod lists them.
