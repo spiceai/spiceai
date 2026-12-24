@@ -34368,30 +34368,39 @@ impl CayenneTableProvider {
     /// the files. Only the instance that writes the dataset does this, and
     /// [`Self::quiesce`] waits for it.
     ///
-    /// A write's files stay unsketched until a statistics record names them,
-    /// so finding any means the instance that wrote them may have stopped
-    /// before its row count was recorded too: the record can count fewer
-    /// rows than are live. The writer stops serving the count as exact
-    /// before it serves any query, and records that durably before the
-    /// sketch; a later `Set` (a compaction or overwrite) restores it. The
-    /// count is distrusted on any instance that finds them, not only one
-    /// whose writes are admitted now: a writer whose lease is suspended at
-    /// open writes again on renewal without opening again, and a reader has
-    /// no better count to trust.
+    /// A write's files stay unsketched until a statistics record names them, so
+    /// finding any means the instance that wrote them may have stopped before
+    /// its row count was recorded too: the record can count fewer rows than are
+    /// live. Rows a write inlined leave no such file, so the count is also
+    /// compared with the rows the entries hold
+    /// ([`MetadataCatalog::row_count_misses_rows`]). The writer stops serving
+    /// the count as exact before it serves any query, and marks the record, if
+    /// there is one, before the sketch; every record after it is inexact too,
+    /// until one sets the count anew (a compaction or overwrite that knows it).
+    /// The count is distrusted on any instance that finds them, not only one
+    /// whose writes are admitted now: a writer whose lease is suspended at open
+    /// writes again on renewal without opening again, and a reader has no
+    /// better count to trust.
     async fn schedule_unsketched_files_sketch(&self) {
         if !self.data_in_object_native_location() || self.is_maintenance_closed() {
             return;
         }
-        match self
-            .catalog
-            .unsketched_files(&self.table_metadata.table_id)
-            .await
+        let table_id = &self.table_metadata.table_id;
+        // Unknown is treated as found: the count is distrusted until a
+        // record proves it.
+        let unsketched = !matches!(
+            self.catalog.unsketched_files(table_id).await,
+            Ok(keys) if keys.is_empty()
+        );
+        if !unsketched
+            && matches!(
+                self.catalog.row_count_misses_rows(table_id).await,
+                Ok(false)
+            )
         {
-            Ok(keys) if keys.is_empty() => return,
-            // Unknown is treated as found: the count is distrusted until a
-            // record proves it.
-            Ok(_) | Err(_) => self.arm_row_count_taint_retry(),
+            return;
         }
+        self.arm_row_count_taint_retry();
         let table = self.clone_for_write();
         tokio::spawn(async move {
             let _running = MaintenanceTickRunning::enter(&table.maintenance_ticks_running);
