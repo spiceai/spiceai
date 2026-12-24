@@ -1,0 +1,260 @@
+/*
+Copyright 2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+#![expect(
+    clippy::expect_used,
+    reason = "a failed set-up in a test should name itself and stop"
+)]
+
+//! What a caller of an `openai:` or `azure:` model gets when its endpoint refuses a request.
+//!
+//! The endpoint can be a gateway, a proxy or another server with the `OpenAI` API, which does not
+//! always send the `OpenAI` error body. A local server stands in for it.
+
+use std::sync::Arc;
+
+use async_openai::config::Config;
+use async_openai::error::{ApiError, OpenAIError};
+use async_openai::types::chat::{
+    ChatCompletionRequestUserMessageArgs, CreateChatCompletionRequest,
+    CreateChatCompletionRequestArgs,
+};
+use async_openai::types::embeddings::EmbeddingInput;
+use async_openai::types::responses::{CreateResponse, CreateResponseArgs};
+use chat_api::{ApiErrorKind, Chat};
+use llms::embeddings::Embed;
+use llms::openai::{
+    ChatBackend, Openai, embed::OpenaiEmbed, new_azure_client,
+    new_azure_client_with_token_provider, new_openai_client, new_openai_client_with_token_provider,
+};
+use llms::responses::Responses;
+use serde_json::json;
+use token_provider::{StaticTokenProvider, TokenProvider};
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn chat_request(stream: bool) -> CreateChatCompletionRequest {
+    CreateChatCompletionRequestArgs::default()
+        .model("m")
+        .stream(stream)
+        .messages([ChatCompletionRequestUserMessageArgs::default()
+            .content("hi")
+            .build()
+            .expect("user message")
+            .into()])
+        .build()
+        .expect("chat request")
+}
+
+fn response_request() -> CreateResponse {
+    CreateResponseArgs::default()
+        .model("m")
+        .input("hi")
+        .build()
+        .expect("response request")
+}
+
+fn api_error(error: OpenAIError, request: &str) -> ApiError {
+    match error {
+        OpenAIError::ApiError(error) => error,
+        other => panic!("{request}: expected an ApiError, got {other:?}"),
+    }
+}
+
+/// The one error that a completion, a streamed completion and a response all get from `model`.
+async fn refusal<C: Config + Clone + Send + Sync>(model: &Openai<C>) -> ApiError {
+    let completion = api_error(
+        model
+            .chat_request(chat_request(false))
+            .await
+            .expect_err("the endpoint refused the completion"),
+        "completion",
+    );
+    let Err(stream) = model.chat_stream(chat_request(true)).await else {
+        panic!("the endpoint refused the request, but a stream was returned");
+    };
+    let response = model
+        .responses_request(response_request())
+        .await
+        .expect_err("the endpoint refused the response");
+    for (request, error) in [("stream", stream), ("response", response)] {
+        assert_eq!(
+            api_error(error, request).to_string(),
+            completion.to_string(),
+            "{request}"
+        );
+    }
+    completion
+}
+
+/// The error every client of an `OpenAI` or Azure `OpenAI` model gets from an endpoint that
+/// answers with `status` and `body`: with a key, and with a workload identity token.
+async fn refusal_of_every_client(status: u16, body: &str) -> ApiError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .expect(12)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let token = || Arc::new(StaticTokenProvider::new("token".into())) as Arc<dyn TokenProvider>;
+    let model = || "gpt-4o-mini".to_string();
+
+    let error = refusal(
+        &new_openai_client(model(), Some(&uri), Some("key"), None, None, None)
+            .expect("OpenAI client"),
+    )
+    .await;
+    let others = [
+        refusal(
+            &new_openai_client_with_token_provider(
+                model(),
+                &uri,
+                token(),
+                None,
+                None,
+                None,
+                ChatBackend::ChatCompletions,
+            )
+            .expect("OpenAI client with a token"),
+        )
+        .await,
+        refusal(
+            &new_azure_client(
+                model(),
+                Some(&uri),
+                Some("2024-10-21"),
+                None,
+                None,
+                Some("key"),
+            )
+            .expect("Azure client"),
+        )
+        .await,
+        refusal(
+            &new_azure_client_with_token_provider(
+                model(),
+                &uri,
+                Some("2024-10-21"),
+                None,
+                token(),
+                ChatBackend::ChatCompletions,
+            )
+            .expect("Azure client with a token"),
+        )
+        .await,
+    ];
+    for other in others {
+        assert_eq!(other.to_string(), error.to_string());
+    }
+    error
+}
+
+/// A refusal keeps its status and message in the `OpenAI` shape with an unfamiliar `type`, with
+/// the error's fields at the top level, and in plain text.
+#[tokio::test]
+async fn a_refusal_keeps_its_status_and_message_in_every_shape() {
+    for (status, kind) in [
+        (401, ApiErrorKind::Authentication),
+        (403, ApiErrorKind::PermissionDenied),
+        (429, ApiErrorKind::RateLimited),
+    ] {
+        for body in [
+            r#"{"error":{"message":"refused","type":"throttled","param":null,"code":null}}"#,
+            r#"{"message":"refused","type":"throttled","param":null,"code":null}"#,
+            "refused\n",
+        ] {
+            let error = refusal_of_every_client(status, body).await;
+            assert_eq!(error.message, "refused", "{status} {body}");
+            assert_eq!(ApiErrorKind::of(&error), Some(kind), "{status} {body}");
+        }
+    }
+}
+
+/// `OpenAI`'s own errors reach the client field for field. An exhausted quota is a 429 that must
+/// not become a rate limit, and an unknown model keeps the `code` that names it.
+#[tokio::test]
+async fn an_openai_error_is_unchanged() {
+    for (status, r#type, param, code) in [
+        (429, "insufficient_quota", None, "insufficient_quota"),
+        (
+            404,
+            "invalid_request_error",
+            Some("model"),
+            "model_not_found",
+        ),
+        (
+            400,
+            "invalid_request_error",
+            Some("max_tokens"),
+            "unsupported_parameter",
+        ),
+    ] {
+        let body = json!({ "error": { "message": "refused", "type": r#type, "param": param, "code": code } });
+        let error = refusal_of_every_client(status, &body.to_string()).await;
+        assert_eq!(
+            (
+                error.message.as_str(),
+                error.r#type.as_deref(),
+                error.param.as_deref(),
+                error.code.as_deref()
+            ),
+            ("refused", Some(r#type), param, Some(code)),
+            "{status}"
+        );
+    }
+}
+
+/// An embedding still retries a rate limit whose error fields are at the top level. Its retry
+/// policy does not retry an error code it can read and does not list, so it must not read this one.
+#[tokio::test]
+async fn an_embedding_retries_a_rate_limit_it_cannot_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_string(
+            r#"{"message":"slow down","type":"requests","param":null,"code":"rate_limit_exceeded"}"#,
+        ))
+        .up_to_n_times(1)
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [{ "object": "embedding", "index": 0, "embedding": [0.5, 0.25] }],
+            "usage": { "prompt_tokens": 1, "total_tokens": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = new_openai_client(
+        "text-embedding-3-small".to_string(),
+        Some(&server.uri()),
+        Some("key"),
+        None,
+        None,
+        None,
+    )
+    .expect("OpenAI client");
+
+    let vectors = OpenaiEmbed::new(client, None)
+        .embed(EmbeddingInput::String("hi".to_string()))
+        .await
+        .expect("the second attempt is answered");
+    assert_eq!(*vectors, vec![vec![0.5_f32, 0.25]]);
+}

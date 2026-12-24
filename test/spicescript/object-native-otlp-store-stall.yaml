@@ -1,0 +1,110 @@
+name: object-native-otlp-store-stall
+duration: 136s
+tags: []
+description: >
+  One instance writes an OTLP logs dataset whose state location is an object
+  store with S3 Standard latency (`runtime.params.cayenne_vnext: enabled`).
+  While it takes exports, the store stops answering for longer than the
+  dataset's writer lease: the instance stops writing and starts to reload the
+  dataset. Once the store answers again the instance renews its lease, which
+  no other instance took, and writes on through the table it had while the
+  reload finishes and puts a new table in its place. Exports are in flight
+  the whole time, through the stall and through the reload. Every export the
+  instance acknowledged is then read, each record once, without a restart,
+  and again after one.
+
+sources:
+  lake: { kind: rustfs, latency: s3-standard }
+
+variants:
+  spiced: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-store-stall
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+steps:
+  - start: {}
+  # The first export loads the dataset.
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: first
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['10']] }
+
+  # Eight exporters send until well after the reload below: an export waits
+  # for its commit, so the stall holds each of them, and they send on once
+  # the store answers.
+  - background: { id: across, otlp-logs: { exports: 2500, records: 20 }, concurrency: 8 }
+  - sleep: 5s
+  # A writer stops writing once it cannot renew its 30 s lease within about
+  # 27.5 s of its last renewal, and the dataset reloads 30 s after that if no
+  # renewal has landed. The stall outlasts both, and it is a stall, not a
+  # refusal: the store accepts connections and answers none.
+  - pause-source: lake
+  - sleep: 75s
+  - unpause-source: lake
+  - assert-log: { contains: "Dataset 'otel_logs' \\(cayenne\\) writes again: its writer lease renewed [0-9.]+s after it could have lapsed, and no other instance took the lease meanwhile" }
+    eventually: 60s
+  # The reload registers the dataset a second time.
+  - assert-log: { contains: 'Accelerated Dataset otel_logs updating', count: { 'Dataset otel_logs registered \(otlp:logs\)': 2 } }
+    eventually: 120s
+  # One export through the table the reload registered.
+  - background: { id: after, otlp-logs: { exports: 1, records: 10 } }
+  - stop-background: after
+  # An export whose batch the table being replaced refused, or whose batch
+  # waited out the stall, may be refused as retryable; an exporter sends it
+  # again. Any other failure fails the step.
+  - stop-background: { id: across, allow: ['refused: (429|503) '] }
+
+  # The exporters were still sending after the reload, so exports were in
+  # flight when the new table took the place of the one they were sent to.
+  - query: >
+      SELECT (SELECT max("timestamp") FROM otel_logs WHERE split_part(body, '/', 2) = 'across')
+        > (SELECT min("timestamp") FROM otel_logs WHERE split_part(body, '/', 2) = 'after')
+        AS sent_through_the_reload
+    expect: { rows: [['true']] }
+  # Every acknowledged export is read, each of its records once, and no
+  # record of any export twice.
+  - &acknowledged_read
+    query: >
+      SELECT count(*) = ${captured.across_acked_records} AS acknowledged_read FROM otel_logs
+      WHERE split_part(body, '/', 2) = 'across'
+        AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.across_acked_exports})
+    expect: { rows: [['true']] }
+  - &each_once
+    query: >
+      SELECT count(*) = count(DISTINCT body) AS each_once,
+        count(*) FILTER (WHERE split_part(body, '/', 2) IN ('first', 'after')) AS first_and_after
+      FROM otel_logs
+    expect: { rows: [['true', '20']] }
+  # Enough exports were acknowledged for the check above to mean something.
+  - query: SELECT ${captured.across_acked_records} >= 20000 AS most_acknowledged
+    expect: { rows: [['true']] }
+
+  - restart: {}
+  - <<: *acknowledged_read
+    eventually: 60s
+  - *each_once

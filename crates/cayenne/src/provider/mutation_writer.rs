@@ -120,6 +120,20 @@ impl InlineMutationPolicy {
     }
 }
 
+impl CayenneTableProvider {
+    /// Whether an append's rows may be kept in this table's inline tier: not
+    /// in a table with a partition column or with retention delete filters,
+    /// whose appends are written as data files.
+    pub(crate) fn append_inline_policy(&self) -> InlineMutationPolicy {
+        InlineMutationPolicy::from_blocking_conditions([
+            false,
+            false,
+            self.metadata().partition_column.is_some(),
+            self.has_retention_delete_filters(),
+        ])
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InlineBatchBuffer {
     schema: SchemaRef,
@@ -1473,12 +1487,7 @@ impl<'a> AppendMutationWriter<'a> {
             has_on_conflict_deletions
         );
 
-        let inline_policy = InlineMutationPolicy::from_blocking_conditions([
-            false,
-            false,
-            self.table.metadata().partition_column.is_some(),
-            self.table.has_retention_delete_filters(),
-        ]);
+        let inline_policy = self.table.append_inline_policy();
 
         // Size estimate for the staged write. Populated from the inline buffer
         // whenever we attempt to inline first: an exact size when the buffer
@@ -1805,7 +1814,7 @@ impl<'a> AppendMutationWriter<'a> {
         // A refused index upload must precede any durable conflict deletion.
         let files = self.table.uncommitted_files().files(new_snapshot_id);
         let staged = async {
-            let full_text_run = self
+            let full_text_runs = self
                 .table
                 .stage_full_text_run(new_snapshot_id, new_snapshot_id, &files)
                 .await?;
@@ -1813,9 +1822,9 @@ impl<'a> AppendMutationWriter<'a> {
                 .table
                 .stage_lookup_runs(new_snapshot_id, &files)
                 .await?;
-            Ok((full_text_run, lookup_runs))
+            Ok((full_text_runs, lookup_runs))
         };
-        let (full_text_run, lookup_runs) = match staged.await {
+        let (full_text_runs, lookup_runs) = match staged.await {
             Ok(runs) => runs,
             Err(error) => {
                 self.table.uncommitted_files().forget(new_snapshot_id);
@@ -1873,7 +1882,7 @@ impl<'a> AppendMutationWriter<'a> {
             .record_written_snapshot_sequence(
                 new_snapshot_id,
                 new_sequence,
-                full_text_run.as_ref(),
+                &full_text_runs,
                 &lookup_runs,
             )
             .await?;

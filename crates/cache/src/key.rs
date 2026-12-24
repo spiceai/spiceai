@@ -171,8 +171,10 @@ impl<'a> CacheKey<'a> {
 
     /// Compute the raw cache key with no namespace mixed in. Use this for
     /// surfaces whose result is a pure function of the inputs and is safe
-    /// to share across all callers — most importantly the embeddings cache,
-    /// where `(model, input) -> embedding` is permission-independent.
+    /// to share across all callers. An embedding depends on its model's
+    /// `params` and endpoint as well, which the key leaves out, so each
+    /// model reads and writes the embeddings cache through a
+    /// [`ScopedCache`](crate::ScopedCache) of its own.
     #[must_use]
     pub fn as_raw_key<T: Hasher>(&self, mut hasher: T) -> RawCacheKey {
         self.hash_payload(&mut hasher);

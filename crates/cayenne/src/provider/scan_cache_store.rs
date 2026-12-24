@@ -34,9 +34,14 @@ pub(crate) trait StoreKey: Clone + Eq + Hash {
     fn file(&self) -> &Arc<str>;
 }
 
-/// Where a store's clock starts. Uses count up from here; a demoted entry takes
-/// a tick below every other (see [`Store::demote_files`]), counting down from here.
+/// Where a store's clock starts. Uses count up from here; an entry not used
+/// since it was kept or demoted has a tick below it.
 const CLOCK_START: u64 = 1 << 62;
+
+/// Where the ticks of unused entries start: a demoted entry takes a tick below
+/// every other (see [`Store::demote_files`]), counting down from here, and one
+/// kept unused (see [`Store::insert_unused`]) a tick counting up from here.
+const UNUSED_START: u64 = 1 << 61;
 
 struct StoreEntry<V> {
     value: V,
@@ -49,8 +54,10 @@ pub(crate) struct Store<K, V> {
     budget: usize,
     bytes: usize,
     clock: u64,
-    /// The tick the last demoted entry took; every use's tick is above it.
+    /// The tick the last demoted entry took; every other tick is above it.
     front: u64,
+    /// The tick the last entry kept unused took.
+    unused: u64,
     entries: HashMap<K, StoreEntry<V>>,
     /// `last_used` → key, oldest first.
     recency: BTreeMap<u64, K>,
@@ -64,7 +71,8 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
             budget,
             bytes: 0,
             clock: CLOCK_START,
-            front: CLOCK_START,
+            front: UNUSED_START,
+            unused: UNUSED_START,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
             files: HashMap::new(),
@@ -81,7 +89,7 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     pub(crate) fn peek(&self, key: &K) -> Option<(&V, bool)> {
         self.entries
             .get(key)
-            .map(|entry| (&entry.value, entry.last_used < CLOCK_START))
+            .map(|entry| (&entry.value, entry.last_used < UNUSED_START))
     }
 
     /// The value under `key`, which becomes the most recently used entry.
@@ -104,7 +112,39 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
         self.remove(&key);
         self.make_room(bytes);
         let now = self.tick();
-        self.recency.insert(now, key.clone());
+        self.link(key, value, bytes, now);
+        true
+    }
+
+    /// Keeps `value`, which costs `bytes`, under `key` as an entry no run has
+    /// used: evicted after the demoted entries and those kept unused before it,
+    /// and ahead of every used one, until a use moves it back. Makes room only by
+    /// evicting such entries. Returns whether it was kept: not when used entries
+    /// fill the budget, nor when `key` has an entry, which stays as it is.
+    pub(crate) fn insert_unused(&mut self, key: K, value: V, bytes: usize) -> bool {
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        let room = self.budget.saturating_sub(self.bytes);
+        let mut freed = 0;
+        for unused in self.recency.range(..CLOCK_START).map(|(_, key)| key) {
+            if room + freed >= bytes {
+                break;
+            }
+            freed += self.entries.get(unused).map_or(0, |entry| entry.bytes);
+        }
+        if room + freed < bytes {
+            return false;
+        }
+        self.make_room(bytes);
+        self.unused += 1;
+        self.link(key, value, bytes, self.unused);
+        true
+    }
+
+    /// Indexes `key`'s entry, last used at `last_used`, for which there is room.
+    fn link(&mut self, key: K, value: V, bytes: usize, last_used: u64) {
+        self.recency.insert(last_used, key.clone());
         self.files
             .entry(key.table())
             .or_default()
@@ -116,11 +156,10 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
             StoreEntry {
                 value,
                 bytes,
-                last_used: now,
+                last_used,
             },
         );
         self.bytes += bytes;
-        true
     }
 
     /// Bounds the store by `budget`, evicting what no longer fits.
@@ -316,6 +355,50 @@ mod tests {
             "an entry larger than the budget is not kept"
         );
         assert_eq!(store.bytes(), 300);
+    }
+
+    /// An entry kept unused makes room only by evicting demoted entries, then
+    /// those kept unused before it; a use puts it among the used ones.
+    #[test]
+    fn an_entry_kept_unused_never_evicts_a_used_one() {
+        let mut store = Store::new(400);
+        for file in ["a", "b", "c"] {
+            assert!(store.insert(key(1, file, 0), 0, 100));
+        }
+        assert!(store.insert_unused(key(1, "d", 0), 0, 100));
+        assert!(store.insert_unused(key(1, "e", 0), 0, 100));
+        assert_eq!(
+            names(store.eviction_order()),
+            ["1/e/0", "1/a/0", "1/b/0", "1/c/0"],
+            "e took the room of d, the only entry not used"
+        );
+        assert!(
+            !store.insert_unused(key(1, "f", 0), 0, 101),
+            "evicting every unused entry leaves too little room"
+        );
+        assert!(
+            !store.insert_unused(key(1, "a", 0), 1, 1),
+            "a used entry stays under its key"
+        );
+        assert_eq!(store.peek(&key(1, "a", 0)), Some((&0, false)));
+        assert_eq!(
+            store.peek(&key(1, "e", 0)),
+            Some((&0, false)),
+            "an unused entry is not a demoted one"
+        );
+        store.demote_files(1, &HashSet::from(["b"]));
+        assert_eq!(
+            names(store.eviction_order()),
+            ["1/b/0", "1/e/0", "1/a/0", "1/c/0"]
+        );
+        assert_eq!(store.peek(&key(1, "b", 0)), Some((&0, true)));
+        assert!(store.insert_unused(key(1, "f", 0), 0, 100));
+        assert_eq!(store.get(&key(1, "e", 0)), Some(0));
+        assert_eq!(
+            names(store.eviction_order()),
+            ["1/f/0", "1/a/0", "1/c/0", "1/e/0"]
+        );
+        assert_eq!((store.len(), store.bytes()), (4, 400));
     }
 
     /// The entries, a table's file index and a file's keys give their
