@@ -897,6 +897,156 @@ async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
     );
 }
 
+/// spiceai/datafusion#355. `TRY_CAST` returns NULL for the year 2500, which
+/// nanoseconds cannot hold, and the filter drops that row. Limit pruning counted
+/// it as a match, read only the first row group and returned one row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT arrow_cast(arrow_cast(s, 'Timestamp(Second, None)'), \
+                 'Timestamp(Microsecond, None)') AS ts FROM (VALUES (1, 946684800), \
+                 (2, 16725225600), (3, 978307200), (4, 978393600)) v(i, s) ORDER BY i) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(TRY_CAST(ts AS TIMESTAMP(9))) FROM (SELECT ts FROM t WHERE \
+             TRY_CAST(ts AS TIMESTAMP(9)) <> TIMESTAMP '1970-01-01 00:00:00.0000001' LIMIT 2)"
+        )
+        .await,
+        Ok(owned(&["2"]))
+    );
+}
+
+/// spiceai/datafusion#262, for the class apache/datafusion#23095 tracks.
+/// `unwrap_cast` rewrote `CAST(price AS BIGINT) = 173665` over a `DECIMAL(15, 2)`
+/// column into `price = 173665.00`, as if a cast that truncates two fractional
+/// digits kept every value apart; the filter then kept only a row equal to the
+/// literal instead of the four whose truncated value is 173665 (#14969). A cast
+/// to a decimal of smaller scale rounds the same way. The cast to a larger scale
+/// is the control: it is injective, so that filter is still folded onto the
+/// column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_decimal_cast_that_drops_digits_keeps_the_cast() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE decimal_narrow(k INT, price DECIMAL(15, 2)) AS VALUES \
+          (1, 173664.94), (2, 173665.29), (3, 173665.47), (4, 173665.73), \
+          (5, 173665.91), (6, 173666.04), (7, 205623.50), (8, 193846.25)",
+        ],
+    )
+    .await;
+    let cases: [(&str, &[&str]); 8] = [
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) = 173665 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) > 173664 \
+             AND CAST(price AS BIGINT) < 173666 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <= 173665 ORDER BY k",
+            &["1", "2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <> 173665 ORDER BY k",
+            &["1", "6", "7", "8"],
+        ),
+        // Two members, because the simplifier folds a one-member list into `=`
+        // before the IN-list guard is consulted.
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS INT) IN (173665, 173666) ORDER BY k",
+            &["2", "3", "4", "5", "6"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 0)) = 173665 ORDER BY k",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 1)) = CAST(173665.5 AS DECIMAL(15, 1)) ORDER BY k",
+            &["3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4)) ORDER BY k",
+            &["2"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+    let plan = answer(
+        &ctx,
+        "EXPLAIN SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4))",
+    )
+    .await
+    .expect("explain runs")
+    .join("\n");
+    let filter = plan
+        .lines()
+        .find(|line| line.contains("Filter: "))
+        .expect("the logical plan keeps a Filter");
+    assert!(
+        filter.contains("decimal_narrow.price = ") && !filter.contains("CAST("),
+        "the widening cast still folds onto the column:\n{plan}"
+    );
+}
+
+/// spiceai/datafusion#283. A grouped `TopK` aggregation sizes its hash table and
+/// heap to the groups it sees, not to its `LIMIT`, so a `LIMIT` far above the
+/// row count still answers. Unpatched, a `LIMIT` this large fails at once on a
+/// capacity overflow, before anything is allocated.
+#[tokio::test(flavor = "multi_thread")]
+async fn topk_aggregation_with_a_limit_far_above_its_groups_answers() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE topk_large_limit(s VARCHAR, y BIGINT) AS VALUES ('a', 1), ('b', 3), ('b', 4), ('c', 2)"],
+    )
+    .await;
+    let limit = i64::MAX;
+    for (sql, expected) in [
+        (
+            format!("SELECT DISTINCT s FROM topk_large_limit ORDER BY s DESC LIMIT {limit}"),
+            owned(&["c", "b", "a"]),
+        ),
+        (
+            format!(
+                "SELECT s, max(y) FROM topk_large_limit GROUP BY s ORDER BY max(y) DESC NULLS LAST LIMIT {limit}"
+            ),
+            owned(&["b,4", "c,2", "a,1"]),
+        ),
+    ] {
+        let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+            .await
+            .expect("plan")
+            .join("\n");
+        assert!(
+            plan.contains(&format!("lim=[{limit}]")),
+            "the query must plan a TopK aggregation:\n{plan}"
+        );
+        assert_eq!(answer(&ctx, &sql).await, Ok(expected), "{sql}");
+    }
+}
+
 /// spiceai/datafusion#327, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in
