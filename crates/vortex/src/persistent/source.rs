@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 use std::fmt::Formatter;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -48,6 +47,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
+use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use super::opener::contains_dynamic_filter;
 use super::opener::open_vortex_file;
@@ -88,7 +88,7 @@ pub struct VortexSource {
     /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
     layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
     /// Shared full-file natural split ranges keyed by path.
-    natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
+    natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     /// Per file, the static filter conjuncts its footer statistics prove TRUE for
     /// every row, shared by every split of the scan (see `proven_true`).
     proven_true_by_file: ProvenByFile,
