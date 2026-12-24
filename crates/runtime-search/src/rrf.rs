@@ -2018,13 +2018,18 @@ mod tests {
             ))
             .expect("rrf plans");
 
+        let score_column = provider
+            .schema()
+            .index_of(super::RRF_FUSED_SCORE_COLUMN_NAME)
+            .expect("a fused score");
+
         // Two sources rank the row first: 2 / (60 + 1), times 1 - age / 100.
         for (age_secs, expected) in [(0_u64, 2.0 / 61.0), (50, 1.0 / 61.0), (100, 0.0)] {
             let mut state = ctx.state();
             let started = UNIX_EPOCH + Duration::from_secs(ROW_TIME_SECS + age_secs);
             state.execution_props_mut().query_execution_start_time = Some(started.into());
             let plan = provider
-                .scan(&state, Some(&[0]), &[], None)
+                .scan(&state, Some(&[score_column]), &[], None)
                 .await
                 .expect("rrf scans");
             let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
