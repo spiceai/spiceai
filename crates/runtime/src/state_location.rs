@@ -117,17 +117,18 @@ async fn run_check<F, Fut>(
                 };
                 status.update_component_status(STATUS_KEY, ComponentStatus::Ready);
                 check.pass(role);
-                match replica {
-                    Some(message) => tracing::info!("{message}"),
+                if let Some(message) = replica {
+                    tracing::info!("{message}");
+                } else {
                     // A dataset records its state only once it opens the
                     // location, after the check passes, so the line waits for
                     // the runtime to declare what its datasets keep there.
-                    None => tokio::select! {
+                    tokio::select! {
                         () = check.wait_declared() => {
                             tracing::info!("{}", passed_message(check.location(), &check.features()));
                         }
                         () = shutdown.cancelled() => {}
-                    },
+                    }
                 }
                 return;
             }
