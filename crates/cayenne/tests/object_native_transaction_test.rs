@@ -791,7 +791,7 @@ async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() 
     faults.arm(
         Op::Cas,
         move |path: &Path| path == &orders_head_path,
-        Fault::Hold,
+        Fault::Stall,
     );
     let flight = tokio::spawn({
         let catalog = Arc::clone(&catalog);
@@ -841,4 +841,97 @@ async fn a_transaction_in_a_deferred_scope_waits_out_a_group_commit_in_flight() 
         published(&catalog, &orders, &audit).await,
         [Some(5), Some(6)]
     );
+}
+
+/// The commit of a transaction across datasets is recorded, and the record
+/// that applies it on one of them cannot be uploaded before the head that
+/// names it. That change is known not to have committed, but the dataset must
+/// not go on without it: its part of the transaction would stay unapplied,
+/// with its table reserved, until a restart. Its log reads its state back
+/// instead, which applies the recorded commit.
+#[tokio::test]
+async fn a_recorded_commit_whose_record_cannot_be_uploaded_is_still_applied() {
+    // The upload and both of its retries are refused.
+    recorded_commit_is_applied_while_records_cannot_be_uploaded(0, 3).await;
+}
+
+/// The same with the payload of the record that applies the commit held by
+/// the head that commits it: the object beside that head cannot be written,
+/// and the recorded commit applies to both datasets all the same.
+#[tokio::test]
+async fn a_recorded_commit_whose_payload_object_cannot_be_written_is_still_applied() {
+    recorded_commit_is_applied_while_records_cannot_be_uploaded(
+        object_store_occ::headlog::HeadLogConfig::default().newest_payload_max_bytes,
+        1,
+    )
+    .await;
+}
+
+async fn recorded_commit_is_applied_while_records_cannot_be_uploaded(
+    newest_payload_max_bytes: usize,
+    refusals: usize,
+) {
+    let (faults, _store, catalog, orders, audit) = setup_with(NativeCatalogConfig {
+        // Every record's payload is an object of its own.
+        log: object_store_occ::headlog::HeadLogConfig {
+            spill_above_bytes: 32,
+            newest_payload_max_bytes,
+            ..object_store_occ::headlog::HeadLogConfig::default()
+        },
+        publish_attempts: 2,
+        retry_delay: std::time::Duration::from_millis(10),
+        ..NativeCatalogConfig::default()
+    })
+    .await;
+    let records = catalog
+        .dataset_log("orders")
+        .expect("orders has a log")
+        .join("records");
+    let is_record = move |path: &Path| path.prefix_matches(&records);
+
+    faults.arm(Op::Create, is_decision, Fault::Hold);
+    let transaction = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let (orders, audit) = (orders.clone(), audit.clone());
+        async move { catalog.commit_publications(&across(&orders, &audit)).await }
+    });
+    let decision = tokio::time::timeout(std::time::Duration::from_secs(20), faults.wait_held(None))
+        .await
+        .expect("the transaction records its decision");
+    let refused = |faults: &FaultStore| {
+        faults
+            .blocked()
+            .iter()
+            .filter(|(path, _, _)| is_record(path))
+            .count()
+    };
+    assert_eq!(refused(&faults), 0, "both datasets prepared");
+    faults.fail_while(Op::Create, is_record.clone());
+    faults.deliver(decision).await.expect("the decision lands");
+    faults.respond(decision).expect("release its response");
+    // Reported either way: what matters is that the recorded commit applies.
+    let _reported = tokio::time::timeout(std::time::Duration::from_secs(20), transaction)
+        .await
+        .expect("the transaction answers")
+        .expect("the transaction's task");
+    assert!(
+        refused(&faults) >= refusals,
+        "premise: at least {refusals} uploads of a record of orders were refused: {}",
+        refused(&faults)
+    );
+    faults.clear_rules();
+
+    let started = std::time::Instant::now();
+    while published(&catalog, &orders, &audit).await != [Some(5), Some(6)] {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the recorded commit must apply to both datasets: {:?}",
+            published(&catalog, &orders, &audit).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    catalog
+        .commit_publications(&[publication(&orders, "orders-later", 7)])
+        .await
+        .expect("the dataset's table is no longer reserved");
 }

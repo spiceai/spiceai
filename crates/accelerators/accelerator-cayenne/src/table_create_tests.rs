@@ -2023,7 +2023,8 @@ async fn inline_stats(
 ///
 /// The inline tier is filled while its flush caps are raised out of reach, the
 /// state a flush that stopped moving rows leaves behind. The table is then
-/// reopened with the default caps, as a restart would, and scanned once.
+/// reopened, as a restart would, with flush caps about a quarter of the tier's
+/// rows, and scanned once.
 /// Decoding the whole inline tier into the inline view cache takes about six
 /// times its stored bytes for these rows, and nothing bounded it, so a large
 /// enough tier exhausted the process at every start. After the reopen and a
@@ -2099,7 +2100,20 @@ async fn reopening_a_large_inline_tier_keeps_the_inline_cache_within_budget() {
     let budget_bytes =
         u64::try_from(stats.ipc_bytes).expect("non-negative") * BUDGET_PER_STORED_BYTE;
 
-    let reopened = log_table(base.path(), name, &[]);
+    // The reopened table's flush caps are set, so that the tier is over them
+    // on every host. Left unset they follow the host's memory and the class
+    // of its storage, and on a host with enough memory and a local SSD they
+    // are above this tier's rows: the reopen then has nothing to flush, and
+    // the scan decodes the whole tier into the cache.
+    let reopened = log_table(
+        base.path(),
+        name,
+        &[
+            ("cayenne_inline_flush_max_rows", "65536"),
+            ("cayenne_inline_flush_max_segments", "256"),
+            ("cayenne_inline_flush_max_bytes", "67108864"),
+        ],
+    );
     let accelerator = Arc::new(CayenneAccelerator::new());
     let table = create_with(&accelerator, &reopened, log_rows::schema())
         .await
