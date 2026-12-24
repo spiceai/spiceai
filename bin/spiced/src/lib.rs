@@ -1456,6 +1456,28 @@ impl DeploymentNote {
     }
 }
 
+async fn executor_spicepod(path: &Path) -> Result<Option<App>> {
+    match AppBuilder::build_from_path(path).await {
+        Ok(app) => Ok(Some(app)),
+        // An executor can use an instance directory without a local manifest.
+        // A missing dependency or a dangling manifest symlink must still fail.
+        Err(error)
+            if error.is_spicepod_missing()
+                && path.is_dir()
+                && ["spicepod.yaml", "spicepod.yml"].iter().all(|file| {
+                    path.join(file)
+                        .symlink_metadata()
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(Error::UnableToConstructSpiceApp {
+            source: Box::new(source),
+        }),
+    }
+}
+
 /// Load the spicepod and apply `--set-runtime` overrides.
 ///
 /// Called from `main` before the multi-thread runtime is built, so
@@ -1477,12 +1499,9 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
         // If a spicepod is explicitly provided, load just the runtime config (e.g. flight rate
         // limits, telemetry) while using a default App for datasets/catalogs (those come from
         // the scheduler via the cluster protocol).
-        if let Some(ref path) = args.spicepod {
-            let built_app = AppBuilder::build_from_path(path.clone())
-                .await
-                .map_err(|source| Error::UnableToConstructSpiceApp {
-                    source: Box::new(source),
-                })?;
+        if let Some(ref path) = args.spicepod
+            && let Some(built_app) = executor_spicepod(path).await?
+        {
             let mut app = App::default();
             // Retain local Flight, telemetry, and CPU config. An executor is the
             // deployment shape most likely to be running under a CPU request, so
@@ -2193,6 +2212,39 @@ mod tests {
 
         let args = Args::parse_from(["spiced"]);
         assert!(!tolerates_missing_spicepod(&args, &error, false));
+    }
+
+    #[tokio::test]
+    async fn executor_accepts_an_empty_directory_and_applies_overrides() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let args = Args::parse_from([
+            "spiced",
+            "--scheduler-address",
+            "http://127.0.0.1:50051",
+            "--set-runtime",
+            "zero_data_retention=enabled",
+            dir.path().to_str().expect("path"),
+        ]);
+        let app = super::build_app(&args)
+            .await
+            .expect("empty executor directory")
+            .app
+            .expect("executor app");
+        assert!(app.runtime.zero_data_retention.is_enabled());
+
+        let path = dir.path().join("spicepod.yml");
+        assert!(super::executor_spicepod(&path).await.is_err());
+        std::fs::write(&path, "runtime: [").expect("write");
+        assert!(super::build_app(&args).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_rejects_a_dangling_manifest_symlink() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::os::unix::fs::symlink("missing.yaml", dir.path().join("spicepod.yaml"))
+            .expect("symlink");
+        assert!(super::executor_spicepod(dir.path()).await.is_err());
     }
 
     #[tokio::test]
