@@ -61,8 +61,10 @@ steps:
     expect: { rows: [['0']] }
 
   # 10 and 20, then 5 and 200 in the row group without minimum and maximum.
-  - query: SELECT min(b) AS lo, max(b) AS hi FROM no_bounds
-    expect: { rows: [['5', '200']] }
+  - query: SELECT min(b) AS lo FROM no_bounds
+    expect: { rows: [['5']] }
+  - query: SELECT max(b) AS hi FROM no_bounds
+    expect: { rows: [['200']] }
   - query: SELECT b FROM no_bounds WHERE b > 100
     expect: { rows: [['200']] }
 

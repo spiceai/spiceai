@@ -2097,6 +2097,47 @@ async fn sorted_parquet_files_with_null_stay_in_order() {
     );
 }
 
+/// spiceai/datafusion#361. Files that are grouped by partition were regrouped by
+/// their bounds, so the files of one partition were read in two groups and
+/// `GROUP BY` returned the partition twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_grouped_by_partition_are_not_regrouped_by_statistics() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        let options = config.options_mut();
+        options.execution.target_partitions = 2;
+        options.execution.split_file_groups_by_statistics = true;
+        options.optimizer.preserve_file_partitions = 1;
+    });
+    for (partition, file, value) in [(1, "0", 1), (1, "1", 2), (2, "0", 3), (2, "1", 4)] {
+        let partition = dir.path().join(format!("d={partition}"));
+        std::fs::create_dir_all(&partition).expect("partition directory");
+        write_parquet(
+            &ctx,
+            &format!("SELECT CAST({value} AS BIGINT) AS b"),
+            &partition.join(format!("{file}.parquet")),
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE regrouped (b BIGINT, d INT) STORED AS PARQUET \
+             PARTITIONED BY (d) WITH ORDER (b ASC) LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT d, count(*) FROM regrouped GROUP BY d ORDER BY d"
+        )
+        .await,
+        Ok(owned(&["1,2", "2,2"]))
+    );
+}
+
 /// spiceai/datafusion#361, a backport of apache/datafusion#25228. A row group of
 /// only `NaN` has no minimum and maximum, and the file was given those of its
 /// other row groups.
