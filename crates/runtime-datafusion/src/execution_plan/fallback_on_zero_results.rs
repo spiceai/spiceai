@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
@@ -295,6 +295,11 @@ impl ExecutionPlan for FallbackOnZeroResultsScanExec {
 /// source may reject any other filter it is handed, and the residuals apply it
 /// anyway. The result is cast to the accelerated input schema so a projection
 /// that omitted a filter column still matches the caller's output.
+///
+/// The caller's projection indexes the accelerated table's schema, which is
+/// narrower than, or ordered differently from, the source's when `refresh_sql`
+/// selects a subset of columns. It is therefore re-resolved against the source
+/// by column name; see [`federated_projection`].
 async fn scan_fallback_plan(
     federated_provider: &dyn TableProvider,
     scan_params: TableScanParams,
@@ -302,6 +307,14 @@ async fn scan_fallback_plan(
     output_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut fallback_scan_params = if keep_filters.is_empty() {
+        let mut scan_params = scan_params;
+        if scan_params.projection.is_some() {
+            scan_params.projection = Some(federated_projection(
+                &federated_provider.schema(),
+                &output_schema,
+                &scan_params.filters,
+            ));
+        }
         scan_params
     } else {
         scan_params
@@ -314,6 +327,43 @@ async fn scan_fallback_plan(
         .scan_and_optimize(federated_provider, &residual)
         .await?;
     Ok(Arc::new(SchemaCastScanExec::new(plan, output_schema)) as Arc<dyn ExecutionPlan>)
+}
+
+/// The source columns a projected fallback scan reads, as indices into
+/// `federated_schema`.
+///
+/// A projection handed to the accelerated table indexes the accelerated
+/// schema. When `refresh_sql` selects a subset of the source's columns
+/// (`SELECT id, status` over `(id, city, status)`), index 1 names `status` in
+/// the accelerated schema but `city` in the source's, so reusing the indices
+/// reads the wrong source column: the by-name output cast then yields nulls,
+/// and a residual filter on `status` fails to resolve. Each column is resolved
+/// by name instead: every column of `output_schema` (the accelerated scan's
+/// projected output) and every column a residual filter references, in that
+/// order, each once. A name the source lacks is left out; the output cast
+/// fills it as it would any missing column.
+fn federated_projection(
+    federated_schema: &Schema,
+    output_schema: &Schema,
+    filters: &[Expr],
+) -> Vec<usize> {
+    let output_columns = output_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str());
+    let filter_columns = filters
+        .iter()
+        .flat_map(Expr::column_refs)
+        .map(|column| column.name.as_str());
+    let mut projection = Vec::new();
+    for name in output_columns.chain(filter_columns) {
+        if let Ok(index) = federated_schema.index_of(name)
+            && !projection.contains(&index)
+        {
+            projection.push(index);
+        }
+    }
+    projection
 }
 
 /// The filters `provider` accepts for pushdown, in their original order.
@@ -594,6 +644,182 @@ mod tests {
             assert_eq!(
                 b.iter().flatten().collect::<Vec<_>>(),
                 vec!["four", "five", "six"]
+            );
+        }
+    }
+
+    /// `refresh_sql` selecting a subset of the source's columns: the
+    /// accelerated schema is narrower than the source's, so the fallback must
+    /// resolve the caller's projection by column name, not by index.
+    mod projected_refresh_sql {
+        use arrow::util::display::array_value_to_string;
+        use datafusion::{
+            catalog::{MemTable, TableProvider},
+            logical_expr::{col, lit},
+        };
+        use datafusion_datasource::{memory::MemorySourceConfig, source::DataSourceExec};
+
+        use super::*;
+
+        /// The source table, `people(id, city, status)`.
+        fn source_schema() -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("city", DataType::Utf8, true),
+                Field::new("status", DataType::Utf8, true),
+            ]))
+        }
+
+        fn source() -> Arc<dyn TableProvider> {
+            let batch = RecordBatch::try_new(
+                source_schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                    Arc::new(StringArray::from(vec![
+                        "Seattle", "Seattle", "Portland", "Portland",
+                    ])),
+                    Arc::new(StringArray::from(vec![
+                        "active", "inactive", "active", "banned",
+                    ])),
+                ],
+            )
+            .expect("source batch");
+            Arc::new(MemTable::try_new(source_schema(), vec![vec![batch]]).expect("memtable"))
+        }
+
+        /// The accelerated schema of `SELECT <columns> FROM people`.
+        fn accelerated_schema(columns: &[&str]) -> SchemaRef {
+            let source = source_schema();
+            Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|name| source.field_with_name(name).expect("source column").clone())
+                    .collect::<Vec<_>>(),
+            ))
+        }
+
+        /// The rows the fallback returns when the accelerated scan of
+        /// `accelerated`, projected onto `projection`, is empty.
+        async fn fallback_rows(
+            accelerated: &SchemaRef,
+            projection: Vec<usize>,
+            filters: Vec<Expr>,
+        ) -> (Vec<String>, Vec<Vec<String>>) {
+            let ctx = SessionContext::new();
+            let projected = Arc::new(accelerated.project(&projection).expect("projection"));
+            let empty_scan: Arc<dyn ExecutionPlan> = Arc::new(DataSourceExec::new(Arc::new(
+                MemorySourceConfig::try_new(&[vec![]], Arc::clone(&projected), None)
+                    .expect("memory exec"),
+            )));
+            let exec = FallbackOnZeroResultsScanExec::new(
+                TableReference::bare("people"),
+                empty_scan,
+                create_fallback_provider(source()),
+                TableScanParams {
+                    state: Arc::new(ctx.state()),
+                    projection: Some(projection),
+                    filters,
+                    limit: None,
+                },
+                static_keep_filters(vec![]),
+            );
+            let batches = datafusion::physical_plan::common::collect(
+                exec.execute(0, ctx.task_ctx()).expect("stream"),
+            )
+            .await
+            .expect("the fallback succeeds");
+            let names = exec
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            let mut rows = Vec::new();
+            for batch in &batches {
+                assert_eq!(batch.schema().fields().len(), projected.fields().len());
+                for row in 0..batch.num_rows() {
+                    rows.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| {
+                                assert!(!column.is_null(row), "the fallback returned a null");
+                                array_value_to_string(column, row).expect("display")
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            rows.sort();
+            (names, rows)
+        }
+
+        fn row(values: &[&str]) -> Vec<String> {
+            values.iter().map(ToString::to_string).collect()
+        }
+
+        /// `SELECT id, status FROM people`: `status` is index 1 of the
+        /// accelerated schema and index 2 of the source's.
+        #[tokio::test]
+        async fn point_lookup_reads_the_named_source_column() {
+            let accelerated = accelerated_schema(&["id", "status"]);
+            let (names, rows) =
+                fallback_rows(&accelerated, vec![0, 1], vec![col("id").eq(lit(4_i64))]).await;
+            assert_eq!(names, ["id", "status"]);
+            assert_eq!(rows, [row(&["4", "banned"])]);
+
+            let (names, rows) =
+                fallback_rows(&accelerated, vec![1, 0], vec![col("id").eq(lit(3_i64))]).await;
+            assert_eq!(names, ["status", "id"]);
+            assert_eq!(rows, [row(&["active", "3"])]);
+        }
+
+        /// A filter on a projected non-leading column resolves against the
+        /// source instead of failing with `No field named status`.
+        #[tokio::test]
+        async fn filter_on_a_projected_non_leading_column() {
+            let accelerated = accelerated_schema(&["id", "status"]);
+            let (names, rows) =
+                fallback_rows(&accelerated, vec![1], vec![col("status").eq(lit("banned"))]).await;
+            assert_eq!(names, ["status"]);
+            assert_eq!(rows, [row(&["banned"])]);
+        }
+
+        /// `SELECT status, id FROM people`: the subset is reordered relative
+        /// to the source, and the lookup column is not the leading one.
+        #[tokio::test]
+        async fn reordered_subset_maps_by_name() {
+            let accelerated = accelerated_schema(&["status", "id"]);
+            let (names, rows) =
+                fallback_rows(&accelerated, vec![0, 1], vec![col("id").eq(lit(4_i64))]).await;
+            assert_eq!(names, ["status", "id"]);
+            assert_eq!(rows, [row(&["banned", "4"])]);
+
+            let (_, rows) = fallback_rows(
+                &accelerated,
+                vec![1, 0],
+                vec![col("status").eq(lit("active"))],
+            )
+            .await;
+            assert_eq!(rows, [row(&["1", "active"]), row(&["3", "active"])]);
+        }
+
+        #[test]
+        fn federated_projection_resolves_names_once() {
+            let source = source_schema();
+            let output = accelerated_schema(&["status", "id"]);
+            assert_eq!(
+                federated_projection(
+                    &source,
+                    &output,
+                    &[col("id").eq(lit(1_i64)), col("city").eq(lit("Seattle"))],
+                ),
+                [2, 0, 1]
+            );
+            let missing = Schema::new(vec![Field::new("computed", DataType::Utf8, true)]);
+            assert_eq!(
+                federated_projection(&source, &missing, &[]),
+                Vec::<usize>::new()
             );
         }
     }
