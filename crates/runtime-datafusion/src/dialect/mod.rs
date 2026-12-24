@@ -268,16 +268,12 @@ fn array_function_agrees_in_duckdb(call: &ScalarFunction) -> bool {
         return true;
     }
     if name == "array_has" {
-        // A NULL is NULL here and false there in an empty array, and the engines do not
-        // agree on `-0.0` or on an array as the element.
+        // A NULL is NULL here and false there in an empty array.
         return call
             .args
             .get(1)
             .and_then(literal_value)
-            .is_some_and(|element| {
-                let data_type = element.data_type();
-                !element.is_null() && !data_type.is_floating() && !data_type.is_nested()
-            });
+            .is_some_and(|element| !element.is_null() && !element.data_type().is_nested());
     }
     DUCKDB_DIALECT.array_function_is_equivalent(name, &call.args)
 }

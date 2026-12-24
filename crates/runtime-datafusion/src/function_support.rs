@@ -2533,7 +2533,6 @@ mod tests {
             array_resize(col("a"), col("x"), lit(ScalarValue::Int64(None))),
             array_has(col("a"), col("x")),
             array_has(col("a"), lit(ScalarValue::Int64(None))),
-            array_has(col("f"), lit(0.0_f64)),
             array_has_any(col("a"), col("b")),
             array_has_all(col("a"), col("b")),
             array_max(col("a")),
@@ -2544,6 +2543,7 @@ mod tests {
         let same = [
             array_append(col("a"), col("x")),
             array_has(col("a"), lit(1_i64)),
+            array_has(col("f"), lit(0.5_f64)),
             array_length(col("a")),
             array_eq_any(col("a"), col("x")),
         ];
