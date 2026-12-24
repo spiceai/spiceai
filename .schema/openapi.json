@@ -11509,6 +11509,17 @@
             "type": "string",
             "description": "The source from which the model was loaded (e.g., `openai`, `spiceai`)"
           },
+          "placement": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelPlacement",
+                "description": "On a cluster scheduler, with `status=true`: each rank of the placement of a model the\nexecutors run, with the executor that holds it and its state. Absent for a model this\nnode runs itself."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "oneOf": [
               {
@@ -11553,6 +11564,47 @@
           "supports_responses_api": {
             "type": "boolean",
             "description": "Whether this model supports the Responses API"
+          }
+        }
+      },
+      "ModelPlacement": {
+        "type": "object",
+        "description": "Where a cluster's executors run a model, rank by rank. Rank 0 serves the model's requests.",
+        "required": [
+          "ranks"
+        ],
+        "properties": {
+          "ranks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelRank"
+            }
+          }
+        }
+      },
+      "ModelRank": {
+        "type": "object",
+        "description": "One rank of a model's placement.",
+        "required": [
+          "rank",
+          "status"
+        ],
+        "properties": {
+          "executor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The executor that holds the rank. Absent when no executor reports holding it."
+          },
+          "rank": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`ready`, `initializing`, `error`, or `missing` when no executor reports holding the rank."
           }
         }
       },
