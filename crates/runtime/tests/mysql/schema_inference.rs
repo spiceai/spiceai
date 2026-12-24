@@ -93,7 +93,7 @@ fn inventory_dataset(port: u16) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(RefreshMode::Changes),
         ..Acceleration::default()
     });

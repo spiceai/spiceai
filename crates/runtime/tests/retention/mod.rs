@@ -43,7 +43,7 @@ fn make_spiceai_dataset(path: &str, name: &str, engine: &str, retention_sql: &st
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         retention_sql: Some(retention_sql.to_string()),
         retention_check_enabled: true,
         retention_check_interval: Some("200ms".to_string()),
@@ -369,7 +369,7 @@ SET
             dataset.time_format = Some(TimeFormat::Timestamptz);
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 engine: Some("cayenne".to_string()),
                 refresh_mode: Some(RefreshMode::Append),
                 refresh_check_interval: Some("200ms".to_string()),

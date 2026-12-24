@@ -8681,7 +8681,7 @@ mod tests {
         let accelerator = CayenneAccelerator::new();
         let named = |engine: Option<&str>| spicepod::acceleration::Acceleration {
             engine: engine.map(ToString::to_string),
-            mode: spicepod::acceleration::Mode::File,
+            mode: Some(spicepod::acceleration::Mode::File),
             ..Default::default()
         };
 
