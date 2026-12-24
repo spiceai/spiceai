@@ -964,6 +964,10 @@ impl CpuBudget {
                 self.cayenne_compaction_permits(),
             ),
             (
+                "cayenne_compaction_merge_groups",
+                self.cayenne_compaction_merge_groups(),
+            ),
+            (
                 "cayenne_upload_concurrency",
                 self.cayenne_upload_concurrency(),
             ),
@@ -981,6 +985,7 @@ impl CpuBudget {
                 "cluster_executor_concurrent_tasks",
                 self.cluster_executor_concurrent_tasks(),
             ),
+            ("warm_tier_reader_threads", self.warm_tier_reader_threads()),
         ]
     }
 
@@ -1530,6 +1535,27 @@ impl CpuBudget {
         self.cores
     }
 
+    /// Most merge groups one Cayenne compaction pass encodes side by side: a
+    /// sixth of the cores, from 1 to 4.
+    ///
+    /// A pass's merge and encode run on one writer, at about a core's worth of
+    /// input per second whatever the pass picked, so under sustained ingest the
+    /// writer, not the pick, bounds how fast small files are merged. Each group
+    /// costs roughly what a pass costs today, about four cores at peak, so a
+    /// sixth of the cores leaves most of them to ingest and queries; four
+    /// groups already cover a pick of the most files one merge takes.
+    #[must_use]
+    pub const fn cayenne_compaction_merge_groups(&self) -> usize {
+        let groups = self.cores / 6;
+        if groups < 1 {
+            1
+        } else if groups > 4 {
+            4
+        } else {
+            groups
+        }
+    }
+
     /// Default multipart-upload fan-out for a Cayenne table.
     #[must_use]
     pub const fn cayenne_upload_concurrency(&self) -> usize {
@@ -1627,6 +1653,23 @@ impl CpuBudget {
     #[must_use]
     pub const fn cluster_executor_concurrent_tasks(&self) -> usize {
         self.cores
+    }
+
+    /// Threads each warm tier runs its disk reads on. A read of a block in
+    /// the page cache is CPU work (a copy and a checksum), so about one thread
+    /// per core serves hits without leaving many more threads runnable than
+    /// cores. At least 16, the jobs one read spreads over, so a small budget
+    /// still overlaps 16 reads of a slow device; at most 64, the reads a
+    /// stalled disk may hold.
+    #[must_use]
+    pub const fn warm_tier_reader_threads(&self) -> usize {
+        if self.cores < 16 {
+            16
+        } else if self.cores > 64 {
+            64
+        } else {
+            self.cores
+        }
     }
 }
 
@@ -1781,6 +1824,27 @@ mod tests {
             assert_eq!(
                 smt_budget(cores, cores, cores).cayenne_keeps_small_tables_compacted(),
                 keeps,
+                "{cores} cores"
+            );
+        }
+    }
+
+    #[test]
+    fn cayenne_compaction_merge_groups_are_a_sixth_of_the_cores_from_one_to_four() {
+        for (cores, groups) in [
+            (1, 1),
+            (5, 1),
+            (6, 1),
+            (11, 1),
+            (12, 2),
+            (18, 3),
+            (23, 3),
+            (24, 4),
+            (64, 4),
+        ] {
+            assert_eq!(
+                budget(cores).cayenne_compaction_merge_groups(),
+                groups,
                 "{cores} cores"
             );
         }
@@ -2811,6 +2875,8 @@ mod tests {
                 ("ingest_runtime_worker_threads", 2),
                 ("max_concurrent_queries", 12),
                 ("cayenne_encode_permits", 1),
+                ("cayenne_compaction_merge_groups", 1),
+                ("warm_tier_reader_threads", 16),
             ],
             "a pool that stops tracking `cores` belongs in this list, and any message \
              saying \"every pool at N cores\" is wrong while the list is non-empty"
@@ -3482,17 +3548,41 @@ mod tests {
             "cayenne_encode_permits",
             "cayenne_write_concurrency_ceiling",
             "cayenne_compaction_permits",
+            "cayenne_compaction_merge_groups",
             "cayenne_upload_concurrency",
             "cayenne_max_concurrent_file_scans",
             "metastore_pool_connections",
             "embedding_pool_threads",
             "duckdb_threads",
             "cluster_executor_concurrent_tasks",
+            "warm_tier_reader_threads",
         ] {
             assert!(reported.contains(name), "{name} is not reported at startup");
         }
 
         insta::assert_snapshot!("derived_sizing", budget.derived_sizing_line());
+    }
+
+    /// The warm tier's reader threads follow the cores between their bounds:
+    /// 16 on small budgets, 64 at most.
+    #[test]
+    fn warm_tier_reader_threads_follow_cores_within_bounds() {
+        for (cores, want) in [
+            (1, 16),
+            (4, 16),
+            (15, 16),
+            (16, 16),
+            (18, 18),
+            (64, 64),
+            (65, 64),
+            (192, 64),
+        ] {
+            let budget =
+                CpuBudget::resolve(&CpuConfig::from_sources(None, None, None), &host(cores))
+                    .expect("valid");
+            assert_eq!(budget.cores(), cores, "the budget follows affinity");
+            assert_eq!(budget.warm_tier_reader_threads(), want, "{cores} cores");
+        }
     }
 
     #[test]

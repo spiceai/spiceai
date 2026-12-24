@@ -242,7 +242,40 @@ impl BedrockEmbeddingConfig<CohereEmbedRequest, CohereEmbedResponse> for CohereC
             .collect::<EmbedResult<Vec<CohereEmbedRequest>>>()
     }
 
+    /// The size of the vectors when the request does not set `output_dimension`, as this one
+    /// does not: 1536 for [Embed v4] and 1024 for [Embed v3].
+    ///
+    /// [Embed v4]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
+    /// [Embed v3]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html
     fn dimensions(&self) -> i32 {
-        1024
+        if self.model_name.starts_with("cohere.embed-v4") {
+            1536
+        } else {
+            1024
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sizes AWS documents for a request that sets no `output_dimension`. A size other than
+    /// the one the model returns keeps an embedded column from loading (#17741).
+    #[test]
+    fn dimensions_are_the_ones_bedrock_returns_by_default() {
+        for (model_name, dimensions) in [
+            ("cohere.embed-english-v3", 1024),
+            ("cohere.embed-multilingual-v3", 1024),
+            ("cohere.embed-v4:0", 1536),
+        ] {
+            let config = CohereConfig {
+                model_name: model_name.to_string(),
+                truncate: CohereEmbeddingTruncate::default(),
+                input_type: CohereEmbeddingInputType::default(),
+                embedding_type: CohereEmbeddingType::Float,
+            };
+            assert_eq!(config.dimensions(), dimensions, "{model_name}");
+        }
     }
 }
