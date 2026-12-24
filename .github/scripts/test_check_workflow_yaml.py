@@ -2158,6 +2158,38 @@ class CheckConditionContextTest(unittest.TestCase):
             with self.subTest(condition=condition):
                 self.assertEqual(check_workflow_yaml.check_workflow(_workflow_with_conditions(step_if='"' + condition + '"')), [])
 
+    def test_whitespace_outside_the_braces_of_a_condition_is_text_too(self):
+        one = "${{ github.ref != 'refs/heads/trunk' }}"
+        block = "\n          " + one
+        for written, reported in (
+            ("|" + block, True),  # a block scalar ends in a newline
+            (">" + block, True),
+            ('"' + one + ' "', True),
+            ('" ' + one + '"', True),
+            ('"' + one + '\\n"', True),
+            # The first `}}` ends the expression, so the rest is text.
+            ("\"${{ inputs.fast }} && github.ref != 'refs/heads/trunk' }}\"", True),
+            ("|-" + block, False),
+            (">-" + block, False),
+            (one + "  # only on a branch", False),
+            ("\"${{ inputs.note != '${{' && inputs.note != '}}' }}\"", False),
+        ):
+            for where, text in (
+                ("job `gate` step `Run the checks`", _workflow_with_conditions(step_if=written)),
+                ("job `gate`", _workflow_with_conditions(job_if=written)),
+            ):
+                with self.subTest(written=written, where=where):
+                    problems = check_workflow_yaml.check_workflow(text)
+                    self.assertEqual(len(problems), 1 if reported else 0, problems)
+                    if reported:
+                        self.assertIn(f"{where} has an `if:` with text around a `${{{{ }}}}` (`", problems[0])
+            action = (
+                "name: Set up thing\ndescription: d\n\nruns:\n  using: composite\n  steps:\n"
+                f"    - name: Configure\n      shell: bash\n      run: echo hello\n      if: {written}\n"
+            )
+            with self.subTest(written=written, where="action"):
+                self.assertEqual(len(check_workflow_yaml.check_action(action)), 1 if reported else 0)
+
     def test_secrets_in_a_composite_action_step_condition_is_reported(self):
         action = (
             "name: Set up thing\ndescription: d\n\nruns:\n  using: composite\n  steps:\n"

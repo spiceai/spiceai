@@ -1227,10 +1227,18 @@ def unavailable_contexts(condition: object, available: frozenset[str]) -> list[s
 
 
 def _has_text_around_braces(condition: object) -> bool:
-    """Whether an `if:` holds a `${{ }}` and text outside it, so that it is no expression."""
-    text = str(condition or "").strip()
+    """Whether an `if:` holds a `${{ }}` and anything outside it, so that it is no expression.
+
+    Whitespace counts: a block scalar's closing newline, or a space inside the quotes, is text
+    outside the braces. One pair of braces is one expression when no other `${{` or `}}` stands
+    inside it outside a string literal.
+    """
+    text = str(condition or "")
     match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.S)
-    return "${{" in (match.group(1) if match else text)
+    if not match:
+        return "${{" in text
+    inner = STRING_LITERAL.sub("''", match.group(1))
+    return "${{" in inner or "}}" in inner
 
 
 def _condition_problem(where: str, condition: object, available: frozenset[str]) -> str | None:
@@ -1241,9 +1249,10 @@ def _condition_problem(where: str, condition: object, available: frozenset[str])
     """
     if _has_text_around_braces(condition):
         return (
-            f"{where} has an `if:` with text around a `${{{{ }}}}` (`{condition}`); GitHub reads that as a "
-            "string, which is true whenever it is not empty, so the condition keeps nothing from running. "
-            "Put the whole condition inside one `${{ }}`, or write it with none"
+            f"{where} has an `if:` with text around a `${{{{ }}}}` (`{str(condition).strip()}`); GitHub reads "
+            "that as a string, which is true whenever it is not empty, so the condition keeps nothing from "
+            "running. Put the whole condition inside one `${{ }}`, or write it with none; a space or a "
+            "newline outside the braces counts, so a block scalar ends in `|-` or `>-`"
         )
     unavailable = unavailable_contexts(condition, available)
     if not unavailable:
