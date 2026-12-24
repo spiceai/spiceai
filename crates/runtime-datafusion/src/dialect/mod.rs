@@ -298,9 +298,11 @@ pub fn duckdb_can_translate_window(call: &WindowFunction) -> bool {
 /// which the unparser spells in a form `DuckDB` reads as text; and
 /// [`divides_a_decimal`] refuses a `/` over a decimal, which `DuckDB` answers
 /// as a `DOUBLE`; [`divides_by_a_possible_zero`] refuses a `/` or `%` whose
-/// divisor could be zero, which `DuckDB` answers as `NULL`; and
+/// divisor could be zero, which `DuckDB` answers as `NULL`;
 /// [`like_escapes_alike_in_duckdb`] refuses a `LIKE` whose pattern could hold a
-/// backslash, which `DuckDB` reads literally.
+/// backslash, which `DuckDB` reads literally; and
+/// [`regex_operator_matches_alike_in_duckdb`] refuses a regex operator whose
+/// pattern the two engines could read differently.
 #[must_use]
 pub fn duckdb_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     duckdb::literal_is_renderable(expr)
@@ -310,6 +312,7 @@ pub fn duckdb_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> 
         && !divides_a_decimal(expr, scope)
         && !divides_by_a_possible_zero(expr)
         && like_escapes_alike_in_duckdb(expr)
+        && regex_operator_matches_alike_in_duckdb(expr)
 }
 
 /// `DataFusion`'s name for `substr`, which is also what `substring(...)` plans to.
@@ -405,6 +408,28 @@ pub(crate) fn like_escapes_alike_in_duckdb(expr: &Expr) -> bool {
             | ScalarValue::Utf8View(Some(pattern)),
         ) => !pattern.contains('\\'),
         _ => false,
+    }
+}
+
+/// Whether `DuckDB` answers this `~`, `~*`, `!~` or `!~*` the way `DataFusion`
+/// does: the rule `regexp_like` follows, since the dialect writes both as
+/// `regexp_matches`. Only a string literal both engines read alike federates,
+/// and never ignoring case, which they fold differently.
+fn regex_operator_matches_alike_in_duckdb(expr: &Expr) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return true;
+    };
+    match binary.op {
+        Operator::RegexMatch | Operator::RegexNotMatch => match literal_value(&binary.right) {
+            Some(
+                ScalarValue::Utf8(Some(pattern))
+                | ScalarValue::LargeUtf8(Some(pattern))
+                | ScalarValue::Utf8View(Some(pattern)),
+            ) => duckdb::regexp_pattern_is_renderable(&pattern),
+            _ => false,
+        },
+        Operator::RegexIMatch | Operator::RegexNotIMatch => false,
+        _ => true,
     }
 }
 
@@ -889,6 +914,35 @@ mod tests {
                 .expect("the operator unparses");
             assert_eq!(sql.to_string(), expected);
         }
+    }
+
+    /// Measured on `DuckDB` 1.5.2: `regexp_matches('é', '^\w+$')` is false,
+    /// where `DataFusion`'s `'é' ~ '^\w+$'` is true.
+    #[test]
+    fn duckdb_runs_a_regex_operator_only_when_both_engines_match_alike() {
+        for op in [Operator::RegexMatch, Operator::RegexNotMatch] {
+            let pattern = |pattern: Expr| binary_expr(col("s"), op, pattern);
+            assert!(duckdb_can_evaluate_expression(
+                &pattern(lit("^(a|b)+$")),
+                None
+            ));
+            for refused in [lit("^\\w+$"), lit("\\d"), col("p")] {
+                assert!(
+                    !duckdb_can_evaluate_expression(&pattern(refused.clone()), None),
+                    "{op} {refused}"
+                );
+            }
+        }
+        for op in [Operator::RegexIMatch, Operator::RegexNotIMatch] {
+            assert!(!duckdb_can_evaluate_expression(
+                &binary_expr(col("s"), op, lit("abc")),
+                None
+            ));
+        }
+        assert!(duckdb_can_evaluate_expression(
+            &binary_expr(col("a"), Operator::BitwiseXor, col("b")),
+            None
+        ));
     }
 
     /// One engine's "does it evaluate this node the way `DataFusion` does"
