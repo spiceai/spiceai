@@ -1575,8 +1575,7 @@ fn test_bloom_inline_tombstone_membership_composite_key() -> Result<(), String> 
 /// A change-stream write of another same-record scope, committed but not yet
 /// published, holds an inline copy of a key the view readers see does not
 /// show. An upsert of that key outside the scope must still tombstone it
-/// inline, or the scope's row reappears beside the replacement once it
-/// publishes.
+/// inline, or the scope's row stays visible beside the replacement.
 async fn test_other_scope_held_publish_keeps_inline_tombstone_keys_impl(
     fixture: TestFixture,
 ) -> TestResult<()> {
@@ -1614,6 +1613,9 @@ async fn test_other_scope_held_publish_keeps_inline_tombstone_keys_impl(
     .await;
     assert!(!result?, "the scope's replacement is stored inline");
     table.catalog().commit_pending_for(table.table_id()).await?;
+    let key_sql = format!("SELECT value FROM {TABLE} WHERE id = {KEY}");
+    // Readers still see the file row: the scope's replacement is unpublished.
+    assert_eq!(query_value(&ctx, &key_sql).await?, vec![50]);
 
     // Outside the scope, a write too large to inline upserts every file row,
     // KEY included. KEY is a Bloom hit, so it is a candidate inline tombstone
@@ -1631,6 +1633,14 @@ async fn test_other_scope_held_publish_keeps_inline_tombstone_keys_impl(
     );
 
     after_commit.run().await;
+    // This scan caches the scope's row in the inline view. The outside write's
+    // file deletes do not reach a cached inline row; only its inline tombstone
+    // removes it.
+    assert_eq!(
+        query_value(&ctx, &key_sql).await?,
+        vec![555],
+        "the scope's replacement is visible once it publishes"
+    );
     tokio::time::timeout(Duration::from_secs(60), outside.finish())
         .await
         .expect("the outside write publishes after the scope's publish")?;
