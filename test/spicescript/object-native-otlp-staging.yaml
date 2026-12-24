@@ -6,24 +6,32 @@ description: >
   logs dataset: A writes (publishes) it. Every instance stores the OTLP/HTTP
   log exports it takes through staged batches
   (`runtime.params.cayenne_vnext: enabled`): A commits its own, and B and C,
-  which do not write the dataset, send theirs to A (each lane keeps several
-  batches in flight, staging the next while earlier ones commit). B and C hold the
-  first send of each slice's batch 2 (a test fault) until a later batch has
-  reached A ahead of it: A answers that batch as out of order, and it is sent
-  again behind it. A second load starts on B and C once batch 2 is held, so a
-  later batch forms even when every export of the first load waits in it.
-  All three take exports at once, and each answers an export only once the
-  batch carrying it is committed, so once every export is answered each
-  instance reads exactly the records acknowledged: no record lost, none
-  twice.
+  which do not write the dataset, send theirs to A. A lane keeps one batch
+  that carries its rows in flight, and several that are written as data
+  files, staging the next while earlier ones commit. A small batch carries
+  its rows once its stager holds a time of the store to date it by, whichever
+  instance writes the dataset: A's and C's batches do.
+  B stages every batch as data files (a test control) and holds the first
+  send of each slice's batch 2 (a test fault) until a later batch has
+  reached A ahead of it: A answers that batch as out of order, and it is
+  sent again behind it. A second load starts on B and C once batch 2 is
+  held, so a later batch forms on B even when every export of the first
+  load waits in it. All three take exports at once, and each answers an
+  export only once the batch carrying it is committed, so once every export
+  is answered each instance reads exactly the records acknowledged: no
+  record lost, none twice.
 
 sources:
   lake: { kind: rustfs }
 
 variants:
   a: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
-  b: { env: { SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:60000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
-  c: { env: { SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:60000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  # B stages every batch as data files, so its lanes keep several in flight,
+  # and holds the first send of batch 2.
+  b: { env: { SPICE_TEST_OTLP_STAGING_FORM: files, SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:60000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  # C's lanes pick each batch's form: rows for a small batch, which A
+  # commits.
+  c: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
 
 spicepod:
   version: v1
@@ -81,13 +89,13 @@ steps:
     only: [b, c]
 
   # Each instance sends 40 exports of 50 records, 4 at a time, all three at
-  # once; every export must be acknowledged. Once B and C hold batch 2, each
-  # also sends 4 more exports, one at a time, from a client the hold does not
-  # wait on.
+  # once; every export must be acknowledged. Once B holds batch 2, B and C
+  # each also send 4 more exports, one at a time, from a client the hold does
+  # not wait on.
   - background: { id: load, otlp-logs: { exports: 40, records: 50 }, concurrency: 4 }
   - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' until a later batch of it reaches its writer" }
     eventually: 60s
-    only: [b, c]
+    only: b
   - background: { id: late, otlp-logs: { exports: 4, records: 50 }, concurrency: 1 }
     only: [b, c]
   - stop-background: late
@@ -114,11 +122,20 @@ steps:
   # Every instance stored its exports through staged batches, A, which
   # writes the dataset, included.
   - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
-  # B and C sent batches while earlier ones of their slice waited for their
-  # commit, and some reached A ahead of the held batch 2.
+  # B staged its batches as data files, sent some while earlier ones of
+  # their slice waited for their commit, and some reached A ahead of the held
+  # batch 2.
+  - assert-log:
+      contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files"
+      lacks: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
+    only: b
   - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
-    only: [b, c]
+    only: b
   # A batch after the held batch 2 reached A while batch 2 (or batch 1, when
   # it overtook both) had not committed.
   - assert-log: { contains: "Batch ([3-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' reached its writer before batch [12] of the slice committed, so it is sent again behind it" }
-    only: [b, c]
+    only: b
+  # A, which commits its own batches, and C, which sends its batches to A,
+  # staged batches that carried their rows.
+  - assert-log: { contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows" }
+    only: [a, c]

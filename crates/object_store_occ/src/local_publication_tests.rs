@@ -712,3 +712,157 @@ async fn mutable_io_failures_preserve_known_and_unknown_publication_outcomes() {
         }
     }
 }
+
+fn names_in(directory: &std::path::Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(directory)
+        .expect("read the directory")
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+/// The staged files in `directory`: names with a `#<n>` suffix, `n` from 1.
+/// `#0` is an object's lock, not a staged write.
+fn staged_in(directory: &std::path::Path) -> Vec<String> {
+    names_in(directory)
+        .into_iter()
+        .filter(|name| {
+            name.rsplit_once('#')
+                .and_then(|(_, number)| number.parse::<u64>().ok())
+                .is_some_and(|number| number > 0)
+        })
+        .collect()
+}
+
+/// A create of `objects/object` under `root`, as the store queues it. The
+/// receiver is returned so the reply's sender stays open.
+fn create_request(
+    root: &std::path::Path,
+    bytes: &'static [u8],
+    immutable: bool,
+) -> (
+    Publication,
+    tokio::sync::oneshot::Receiver<Result<PutResult, ObjectStoreError>>,
+) {
+    let mut options = PutOptions::from(PutMode::Create);
+    if immutable {
+        options.extensions.insert(ImmutableCreate);
+    }
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let request = Publication {
+        location: Path::from("objects/object"),
+        path: root.join("objects/object"),
+        payload: bytes.into(),
+        options,
+        prepared: None,
+        lock_deadline: None,
+        ready_at: Instant::now(),
+        reply,
+    };
+    (request, result)
+}
+
+/// A write's staged file is gone once its outcome is final, while the request
+/// that staged it is still alive. The worker replies after `publish` returns
+/// and drops the request after replying, so a caller that lists the directory
+/// as soon as its write is acknowledged must find no staged file of it. An
+/// immutable create links its staged file into place and a refused one leaves
+/// it, so no rename clears either. Neither takes the directory's lock, so the
+/// object is the only name in its directory.
+#[test]
+fn a_final_outcome_leaves_no_staged_file_while_its_request_is_alive() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = std::fs::canonicalize(directory.path()).expect("canonical root");
+    let object = root.join("objects/object");
+    let durability = Durability::default();
+
+    let (mut created, _created_reply) = create_request(&root, b"bytes", true);
+    let published = publish(&root, &root, true, &durability, &mut created);
+    assert!(
+        matches!(
+            published,
+            Ok(PutResult {
+                e_tag: None,
+                version: None
+            })
+        ),
+        "an immutable create publishes without a tag or a version: {published:?}"
+    );
+    assert_eq!(
+        names_in(&root.join("objects")),
+        ["object"],
+        "a published create leaves its object and nothing staged"
+    );
+
+    let (mut refused, _refused_reply) = create_request(&root, b"other", true);
+    let outcome = publish(&root, &root, true, &durability, &mut refused);
+    assert!(
+        matches!(
+            outcome,
+            Err(PublishError::Store {
+                source: ObjectStoreError::AlreadyExists { .. }
+            })
+        ),
+        "different bytes at an immutable key are refused: {outcome:?}"
+    );
+    assert_eq!(
+        names_in(&root.join("objects")),
+        ["object"],
+        "a refused create leaves nothing of its own"
+    );
+    assert_eq!(std::fs::read(&object).expect("read the object"), b"bytes");
+}
+
+/// A write that finds the directory's lock held keeps its staged file, and
+/// publishes that file once the lock is free. The create is a mutable one: it
+/// publishes under the directory's lock, which an immutable create never takes.
+#[test]
+fn a_retry_keeps_its_staged_file_and_publishes_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = std::fs::canonicalize(directory.path()).expect("canonical root");
+    let durability = Durability::default();
+    let (mut request, _reply) = create_request(&root, b"bytes", false);
+    let lock = open_lock_file(&publication_lock_path(&root, &request.location))
+        .expect("open the directory's lock");
+    lock.lock().expect("hold the directory's lock");
+
+    let waiting = publish(&root, &root, true, &durability, &mut request);
+    assert!(
+        matches!(waiting, Err(PublishError::Retry)),
+        "a held lock asks for a retry: {waiting:?}"
+    );
+    assert_eq!(
+        names_in(&root.join("objects")),
+        [".spice-occ-lock", "object#1"],
+        "the retry keeps its staged file beside the lock"
+    );
+
+    lock.unlock().expect("release the directory's lock");
+    let published = publish(&root, &root, true, &durability, &mut request);
+    assert!(
+        matches!(
+            published,
+            Ok(PutResult {
+                e_tag: Some(_),
+                version: None
+            })
+        ),
+        "the retry publishes and reports the object's tag: {published:?}"
+    );
+    assert_eq!(
+        staged_in(&root.join("objects")),
+        Vec::<String>::new(),
+        "the published retry leaves nothing staged"
+    );
+    assert_eq!(
+        std::fs::read(root.join("objects/object")).expect("read the object"),
+        b"bytes"
+    );
+}

@@ -3920,9 +3920,17 @@ impl DataFusion {
         // in its place.
         let turn = match queue.try_take_turn() {
             Some(append_coalescer::FreeTurn::Idle(turn)) => {
+                let started = std::time::Instant::now();
                 let result = self
                     .insert_alone(table_provider, schema, data, overwrite)
                     .await;
+                // An append that queued behind this one is written with this
+                // caller's next one, if it is back in time.
+                if result.is_ok() {
+                    queue.written(1, started.elapsed());
+                } else {
+                    queue.write_failed();
+                }
                 drop(turn);
                 drop(rebind_guard);
                 return result
@@ -3943,51 +3951,11 @@ impl DataFusion {
         drop(turn);
         let measured = measure_append(grouping, write_schema_of(table_provider), data).await;
         queue.fill(&queued, measured);
-        let mut turn = None;
-        loop {
-            let woken = if let Some(turn) = turn.take() {
-                Woken::Turn(turn)
-            } else {
-                tokio::select! {
-                    biased;
-                    outcome = &mut queued.outcome => Woken::Outcome(outcome),
-                    _ = &mut queued.claimed => Woken::Claimed,
-                    turn = queue.take_turn() => Woken::Turn(turn),
-                }
-            };
-            match woken {
-                Woken::Outcome(outcome) => {
-                    return member_result(table_reference, outcome).map(|()| Written::InGroup);
-                }
-                Woken::Claimed => break,
-                Woken::Turn(held) => {
-                    // Registered before the claim, so a measurement that lands
-                    // between the two still wakes this turn.
-                    let changed = queue.changed();
-                    tokio::pin!(changed);
-                    changed.as_mut().enable();
-                    // Claiming the group and spawning its write happen with no
-                    // `.await` between them, so a cancelled caller cannot leave
-                    // claimed rows unwritten.
-                    match queue.claim(&queued) {
-                        Some(group) => {
-                            self.spawn_group_insert(Arc::clone(&queue), group, held);
-                        }
-                        // The append at the head is still being measured, and
-                        // nothing may be written before it: hold the turn until
-                        // it is measured or withdrawn, then claim again.
-                        None if queue.is_queued(&queued) => {
-                            changed.await;
-                            turn = Some(held);
-                        }
-                        // Another append's group holds these rows; its outcome
-                        // follows. Hand the turn to the next group.
-                        None => break,
-                    }
-                }
-            }
-        }
-        let outcome = (&mut queued.outcome).await;
+        let outcome = queued
+            .until_written(|group, turn| {
+                self.spawn_group_insert(Arc::clone(&queue), group, turn);
+            })
+            .await;
         member_result(table_reference, outcome).map(|()| Written::InGroup)
     }
 
@@ -4084,6 +4052,12 @@ impl DataFusion {
                 duration_ms = started.elapsed().as_millis(),
                 "Wrote {appends} concurrent appends as one write"
             );
+            // Before the members are told: their next appends find the wait.
+            if result.is_ok() {
+                queue.written(appends, started.elapsed());
+            } else {
+                queue.write_failed();
+            }
             completion.complete(&result);
             drop(turn);
             drop(queue);
@@ -9025,18 +8999,6 @@ enum Written {
     InGroup,
 }
 
-/// What woke an append waiting to be written together with others.
-enum Woken {
-    Outcome(
-        std::result::Result<
-            append_coalescer::MemberOutcome,
-            tokio::sync::oneshot::error::RecvError,
-        >,
-    ),
-    Claimed,
-    Turn(tokio::sync::OwnedMutexGuard<()>),
-}
-
 /// The result a queued append returns to its caller.
 fn member_result(
     table_reference: &TableReference,
@@ -9295,7 +9257,9 @@ pub(crate) const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 /// it too. The task belongs to the table: while the table still serves the
 /// wrong role or still needs reopening, because a reload failed (its source
 /// could not be reached, say), it asks again, and a reload that replaces the
-/// table ends it.
+/// table ends it. A reload also ends it when it stops the table's tasks and then
+/// cannot open the replacement; the handler of these requests then tries again
+/// itself ([`crate::Runtime::reload_on_writer_changes`]).
 async fn watch_writer_role<T: Clone>(
     mut role: data_accelerator_api::WriterRole,
     built_as_writer: bool,

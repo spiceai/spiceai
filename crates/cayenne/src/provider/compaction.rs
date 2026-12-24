@@ -469,6 +469,24 @@ impl CompactionTiers {
     pub(crate) const fn tiny_max_bytes(&self) -> u64 {
         self.small_max_bytes / 16
     }
+
+    /// The bytes one pass merges at most, in the Mid tier ([`mid_merge_len`])
+    /// and past the picker's candidate on an append-only table
+    /// ([`extend_candidate_to_bytes`]): four target files, 1 GiB at the default
+    /// 256 MiB target file size.
+    ///
+    /// What a pass costs grows with the bytes it rewrites: the time it holds
+    /// the table's one compaction pass, during which no other file of the
+    /// table merges, and the memory of what it builds for its output (a
+    /// secondary index holds an entry for every row it writes). A tier's file
+    /// count does not bound either: a busy table whose Small tier qualifies
+    /// again by the end of every pass reaches its Mid tier with many files in
+    /// it. Four target files still let a pass take hundreds of small files, so
+    /// a bulk load's backlog drains in few passes.
+    #[must_use]
+    pub(crate) const fn merge_bytes(&self) -> u64 {
+        self.target_file_size.saturating_mul(4)
+    }
 }
 
 /// Past [`CompactionTiers::tiny_max_bytes`], a file joins a Small-tier merge
@@ -551,6 +569,26 @@ fn small_merge_window<'a, P>(
     });
     let window = window.unwrap_or(0..max_files.min(files.len()));
     (window.len() >= 2).then(|| &files[window])
+}
+
+/// How many of `files`, Mid-tier files sorted smallest first, one merge takes:
+/// as many as hold at most [`CompactionTiers::merge_bytes`], and two at least,
+/// so a tier that qualifies always merges.
+///
+/// The files a pick leaves stay in the tier, which the next pass picks from
+/// again while it qualifies, so a backlog still drains: in passes of a bounded
+/// size, between which the Small tier's files can merge.
+fn mid_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
+    let budget = tiers.merge_bytes();
+    let mut total = 0_u64;
+    let within = files
+        .iter()
+        .take_while(|entry| {
+            total = total.saturating_add(entry.size_bytes);
+            total <= budget
+        })
+        .count();
+    within.max(2).min(files.len())
 }
 
 /// The files of one key a small-file pass can merge into fewer: in each tier,
@@ -1039,15 +1077,17 @@ fn pick_from_bucket<P: Clone>(
         Tier::Small => small_merge_window(bucket, cfg.pick_files(), &cfg.tiers)?,
         Tier::Mid => {
             // We only need the K smallest entries — `select_nth_unstable_by_key`
-            // runs in O(N) expected time vs O(N log N) for a full sort, and the
-            // candidate downstream consumers (path collection + byte sum) don't
-            // depend on ordering within the picked set. See `compaction_picker`
-            // bench.
+            // runs in O(N) expected time vs O(N log N) for a full sort. See the
+            // `compaction_picker` bench. Those K are then sorted, so the pick is
+            // the smallest of them that one merge takes ([`mid_merge_len`]).
             let max_pick = cfg.pick_files().min(bucket.len());
             if max_pick < bucket.len() {
                 let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
             }
-            &bucket[..max_pick]
+            let smallest = &mut bucket[..max_pick];
+            smallest.sort_unstable_by_key(|entry| entry.size_bytes);
+            let len = mid_merge_len(smallest, &cfg.tiers);
+            &bucket[..len]
         }
     };
     let picked_bytes: u64 = picked.iter().map(|entry| entry.size_bytes).sum();
@@ -2608,6 +2648,71 @@ mod tests {
         // The 8 smallest by size: 17..24 (MiB).
         let expected_bytes: u64 = (17_u64..=24).map(|mb| mb * 1024 * 1024).sum();
         assert_eq!(candidate.total_bytes, expected_bytes);
+    }
+
+    /// A busy table reaches its Mid tier with many files in it. One pass takes
+    /// the smallest of them that hold at most four target files of bytes, not
+    /// a full pick of files: 100..=108 MiB hold 936 MiB, and the 109 MiB file
+    /// would take the pass past 1 GiB.
+    #[test]
+    fn a_mid_pick_holds_at_most_four_target_files_of_bytes() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = default_cfg();
+        // Largest first, so the pick is by size and not by position.
+        let sizes: Vec<u64> = (100..=124).rev().map(|mib| mib * MIB).collect();
+        let candidate = pick_candidates(entries(&sizes), &cfg).expect("the Mid tier qualifies");
+        let mut picked = candidate.paths.clone();
+        picked.sort_unstable();
+        let expected: Vec<String> = (16..=24).map(|i| format!("file_{i:04}.vortex")).collect();
+        assert_eq!(
+            (candidate.tier, picked, candidate.total_bytes),
+            (Tier::Mid, expected, 936 * MIB)
+        );
+    }
+
+    /// Files that fill the budget to the byte are all taken, and the next is not.
+    #[test]
+    fn a_mid_pick_fills_its_byte_budget_exactly() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = default_cfg();
+        let candidate =
+            pick_candidates(entries(&[64 * MIB; 20]), &cfg).expect("the Mid tier qualifies");
+        assert_eq!(
+            (candidate.tier, candidate.paths.len(), candidate.total_bytes),
+            (Tier::Mid, 16, 1024 * MIB)
+        );
+    }
+
+    /// A pick still merges when two files alone are past the budget, which a
+    /// target under a file's size makes possible: a tier that qualifies merges.
+    #[test]
+    fn a_mid_pick_takes_two_files_whatever_the_budget() {
+        let tiers = CompactionTiers {
+            small_max_bytes: 10,
+            mid_max_bytes: 100,
+            target_file_size: 20,
+        };
+        let cfg = CompactionPickerConfig {
+            trigger_files: 2,
+            max_files_per_pick: 32,
+            max_merge_files: usize::MAX,
+            tiers,
+        };
+        let candidate =
+            pick_candidates(entries(&[90, 70, 60]), &cfg).expect("the Mid tier qualifies");
+        let mut picked = candidate.paths.clone();
+        picked.sort_unstable();
+        assert_eq!(
+            (candidate.tier, picked, candidate.total_bytes),
+            (
+                Tier::Mid,
+                vec![
+                    "file_0001.vortex".to_string(),
+                    "file_0002.vortex".to_string()
+                ],
+                130
+            )
+        );
     }
 
     #[test]
