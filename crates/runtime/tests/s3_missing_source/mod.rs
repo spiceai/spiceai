@@ -148,7 +148,7 @@ fn cayenne_dataset(endpoint: &str, from: &str, name: &str, dir: &std::path::Path
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         refresh_retry_enabled: false,
         params: Some(Params::from_string_map(HashMap::from([
