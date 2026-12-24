@@ -28,4 +28,5 @@ ListResult {
             version: None,
         },
     ],
+    extensions: {},
 }
