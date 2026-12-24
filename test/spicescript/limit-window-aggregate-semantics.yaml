@@ -1,0 +1,167 @@
+name: limit-window-aggregate-semantics
+duration: 6s
+description: >
+  A `LIMIT` over a window function, a `GROUP BY` or a `DISTINCT` does not take
+  rows away that the rest of the query needs: a window counts all rows and
+  groups, `DISTINCT` over the `min` of each group returns as many values as the
+  limit asks for, and row numbers ordered by a `UNION ALL` arm's constant or by
+  a grouping set's key follow that order. The `min` and `max` of floats put
+  `NaN` above `Infinity`, with and without a limit. The tables are Parquet
+  files, read in place and accelerated into Cayenne.
+
+sources:
+  lake: { kind: files }
+  # The oracle: the same generated rows, loaded into DuckDB.
+  ref: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: limit-window-aggregate-semantics
+  runtime:
+    query: { target_partitions: 4 }
+  datasets:
+    - from: 'file://${sources.lake.path}/t/'
+      name: t
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/few/'
+      name: few
+      params: { file_format: parquet }
+
+defaults:
+  expect:
+    oracle: ref
+  compare-variants: false
+
+steps:
+  - generate:
+      lake:
+        table: t
+        rows: 40000
+        seed: 21
+        primary-key: id
+        format: parquet
+        files: 8
+        columns:
+          - { name: id, sequence: 0 }
+          - { name: grp, int: [1, 50] }
+    mirror: ref
+  # Fewer values of `x` than rows, so several ids share one.
+  - generate:
+      lake:
+        table: few
+        rows: 40
+        seed: 22
+        primary-key: id
+        format: parquet
+        files: 1
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: x, int: [1, 8] }
+    mirror: ref
+  - start: {}
+  - query: SELECT (SELECT count(*) FROM t) AS a, (SELECT count(*) FROM few) AS b
+    expect: { rows: [['40000', '40']] }
+
+  # A window over the groups reads all 50 of them.
+  - query: SELECT grp, count(*) OVER () AS n FROM t GROUP BY grp ORDER BY grp LIMIT 2
+    expect: { rows: [['1', '50'], ['2', '50']] }
+  - query: SELECT grp, min(id) AS m, count(*) OVER () AS n FROM t GROUP BY grp ORDER BY m LIMIT 2
+  - query: >-
+      SELECT grp, max(id) AS m, CAST(sum(max(id)) OVER () AS BIGINT) AS s
+      FROM t GROUP BY grp ORDER BY m DESC NULLS LAST LIMIT 2
+  - query: SELECT grp, row_number() OVER (ORDER BY grp DESC) AS r FROM t GROUP BY grp ORDER BY grp LIMIT 2
+    expect: { rows: [['1', '50'], ['2', '49']] }
+
+  # The limit counts the distinct values, not the groups below them.
+  - query: SELECT DISTINCT m FROM (SELECT id, min(x) AS m FROM few GROUP BY id) ORDER BY m LIMIT 5
+  # The computed column is not the group key that it is named after.
+  - query: SELECT -id AS id FROM (SELECT DISTINCT id FROM few) ORDER BY id DESC LIMIT 3
+    expect: { rows: [['-1'], ['-2'], ['-3']] }
+  # The aggregate that the limit is meant for still stops at it.
+  - explain: SELECT grp FROM t GROUP BY grp ORDER BY grp LIMIT 2
+    contains: ['lim=[2]']
+
+  # A window that reads all rows counts them all under a limit.
+  - query: >-
+      SELECT count(*) OVER () AS n, row_number() OVER (PARTITION BY length('x') ORDER BY id) AS r
+      FROM (SELECT id FROM t UNION ALL SELECT id + 40000 AS id FROM t) ORDER BY r LIMIT 2 OFFSET 1
+    expect: { rows: [['80000', '2'], ['80000', '3']] }
+
+  # The arm's constant comes first in the order of the running count.
+  - query: >-
+      SELECT tag, id, x, row_number() OVER (ORDER BY tag, id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+      FROM (SELECT tag, id, id + 1 AS x FROM (
+        SELECT 'b' AS tag, id FROM t WHERE id >= 20000
+        UNION ALL SELECT 'a' AS tag, id FROM t WHERE id < 20000
+      )) LIMIT 3
+    expect: { rows: [['a', '19999', '20000', '1'], ['a', '19998', '19999', '2'], ['a', '19997', '19998', '3']] }
+  # The answer depends on which arm is read first. The sort key does not.
+  - explain: >-
+      SELECT tag, id, x, row_number() OVER (ORDER BY tag, id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+      FROM (SELECT tag, id, id + 1 AS x FROM (
+        SELECT 'b' AS tag, id FROM t WHERE id >= 20000
+        UNION ALL SELECT 'a' AS tag, id FROM t WHERE id < 20000
+      )) LIMIT 3
+    contains: ['TopK(fetch=3), expr=[tag@0 ASC NULLS LAST, id@1 DESC']
+  # A grouping set makes the constant NULL on some rows, which sort first.
+  - query: >-
+      SELECT id, x, rn FROM (
+        SELECT x, id, row_number() OVER (ORDER BY x NULLS FIRST, id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn
+        FROM (SELECT x, id FROM (SELECT * FROM few WHERE x = 3) GROUP BY GROUPING SETS ((x, id), (id)))
+      ) ORDER BY rn
+  # Each partition of the window is numbered from its first row.
+  - query: >-
+      SELECT count(*) AS n FROM (
+        SELECT id, row_number() OVER (PARTITION BY grp ORDER BY id ROWS UNBOUNDED PRECEDING) AS rn
+        FROM (SELECT * FROM t WHERE id < 30000 UNION ALL SELECT * FROM t WHERE id >= 30000) LIMIT 1000
+      ) w JOIN (
+        SELECT id, row_number() OVER (PARTITION BY grp ORDER BY id) AS rn FROM t
+      ) f ON f.id = w.id AND f.rn = w.rn
+    expect: { rows: [['1000']] }
+  # Which rows a limit below the window cuts off depends on timing. The plan does not.
+  - explain: >-
+      SELECT id, row_number() OVER (PARTITION BY grp ORDER BY id ROWS UNBOUNDED PRECEDING) AS rn
+      FROM (SELECT * FROM t WHERE id < 30000 UNION ALL SELECT * FROM t WHERE id >= 30000) LIMIT 1000
+    contains: ['SortExec: expr=[grp@1 ASC NULLS LAST, id@0 ASC NULLS LAST]']
+    omits: ['TopK(']
+
+  # A group of only `Infinity` has that `min`, and a `NaN` is above it.
+  - query: >-
+      SELECT x, min(v) AS lo, max(v) AS hi FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) GROUP BY x ORDER BY x
+  - query: >-
+      SELECT id % 5 AS k, min(v) AS lo, max(v) AS hi FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) GROUP BY id % 5 ORDER BY k
+  # Under a limit, a `NaN` at the last id loses the ascending `min`, and one at
+  # the first id wins the descending `max`.
+  - query: >-
+      SELECT id, min(CASE id WHEN 40 THEN CAST('NaN' AS DOUBLE) ELSE CAST(id AS DOUBLE) END) AS m
+      FROM few GROUP BY id ORDER BY m LIMIT 1
+  - query: >-
+      SELECT id, max(CASE id WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 40 THEN CAST('Infinity' AS DOUBLE) ELSE CAST(id AS DOUBLE) END) AS m
+      FROM few GROUP BY id ORDER BY m DESC NULLS LAST LIMIT 1
+  # The rows with a `NaN` are one group, the last of the ascending order.
+  - query: >-
+      SELECT DISTINCT v FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) ORDER BY v LIMIT 3
+  - query: >-
+      SELECT DISTINCT v FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) ORDER BY v DESC NULLS LAST LIMIT 3
+  - query: >-
+      SELECT DISTINCT m FROM (SELECT id, max(v) AS m FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) GROUP BY id) ORDER BY m LIMIT 3

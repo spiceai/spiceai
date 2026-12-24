@@ -596,7 +596,7 @@ fn cayenne_metastore_dir_conflict(datasets: &[Dataset]) -> Option<String> {
             let declared_cayenne_file = (engine.eq_ignore_ascii_case("cayenne")
                 || engine.eq_ignore_ascii_case("vortex"))
                 && matches!(
-                    acceleration.mode,
+                    acceleration.mode(),
                     AccelerationMode::File
                         | AccelerationMode::FileCreate
                         | AccelerationMode::FileUpdate
@@ -959,6 +959,10 @@ impl AppBuilder {
 
     #[must_use]
     pub fn build(mut self) -> App {
+        // Before the first reader of an acceleration's mode, as for an app read from files.
+        for dataset in &mut self.datasets {
+            dataset.fill_unset_acceleration_mode();
+        }
         expand_partition_by_shorthands(
             &mut self.datasets,
             &mut self.views,
@@ -1167,6 +1171,11 @@ impl AppBuilder {
         }
 
         spicepods.push(spicepod);
+        // Before the first reader of an acceleration's mode: the directory check below, and
+        // the runtime, which sizes its memory pools from these datasets before it loads them.
+        for dataset in &mut datasets {
+            dataset.fill_unset_acceleration_mode();
+        }
         if let Some(datasets) = cayenne_metastore_dir_conflict(&datasets) {
             return InvalidCayenneConfigurationSnafu { datasets }.fail();
         }
@@ -1217,7 +1226,7 @@ mod tests {
         let mut dataset = Dataset::new("file:data.parquet", name);
         dataset.acceleration = Some(Acceleration {
             engine: Some("cayenne".to_string()),
-            mode: AccelerationMode::File,
+            mode: Some(AccelerationMode::File),
             params: (!params.is_empty()).then(|| Params::from_string_map(params)),
             ..Default::default()
         });
@@ -1615,7 +1624,7 @@ mod tests {
             )])));
             let acceleration = dataset.acceleration.as_mut().expect("acceleration");
             acceleration.engine = None;
-            acceleration.mode = AccelerationMode::default();
+            acceleration.mode = None;
             dataset
         };
 

@@ -8,9 +8,17 @@ description: >
   `service.name` from the resource. A body that is not OTLP (`text/plain`) is
   refused with 415 and stores nothing, and a traces export, which no dataset
   stores, is refused with 501 naming the fix. The rows are served after a restart,
-  before any new export. A second logs dataset with its acceleration disabled
+  before any new export, whether the acceleration names `mode: file` or names no
+  mode: the acceleration is the only copy of the records, so it is stored in a
+  file either way. A second logs dataset with its acceleration disabled
   fails to load with a message naming the fix, and so does a `sink` dataset
   that still sets the retired `otlp_logs` param.
+
+variants:
+  mode-file: {}
+  # The acceleration names no mode. Stored in memory, the rows would be gone
+  # after the restart below.
+  mode-unset: { datasets: { otel_logs: { acceleration: { mode: null } } } }
 
 spicepod:
   version: v1
