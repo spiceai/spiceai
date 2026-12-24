@@ -19,6 +19,14 @@ pub struct HeadLogConfig {
     /// keeps only a reference in the window. At most `max_record_bytes`; equal
     /// to it, records are never spilled and a larger one is refused.
     pub spill_above_bytes: usize,
+    /// A spilled payload of at most this many bytes also rides in the head
+    /// that commits its record ([`Head::newest_payload`]), so that head's
+    /// write does not wait for the payload's own object: the two are written
+    /// side by side, and no later head is prepared until the object exists.
+    /// Zero writes every spilled payload's object before the head that
+    /// commits its record. `head_budget_bytes` bounds a head without that
+    /// payload, so a stored head is at most this much larger.
+    pub newest_payload_max_bytes: usize,
 }
 
 impl Default for HeadLogConfig {
@@ -30,6 +38,7 @@ impl Default for HeadLogConfig {
             max_record_bytes: 32 * 1024,
             max_listed_batches: 1024,
             spill_above_bytes: 16 * 1024,
+            newest_payload_max_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -70,7 +79,8 @@ impl HeadLogConfig {
         Ok(())
     }
 
-    /// M: the largest encoded head content outside the window's record bytes.
+    /// M: the largest encoded head content outside the window's record bytes
+    /// and the newest record's payload ([`Head::newest_payload`]).
     /// Fixed fields at their widest, every feature this version writes, one window envelope for each of the K + 1
     /// records a full batch and its successor can hold, and the batch index at
     /// `max_listed_batches` entries.
@@ -80,7 +90,8 @@ impl HeadLogConfig {
         let fixed = field(5) // format: uint32
             + field(varint_len(INCARNATION_BYTES) + INCARNATION_BYTES)
             + 3 * field(MAX_VARINT_BYTES) // commit, floor, lease
-            + field(1 + 32); // floor_checkpoint: a BLAKE3 digest
+            + field(1 + 32) // floor_checkpoint: a BLAKE3 digest
+            + field(varint_len(super::NEWEST_PAYLOAD.len()) + super::NEWEST_PAYLOAD.len());
         // WindowRecord { encoded } inside the head's repeated field 5.
         let inner = 1 + varint_len(self.max_record_bytes) + self.max_record_bytes;
         let envelope = 1 + varint_len(inner) + (inner - self.max_record_bytes);
@@ -122,6 +133,15 @@ pub struct Head {
     /// the digest the head published with its floor.
     #[prost(bytes = "vec", tag = "9")]
     pub floor_checkpoint: Vec<u8>,
+    /// The payload of the newest window record, whose record is spilled: set
+    /// only in the head that commits that record, while the payload's own
+    /// object is written beside it. A reader takes the payload from here
+    /// instead of that object, which may not exist yet. Whoever writes the
+    /// next head first makes sure the object exists, and leaves this unset.
+    /// Only a head listing `newest-payload` in its features sets it, so a
+    /// version that would drop it unread refuses the log.
+    #[prost(bytes = "bytes", optional, tag = "10")]
+    pub newest_payload: Option<bytes::Bytes>,
 }
 
 /// Original record bytes. Sealers copy these without re-encoding the record.
@@ -230,8 +250,14 @@ impl Head {
 
     pub(super) fn validate(&self) -> Result<()> {
         // A feature changes what a reader must do, and this reader knows
-        // none: a head that lists one is refused, not misread.
-        if self.format != 1 || !self.features.is_empty() {
+        // only `newest-payload`: a head that lists another is refused, not
+        // misread.
+        if self.format != 1
+            || self
+                .features
+                .iter()
+                .any(|feature| feature != super::NEWEST_PAYLOAD)
+        {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),
             });
@@ -267,8 +293,42 @@ impl Head {
                 });
             }
         }
+        if let Some(payload) = &self.newest_payload {
+            let spilled = self.newest_spilled()?;
+            if !self
+                .features
+                .iter()
+                .any(|feature| feature == super::NEWEST_PAYLOAD)
+                || spilled.is_none_or(|spilled| spilled.len != payload.len() as u64)
+            {
+                return Err(Error::Invalid {
+                    reason: "head holds a payload its newest record does not refer to".into(),
+                });
+            }
+        }
         Ok(())
     }
+
+    /// The reference of the newest window record, when that record is spilled.
+    fn newest_spilled(&self) -> Result<Option<Spilled>> {
+        match self.window.last() {
+            Some(newest) => Ok(decode_record(&newest.encoded)?.spilled),
+            None => Ok(None),
+        }
+    }
+}
+
+/// `payload` once it is shown to be the payload `spilled` refers to, by its
+/// length and BLAKE3 digest.
+pub(super) fn verified_payload(spilled: &Spilled, payload: bytes::Bytes) -> Result<bytes::Bytes> {
+    if payload.len() as u64 != spilled.len
+        || blake3::hash(&payload).as_bytes()[..] != spilled.digest[..]
+    {
+        return Err(Error::Invalid {
+            reason: "spilled payload does not match its reference".into(),
+        });
+    }
+    Ok(payload)
 }
 
 pub(super) fn decode_record(encoded: &[u8]) -> Result<Record> {

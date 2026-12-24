@@ -2389,6 +2389,7 @@ mod tests {
             accelerator,
             federated,
             expr,
+            false,
             &Handle::current(),
         )
         .await
@@ -2495,6 +2496,7 @@ mod tests {
             &accelerator,
             &federated,
             expr,
+            false,
             &Handle::current(),
         )
         .await
