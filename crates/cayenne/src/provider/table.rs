@@ -109065,6 +109065,12 @@ mod tests {
                 )
                 .await
                 .expect("seed");
+            // The sweep that opening the table starts reads the metastore too;
+            // it must finish before the count can be the reused scans' alone.
+            provider
+                .drain_in_flight_maintenance()
+                .await
+                .expect("drain the maintenance the open and the seed started");
             let first = provider
                 .scan_view_at_current_input(reuse)
                 .await
