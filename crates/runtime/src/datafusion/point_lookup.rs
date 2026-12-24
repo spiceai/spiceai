@@ -243,7 +243,8 @@ pub(super) async fn create_physical_plan_by_phase(
 pub(crate) enum Optimized {
     /// Still a point lookup: planned with the physical rules in [`SKIPPABLE_RULES`] skipped.
     Lookup(LogicalPlan),
-    /// Taken out of the lookup shape by analysis, and optimized with every rule: planned in full.
+    /// Taken out of the lookup shape by analysis, or by a predicate that folds to a constant, and
+    /// optimized with every rule: planned in full.
     Full(LogicalPlan),
 }
 
@@ -279,7 +280,10 @@ pub(crate) fn optimize_lean(
     });
     session.config_mut().options_mut().optimizer.max_passes = max_passes;
     let optimized = optimized?;
-    if has_constant_predicate(&optimized) || limit_can_reach_scan(&optimized) {
+    if has_constant_predicate(&optimized) {
+        return session.optimize(&optimized).map(Optimized::Full);
+    }
+    if limit_can_reach_scan(&optimized) {
         return session.optimize(&optimized).map(Optimized::Lookup);
     }
     Ok(Optimized::Lookup(optimized))
