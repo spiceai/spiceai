@@ -7034,6 +7034,32 @@ pub(crate) struct DeletePublishFences {
     _visibility: Option<tokio::sync::OwnedMutexGuard<()>>,
     _fence: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     _view: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    /// Test-only work run right after the fences are released
+    /// ([`DeletePublishFences::on_release`]).
+    #[cfg(test)]
+    on_release: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(test)]
+impl DeletePublishFences {
+    /// Run `work` right after these fences are released, before anything
+    /// dropped after them.
+    pub(crate) fn on_release(&self, work: Box<dyn FnOnce() + Send>) {
+        *self.on_release.lock() = Some(work);
+    }
+}
+
+#[cfg(test)]
+impl Drop for DeletePublishFences {
+    fn drop(&mut self) {
+        // Released in field order, as a build without this hook drops them.
+        drop(self._visibility.take());
+        drop(self._fence.take());
+        drop(self._view.take());
+        if let Some(work) = self.on_release.lock().take() {
+            work();
+        }
+    }
 }
 
 /// Appends reconciled while the subset rewrite holds writers off.
@@ -27226,6 +27252,8 @@ impl CayenneTableProvider {
             _visibility: self.visibility_for_publish().await,
             _fence: self.listing_fence_for_publish().await,
             _view: self.scan_state_for_publish().await,
+            #[cfg(test)]
+            on_release: parking_lot::Mutex::new(None),
         }
     }
 

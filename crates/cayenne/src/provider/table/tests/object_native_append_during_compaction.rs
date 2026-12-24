@@ -99,7 +99,11 @@ impl Placed {
 
     /// As [`Self::seeded`], with `shape`.
     async fn seeded_with(name: &'static str, shape: Shape) -> Self {
-        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        Self::seeded_on(name, shape, Arc::new(InMemory::new())).await
+    }
+
+    /// As [`Self::seeded_with`], in `bucket`.
+    async fn seeded_on(name: &'static str, shape: Shape, bucket: Arc<dyn ObjectStore>) -> Self {
         let catalog = Self::open_catalog(&bucket).await;
         catalog.init().await.expect("init the catalog");
         let data_url = format!(
@@ -3170,5 +3174,113 @@ async fn a_reader_beside_a_held_update_sees_the_table_before_it_until_it_commits
         sorted_rows(&placed.provider).await,
         after,
         "the table after it"
+    );
+}
+
+/// What a scan would have been told when a held UPDATE released its scan
+/// fences: `Ok` when it would have been served.
+type SeenAtRelease = Arc<parking_lot::Mutex<Option<std::result::Result<(), String>>>>;
+
+/// A held UPDATE cancelled while the head write of its handed-over change is
+/// unanswered marks the table's outcome unknown before it releases the scan
+/// fences: the first scan the release lets through is refused until the
+/// dataset reloads, never served the table without the mark. The check runs
+/// at the release itself ([`crate::provider::update_exec::ON_HELD_FENCES_RELEASE`]),
+/// as the scan's own outcome check does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_held_update_marks_its_outcome_before_it_releases_the_scan_fences() {
+    use crate::provider::update_exec::{BEFORE_HELD_COMMIT, ON_HELD_FENCES_RELEASE};
+    use object_store_sim::Op;
+    use object_store_sim::fault::{Fault, FaultStore};
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let placed = Placed::seeded_on(
+        "held_update_cancel_mark",
+        Shape::default(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    // Armed after the legs ran and before the change is handed over: the next
+    // head write is the held change's.
+    let arm = {
+        let faults = Arc::clone(&faults);
+        Box::pin(async move {
+            faults.arm(
+                Op::Cas,
+                |path: &ObjectStorePath| path.as_ref().ends_with("/head"),
+                Fault::Hold,
+            );
+        }) as futures::future::BoxFuture<'static, ()>
+    };
+    BEFORE_HELD_COMMIT
+        .lock()
+        .insert(placed.name.to_string(), vec![arm]);
+    // What a scan would be told at the moment the fences are released.
+    let at_release: SeenAtRelease = Arc::default();
+    {
+        let table = placed.provider.clone_for_write();
+        let at_release = Arc::clone(&at_release);
+        ON_HELD_FENCES_RELEASE.lock().insert(
+            placed.name.to_string(),
+            Box::new(move || {
+                *at_release.lock() = Some(
+                    table
+                        .ensure_publication_outcome_known()
+                        .map_err(|error| error.to_string()),
+                );
+            }),
+        );
+    }
+    let update = tokio::spawn({
+        let table = placed.provider.clone_for_write();
+        async move {
+            let ctx = SessionContext::new();
+            let plan = table
+                .update(
+                    &ctx.state(),
+                    vec![(
+                        "v".to_string(),
+                        datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+                    )],
+                    vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+                )
+                .await?;
+            collect(plan, ctx.task_ctx()).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), faults.wait_held(None))
+        .await
+        .expect("the UPDATE hands its change over and its head write is held");
+    assert!(
+        at_release.lock().is_none(),
+        "precondition: the UPDATE holds the scan fences while its head write is unanswered"
+    );
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE was cancelled")
+            .is_cancelled(),
+        "the UPDATE ended by its cancellation"
+    );
+    faults.clear_rules();
+    BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    ON_HELD_FENCES_RELEASE.lock().remove(placed.name);
+    let seen = at_release
+        .lock()
+        .take()
+        .expect("the cancelled UPDATE released its fences");
+    let error = seen.expect_err(
+        "a scan let through by the release is refused: the outcome was marked before the fences let it in",
+    );
+    assert!(
+        error.contains("writes and queries are refused"),
+        "the refusal names the reload: {error}"
+    );
+    assert!(
+        placed.provider.ensure_publication_outcome_known().is_err(),
+        "the table keeps refusing until its dataset reloads"
     );
 }

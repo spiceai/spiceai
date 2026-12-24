@@ -387,6 +387,8 @@ async fn apply_held_update(
     // the log marks the table's outcome unknown, before the fences let a scan
     // list the snapshot.
     let (fences, after_commit) = (table.lock_delete_publish().await, after_commit);
+    #[cfg(test)]
+    attach_test_fence_release(table, &fences);
     let committed = after_commit
         .commit_held(catalog.as_ref(), table.table_id(), base, &held)
         .await
@@ -543,6 +545,23 @@ async fn run_test_before_held_commit(table: &CayenneTableProvider) {
     };
     if let Some(work) = work {
         work.await;
+    }
+}
+
+/// Work a test runs right after a held UPDATE of the named table releases
+/// its scan fences, for the next attempt that takes them.
+#[cfg(test)]
+pub(crate) static ON_HELD_FENCES_RELEASE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, Box<dyn FnOnce() + Send>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn attach_test_fence_release(
+    table: &CayenneTableProvider,
+    fences: &super::table::DeletePublishFences,
+) {
+    if let Some(work) = ON_HELD_FENCES_RELEASE.lock().remove(table.table_name()) {
+        fences.on_release(work);
     }
 }
 
