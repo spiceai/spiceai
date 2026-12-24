@@ -7882,6 +7882,257 @@ async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_rea
     }
 }
 
+/// The current snapshot's data files of `name`, sorted, and how many deletion
+/// vectors the table has live.
+async fn live_files_and_vectors(
+    catalog: &Arc<dyn MetadataCatalog>,
+    name: &str,
+) -> (Vec<String>, usize) {
+    let stored = catalog.get_table(name).await.expect("stored table");
+    let mut files: Vec<String> = catalog
+        .get_snapshot_files(&stored.table_id, &stored.current_snapshot_id)
+        .await
+        .expect("manifest")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    files.sort();
+    let vectors = catalog
+        .get_table_delete_files(&stored.table_id)
+        .await
+        .expect("deletion vectors")
+        .len();
+    (files, vectors)
+}
+
+/// The rows of `ledger` after `rounds` rounds of adding 1 to `v` for ids 1 to
+/// 50, from `v = id * 10` for ids 1 to 100.
+fn ledger_after(rounds: i64) -> Vec<(i64, i64)> {
+    (1..=100)
+        .map(|id| (id, id * 10 + if id <= 50 { rounds } else { 0 }))
+        .collect()
+}
+
+/// A keyless UPDATE whose delete leg empties a data file takes the file out of
+/// the snapshot in its one record, as a DELETE that commits on its own does,
+/// rather than writing a deletion vector that hides every row of it. The
+/// reference is the same rows deleted and re-inserted statement by statement:
+/// after each round both leave the same number of live files and deletion
+/// vectors, and neither grows with the number of rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_that_empties_a_file_takes_it_out_of_the_snapshot() {
+    const ROUNDS: i64 = 6;
+    let mut arms = Vec::new();
+    for arm in ["held update", "delete then insert"] {
+        let (_setup, catalog, _table, ctx) = create_with_deletion_vector_objects("ledger").await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let mut rounds = Vec::new();
+        for round in 1..=ROUNDS {
+            if arm == "held update" {
+                run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 50").await;
+            } else {
+                run(&ctx, "DELETE FROM ledger WHERE id <= 50").await;
+                run(
+                    &ctx,
+                    &format!(
+                        "INSERT INTO ledger SELECT value AS id, value * 10 + {round} AS v FROM generate_series(1, 50)"
+                    ),
+                )
+                .await;
+            }
+            assert_eq!(
+                sorted_rows(&ctx, "ledger").await,
+                ledger_after(round),
+                "{arm}, round {round}: the rows"
+            );
+            let (files, vectors) = live_files_and_vectors(&catalog, "ledger").await;
+            rounds.push((files.len(), vectors));
+        }
+        eprintln!("{arm}: (live files, live deletion vectors) per round: {rounds:?}");
+        arms.push(rounds);
+    }
+    assert_eq!(
+        arms[0], arms[1],
+        "the held UPDATE leaves the live files and deletion vectors the same rows deleted and re-inserted leave"
+    );
+    assert_eq!(
+        arms[0].first(),
+        arms[0].last(),
+        "the held UPDATE's live files and deletion vectors do not grow with the rounds"
+    );
+}
+
+/// A keyless UPDATE whose delete leg takes a file out of the snapshot, with
+/// the process gone once its record landed and before it learned so or
+/// published anything: the removal is in that one record, and a restart serves
+/// the UPDATE whole, with no data file or row live twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_that_removes_a_file_survives_a_crash_after_its_record_lands() {
+    let (setup, catalog, table, ctx) = create("ledger").await;
+    run(
+        &ctx,
+        "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    let (base_files, _) = live_files_and_vectors(&catalog, "ledger").await;
+    // The first UPDATE writes its replacement rows to a file of their own,
+    // which the second one empties.
+    run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 50").await;
+    let (files_before, _) = live_files_and_vectors(&catalog, "ledger").await;
+    let emptied: Vec<&String> = files_before
+        .iter()
+        .filter(|file| !base_files.contains(file))
+        .collect();
+    assert_eq!(
+        emptied.len(),
+        1,
+        "precondition: the first UPDATE's replacement rows are in one file: base {base_files:?}, after {files_before:?}"
+    );
+    let emptied = emptied[0].clone();
+    let records_before = log_action_kinds(&setup.store, "ledger").await.len();
+    let dataset = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("data prefix")
+        .to_string();
+    let is_head =
+        move |path: &Path| path.as_ref().starts_with(&dataset) && path.as_ref().ends_with("head");
+    setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+    let update = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 50")
+                .await?
+                .collect()
+                .await
+        }
+    });
+    // Readers on the table the UPDATE runs on, across its commit and its
+    // cancellation: each sees the rows before the UPDATE or after it, or is
+    // refused until the dataset reloads, never part of it.
+    let reading = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let ctx = ctx.clone();
+            let reading = Arc::clone(&reading);
+            tokio::spawn(async move {
+                let mut reads = Vec::new();
+                while reading.load(std::sync::atomic::Ordering::Acquire) {
+                    reads.push(sorted_rows_or_error(&ctx, "ledger").await);
+                    tokio::task::yield_now().await;
+                }
+                reads
+            })
+        })
+        .collect();
+    let wait = Duration::from_secs(5);
+    let mut after_held = None;
+    let mut landed = None;
+    while let Ok(held) = tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await {
+        setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        tokio::time::timeout(wait, setup.faults.deliver(held))
+            .await
+            .expect("deliver the head write")
+            .expect("the head write lands");
+        let records = log_action_kinds(&setup.store, "ledger").await;
+        if let Some(record) = records[records_before..].iter().find(|record| {
+            record
+                .iter()
+                .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+        }) {
+            // The process ends here: nothing after the landed head write runs.
+            update.abort();
+            landed = Some(record.clone());
+            break;
+        }
+        setup.faults.respond(held).expect("answer the head write");
+        after_held = Some(held);
+    }
+    setup.faults.clear_rules();
+    let landed = landed.expect("the UPDATE's record landed while its head write was held");
+    assert!(
+        landed.iter().any(|kind| kind == "RemoveFiles"),
+        "the UPDATE's one record takes the emptied file out of the snapshot: {landed:?}"
+    );
+    let _ = update.await;
+    // Long enough for the readers that waited on the UPDATE's fences to run
+    // once they were released.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reading.store(false, std::sync::atomic::Ordering::Release);
+    let mut reads = Vec::new();
+    for reader in readers {
+        reads.extend(reader.await.expect("reader"));
+    }
+    let (before, after) = (ledger_after(1), ledger_after(2));
+    let unexpected: Vec<_> = reads
+        .iter()
+        .filter(|read| match read {
+            Ok(rows) => *rows != before && *rows != after,
+            Err(error) => !error.contains("could not confirm whether it committed"),
+        })
+        .collect();
+    eprintln!(
+        "{} reads across the UPDATE: {} before it, {} after it, {} refused",
+        reads.len(),
+        reads
+            .iter()
+            .filter(|read| read.as_ref().is_ok_and(|rows| *rows == before))
+            .count(),
+        reads
+            .iter()
+            .filter(|read| read.as_ref().is_ok_and(|rows| *rows == after))
+            .count(),
+        reads.iter().filter(|read| read.is_err()).count(),
+    );
+    assert!(
+        unexpected.is_empty(),
+        "every read sees the table before or after the UPDATE, or is refused until a reload: {unexpected:?}"
+    );
+    drop((table, ctx, catalog));
+
+    let (catalog, _table, ctx) = reopen_in(&setup.store, &setup.data_url, "ledger").await;
+    assert_eq!(
+        sorted_rows(&ctx, "ledger").await,
+        after,
+        "the restarted dataset serves both UPDATEs whole, each row once"
+    );
+    let (files_after, _) = live_files_and_vectors(&catalog, "ledger").await;
+    let mut unique = files_after.clone();
+    unique.dedup();
+    assert_eq!(unique, files_after, "no data file is live twice");
+    let added: Vec<&String> = files_after
+        .iter()
+        .filter(|file| !files_before.contains(file))
+        .collect();
+    let removed: Vec<&String> = files_before
+        .iter()
+        .filter(|file| !files_after.contains(file))
+        .collect();
+    assert_eq!(
+        (removed, added.len()),
+        (vec![&emptied], 1),
+        "the UPDATE took out exactly the file it emptied and added one replacement: before {files_before:?}, after {files_after:?}"
+    );
+    let data_records: Vec<_> = log_action_kinds(&setup.store, "ledger").await[records_before..]
+        .iter()
+        .filter(|record| {
+            record
+                .iter()
+                .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        data_records.len(),
+        1,
+        "the UPDATE, its removal included, is one record in the log: {data_records:?}"
+    );
+}
+
 /// A keyless UPDATE cancelled after its replacement rows were uploaded, but
 /// before its change was handed to the log, never committed: the table keeps
 /// serving the rows as they were without a reload, and the uploaded file is an
