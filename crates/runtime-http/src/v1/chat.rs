@@ -456,6 +456,7 @@ pub(crate) fn api_error_status(api_error: &async_openai::error::ApiError) -> Sta
         Some(ApiErrorKind::NotFound) => StatusCode::NOT_FOUND,
         Some(ApiErrorKind::InsufficientQuota) => StatusCode::PAYMENT_REQUIRED,
         Some(ApiErrorKind::RateLimited) => StatusCode::TOO_MANY_REQUESTS,
+        Some(ApiErrorKind::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
         None => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -761,6 +762,10 @@ mod tests {
             (
                 api_error(Some("authentication_error"), None),
                 StatusCode::UNAUTHORIZED,
+            ),
+            (
+                api_error(Some("service_unavailable"), None),
+                StatusCode::SERVICE_UNAVAILABLE,
             ),
             (
                 api_error(Some("permission_error"), None),

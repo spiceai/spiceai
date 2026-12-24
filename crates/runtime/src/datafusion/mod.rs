@@ -9295,7 +9295,9 @@ pub(crate) const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 /// it too. The task belongs to the table: while the table still serves the
 /// wrong role or still needs reopening, because a reload failed (its source
 /// could not be reached, say), it asks again, and a reload that replaces the
-/// table ends it.
+/// table ends it. A reload also ends it when it stops the table's tasks and then
+/// cannot open the replacement; the handler of these requests then tries again
+/// itself ([`crate::Runtime::reload_on_writer_changes`]).
 async fn watch_writer_role<T: Clone>(
     mut role: data_accelerator_api::WriterRole,
     built_as_writer: bool,
