@@ -1502,16 +1502,22 @@ impl AfterCommit {
             .await
     }
 
-    /// Publish the writes' rows, in the order the writes left them, then send
+    /// Publish the writes' rows, in the order the writes left them. Call only
+    /// once the record holding the writes' changes has committed.
+    pub async fn publish(&self) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        for publish in publishes {
+            publish.run.await;
+        }
+    }
+
+    /// [`Self::publish`] what is not published yet, then send
     /// the deletes in the order they were left, stopping at the first that
     /// fails: a later delete may depend on an earlier one (a staging WAL goes
     /// only after the staged files it describes). Call only once the record
     /// holding the writes' changes has committed.
     pub async fn run(self) {
-        let publishes = std::mem::take(&mut *self.publishes.lock());
-        for publish in publishes {
-            publish.run.await;
-        }
+        self.publish().await;
         let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
         while let Some(delete) = pending.next() {
             if let Err(error) = delete.run.await {

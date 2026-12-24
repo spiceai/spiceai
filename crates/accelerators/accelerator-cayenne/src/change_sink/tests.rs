@@ -1867,3 +1867,795 @@ async fn a_reloads_replacement_waits_for_both_legs_of_a_scope_replacement() {
         .collect();
     assert_eq!(served, expected, "the rows the replacement serves");
 }
+
+/// What queries returned around one source transaction: `(id, v)` rows, sorted.
+struct AroundATransaction {
+    before: Vec<(i64, i64)>,
+    /// A query that captured its rows while the transaction was published.
+    during: Vec<(i64, i64)>,
+    /// A query that started after the transaction was acknowledged as published.
+    acknowledged: Vec<(i64, i64)>,
+    /// How long after that acknowledgement queries returned `expected`.
+    settled_after: Duration,
+    expected: Vec<(i64, i64)>,
+}
+
+async fn id_value_rows(ctx: &SessionContext, table: &Arc<CayenneTableProvider>) -> Vec<(i64, i64)> {
+    let mut rows: Vec<(i64, i64)> = ctx
+        .read_table(Arc::clone(table) as Arc<dyn TableProvider>)
+        .expect("plan the scan")
+        .collect()
+        .await
+        .expect("scan")
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            let values = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), values.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// A table of the 20 rows `(id, id * 10)`.
+#[derive(Clone, Copy)]
+struct TransactionTarget {
+    name: &'static str,
+    deletion_mode: DeletionMode,
+    /// The source's key is always `id`. Without one of its own, the table
+    /// appends every write to its current snapshot and deletes by position.
+    primary_key: &'static [&'static str],
+    /// Whether the parity of `v` picks a row's partition.
+    partitioned: bool,
+    /// Whether the metastore is object-native, which commits a transaction as
+    /// one record, or SQLite, where each part of it commits by itself.
+    object_native: bool,
+    /// How old a view queries may reuse.
+    lag: Duration,
+}
+
+impl TransactionTarget {
+    fn upserting_by_id(name: &'static str, deletion_mode: DeletionMode) -> Self {
+        Self {
+            name,
+            deletion_mode,
+            primary_key: &["id"],
+            partitioned: false,
+            object_native: true,
+            // What the runtime sets for a read-only `refresh_mode: changes`.
+            lag: Duration::from_secs(1),
+        }
+    }
+}
+
+struct TargetTable {
+    table: Arc<CayenneTableProvider>,
+    catalog: Arc<dyn MetadataCatalog>,
+    _dir: tempfile::TempDir,
+}
+
+impl TransactionTarget {
+    async fn create(self, ctx: &SessionContext) -> TargetTable {
+        use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+
+        let dir = tempfile::tempdir().expect("table directory");
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let (catalog, base_path): (Arc<dyn MetadataCatalog>, String) = if self.object_native {
+            let catalog = ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                object_store::path::Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("object-native catalog");
+            let data_url = format!(
+                "s3://bucket/{}/{}/data",
+                catalog.datasets_prefix(),
+                new_dataset_folder(self.name)
+            );
+            (Arc::new(catalog), data_url)
+        } else {
+            let catalog = CayenneCatalog::new(format!(
+                "sqlite://{}",
+                dir.path().join("catalog.db").display()
+            ))
+            .expect("SQLite catalog");
+            catalog.init().await.expect("initialize catalog");
+            let data = dir.path().join("data").to_string_lossy().into_owned();
+            (Arc::new(catalog), data)
+        };
+        let mut builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_scan_view_reuse(cayenne::ScanViewReuse::WithinLag(self.lag));
+        if self.object_native {
+            builder = builder.with_object_store(cayenne::metadata::ObjectStoreConfig {
+                url: url::Url::parse(&base_path).expect("data url"),
+                store,
+            });
+        }
+        if self.partitioned {
+            builder = builder.with_partition_key(vec![
+                cayenne::provider::partition_key::PartitionKeyField {
+                    name: "slot".to_string(),
+                    expression: "v % 2".to_string(),
+                    expr: col("v") % lit(2_i64),
+                },
+            ]);
+        }
+        let primary_key: Vec<String> = self.primary_key.iter().map(ToString::to_string).collect();
+        let table = builder
+            .create(CreateTableOptions {
+                table_name: self.name.into(),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("v", DataType::Int64, false),
+                ])),
+                on_conflict: (!primary_key.is_empty())
+                    .then(|| OnConflict::Upsert(ColumnReference::new(primary_key.clone()))),
+                primary_key,
+                base_path,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    cdc_durability: CdcDurability::File,
+                    deletion_mode: self.deletion_mode,
+                    compaction_background_interval_ms: 0,
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    inline_max_buffer_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create table");
+        TargetTable {
+            table: Arc::new(table),
+            catalog,
+            _dir: dir,
+        }
+    }
+}
+
+fn id_value_batch(schema: &SchemaRef, rows: &[(i64, i64)]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+        ],
+    )
+    .expect("rows")
+}
+
+/// `(op, id, v)` in source order, each naming `id` as its key.
+fn source_transaction(schema: &SchemaRef, changes: &[(&str, i64, i64)]) -> ChangeBatch {
+    use arrow::{
+        array::{ListArray, StructArray},
+        buffer::OffsetBuffer,
+    };
+
+    let count = changes.len();
+    let rows: Vec<(i64, i64)> = changes.iter().map(|&(_, id, v)| (id, v)).collect();
+    let record = RecordBatch::try_new(
+        Arc::new(data_components::cdc::changes_schema(schema)),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                changes.iter().map(|change| change.0),
+            )),
+            Arc::new(
+                ListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Utf8, false)),
+                    OffsetBuffer::from_lengths(std::iter::repeat_n(1, count)),
+                    Arc::new(StringArray::from(vec!["id"; count])),
+                    None,
+                )
+                .expect("keys"),
+            ),
+            Arc::new(StructArray::from(id_value_batch(schema, &rows))),
+        ],
+    )
+    .expect("source changes");
+    ChangeBatch::cdc(CdcBatch::try_new(record).expect("CDC batch"))
+}
+
+fn save_position(
+    catalog: &Arc<dyn MetadataCatalog>,
+    table: &str,
+    lsn: i64,
+) -> runtime_acceleration::change_sink::PositionWrite {
+    let catalog = Arc::clone(catalog);
+    let key = format!("spice_sys_applied_lsn/{table}");
+    Box::pin(async move {
+        catalog
+            .as_ref()
+            .as_any()
+            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+            .expect("only the object-native metastore commits positions")
+            .set_sidecar_value(&key, Some(format!("lsn {lsn}").into_bytes()))
+            .await
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    })
+}
+
+/// Apply one source transaction, `(op, id, v)` in source order, through the
+/// change sink to `target`, with a query waiting for the listing fence behind
+/// the transaction's first publish. The fence serves its waiters in order, so
+/// the query captures its rows right after that publish.
+async fn query_during_a_transactions_publish(
+    target: TransactionTarget,
+    changes: &[(&str, i64, i64)],
+) -> AroundATransaction {
+    let TransactionTarget { name, .. } = target;
+    let ctx = SessionContext::new();
+    let TargetTable {
+        table,
+        catalog,
+        _dir,
+    } = target.create(&ctx).await;
+    let schema = table.schema();
+    let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+        TableReference::bare(name),
+        Arc::clone(&table) as Arc<dyn TableProvider>,
+    ))
+    .expect("native backend");
+    let sink = ChangeSink::new(backend, SessionContext::new(), &Handle::current(), 2);
+
+    let before: Vec<(i64, i64)> = (0..20).map(|id| (id, id * 10)).collect();
+    sink.reserve()
+        .await
+        .expect("capacity")
+        .submit(
+            ChangeBatch::append(Arc::clone(&schema), vec![id_value_batch(&schema, &before)])
+                .expect("append"),
+            WriteOptions::default(),
+        )
+        .expect("admit the seed")
+        .wait()
+        .await
+        .expect("seed receipt")
+        .published()
+        .await
+        .expect("publish the seed");
+
+    // Expected rows come from the changes, never from the table.
+    let mut expected: BTreeMap<i64, i64> = before.iter().copied().collect();
+    for &(op, id, v) in changes {
+        if op == "d" {
+            expected.remove(&id);
+        } else {
+            expected.insert(id, v);
+        }
+    }
+    let expected: Vec<(i64, i64)> = expected.into_iter().collect();
+
+    if target.lag.is_zero() {
+        assert_eq!(id_value_rows(&ctx, &table).await, before);
+    }
+    let position = save_position(&catalog, name, 7);
+    let mut pause = super::record_commit_pause::arm(table.table_id());
+    let mut submission = sink
+        .reserve()
+        .await
+        .expect("capacity")
+        .submit_with_position(
+            source_transaction(&schema, changes),
+            WriteOptions {
+                recovery: Recovery::Durable,
+                ..WriteOptions::default()
+            },
+            Some(position),
+        )
+        .expect("admit the transaction");
+    let publishing = tokio::spawn(async move {
+        let receipt = submission.wait().await?;
+        receipt.published().await
+    });
+    assert!(
+        pause.reached().await,
+        "precondition: the transaction commits as one record"
+    );
+    let fence = table.lock_listing_fence_write_owned().await;
+    pause.resume();
+    // A publish takes the visibility lock, then waits for the fence. Listing
+    // the dirty keys takes the visibility lock too, so it stalls from then on.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while tokio::time::timeout(Duration::from_millis(100), table.list_dirty_keys(1, None))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the transaction's first publish waits for the fence");
+    let querying = {
+        let (ctx, table) = (ctx.clone(), Arc::clone(&table));
+        tokio::spawn(async move { id_value_rows(&ctx, &table).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !publishing.is_finished(),
+        "precondition: the publish waits for the fence"
+    );
+    drop(fence);
+
+    let during = querying.await.expect("the query ran");
+    publishing
+        .await
+        .expect("the publish ran")
+        .expect("publish the transaction");
+    let published = std::time::Instant::now();
+    let acknowledged = id_value_rows(&ctx, &table).await;
+    let mut now = acknowledged.clone();
+    while now != expected && published.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        now = id_value_rows(&ctx, &table).await;
+    }
+    assert_eq!(
+        now, expected,
+        "{name}: the table ends with the source's rows"
+    );
+    AroundATransaction {
+        before,
+        during,
+        acknowledged,
+        settled_after: published.elapsed(),
+        expected,
+    }
+}
+
+/// No query reads part of a transaction, whichever of its rows changed.
+async fn assert_shown_whole(target: TransactionTarget, changes: &[(&str, i64, i64)]) {
+    let name = target.name;
+    let seen = query_during_a_transactions_publish(target, changes).await;
+    assert!(
+        seen.during == seen.before || seen.during == seen.expected,
+        "{name}, {changes:?}: a query read {} rows, neither the {} from before the transaction \
+         nor the {} from after it. Once it was published, the next query read {} rows, and \
+         queries were right {:?} later",
+        seen.during.len(),
+        seen.before.len(),
+        seen.expected.len(),
+        seen.acknowledged.len(),
+        seen.settled_after,
+    );
+}
+
+const INSERTED_AGAIN: &[(&str, i64, i64)] = &[("d", 5, 50), ("c", 5, -1)];
+const MOVED_TO_ANOTHER_KEY: &[(&str, i64, i64)] = &[("d", 5, 50), ("c", 100, -1)];
+
+#[tokio::test]
+async fn a_row_inserted_again_is_shown_whole_with_key_deletes() {
+    let target = TransactionTarget::upserting_by_id("again_by_key", DeletionMode::Key);
+    assert_shown_whole(target, INSERTED_AGAIN).await;
+}
+
+#[tokio::test]
+async fn a_row_inserted_again_is_shown_whole_with_position_deletes() {
+    let target = TransactionTarget::upserting_by_id("again_by_position", DeletionMode::Position);
+    assert_shown_whole(target, INSERTED_AGAIN).await;
+}
+
+#[tokio::test]
+async fn a_row_inserted_again_into_another_partition_is_shown_whole() {
+    let target = TransactionTarget {
+        partitioned: true,
+        ..TransactionTarget::upserting_by_id("again_elsewhere", DeletionMode::Key)
+    };
+    assert_shown_whole(target, INSERTED_AGAIN).await;
+}
+
+#[tokio::test]
+async fn a_row_moved_to_another_key_is_shown_whole() {
+    let target = TransactionTarget::upserting_by_id("moved", DeletionMode::Key);
+    assert_shown_whole(target, MOVED_TO_ANOTHER_KEY).await;
+}
+
+#[tokio::test]
+async fn a_row_deleted_by_part_of_the_primary_key_is_shown_whole() {
+    let target = TransactionTarget {
+        primary_key: &["id", "v"],
+        ..TransactionTarget::upserting_by_id("wider_key", DeletionMode::Key)
+    };
+    assert_shown_whole(target, INSERTED_AGAIN).await;
+}
+
+#[tokio::test]
+async fn a_transaction_is_shown_whole_without_view_reuse() {
+    let target = TransactionTarget {
+        lag: Duration::ZERO,
+        ..TransactionTarget::upserting_by_id("no_reuse", DeletionMode::Key)
+    };
+    assert_shown_whole(target, INSERTED_AGAIN).await;
+}
+
+/// A user's `INSERT`.
+async fn insert_rows(ctx: &SessionContext, table: &CayenneTableProvider, rows: &[(i64, i64)]) {
+    let schema = table.schema();
+    let input = vec![vec![id_value_batch(&schema, rows)]];
+    let input = MemorySourceConfig::try_new_exec(&input, schema, None).expect("input");
+    let insert = table
+        .insert_into(&ctx.state(), input, InsertOp::Append)
+        .await
+        .expect("plan the insert");
+    collect(insert, ctx.task_ctx()).await.expect("insert");
+}
+
+async fn publish(mut submission: runtime_acceleration::change_sink::Submission) {
+    let receipt = submission.wait().await.expect("receipt");
+    receipt.published().await.expect("publish");
+}
+
+/// A query that lists the table's files once a commit names a transaction's
+/// files, and before the transaction's deletes are published, reads none of it
+/// or all of it, whether or not the table was queried before. That commit is
+/// the transaction's own, or a user's insert that takes its changes along.
+#[tokio::test]
+async fn a_query_that_can_list_a_transactions_files_reads_it_whole() {
+    for (name, queried, user_inserts, changes) in [
+        ("queried_again", true, false, INSERTED_AGAIN),
+        ("queried_moved", true, false, MOVED_TO_ANOTHER_KEY),
+        ("idle_again", false, false, INSERTED_AGAIN),
+        ("inserting_again", true, true, INSERTED_AGAIN),
+        ("inserting_moved", true, true, MOVED_TO_ANOTHER_KEY),
+    ] {
+        let ctx = SessionContext::new();
+        let target = TransactionTarget {
+            lag: Duration::ZERO,
+            primary_key: &[],
+            ..TransactionTarget::upserting_by_id(name, DeletionMode::Position)
+        }
+        .create(&ctx)
+        .await;
+        let table = Arc::clone(&target.table);
+        let schema = table.schema();
+        let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+            TableReference::bare(name),
+            Arc::clone(&table) as Arc<dyn TableProvider>,
+        ))
+        .expect("native backend");
+        let sink = ChangeSink::new(backend, SessionContext::new(), &Handle::current(), 2);
+        let mut lsn = 0;
+        let mut submit = async |changes: &[(&str, i64, i64)]| {
+            lsn += 1;
+            sink.reserve()
+                .await
+                .expect("capacity")
+                .submit_with_position(
+                    source_transaction(&schema, changes),
+                    WriteOptions {
+                        recovery: Recovery::Durable,
+                        ..WriteOptions::default()
+                    },
+                    Some(save_position(&target.catalog, name, lsn)),
+                )
+                .expect("admit the transaction")
+        };
+        publish(submit(&[("c", 5, 50), ("c", 6, 60)]).await).await;
+        let before = vec![(5, 50), (6, 60)];
+        if queried {
+            assert_eq!(id_value_rows(&ctx, &table).await, before);
+        }
+
+        let paused_at = if user_inserts {
+            table.table_id().to_string()
+        } else {
+            super::record_commit_pause::committed(table.table_id())
+        };
+        let mut pause = super::record_commit_pause::arm(&paused_at);
+        let publishing = tokio::spawn(publish(submit(changes).await));
+        assert!(pause.reached().await, "precondition: one record");
+        let mut expected = if changes == MOVED_TO_ANOTHER_KEY {
+            vec![(6, 60), (100, -1)]
+        } else {
+            vec![(5, -1), (6, 60)]
+        };
+        if user_inserts {
+            let inserting = insert_rows(&ctx, &table, &[(200, 7)]);
+            tokio::time::timeout(Duration::from_secs(20), inserting)
+                .await
+                .expect("a user's insert does not wait for the transaction");
+            expected.push((200, 7));
+        }
+        let mut querying = tokio::spawn({
+            let (ctx, table) = (ctx.clone(), Arc::clone(&table));
+            async move { id_value_rows(&ctx, &table).await }
+        });
+        if queried && !user_inserts {
+            let during = tokio::time::timeout(Duration::from_secs(20), &mut querying)
+                .await
+                .expect("the query does not wait for the transaction");
+            assert_eq!(during.expect("the query ran"), before, "{name}");
+            pause.resume();
+        } else {
+            if let Ok(during) =
+                tokio::time::timeout(Duration::from_millis(300), &mut querying).await
+            {
+                panic!("{name}: the query did not wait and read {during:?}");
+            }
+            pause.resume();
+            assert_eq!(querying.await.expect("the query ran"), expected, "{name}");
+        }
+        publishing.await.expect("the publish ran");
+        assert_eq!(id_value_rows(&ctx, &table).await, expected, "{name}");
+    }
+}
+
+/// The ids it was told to delete.
+#[derive(Debug, Default)]
+struct DeletedIds(parking_lot::Mutex<Vec<i64>>);
+
+#[async_trait::async_trait]
+impl spice_table::Index for DeletedIds {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn name(&self) -> &'static str {
+        "deleted_ids"
+    }
+
+    fn required_columns(&self) -> Vec<String> {
+        vec!["id".to_string()]
+    }
+
+    async fn delete_by_keys(&self, keys: RecordBatch) -> Result<()> {
+        let ids = keys.column(0).as_primitive::<arrow::datatypes::Int64Type>();
+        self.0.lock().extend(ids.values());
+        Ok(())
+    }
+}
+
+/// A delete from an indexed table without a primary key scans the table for the
+/// index entries to remove. That scan neither waits for the batch it is part of
+/// nor misses the rows the batch wrote before the delete.
+#[tokio::test]
+async fn a_batchs_own_scan_reads_what_the_batch_wrote() {
+    let (always, seldom) = (Duration::ZERO, Duration::from_mins(10));
+    for (name, one_record, queried, lag) in [
+        ("index_queried", false, true, always),
+        ("index_never_queried", false, false, always),
+        ("index_queried_within_lag", false, true, seldom),
+        ("index_one_record_queried", true, true, always),
+        ("index_one_record_never_queried", true, false, always),
+        ("index_one_record_queried_within_lag", true, true, seldom),
+    ] {
+        let ctx = SessionContext::new();
+        let target = TransactionTarget {
+            object_native: one_record,
+            lag,
+            primary_key: &[],
+            ..TransactionTarget::upserting_by_id(name, DeletionMode::Position)
+        }
+        .create(&ctx)
+        .await;
+        let schema = target.table.schema();
+        let index = Arc::new(DeletedIds::default());
+        let indexed = spice_table::SpiceTable::over(
+            Arc::new(
+                spice_table::IndexLayer::new()
+                    .add_index(Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>),
+            ),
+            Arc::clone(&target.table) as Arc<dyn TableProvider>,
+        );
+        let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+            TableReference::bare(name),
+            indexed as Arc<dyn TableProvider>,
+        ))
+        .expect("native backend");
+        let sink = ChangeSink::new(backend, SessionContext::new(), &Handle::current(), 2);
+        let apply = async |changes: &[(&str, i64, i64)], lsn: i64| {
+            let submission = sink
+                .reserve()
+                .await
+                .expect("capacity")
+                .submit_with_position(
+                    source_transaction(&schema, changes),
+                    WriteOptions {
+                        recovery: Recovery::Durable,
+                        ..WriteOptions::default()
+                    },
+                    one_record.then(|| save_position(&target.catalog, name, lsn)),
+                )
+                .expect("admit the transaction");
+            publish(submission).await;
+        };
+        apply(&[("c", 5, 50), ("c", 6, 60)], 0).await;
+        if queried {
+            assert_eq!(id_value_rows(&ctx, &target.table).await, [(5, 50), (6, 60)]);
+        }
+        index.0.lock().clear();
+        let changes = [("c", 100, 1), ("d", 100, 1), ("d", 5, 50), ("c", 5, -1)];
+        let transaction = apply(&changes, 1);
+        tokio::time::timeout(Duration::from_secs(20), transaction)
+            .await
+            .expect("the batch does not wait for itself");
+        let mut deleted = index.0.lock().clone();
+        deleted.sort_unstable();
+        assert_eq!(deleted, [5, 100], "{name}: the index entries removed");
+        if lag.is_zero() {
+            assert_eq!(id_value_rows(&ctx, &target.table).await, [(5, -1), (6, 60)]);
+        }
+    }
+}
+
+/// While a transaction is partly visible, a query reads the table from before
+/// it: the last view, if that was fresh enough when the transaction began,
+/// however long it takes, and otherwise what the transaction captured. Only a
+/// query of a table nobody queried waits.
+#[tokio::test]
+async fn a_query_reads_the_table_from_before_the_transaction() {
+    let ctx = SessionContext::new();
+    let query = |target: &TargetTable| {
+        let (ctx, table) = (ctx.clone(), Arc::clone(&target.table));
+        async move { id_value_rows(&ctx, &table).await }
+    };
+    let lag = Duration::from_secs(2);
+    let mut targets = Vec::new();
+    for (name, lag) in [
+        ("reusing", lag),
+        ("capturing", Duration::ZERO),
+        ("idle", Duration::ZERO),
+    ] {
+        let target = TransactionTarget {
+            lag,
+            ..TransactionTarget::upserting_by_id(name, DeletionMode::Key)
+        }
+        .create(&ctx)
+        .await;
+        insert_rows(&ctx, &target.table, &[(1, 10)]).await;
+        // An empty view is reused only at the current version.
+        if name != "idle" {
+            assert_eq!(query(&target).await, [(1, 10)]);
+        }
+        targets.push(target);
+    }
+    let mut held = Vec::new();
+    for target in &targets {
+        let before = target.table.capture_before_batch().await;
+        held.push(target.table.show_batch_whole(before).await);
+    }
+    tokio::time::sleep(lag + Duration::from_millis(100)).await;
+    for target in &targets[..2] {
+        let read = tokio::time::timeout(Duration::from_secs(10), query(target)).await;
+        assert_eq!(read.expect("the query does not wait"), [(1, 10)]);
+    }
+    let waiting = tokio::spawn(query(&targets[2]));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !waiting.is_finished(),
+        "nothing was captured for a table nobody queried, so the query waits"
+    );
+    drop(held);
+    assert_eq!(waiting.await.expect("the query ran"), [(1, 10)]);
+}
+
+/// Transaction `lsn` deletes row 5 and inserts it again, and moves another row
+/// to a new key, each with `v = lsn`.
+fn rewrite_and_move(lsn: i64) -> [(&'static str, i64, i64); 4] {
+    [
+        ("d", 5, 0),
+        ("c", 5, lsn),
+        ("d", 1_000 + lsn - 1, 0),
+        ("c", 1_000 + lsn, lsn),
+    ]
+}
+
+/// Queries in a loop while the table applies [`rewrite_and_move`] transactions:
+/// each reads all 20 rows, as one of the transactions left them, and never an
+/// earlier one than before.
+///
+/// Only the object-native metastore saves positions.
+async fn assert_queries_read_whole_transactions(
+    name: &'static str,
+    object_native: bool,
+    save_positions: bool,
+) {
+    const TRANSACTIONS: i64 = 60;
+    let ctx = SessionContext::new();
+    let target = TransactionTarget {
+        lag: Duration::ZERO,
+        object_native,
+        ..TransactionTarget::upserting_by_id(name, DeletionMode::Key)
+    }
+    .create(&ctx)
+    .await;
+    let schema = target.table.schema();
+    let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
+        TableReference::bare(name),
+        Arc::clone(&target.table) as Arc<dyn TableProvider>,
+    ))
+    .expect("native backend");
+    let sink = ChangeSink::new(backend, SessionContext::new(), &Handle::current(), 2);
+    let first_rows: Vec<(&str, i64, i64)> = (0..19)
+        .map(|id| ("c", id, 0))
+        .chain([("c", 1_000, 0)])
+        .collect();
+    let apply = async |changes: &[(&str, i64, i64)], lsn: i64| {
+        sink.reserve()
+            .await
+            .expect("capacity")
+            .submit_with_position(
+                source_transaction(&schema, changes),
+                WriteOptions {
+                    recovery: Recovery::Durable,
+                    ..WriteOptions::default()
+                },
+                save_positions.then(|| save_position(&target.catalog, name, lsn)),
+            )
+            .expect("admit the transaction")
+            .wait()
+            .await
+            .expect("receipt")
+            .published()
+            .await
+            .expect("publish");
+    };
+    apply(&first_rows, 0).await;
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let table = Arc::clone(&target.table);
+    let reader = tokio::spawn(async move {
+        let ctx = SessionContext::new();
+        let mut seen = Vec::new();
+        loop {
+            let last = *stopped.borrow();
+            let rows = id_value_rows(&ctx, &table).await;
+            let lsn = rows.iter().find(|row| row.0 == 5).map(|row| row.1);
+            let whole = lsn.map(|lsn| {
+                (0..19)
+                    .map(|id| (id, if id == 5 { lsn } else { 0 }))
+                    .chain([(1_000 + lsn, lsn)])
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(Some(&rows), whole.as_ref(), "part of a transaction");
+            let lsn = lsn.unwrap_or_default();
+            assert!(
+                seen.last().is_none_or(|&before| before <= lsn),
+                "went back from {seen:?} to {lsn}"
+            );
+            if seen.last() != Some(&lsn) {
+                seen.push(lsn);
+            }
+            if last {
+                return seen;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    for lsn in 1..=TRANSACTIONS {
+        apply(&rewrite_and_move(lsn), lsn).await;
+    }
+    stop.send_replace(true);
+    let seen = reader.await.expect("the queries read whole transactions");
+    assert_eq!(
+        seen.last(),
+        Some(&TRANSACTIONS),
+        "queries read the last one"
+    );
+    assert!(
+        seen.len() > 5,
+        "queries ran while they were applied: {seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_read_whole_transactions_with_an_object_native_metastore() {
+    assert_queries_read_whole_transactions("on_object_native", true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_read_whole_transactions_with_a_sqlite_metastore() {
+    assert_queries_read_whole_transactions("on_sqlite", false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_read_whole_transactions_without_saved_positions() {
+    assert_queries_read_whole_transactions("no_positions", true, false).await;
+}
