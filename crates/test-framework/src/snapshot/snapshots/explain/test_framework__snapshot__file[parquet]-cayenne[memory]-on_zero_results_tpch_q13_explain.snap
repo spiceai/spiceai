@@ -24,7 +24,7 @@ description: "Query: tpch_q13"
 |               |         RepartitionExec: partitioning=Hash([c_count@0], 32), input_partitions=32                                                                                 |
 |               |           AggregateExec: mode=Partial, gby=[c_count@0 as c_count], aggr=[count(Int64(1))]                                                                        |
 |               |             ProjectionExec: expr=[count(orders.o_orderkey)@1 as c_count]                                                                                         |
-|               |               AggregateExec: mode=SinglePartitioned, gby=[c_custkey@0 as c_custkey], aggr=[count(orders.o_orderkey)], ordering_mode=Sorted                       |
+|               |               AggregateExec: mode=SinglePartitioned, gby=[c_custkey@0 as c_custkey], aggr=[count(orders.o_orderkey)], group_clustering_mode=Full                 |
 |               |                 RepartitionExec: partitioning=Hash([c_custkey@0], 32), input_partitions=1, maintains_sort_order=true                                             |
 |               |                   ProjectionExec: expr=[c_custkey@0 as c_custkey, o_orderkey@1 as o_orderkey]                                                                    |
 |               |                     SortMergeJoinExec: join_type=Left, on=[(c_custkey@0, o_custkey@1)]                                                                           |
