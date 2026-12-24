@@ -123,6 +123,8 @@ struct AdmissionState {
     writes: usize,
     /// Catalog changes [`FencedCatalog`] let through that have not returned.
     changes: usize,
+    /// Moves when a write that is not nested in another begins or ends.
+    turnover: u64,
 }
 
 impl AdmissionState {
@@ -170,8 +172,10 @@ impl WriteAdmission {
             });
         }
         state.writes += 1;
+        state.turnover += u64::from(!nested);
         Ok(WritePermit {
             admission: Arc::clone(self),
+            nested,
         })
     }
 
@@ -190,9 +194,10 @@ impl WriteAdmission {
         })
     }
 
-    fn end_write(&self) {
+    fn end_write(&self, nested: bool) {
         let mut state = self.state.lock();
         state.writes -= 1;
+        state.turnover += u64::from(!nested);
         if state.closed && state.drained() {
             self.idle.notify_waiters();
         }
@@ -209,6 +214,12 @@ impl WriteAdmission {
     /// The writes admitted that have not ended.
     pub(crate) fn writes_running(&self) -> usize {
         self.state.lock().writes
+    }
+
+    /// Unchanged for as long as no write, other than one nested in a running
+    /// one, begins or ends.
+    pub(crate) fn turnover(&self) -> u64 {
+        self.state.lock().turnover
     }
 
     /// Whether a replacement has taken the table over from this instance.
@@ -261,6 +272,8 @@ impl WriteAdmission {
 #[must_use = "a write is admitted only while its permit is held"]
 pub struct WritePermit {
     admission: Arc<WriteAdmission>,
+    /// Whether it was admitted within another write of the same admission.
+    nested: bool,
 }
 
 tokio::task_local! {
@@ -297,7 +310,7 @@ impl WritePermit {
 
 impl Drop for WritePermit {
     fn drop(&mut self) {
-        self.admission.end_write();
+        self.admission.end_write(self.nested);
     }
 }
 
@@ -939,6 +952,10 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
         self.inner.unsketched_files(table_id).await
+    }
+
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.inner.row_count_misses_rows(table_id).await
     }
 
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {

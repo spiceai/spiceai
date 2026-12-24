@@ -345,7 +345,7 @@ async fn test_cayenne_core_arrow_data_types() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 ..Acceleration::default()
@@ -468,7 +468,7 @@ async fn test_cayenne_primary_key_delete() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 primary_key: Some("id".to_string()),
@@ -605,7 +605,7 @@ async fn test_cayenne_partitioned_primary_key() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 primary_key: Some("id".to_string()),
@@ -1086,7 +1086,7 @@ async fn test_cayenne_on_conflict_runtime_integration() -> Result<(), anyhow::Er
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 primary_key: Some("event_id".to_string()),
@@ -1902,7 +1902,7 @@ async fn test_cayenne_partitioned_deletion() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 primary_key: Some("id".to_string()),

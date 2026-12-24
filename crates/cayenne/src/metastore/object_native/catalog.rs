@@ -275,6 +275,11 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
         self.for_table(table_id).unsketched_files(table_id).await
     }
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .row_count_misses_rows(table_id)
+            .await
+    }
     async fn get_snapshot_file_statistics(
         &self,
         table_id: &str,
