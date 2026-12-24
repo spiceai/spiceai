@@ -17,8 +17,9 @@ limitations under the License.
 //! Integration tests for file-based retention deletion.
 //!
 //! When a Cayenne table uses **position-based deletion** (no primary key) with
-//! **time-based retention**, the `delete_from` path
-//! prefers whole-file deletion over per-row deletion vectors.
+//! **time-based retention**, the scheduled retention pass's `delete_from`
+//! prefers whole-file deletion over per-row deletion vectors. A statement with
+//! the same filter deletes rows.
 //!
 //! These tests verify that:
 //! 1. Files whose `max(retention_col) < threshold` are physically deleted.
@@ -53,6 +54,7 @@ test_with_backends!(test_file_based_retention_deletes_expired_files_impl);
 test_with_backends!(test_file_based_retention_no_eligible_files_impl);
 test_with_backends!(test_file_based_retention_deletes_all_files_impl);
 test_with_backends!(test_file_based_retention_mixed_file_not_deleted_impl);
+test_with_backends!(test_statement_with_the_retention_comparison_deletes_rows_impl);
 
 // PK-based file retention tests
 test_with_backends!(test_pk_file_based_retention_main_table_only_impl);
@@ -120,6 +122,40 @@ async fn test_file_based_retention_deletes_expired_files_impl(fixture: TestFixtu
         "After deleting expired file",
     )
     .await?;
+
+    Ok(())
+}
+
+/// Test: a `DELETE` statement whose filter is the comparison retention uses
+/// deletes every row it matches and no other.
+///
+/// Setup (one-hour retention, position-based / no PK; every row is inside the
+/// period, so reads hide none):
+///   - file 1: id 1 at now - 20s, id 2 at now
+///   - file 2: id 3 at now - 20s
+///
+/// The statement `event_time < now - 10s` matches ids 1 and 3. Id 1 shares its
+/// file with a row the filter does not match, so removing whole files cannot
+/// delete it.
+async fn test_statement_with_the_retention_comparison_deletes_rows_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    let table_name = "statement_ret_comparison";
+    let ctx = SessionContext::new();
+    let table = create_retention_table(&fixture, table_name, 3600, ctx.runtime_env()).await?;
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    insert_rows(&table, &[(1, now_us - 20_000_000), (2, now_us)]).await?;
+    insert_rows(&table, &[(3, now_us - 20_000_000)]).await?;
+    assert_table_contents(&ctx, &table, table_name, &[1, 2, 3], "Before the statement").await?;
+
+    let filter = col("event_time").lt(lit(ScalarValue::TimestampMicrosecond(
+        Some(now_us - 10_000_000),
+        Some("UTC".into()),
+    )));
+    let deleted = execute_statement_delete(&table, filter).await?;
+    assert_eq!(deleted, 2, "The statement matches ids 1 and 3");
+    assert_table_contents(&ctx, &table, table_name, &[2], "After the statement").await?;
 
     Ok(())
 }
@@ -796,12 +832,32 @@ fn retention_delete_filter(retention_seconds: u64) -> Expr {
     )))
 }
 
-/// Execute `delete_from` on the table and return the reported deleted-row count.
+/// Execute `delete_from` on the table as the scheduled time-retention pass does
+/// and return the reported deleted-row count.
 async fn execute_delete(
     table: &CayenneTableProvider,
     filter: Expr,
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    let ctx = SessionContext::new();
+    let ctx = SessionContext::new_with_config(util::session_state::with_time_retention_delete(
+        SessionConfig::new(),
+    ));
+    delete_in(&ctx, table, filter).await
+}
+
+/// Execute `delete_from` on the table as a `DELETE` statement does and return the
+/// reported deleted-row count.
+async fn execute_statement_delete(
+    table: &CayenneTableProvider,
+    filter: Expr,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    delete_in(&SessionContext::new(), table, filter).await
+}
+
+async fn delete_in(
+    ctx: &SessionContext,
+    table: &CayenneTableProvider,
+    filter: Expr,
+) -> Result<u64, Box<dyn std::error::Error>> {
     let plan = table.delete_from(&ctx.state(), vec![filter]).await?;
     let results = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
     Ok(results

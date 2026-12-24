@@ -1543,9 +1543,19 @@ async fn four_timed_files(
     (provider, temp_dir, data_dir)
 }
 
-/// The retention-pattern delete of the rows before time 2, which unlinks the first
-/// file of [`four_timed_files`]. Returns the count it reports.
+/// A session like `ctx` for the scheduled time-retention pass: only its delete
+/// removes whole files.
+fn retention_pass(ctx: &SessionContext) -> SessionContext {
+    SessionContext::new_with_config_rt(
+        util::session_state::with_time_retention_delete(ctx.copied_config()),
+        ctx.runtime_env(),
+    )
+}
+
+/// The scheduled retention pass's delete of the rows before time 2, which unlinks
+/// the first file of [`four_timed_files`]. Returns the count it reports.
 async fn expire_the_first_timed_file(provider: &CayenneTableProvider, ctx: &SessionContext) -> u64 {
+    let ctx = &retention_pass(ctx);
     let plan = provider
         .delete_from(
             &ctx.state(),
@@ -1839,9 +1849,9 @@ async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
         .new_files_since_last_compaction
         .store(cfg.trigger_files, Ordering::Release);
 
-    // After the pass lists the four files: the retention-pattern delete unlinks the first.
+    // After the pass lists the four files: the retention pass's delete unlinks the first.
     let racer = provider.clone_for_write();
-    let racer_ctx = ctx.clone();
+    let racer_ctx = retention_pass(&ctx);
     *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             let plan = racer

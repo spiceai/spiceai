@@ -1,0 +1,368 @@
+name: acceleration-dml-retention
+duration: 207s
+description: >
+  On a writable Cayenne acceleration with a retention period, an UPDATE or
+  DELETE whose predicate compares the time column with a literal changes the
+  rows PostgreSQL changes for the same statement, and reports their count:
+  with `<` alone, which is the comparison a retention check deletes by, with
+  the literal on the left, with `<=`, `>`, `>=` and `BETWEEN`, and with a
+  second column; when the predicate matches every row of a data file, every
+  row but one with no time, or one row of several; when it changes the time
+  column itself; on an empty table; with column names that have uppercase
+  letters; with no primary key, with one, and with one that upserts; plain,
+  partitioned by a column and partitioned by day; with the SQLite and the
+  object-native metastore, in file and memory mode and in an S3 state
+  location; over HTTP and Flight SQL. A row with no time is matched by none of
+  them. Retention checks run on every table throughout. On a table whose
+  period has passed for some rows, the check still removes a data file whose
+  rows have all expired and keeps one that holds a live row or a row with no
+  time, while statements run on that table; a statement then deletes the live
+  rows it matches from the files the check kept. On a table with full-text
+  search, a row a statement deletes by time leaves the search results with it,
+  and a row it rewrites matches on the text it holds afterwards.
+
+sources:
+  src: { kind: postgres }
+  # The state location of the object-native-s3 variants.
+  lake: { kind: rustfs }
+
+matrix:
+  key: [none, keep, upsert]
+  layout: [plain, partitioned]
+
+variants:
+  # The SQLite metastore, with the data files in the instance's directory.
+  none-file: { when: { key: none, layout: plain }, datasets: {} }
+  keep-file: { when: { key: keep, layout: plain }, datasets: { ev: &keep { acceleration: { primary_key: Id } }, none_yet: *keep, expiring: *keep } }
+  upsert-file: { when: { key: upsert, layout: plain }, datasets: { ev: &upsert { acceleration: { primary_key: Id, on_conflict: { Id: upsert } } }, none_yet: *upsert, expiring: *upsert } }
+  none-partitioned-file: { when: { key: none, layout: partitioned }, datasets: { ev: &none-p { acceleration: { partition_by: ['"Region"'] } }, none_yet: *none-p, expiring: *none-p } }
+  keep-partitioned-file: { when: { key: keep, layout: partitioned }, datasets: { ev: &keep-p { acceleration: { primary_key: Id, partition_by: ['"Region"'] } }, none_yet: *keep-p, expiring: *keep-p } }
+  upsert-partitioned-file: { when: { key: upsert, layout: partitioned }, datasets: { ev: &upsert-p { acceleration: { primary_key: Id, on_conflict: { Id: upsert }, partition_by: ['"Region"'] } }, none_yet: *upsert-p, expiring: *upsert-p } }
+  # Memory mode. A partitioned memory acceleration is refused at start, so
+  # `by_day` is not partitioned here.
+  none-memory: { when: { key: none, layout: plain }, datasets: { '*': &memory { acceleration: { mode: memory } }, by_day: &plain-day { acceleration: { partition_by: null } } } }
+  keep-memory: { when: { key: keep, layout: plain }, datasets: { '*': *memory, by_day: *plain-day, ev: *keep, none_yet: *keep, expiring: *keep } }
+  upsert-memory: { when: { key: upsert, layout: plain }, datasets: { '*': *memory, by_day: *plain-day, ev: *upsert, none_yet: *upsert, expiring: *upsert } }
+  # The prototype object-native Cayenne metastore.
+  none-object-native: { when: { key: none, layout: plain }, spicepod: &vnext { runtime: { params: { cayenne_vnext: enabled } } } }
+  keep-object-native: { when: { key: keep, layout: plain }, spicepod: *vnext, datasets: { ev: *keep, none_yet: *keep, expiring: *keep } }
+  upsert-object-native: { when: { key: upsert, layout: plain }, spicepod: *vnext, datasets: { ev: *upsert, none_yet: *upsert, expiring: *upsert } }
+  # The same with the data in an S3 state location (`object-native-s3` in variants.yaml).
+  none-object-native-s3:
+    when: { key: none, layout: plain }
+    spicepod: &s3
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+  keep-object-native-s3: { when: { key: keep, layout: plain }, spicepod: *s3, datasets: { ev: *keep, none_yet: *keep, expiring: *keep } }
+  upsert-object-native-s3: { when: { key: upsert, layout: plain }, spicepod: *s3, datasets: { ev: *upsert, none_yet: *upsert, expiring: *upsert } }
+  none-partitioned-object-native-s3: { when: { key: none, layout: partitioned }, spicepod: *s3, datasets: { ev: *none-p, none_yet: *none-p, expiring: *none-p } }
+  keep-partitioned-object-native-s3: { when: { key: keep, layout: partitioned }, spicepod: *s3, datasets: { ev: *keep-p, none_yet: *keep-p, expiring: *keep-p } }
+  upsert-partitioned-object-native-s3: { when: { key: upsert, layout: partitioned }, spicepod: *s3, datasets: { ev: *upsert-p, none_yet: *upsert-p, expiring: *upsert-p } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: acceleration-dml-retention
+  datasets:
+    - from: postgres:public.ev_src
+      name: ev
+      params: ${sources.src.params}
+      access: read_write
+      time_column: EventTime
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        # Longer than any row is old: the checks run, and no row expires.
+        retention_period: 36500d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+        # Every insert is a data file, not rows inline in the log.
+        params: { cayenne_inline_max_rows: '0' }
+    # No primary key in any variant: each day's rows are a partition.
+    - from: postgres:public.day_src
+      name: by_day
+      params: ${sources.src.params}
+      access: read_write
+      time_column: EventTime
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        retention_period: 36500d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+        partition_by: ["date_trunc('day', \"EventTime\")"]
+        params: { cayenne_inline_max_rows: '0' }
+    - from: postgres:public.none_src
+      name: none_yet
+      params: ${sources.src.params}
+      access: read_write
+      time_column: EventTime
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        retention_period: 36500d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+        params: { cayenne_inline_max_rows: '0' }
+    # The period has passed for some of the rows written here.
+    - from: postgres:public.expiring_src
+      name: expiring
+      params: ${sources.src.params}
+      access: read_write
+      time_column: EventTime
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        retention_period: 30d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+        params: { cayenne_inline_max_rows: '0' }
+    # Full-text search on "Val", with a primary key in every variant.
+    - from: postgres:public.notes_src
+      name: notes
+      params: ${sources.src.params}
+      access: read_write
+      time_column: EventTime
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        primary_key: Id
+        retention_period: 36500d
+        retention_check_enabled: true
+        retention_check_interval: 1s
+        params: { cayenne_inline_max_rows: '0' }
+      columns:
+        - name: Val
+          full_text_search: { enabled: true, row_id: [Id] }
+
+defaults:
+  expect: { oracle: src }
+  single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE ev_src ("Id" bigint NOT NULL, "Region" text NOT NULL, "EventTime" timestamptz, "Val" text);
+        INSERT INTO ev_src VALUES (1, 'eu', '2020-01-01 00:00Z', 'a'), (2, 'eu', NULL, 'b'), (3, 'eu', '2020-01-03 00:00Z', 'c'),
+          (4, 'us', '2020-01-01 00:00Z', 'd'), (5, 'us', '2020-01-05 00:00Z', 'e');
+        CREATE TABLE model AS SELECT * FROM ev_src;
+        CREATE TABLE day_src (LIKE ev_src);
+        INSERT INTO day_src VALUES (1, 'eu', '2020-01-01 06:00Z', 'a'), (2, 'eu', '2020-01-01 18:00Z', 'b'), (3, 'eu', '2020-01-02 06:00Z', 'c'),
+          (4, 'eu', '2020-01-03 06:00Z', 'd'), (5, 'eu', NULL, 'e');
+        CREATE TABLE day_model AS SELECT * FROM day_src;
+        CREATE TABLE none_src (LIKE ev_src);
+        CREATE TABLE none_model (LIKE ev_src);
+        CREATE TABLE expiring_src (LIKE ev_src);
+        INSERT INTO expiring_src VALUES (1, 'eu', now() - interval '1 hour', 'a'), (2, 'eu', NULL, 'b');
+        CREATE TABLE expiring_model AS SELECT * FROM expiring_src;
+        CREATE TABLE notes_src (LIKE ev_src);
+        INSERT INTO notes_src VALUES (1, 'eu', '2020-01-01 00:00Z', 'apple pie'), (2, 'eu', NULL, 'apple tart'), (3, 'eu', '2020-01-03 00:00Z', 'green apple'),
+          (4, 'us', '2020-01-05 00:00Z', 'pear cake');
+        CREATE TABLE notes_model AS SELECT * FROM notes_src;
+  - start: {}
+  - query: SELECT "Id", "Region", "EventTime", "Val" FROM ev
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM model
+    eventually: 30s
+  - query: SELECT "Id", "Region", "EventTime", "Val" FROM by_day
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM day_model
+    eventually: 30s
+  # The times of `expiring` come from now(), which each instance's writes
+  # evaluate separately, so its checks read the other columns.
+  - query: SELECT "Id", "Val" FROM expiring
+    oracle-sql: SELECT "Id", "Val" FROM expiring_model
+    eventually: 30s
+
+  # A statement with the comparison retention deletes by, again and again on
+  # the table whose retention checks remove a file below. It matches no row.
+  - background:
+      id: statements
+      query: DELETE FROM expiring WHERE "EventTime" < '2000-01-01T00:00:00Z'
+      every: 100ms
+      expect: { count: '0' }
+  # One file holds an expired row, a live row and a row with no time; the
+  # next holds two expired rows.
+  - spice-exec: INSERT INTO expiring VALUES (103, 'us', now() - INTERVAL '60 days', 'x'), (104, 'us', now() - INTERVAL '1 hour', 'y'), (105, 'us', NULL, 'z')
+  - source-exec: { src: "INSERT INTO expiring_model VALUES (103, 'us', now() - interval '60 days', 'x'), (104, 'us', now() - interval '1 hour', 'y'), (105, 'us', NULL, 'z')" }
+  - spice-exec: INSERT INTO expiring VALUES (101, 'eu', now() - INTERVAL '60 days', 'p'), (102, 'eu', now() - INTERVAL '61 days', 'q')
+  - source-exec: { src: "INSERT INTO expiring_model VALUES (101, 'eu', now() - interval '60 days', 'p'), (102, 'eu', now() - interval '61 days', 'q')" }
+
+  # Three more files of `ev`, each in one partition: two rows that one
+  # statement below matches together, a row beside a row with no time, and
+  # two rows whose time a statement clears.
+  - flight-exec: INSERT INTO ev VALUES (11, 'eu', '2019-10-01T00:00:00Z', 'w1'), (12, 'eu', '2019-10-02T00:00:00Z', 'w2')
+    count: 2
+  - spice-exec: INSERT INTO ev VALUES (21, 'us', '2019-11-01T00:00:00Z', 'n1'), (22, 'us', NULL, 'n2')
+  - spice-exec: INSERT INTO ev VALUES (31, 'eu', '2020-02-01T00:00:00Z', 'k1'), (32, 'eu', '2020-02-02T00:00:00Z', 'k2')
+  - source-exec:
+      src: |
+        INSERT INTO model VALUES (11, 'eu', '2019-10-01 00:00Z', 'w1'), (12, 'eu', '2019-10-02 00:00Z', 'w2'),
+          (21, 'us', '2019-11-01 00:00Z', 'n1'), (22, 'us', NULL, 'n2'), (31, 'eu', '2020-02-01 00:00Z', 'k1'), (32, 'eu', '2020-02-02 00:00Z', 'k2');
+  - &ev
+    query: SELECT "Id", "Region", "EventTime", "Val" FROM ev
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM model
+
+  # Every row of one file, and no other row: rows 11 and 12.
+  - flight-exec: DELETE FROM ev WHERE "EventTime" < '2019-10-15T00:00:00Z'
+    count: 2
+  - source-exec: { src: "DELETE FROM model WHERE \"EventTime\" < '2019-10-15T00:00:00Z'" }
+  - *ev
+  # Every row of a file but the one with no time: row 21.
+  - flight-exec: DELETE FROM ev WHERE "EventTime" < '2019-11-15T00:00:00Z'
+    count: 1
+  - source-exec: { src: "DELETE FROM model WHERE \"EventTime\" < '2019-11-15T00:00:00Z'" }
+  - *ev
+  # Rows 1 and 4, which share their files with newer rows and a row with no
+  # time. Each is stored once afterwards.
+  - flight-exec: UPDATE ev SET "Val" = 'x' WHERE "EventTime" < '2020-01-02T00:00:00Z'
+    count: 2
+  - source-exec: { src: "UPDATE model SET \"Val\" = 'x' WHERE \"EventTime\" < '2020-01-02T00:00:00Z'" }
+  - *ev
+  # The time column and another: row 4.
+  - spice-exec: UPDATE ev SET "Val" = 'y' WHERE "EventTime" < '2020-01-02T00:00:00Z' AND "Region" = 'us'
+  - source-exec: { src: "UPDATE model SET \"Val\" = 'y' WHERE \"EventTime\" < '2020-01-02T00:00:00Z' AND \"Region\" = 'us'" }
+  - *ev
+  # The time column itself, by the same comparison: rows 1 and 4 move to March.
+  - flight-exec: UPDATE ev SET "EventTime" = "EventTime" + INTERVAL '60 days' WHERE "EventTime" < '2020-01-02T00:00:00Z'
+    count: 2
+  - source-exec: { src: "UPDATE model SET \"EventTime\" = \"EventTime\" + INTERVAL '60 days' WHERE \"EventTime\" < '2020-01-02T00:00:00Z'" }
+  - *ev
+  # Rows 31 and 32 lose their time. No later statement matches them.
+  - spice-exec: UPDATE ev SET "EventTime" = NULL WHERE "EventTime" BETWEEN '2020-02-01T00:00:00Z' AND '2020-02-02T00:00:00Z'
+  - source-exec: { src: "UPDATE model SET \"EventTime\" = NULL WHERE \"EventTime\" BETWEEN '2020-02-01T00:00:00Z' AND '2020-02-02T00:00:00Z'" }
+  - *ev
+  # The literal on the left: row 3.
+  - flight-exec: DELETE FROM ev WHERE '2020-01-04T00:00:00Z' > "EventTime"
+    count: 1
+  - source-exec: { src: "DELETE FROM model WHERE '2020-01-04T00:00:00Z' > \"EventTime\"" }
+  - *ev
+  # At the bound: row 5.
+  - flight-exec: DELETE FROM ev WHERE "EventTime" <= '2020-01-05T00:00:00Z'
+    count: 1
+  - source-exec: { src: "DELETE FROM model WHERE \"EventTime\" <= '2020-01-05T00:00:00Z'" }
+  - *ev
+  # Rows 1 and 4 are at the bound, not after it: no row.
+  - flight-exec: DELETE FROM ev WHERE "EventTime" > '2020-03-01T00:00:00Z'
+    count: 0
+  - *ev
+  # Row 4.
+  - flight-exec: DELETE FROM ev WHERE "EventTime" >= '2020-03-01T00:00:00Z' AND "Region" = 'us'
+    count: 1
+  - source-exec: { src: "DELETE FROM model WHERE \"EventTime\" >= '2020-03-01T00:00:00Z' AND \"Region\" = 'us'" }
+  - *ev
+  # Every row that has a time: row 1. Rows 2, 22, 31 and 32 have none.
+  - flight-exec: DELETE FROM ev WHERE "EventTime" < '2100-01-01T00:00:00Z'
+    count: 1
+  - source-exec: { src: "DELETE FROM model WHERE \"EventTime\" < '2100-01-01T00:00:00Z'" }
+  - *ev
+  - query: SELECT "Id" FROM ev WHERE "EventTime" IS NULL ORDER BY "Id"
+    expect: { rows: [['2'], ['22'], ['31'], ['32']] }
+
+  # A table partitioned by day. One row of a day that holds two: row 1.
+  - flight-exec: DELETE FROM by_day WHERE "EventTime" < '2020-01-01T12:00:00Z'
+    count: 1
+  - source-exec: { src: "DELETE FROM day_model WHERE \"EventTime\" < '2020-01-01T12:00:00Z'" }
+  - &by-day
+    query: SELECT "Id", "Region", "EventTime", "Val" FROM by_day
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM day_model
+  # Every row left of two days: rows 2 and 3.
+  - flight-exec: DELETE FROM by_day WHERE "EventTime" < '2020-01-03T00:00:00Z'
+    count: 2
+  - source-exec: { src: "DELETE FROM day_model WHERE \"EventTime\" < '2020-01-03T00:00:00Z'" }
+  - *by-day
+  # Row 4, and not the row with no time.
+  - flight-exec: UPDATE by_day SET "Val" = 'x' WHERE "EventTime" < '2020-01-04T00:00:00Z'
+    count: 1
+  - source-exec: { src: "UPDATE day_model SET \"Val\" = 'x' WHERE \"EventTime\" < '2020-01-04T00:00:00Z'" }
+  - *by-day
+
+  # An empty table: nothing to match.
+  - flight-exec: DELETE FROM none_yet WHERE "EventTime" < '2100-01-01T00:00:00Z'
+    count: 0
+  - flight-exec: UPDATE none_yet SET "Val" = 'x' WHERE "EventTime" < '2100-01-01T00:00:00Z'
+    count: 0
+  - query: SELECT "Id", "Region", "EventTime", "Val" FROM none_yet
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM none_model
+    expect-empty: true
+  # Its first file: row 1 goes, and row 2, which has no time, stays.
+  - spice-exec: INSERT INTO none_yet VALUES (1, 'eu', '2020-01-01T00:00:00Z', 'a'), (2, 'eu', NULL, 'b')
+  - flight-exec: DELETE FROM none_yet WHERE "EventTime" < '2100-01-01T00:00:00Z'
+    count: 1
+  - source-exec: { src: "INSERT INTO none_model VALUES (1, 'eu', '2020-01-01 00:00Z', 'a'), (2, 'eu', NULL, 'b'); DELETE FROM none_model WHERE \"EventTime\" < '2100-01-01T00:00:00Z'" }
+  - query: SELECT "Id", "Region", "EventTime", "Val" FROM none_yet
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM none_model
+
+  # A table with full-text search. Rows 1, 2 and 3 hold the word.
+  - &apple
+    query: SELECT "Id" FROM text_search(notes, 'apple')
+    oracle-sql: SELECT "Id" FROM notes_model WHERE "Val" LIKE '%apple%'
+    eventually: 30s
+  # Row 1, which shares its file with newer rows and a row with no time,
+  # leaves the table and the search results.
+  - flight-exec: DELETE FROM notes WHERE "EventTime" < '2020-01-02T00:00:00Z'
+    count: 1
+  - source-exec: { src: "DELETE FROM notes_model WHERE \"EventTime\" < '2020-01-02T00:00:00Z'" }
+  - &notes
+    query: SELECT "Id", "Region", "EventTime", "Val" FROM notes
+    oracle-sql: SELECT "Id", "Region", "EventTime", "Val" FROM notes_model
+  - *apple
+  # Row 3 no longer holds the word. Row 2, which has no time, still does.
+  - flight-exec: UPDATE notes SET "Val" = 'banana bread' WHERE "EventTime" < '2020-01-04T00:00:00Z'
+    count: 1
+  - source-exec: { src: "UPDATE notes_model SET \"Val\" = 'banana bread' WHERE \"EventTime\" < '2020-01-04T00:00:00Z'" }
+  - *notes
+  - *apple
+  - query: SELECT "Id" FROM text_search(notes, 'banana')
+    oracle-sql: SELECT "Id" FROM notes_model WHERE "Val" LIKE '%banana%'
+    eventually: 30s
+
+  # While the statements above ran, the retention checks of `expiring` removed
+  # the file whose two rows had both expired, and no row of the file that
+  # holds a live row and a row with no time: its expired row stays stored,
+  # which every read hides. With the SQLite metastore and data files in the
+  # instance's directory a check reports the rows of the files it removed.
+  - assert-log: { contains: ['Evicted 2 records for expiring'] }
+    eventually: 30s
+    only: &sqlite-file [none-file, keep-file, upsert-file, none-partitioned-file, keep-partitioned-file, upsert-partitioned-file]
+  - assert-log: { lacks: ['Evicted (1|3) records for expiring'] }
+    only: *sqlite-file
+  - &expiring
+    query: SELECT "Id", "Val" FROM expiring
+    oracle-sql: SELECT "Id", "Val" FROM expiring_model WHERE "EventTime" >= now() - interval '30 days' OR "EventTime" IS NULL
+  # A statement deletes the rows it matches from the files the checks kept:
+  # the live rows 1 and 104. Rows 2 and 105 have no time.
+  - spice-exec: DELETE FROM expiring WHERE "EventTime" < '2100-01-01T00:00:00Z'
+  - source-exec: { src: "DELETE FROM expiring_model WHERE \"EventTime\" < '2100-01-01T00:00:00Z'" }
+  - *expiring
+  - query: SELECT "Id" FROM expiring ORDER BY "Id"
+    expect: { rows: [['2'], ['105']] }
+  - stop-background: statements
+  - assert-log: { lacks: ['Error running retention check'] }

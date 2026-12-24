@@ -5188,11 +5188,7 @@ async fn time_retention_defers_only_the_partial_hour_until_it_closes() {
     assert!(!matches!(ids.min_value, Precision::Exact(_)));
     assert!(!matches!(ids.max_value, Precision::Exact(_)));
     let worker = SessionContext::new_with_config_rt(
-        writer
-            .state()
-            .config()
-            .clone()
-            .with_extension(Arc::new(util::session_state::TimeRetentionDelete)),
+        util::session_state::with_time_retention_delete(writer.state().config().clone()),
         writer.runtime_env(),
     );
     setup

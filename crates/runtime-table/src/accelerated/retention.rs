@@ -113,7 +113,7 @@ pub(crate) async fn apply_retention_filters_once(
 
     let mut config = get_df_default_config();
     if time_only {
-        config = config.with_extension(Arc::new(util::session_state::TimeRetentionDelete));
+        config = util::session_state::with_time_retention_delete(config);
     }
     let ctx = SessionContext::new_with_config_rt(config, default_runtime_env(io_runtime.clone()));
 
@@ -767,6 +767,188 @@ mod tests {
         );
     }
 
+    /// A Cayenne table on the `SQLite` metastore with no primary key and a one-day
+    /// time retention on `ts`, wrapped as the Cayenne accelerator wraps it, and the
+    /// session and directory it lives in. It holds two data files: ids 1 and 2,
+    /// both older than a day; and id 3, older than a day, beside id 4, written
+    /// now, and id 5, which has no time.
+    async fn an_expired_file_and_a_mixed_file(
+        name: &str,
+    ) -> (Arc<dyn TableProvider>, SessionContext, tempfile::TempDir) {
+        use arrow::array::TimestampMicrosecondArray;
+        use arrow::datatypes::TimeUnit;
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{
+            CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog,
+            TimeRetentionFilterBuilder,
+        };
+        use datafusion::{datasource::memory::MemorySourceConfig, logical_expr::dml::InsertOp};
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = temp_dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", metadata_dir.display()))
+                .expect("catalog"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let retention =
+            TimeRetentionFilterBuilder::try_new("ts", 86_400, &schema).expect("retention builder");
+        let ctx = SessionContext::new();
+        let cayenne = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_time_retention_filter_builder(retention)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: temp_dir.path().join("data").display().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("Cayenne table");
+        let now = chrono::Utc::now().timestamp_micros();
+        let day = 86_400_000_000_i64;
+        for (ids, times) in [
+            (vec![1, 2], vec![Some(now - 3 * day), Some(now - 2 * day)]),
+            (vec![3, 4, 5], vec![Some(now - 2 * day), Some(now), None]),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+                ],
+            )
+            .expect("batch");
+            let input = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+                .expect("input");
+            let insert = cayenne
+                .insert_into(&ctx.state(), input, InsertOp::Append)
+                .await
+                .expect("insert plan");
+            collect(insert, ctx.task_ctx()).await.expect("insert");
+            cayenne
+                .checkpoint_inlined_data()
+                .await
+                .expect("the rows are flushed to a data file of their own");
+        }
+        (cayenne_accelerator(cayenne), ctx, temp_dir)
+    }
+
+    /// `column < now - period`, as a retention check builds it for `accelerator`.
+    fn period_comparison(
+        accelerator: &Arc<dyn TableProvider>,
+        column: &str,
+        period: Duration,
+    ) -> Expr {
+        create_timestamp_filter_converter(accelerator, column, None, None, None)
+            .expect("a time column")
+            .convert(
+                refresh::get_timestamp(SystemTime::now() - period),
+                Operator::Lt,
+            )
+    }
+
+    /// One retention check of `accelerator` that deletes by `delete`. Returns the
+    /// count it reports.
+    async fn retention_check(
+        accelerator: &Arc<dyn TableProvider>,
+        delete: Expr,
+        time_only: bool,
+    ) -> u64 {
+        let federated = Arc::new(FederatedTable::new_unchecked(Arc::clone(accelerator)));
+        apply_retention_filters_once(
+            &TableReference::bare("retention_check"),
+            accelerator,
+            &federated,
+            delete,
+            time_only,
+            &Handle::current(),
+        )
+        .await
+        .expect("retention delete")
+    }
+
+    /// The ids a scan of `accelerator` returns, in order.
+    async fn visible_ids(accelerator: &Arc<dyn TableProvider>, ctx: &SessionContext) -> Vec<i64> {
+        let plan = accelerator
+            .scan(&ctx.state(), Some(&vec![0]), &[], None)
+            .await
+            .expect("scan plan");
+        let mut ids: Vec<i64> = collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan")
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("ids");
+                (0..ids.len()).map(|i| ids.value(i)).collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A delete is the time-retention pass only when its session says so
+    /// (`util::session_state::TimeRetentionDelete`), never because of its
+    /// predicate. A retention check that arrives without the marker deletes by the
+    /// period's comparison as a statement does: every row the comparison matches,
+    /// also in a data file that holds rows it does not match, and neither the live
+    /// row nor the row with no time. With the marker the check removes only the
+    /// data file whose rows have all expired; the expired row it leaves in the
+    /// other file is one every read hides, and a delete without the marker still
+    /// finds it.
+    #[tokio::test]
+    async fn only_a_marked_retention_check_leaves_expired_rows_stored() {
+        let day = Duration::from_hours(24);
+
+        let (unmarked, ctx, _dir) = an_expired_file_and_a_mixed_file("unmarked").await;
+        let period = period_comparison(&unmarked, "ts", day);
+        assert_eq!(
+            retention_check(&unmarked, period.clone(), false).await,
+            3,
+            "ids 1, 2 and 3 are older than a day, and each is deleted"
+        );
+        assert_eq!(
+            visible_ids(&unmarked, &ctx).await,
+            vec![4, 5],
+            "the live row and the row with no time stay"
+        );
+        assert_eq!(retention_check(&unmarked, period, false).await, 0);
+
+        let (marked, ctx, _dir) = an_expired_file_and_a_mixed_file("marked").await;
+        let period = period_comparison(&marked, "ts", day);
+        assert_eq!(
+            retention_check(&marked, period.clone(), true).await,
+            2,
+            "only the data file of ids 1 and 2 holds no other row"
+        );
+        assert_eq!(
+            visible_ids(&marked, &ctx).await,
+            vec![4, 5],
+            "reads hide id 3, which is still stored"
+        );
+        assert_eq!(
+            retention_check(&marked, period, false).await,
+            1,
+            "a delete without the marker deletes id 3 from the file the check kept"
+        );
+        assert_eq!(visible_ids(&marked, &ctx).await, vec![4, 5]);
+    }
+
     /// Deletes from a Cayenne table without a primary key delete exactly the rows an
     /// in-test oracle selects: over several data files of several chunks each, after an
     /// earlier delete left a deletion vector on them, with NULLs in the filter columns,
@@ -947,10 +1129,12 @@ mod tests {
     ///   so only the oldest files hold expired rows.
     ///
     /// Each layout's first pass must delete exactly the expired rows. Then each of
-    /// `RETENTION_BENCH_REPS` (1000) repetitions times three delete filters, in an
-    /// order that rotates: the plain `ts < '<cutoff text>'` that takes Cayenne's
-    /// file-based path (statistics only), the instant comparison alone, and the text
-    /// bound joined to it by `AND`, as retention builds it. Prints P50/P99/max per filter. Run
+    /// `RETENTION_BENCH_REPS` (1000) repetitions times four deletes, in an order
+    /// that rotates: the plain `ts < '<cutoff text>'` as the scheduled time-retention
+    /// pass, which takes Cayenne's file-based path (statistics only); the same
+    /// comparison as a statement, which deletes by row; the instant comparison
+    /// alone; and the text bound joined to it by `AND`, as retention builds it.
+    /// Prints P50/P99/max per delete. Run
     /// with `cargo test --release -p runtime-table --lib -- --ignored --nocapture
     /// retention_check_cost_on_iso_text`.
     #[tokio::test(flavor = "multi_thread")]
@@ -1102,14 +1286,14 @@ mod tests {
         let text = datafusion::prelude::col("ts").lt(datafusion::prelude::lit(
             util::timestamp_filter::nanos_to_iso8601_string(cutoff),
         ));
-        let check = async |filter: &Expr| {
+        let check = async |filter: &Expr, time_only: bool| {
             let started = std::time::Instant::now();
             let deleted = apply_retention_filters_once(
                 &TableReference::bare("retention_bench"),
                 &accelerator,
                 &federated,
                 filter.clone(),
-                false,
+                time_only,
                 &Handle::current(),
             )
             .await
@@ -1120,7 +1304,7 @@ mod tests {
         // The first pass deletes the expired rows, all of them: the text bound selects
         // a superset of what the instant comparison does. Every timed pass after it
         // finds nothing new, the steady state of a periodic check.
-        let (first, deleted) = check(&conjoined).await;
+        let (first, deleted) = check(&conjoined, false).await;
         assert_eq!(
             deleted, expired,
             "{layout:?}: the first pass deletes every expired row"
@@ -1128,17 +1312,23 @@ mod tests {
         eprintln!(
             "{layout:?}: {data_files} data files, {total_rows} rows, {retention_days}-day retention; first pass deleted {deleted} in {first:?}"
         );
-        let arms: [(&str, &Expr); 3] = [
-            ("text comparison alone (file-based path)", &text),
-            ("instant comparison alone", &instant),
-            ("text bound AND instant comparison", &conjoined),
+        // Only a delete marked as the time-retention pass takes the file-based path.
+        let arms: [(&str, &Expr, bool); 4] = [
+            (
+                "text comparison alone, as the retention pass (file-based path)",
+                &text,
+                true,
+            ),
+            ("text comparison alone, as a statement", &text, false),
+            ("instant comparison alone", &instant, false),
+            ("text bound AND instant comparison", &conjoined, false),
         ];
-        let mut samples: [Vec<std::time::Duration>; 3] =
+        let mut samples: [Vec<std::time::Duration>; 4] =
             std::array::from_fn(|_| Vec::with_capacity(reps));
         for rep in 0..reps {
             for offset in 0..arms.len() {
                 let arm = (rep + offset) % arms.len();
-                let (elapsed, deleted) = check(arms[arm].1).await;
+                let (elapsed, deleted) = check(arms[arm].1, arms[arm].2).await;
                 assert_eq!(
                     deleted, 0,
                     "{layout:?}: a steady-state pass deletes nothing"
@@ -1146,7 +1336,7 @@ mod tests {
                 samples[arm].push(elapsed);
             }
         }
-        for ((name, _), samples) in arms.iter().zip(samples.iter_mut()) {
+        for ((name, _, _), samples) in arms.iter().zip(samples.iter_mut()) {
             samples.sort_unstable();
             let at = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
             eprintln!(

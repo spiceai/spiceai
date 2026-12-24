@@ -21,6 +21,11 @@ limitations under the License.
 //! column statistics show `max(retention_col) < threshold` and no row with a
 //! NULL in the retention column, which retention keeps.
 //!
+//! Only the scheduled time-retention pass deletes through this sink
+//! (`util::session_state::TimeRetentionDelete`). An expired row in a file it
+//! keeps stays stored, and every scan's retention filter hides it. A `DELETE`
+//! or `UPDATE` statement has no such filter behind it, so it never comes here.
+//!
 //! Unlike [`CayenneDeletionSink`](super::CayenneDeletionSink), which marks
 //! individual rows as deleted via deletion vectors, this sink physically
 //! removes data files from the filesystem or object store.

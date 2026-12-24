@@ -66151,7 +66151,20 @@ impl TableProvider for CayenneTableProvider {
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.ensure_writes_allowed()?;
-        if self.file_based_deletes_preferred(&filters) {
+        // Who asks decides what a delete may leave stored, never the shape of its
+        // predicate.
+        let source = if util::session_state::is_time_retention_delete(state.config()) {
+            DeletionRequestSource::TimeRetention
+        } else {
+            DeletionRequestSource::User
+        };
+        if self.file_based_deletes_preferred(source, &filters) {
+            // Only the scheduled time-retention pass removes whole files. A row it
+            // matches in a file it keeps is one every scan already hides
+            // (`TimeRetentionFilterBuilder::keep_filter`). Nothing hides the rows a
+            // statement matches, so a statement with the same comparison takes
+            // the deletion-vector path below and deletes each of them.
+            //
             // Inline checkpoint and protected-snapshot listings are resolved
             // inside `FileBasedDeletionSink::delete_from`'s `write_lock` hold —
             // a plan-time capture plus a separate earlier hold is the two-hold
@@ -66186,15 +66199,6 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
-        let source = if state
-            .config()
-            .get_extension::<util::session_state::TimeRetentionDelete>()
-            .is_some()
-        {
-            DeletionRequestSource::TimeRetention
-        } else {
-            DeletionRequestSource::User
-        };
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
@@ -67107,10 +67111,19 @@ enum InlinedViewFor {
     Writer,
 }
 
+/// Who asks for a delete. It decides what the delete may leave stored; the
+/// predicate's shape never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeletionRequestSource {
+    /// A statement, or any caller that is not one of the two below. It removes
+    /// every row its predicate matches and reports how many.
     User,
+    /// A change-data-capture apply. It removes every row its predicate matches
+    /// and does not need the count.
     Cdc,
+    /// The scheduled time-retention pass
+    /// (`util::session_state::TimeRetentionDelete`). Every scan hides the rows it
+    /// matches, so it may remove only whole data files and leave the rest stored.
     TimeRetention,
 }
 
@@ -67405,9 +67418,9 @@ impl CayenneTableProvider {
     /// Returns `Ok(Some(_))` when Cayenne handled the delete. The returned count
     /// is not guaranteed to be exact: count-skipping paths return a sentinel 0,
     /// while scan-based paths may return an exact count. CDC callers must discard
-    /// it. Returns `Ok(None)` for shapes this path does not handle, such as
-    /// file-based retention or position-based deletes; callers should route those
-    /// through `delete_from` unchanged.
+    /// it. Returns `Ok(None)` for a table whose deletes are position-based, which
+    /// this path does not handle; callers should route those through `delete_from`
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -67418,9 +67431,7 @@ impl CayenneTableProvider {
         &self,
         filters: &[Expr],
     ) -> datafusion_common::Result<Option<u64>> {
-        if self.file_based_deletes_preferred(filters)
-            || self.pk_deletion_strategy.is_position_based()
-        {
+        if self.pk_deletion_strategy.is_position_based() {
             return Ok(None);
         }
 
@@ -67572,7 +67583,10 @@ impl CayenneTableProvider {
         Ok(result)
     }
 
-    /// Returns `true` if deletes can use whole-file deletion instead of per-row deletion vectors.
+    /// Returns `true` if this delete removes whole files instead of writing per-row
+    /// deletion vectors. Only the scheduled time-retention pass does
+    /// (`DeletionRequestSource::TimeRetention`): a statement with the same filter
+    /// deletes rows.
     ///
     /// Requirements:
     /// - Time-based retention is configured (`time_retention_filter_builder`).
@@ -67581,7 +67595,14 @@ impl CayenneTableProvider {
     ///   the configured retention column. Non-retention deletes (e.g. CDC
     ///   change-batch `DELETE WHERE pk = value`) fall through to the
     ///   deletion-vector path to preserve correct DELETE semantics.
-    fn file_based_deletes_preferred(&self, filters: &[Expr]) -> bool {
+    fn file_based_deletes_preferred(
+        &self,
+        source: DeletionRequestSource,
+        filters: &[Expr],
+    ) -> bool {
+        if source != DeletionRequestSource::TimeRetention {
+            return false;
+        }
         let Some(ref builder) = self.time_retention_filter_builder else {
             return false;
         };
@@ -69655,16 +69676,21 @@ mod tests {
             "both files must populate the cache"
         );
 
+        // The scheduled retention pass: only it removes a file whole.
+        let retention = SessionContext::new_with_config_rt(
+            util::session_state::with_time_retention_delete(ctx.copied_config()),
+            ctx.runtime_env(),
+        );
         let delete_plan = provider
             .delete_from(
-                &ctx.state(),
+                &retention.state(),
                 vec![datafusion_expr::col("event_time").lt(datafusion_expr::lit(
                     ScalarValue::TimestampNanosecond(Some(2), None),
                 ))],
             )
             .await
             .expect("file-retention delete plan");
-        let delete_output = collect(delete_plan, ctx.task_ctx())
+        let delete_output = collect(delete_plan, retention.task_ctx())
             .await
             .expect("file-retention delete executed");
         let deleted_rows = delete_output[0]
@@ -99264,10 +99290,9 @@ mod tests {
         (provider, temp_dir)
     }
 
-    /// Unkeyed table with time-based retention on `event_time`, so an `UPDATE`
-    /// whose predicate is `event_time < cutoff` takes `delete_using_files`.
-    /// Inlining is off so the matching rows live in Vortex files the file-delete
-    /// path actually unlinks.
+    /// Unkeyed table with time-based retention on `event_time`, so a filter
+    /// `event_time < cutoff` is the one a retention pass removes whole files by.
+    /// Inlining is off so every insert is a Vortex file.
     async fn create_file_retention_update_table(
         table_name: &str,
         runtime_env: Arc<RuntimeEnv>,
@@ -99292,9 +99317,7 @@ mod tests {
                 false,
             ),
         ]));
-        // Long period so post-write retention does not race the fixture. The
-        // UPDATE predicate is still `event_time < cutoff` on this column, which
-        // is what `file_based_deletes_preferred` matches.
+        // A long period, so reads hide none of the rows the tests write.
         let retention =
             crate::TimeRetentionFilterBuilder::try_new("event_time", 365 * 24 * 3600, &schema)
                 .expect("retention builder");
@@ -103247,39 +103270,53 @@ mod tests {
         );
     }
 
-    /// Autocommit `UPDATE` holds `write_lock` across rematerialize + delete +
-    /// insert. A predicate that matches time-based retention (`event_time <
-    /// cutoff`) routes the delete through `delete_using_files`. After the inner
-    /// file delete, `PkKeysetInvalidatingDeletionSink` used to re-acquire the
-    /// same non-reentrant mutex — hang after the files were already unlinked.
+    /// An autocommit `UPDATE` whose predicate is the comparison time retention
+    /// uses (`event_time < cutoff`) is a statement, not a retention pass: it
+    /// replaces each row it matches, also in a file that holds a newer row, and
+    /// leaves one version of it. A retention pass with that filter would remove
+    /// only the file whose rows all match. The statement also completes: its
+    /// delete runs under the `write_lock` hold that the rematerialize and the
+    /// insert share.
     #[tokio::test]
-    async fn an_update_that_hits_file_based_retention_delete_completes() {
+    async fn an_update_by_the_retention_comparison_replaces_each_row_it_matches() {
         let ctx = SessionContext::new();
         let (provider, _tmp) =
             create_file_retention_update_table("update_file_retention", ctx.runtime_env()).await;
         let schema = Arc::clone(&provider.table_metadata.schema);
         let now_us = chrono::Utc::now().timestamp_micros();
-        let expired_us = now_us - 10_000_000;
+        let older_us = now_us - 10_000_000;
         let fresh_us = now_us;
         let cutoff_us = now_us - 5_000_000;
+        // One file holds a row on each side of the cutoff, the other only an
+        // older row.
         insert_batch(
             &provider,
-            event_time_batch(Arc::clone(&schema), &[7], &[expired_us]),
+            event_time_batch(Arc::clone(&schema), &[7, 8], &[older_us, fresh_us]),
         )
         .await;
         insert_batch(
             &provider,
-            event_time_batch(Arc::clone(&schema), &[8], &[fresh_us]),
+            event_time_batch(Arc::clone(&schema), &[9], &[older_us]),
         )
         .await;
-        assert_eq!(scan_ids(&provider).await, vec![7, 8]);
+        assert_eq!(scan_ids(&provider).await, vec![7, 8, 9]);
 
         let filter = datafusion_expr::col("event_time").lt(datafusion_expr::lit(
             ScalarValue::TimestampMicrosecond(Some(cutoff_us), Some("UTC".into())),
         ));
         assert!(
-            provider.file_based_deletes_preferred(std::slice::from_ref(&filter)),
-            "precondition: this UPDATE must take delete_using_files"
+            provider.file_based_deletes_preferred(
+                DeletionRequestSource::TimeRetention,
+                std::slice::from_ref(&filter)
+            ),
+            "precondition: a retention pass removes whole files by this filter"
+        );
+        assert!(
+            !provider.file_based_deletes_preferred(
+                DeletionRequestSource::User,
+                std::slice::from_ref(&filter)
+            ),
+            "a statement with the same filter never removes whole files"
         );
 
         let plan = provider
@@ -103298,16 +103335,13 @@ mod tests {
             datafusion::physical_plan::collect(plan, ctx.task_ctx()),
         )
         .await
-        .expect(
-            "UPDATE on the file-based retention delete path must not deadlock on a nested \
-             write_lock acquire after the files are already deleted",
-        )
+        .expect("the UPDATE must not wait for the write_lock it already holds")
         .expect("update executed");
-        assert_eq!(update_count(&batches), 1, "one expired file-row is updated");
+        assert_eq!(update_count(&batches), 2, "both older rows are updated");
         assert_eq!(
             scan_ids(&provider).await,
-            vec![8, 1007],
-            "the expired row is rewritten with id+1000 and the fresh row is unchanged"
+            vec![8, 1007, 1009],
+            "each older row is stored once, with id+1000, and the fresh row is unchanged"
         );
     }
 

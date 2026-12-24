@@ -149,6 +149,11 @@ impl Writer {
     ) -> Result<(), String> {
         match self {
             Self::Retention => {
+                // The scheduled retention pass: only it removes a file whole.
+                let ctx = SessionContext::new_with_config_rt(
+                    util::session_state::with_time_retention_delete(ctx.copied_config()),
+                    ctx.runtime_env(),
+                );
                 let retention = table
                     .delete_from(
                         &ctx.state(),

@@ -54,10 +54,27 @@ pub fn session_context() -> SessionContext {
 pub struct CurrentScanView;
 
 /// Marks a scheduled delete whose only predicate is the retention period.
-/// A storage engine that filters expired rows on every scan can defer their
-/// removal until the whole partition expires. SQL deletes cannot do that.
+/// A storage engine that filters expired rows on every scan may leave rows this
+/// delete matches stored: it can remove only the data files that hold nothing
+/// else, or defer a partition until all of it expires. A delete without the
+/// marker is a statement. It removes every row its predicate matches, whatever
+/// the predicate looks like.
 #[derive(Debug, Clone, Copy)]
 pub struct TimeRetentionDelete;
+
+/// `config` for the session that runs the scheduled time-retention delete
+/// ([`TimeRetentionDelete`]).
+#[must_use]
+pub fn with_time_retention_delete(config: SessionConfig) -> SessionConfig {
+    config.with_extension(Arc::new(TimeRetentionDelete))
+}
+
+/// Whether `config` is the session of the scheduled time-retention delete
+/// ([`with_time_retention_delete`]). No SQL setting can make it so.
+#[must_use]
+pub fn is_time_retention_delete(config: &SessionConfig) -> bool {
+    config.get_extension::<TimeRetentionDelete>().is_some()
+}
 
 /// Why a write did not keep a row it received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

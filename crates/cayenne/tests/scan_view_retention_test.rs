@@ -31,6 +31,7 @@ use cayenne::{
     CayenneTableProvider, CayenneTableProviderBuilder, ScanViewReuse, TimeRetentionFilterBuilder,
 };
 use common::TestFixture;
+use datafusion::catalog::TableProvider;
 use datafusion::physical_plan::collect;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
@@ -68,7 +69,7 @@ async fn scan_view_selection_during_retention(
         );
         let table = retention_table(&fixture, &ctx, index, reuse).await?;
         table.init_scan_view_cache();
-        ctx.register_table("t", table)?;
+        ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
         for sql in [
             "INSERT INTO t VALUES (to_timestamp_nanos(1)), (to_timestamp_nanos(1))",
             "INSERT INTO t VALUES (to_timestamp_nanos(3)), (to_timestamp_nanos(3))",
@@ -84,7 +85,12 @@ async fn scan_view_selection_during_retention(
         }
 
         store.armed.store(true, Ordering::Release);
-        let delete_ctx = ctx.clone();
+        // The scheduled retention pass: only its delete removes a file whole.
+        let delete_ctx = SessionContext::new_with_config_rt(
+            util::session_state::with_time_retention_delete(ctx.copied_config()),
+            ctx.runtime_env(),
+        );
+        delete_ctx.register_table("t", table as Arc<dyn TableProvider>)?;
         let deletion = tokio::spawn(async move {
             delete_ctx
                 .sql("DELETE FROM t WHERE event_time < to_timestamp_nanos(2)")

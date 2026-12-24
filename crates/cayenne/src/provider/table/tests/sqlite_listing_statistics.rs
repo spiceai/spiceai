@@ -320,14 +320,19 @@ async fn a_listing_after_whole_file_retention_collects_no_statistics() {
     scan(&provider, &ctx).await;
     assert_eq!(listed_row_counts(&provider), vec![2, 2, 2]);
 
+    // The scheduled retention pass: only it removes a file whole.
+    let retention = SessionContext::new_with_config_rt(
+        util::session_state::with_time_retention_delete(ctx.copied_config()),
+        ctx.runtime_env(),
+    );
     let delete = provider
         .delete_from(
-            &ctx.state(),
+            &retention.state(),
             vec![col("event_time").lt(lit(ScalarValue::TimestampNanosecond(Some(2), None)))],
         )
         .await
         .expect("retention delete plan");
-    collect(delete, ctx.task_ctx())
+    collect(delete, retention.task_ctx())
         .await
         .expect("execute the retention delete");
 
