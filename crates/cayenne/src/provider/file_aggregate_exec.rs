@@ -569,6 +569,8 @@ impl Stream for QueueStream {
 /// What a run needs from the plan beneath a partial aggregate it can cache.
 struct Matched {
     cache: Arc<FileAggregateCache>,
+    /// Whether the table's files are read over a network.
+    remote_store: bool,
     /// The Vortex scan of the table's data files.
     scan: Arc<dyn ExecutionPlan>,
     config: FileScanConfig,
@@ -612,6 +614,7 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
     let mut parts = Vec::new();
     let state = aggregate_parts(aggregate, &mut parts)?;
     let mut cache: Option<Arc<FileAggregateCache>> = None;
+    let mut remote_store = false;
     let mut memory = Vec::new();
     // The projections, filters and casts from the aggregate down, outermost
     // first.
@@ -623,6 +626,7 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
             let mut rows = None;
             scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
             return Some(Matched {
+                remote_store,
                 cache,
                 scan: Arc::clone(node),
                 config: config.clone(),
@@ -650,6 +654,7 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
                 return None;
             }
             cache = Some(Arc::clone(cayenne.file_aggregate_cache()?));
+            remote_store = cayenne.reads_remote_store();
             node = single_child(node)?;
         } else if node.is::<BytesProcessedExec>()
             || node.is::<CooperativeExec>()
@@ -1347,7 +1352,7 @@ fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) ->
     let source = &matched.source;
     if source.options().scan_concurrency != ScanConcurrency::Auto
         || source.filter().is_none()
-        || !matched.cache.is_remote()
+        || !matched.remote_store
     {
         return 0;
     }
@@ -1585,6 +1590,7 @@ mod tests {
             .clone();
         Matched {
             cache: Arc::default(),
+            remote_store: false,
             scan,
             config,
             source,
@@ -1689,12 +1695,12 @@ mod tests {
                 .expect("the projected source");
             let url = ObjectStoreUrl::parse("cayenne://logs").expect("store");
             let config = FileScanConfigBuilder::new(url, source).build();
-            let matched = matched(
+            let mut matched = matched(
                 DataSourceExec::from_data_source(config.clone()),
                 config,
                 vec![],
             );
-            matched.cache.set_remote(remote);
+            matched.remote_store = remote;
             let runtime = RuntimeEnvBuilder::new()
                 .with_memory_pool(pool)
                 .build_arc()

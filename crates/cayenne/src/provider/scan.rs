@@ -350,6 +350,8 @@ pub struct CayenneAccelerationExec {
     /// aggregate above it may answer whole files from the cache (see
     /// [`super::file_aggregate_cache`]). `None` everywhere else.
     file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
+    /// Whether the table's files are read over a network.
+    remote_store: bool,
 }
 
 impl CayenneAccelerationExec {
@@ -368,6 +370,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -387,6 +390,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -410,6 +414,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -436,6 +441,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -496,6 +502,17 @@ impl CayenneAccelerationExec {
         &self,
     ) -> Option<&Arc<super::file_aggregate_cache::FileAggregateCache>> {
         self.file_aggregate_cache.as_ref()
+    }
+
+    /// Says whether the table's files are read over a network.
+    #[must_use]
+    pub(crate) fn with_remote_store(mut self, remote_store: bool) -> Self {
+        self.remote_store = remote_store;
+        self
+    }
+
+    pub(crate) fn reads_remote_store(&self) -> bool {
+        self.remote_store
     }
 
     /// Returns the maintained aggregate registry and scan epoch captured for
@@ -573,6 +590,7 @@ impl CayenneAccelerationExec {
             table_name: self.table_name.clone(),
             lookup_index: self.lookup_index.clone(),
             file_aggregate_cache: self.file_aggregate_cache.clone(),
+            remote_store: self.remote_store,
         }
     }
 

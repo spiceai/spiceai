@@ -124,7 +124,7 @@ limitations under the License.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{AsArray, Int64Array, RecordBatch};
@@ -719,8 +719,6 @@ pub(crate) struct FileAggregateCache {
     /// Entries a run is computing now. Another run that needs one of them
     /// reads the file itself rather than waiting.
     fills: Mutex<HashSet<EntryKey>>,
-    /// Whether the table's files are read over a network.
-    remote: AtomicBool,
     counters: Counters,
 }
 
@@ -739,7 +737,6 @@ impl Default for FileAggregateCache {
             store: &STORE,
             seen: Mutex::default(),
             fills: Mutex::default(),
-            remote: AtomicBool::new(false),
             counters: Counters::default(),
         }
     }
@@ -762,14 +759,6 @@ pub(crate) enum Lookup {
 }
 
 impl FileAggregateCache {
-    pub(crate) fn set_remote(&self, remote: bool) {
-        self.remote.store(remote, Ordering::Relaxed);
-    }
-
-    pub(crate) fn is_remote(&self) -> bool {
-        self.remote.load(Ordering::Relaxed)
-    }
-
     /// Makes the entries of files Cayenne retired the first to be evicted.
     ///
     /// They are not dropped, because a retired path need not be the file's
@@ -1272,7 +1261,6 @@ mod tests {
             store,
             seen: Mutex::default(),
             fills: Mutex::default(),
-            remote: AtomicBool::new(false),
             counters: Counters::default(),
         };
         {
@@ -1357,7 +1345,6 @@ mod tests {
             store,
             seen: Mutex::default(),
             fills: Mutex::default(),
-            remote: AtomicBool::new(false),
             counters: Counters::default(),
         });
         let (shape, schema) = (shape("s"), schema());
@@ -1392,7 +1379,6 @@ mod tests {
             store,
             seen: Mutex::default(),
             fills: Mutex::default(),
-            remote: AtomicBool::new(false),
             counters: Counters::default(),
         });
         let schema = schema();
