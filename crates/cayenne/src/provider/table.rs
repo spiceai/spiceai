@@ -33319,8 +33319,10 @@ impl CayenneTableProvider {
             self.uncommitted_files.forget(new_snapshot_id);
             // A pass that built merged states dropped no row, so when it wrote one
             // file it holds exactly the picked files' rows, and their merged
-            // aggregate states are that file's states. They are kept before the
-            // listing changes, so no scan lists the file without them.
+            // aggregate states are that file's states. They are kept before this
+            // table's listing changes; a scan that read the committed manifest
+            // first computes the file's states itself, and the carry leaves an
+            // entry a scan is filling alone.
             if let Some(states) = merged_states
                 && let [(path, size)] = written.as_slice()
             {
