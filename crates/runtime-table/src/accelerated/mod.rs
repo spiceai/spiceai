@@ -152,6 +152,10 @@ pub enum Error {
     ))]
     FailedToRefreshDataset { source: DataFusionError },
 
+    /// The parent committed, but an index or synchronized copy failed.
+    #[snafu(display("{source}"))]
+    RefreshFailedAfterCommit { source: Box<Error> },
+
     /// A refresh the dataset's own configuration refused to apply. The message is the
     /// complete cause, with its fix and docs link, so it is shown without the generic
     /// data-connector advice `FailedToRefreshDataset` adds.
@@ -1702,7 +1706,11 @@ impl Builder {
         refresher.disable_federation(self.disable_federation);
         refresher.with_metrics(self.metrics);
         if let Some(synchronize_with) = &self.synchronize_with {
-            refresher.synchronize_with(synchronize_with.clone());
+            refresher.synchronize_with(
+                synchronize_with
+                    .clone()
+                    .with_engine_type_rewrites(self.engine_type_rewrites),
+            );
         }
         if let Some(semaphore) = self.refresh_semaphore {
             refresher.semaphore(semaphore);
