@@ -519,7 +519,7 @@ fn inode(_metadata: &std::fs::Metadata) -> u64 {
 /// together.
 fn local_etag(metadata: &std::fs::Metadata, modified: SystemTime) -> String {
     format!(
-        "{:x}-{:x}-{:x}",
+        "\"{:x}-{:x}-{:x}\"",
         inode(metadata),
         micros(modified),
         metadata.len()
