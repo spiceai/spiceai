@@ -61,8 +61,7 @@ pub fn with_declared_types(inferred: SchemaRef, declared: Option<&Schema>) -> Sc
 /// same shape: a list matches a list, and a struct a struct with at least the same names.
 fn widens(inferred: &DataType, declared: &DataType) -> bool {
     match (inferred, declared) {
-        (DataType::Null, _) => true,
-        (DataType::Int64, DataType::Float64) => true,
+        (DataType::Null, _) | (DataType::Int64, DataType::Float64) => true,
         (
             DataType::List(inferred)
             | DataType::LargeList(inferred)
