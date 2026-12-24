@@ -1806,6 +1806,61 @@ async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
     reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
 }
 
+/// A query that arrives while a change batch is partly visible reads the table as
+/// it was captured before the batch. A keyed table's pass that commits in place
+/// meanwhile leaves that capture readable: it names the files the pass merged,
+/// which stay in storage for the data-file retention, and hides the rows the key
+/// deletes it captured name. So the query reads every row once, without waiting
+/// for the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_in_place_leaves_the_capture_from_before_a_batch_readable() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_capture_before_batch", shape).await;
+    let provider = &placed.provider;
+    for id in [5, 105, 205] {
+        upsert_row(provider, id, -id).await;
+    }
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if [5, 105, 205].contains(id) {
+            *v = -*id;
+        }
+    }
+    assert_eq!(sorted_rows(provider).await, expected, "premise");
+    let before = provider.capture_before_batch().await;
+    assert!(before.is_some(), "premise: captured before the batch");
+    let batch = provider.show_batch_whole(before).await;
+    let source = provider.get_current_snapshot_id();
+    let files = |provider: &CayenneTableProvider| {
+        let provider = provider.clone_for_write();
+        let source = source.clone();
+        async move {
+            provider
+                .list_snapshot_files_with_sizes(&source)
+                .await
+                .expect("list the current snapshot")
+                .len()
+        }
+    };
+    let files_before = files(provider).await;
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        (
+            provider.get_current_snapshot_id() == source,
+            files(provider).await < files_before
+        ),
+        (true, true),
+        "premise: (committed in place, fewer files)"
+    );
+    let read = tokio::time::timeout(Duration::from_secs(10), sorted_rows(provider)).await;
+    assert_eq!(read.ok(), Some(expected.clone()), "while partly visible");
+    drop(batch);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
 /// An overwrite that replaces the snapshot while a keyed table's pass commits in
 /// place keeps the table: the pass's record is refused when the overwrite landed
 /// first, and changes nothing the overwrite serves when it landed second.
