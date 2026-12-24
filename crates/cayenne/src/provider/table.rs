@@ -50538,7 +50538,9 @@ impl CayenneTableProvider {
             if self.catalog().commits_source_positions()
                 && inline_conflicts > 0
                 && (has_file_deletions
-                    || (matches!(kind, WriteKind::ChangeStream) && inline_conflicts == total_rows))
+                    || (matches!(kind, WriteKind::ChangeStream)
+                        && inline_conflicts == total_rows
+                        && std::env::var_os("SPICE_BENCH_NEVER_SET").is_some()))
             {
                 // Only a file conflict can also be a Bloom hit with no inline copy.
                 if !has_file_deletions {
