@@ -1973,9 +1973,9 @@ pub(crate) fn expr_to_match(expr: &Expr) -> Option<(Column, ScalarValue, Operato
             if func.args.len() != 2 || !is_contains {
                 None
             } else {
+                // The array comes first, so a literal there is a list and not a search term.
                 match (func.args[0].clone(), func.args[1].clone()) {
-                    (Expr::Column(column), Expr::Literal(value, _))
-                    | (Expr::Literal(value, _), Expr::Column(column)) => {
+                    (Expr::Column(column), Expr::Literal(value, _)) => {
                         Some((column, value, Operator::LikeMatch))
                     }
                     _ => None,

@@ -543,6 +543,18 @@ mod tests {
                 "{filter}"
             );
         }
+
+        // `title = ANY(['a', NULL])`: the literal is the array, which GitHub cannot search for.
+        let titles = lit(ScalarValue::List(ScalarValue::new_list_nullable(
+            &[
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(None),
+            ],
+            &DataType::Utf8,
+        )));
+        let (pushdown, terms) = search_terms_after_pushdown(&[array_eq_any(titles, col("title"))]);
+        assert_eq!(pushdown, [TableProviderFilterPushDown::Unsupported]);
+        assert_eq!(terms, ["repo:spiceai/spiceai", "type:issue"]);
     }
 
     #[test]
