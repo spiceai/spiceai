@@ -120,7 +120,7 @@ steps:
   - query: SELECT path, content FROM accelerated
     expect: { rows: [[a.txt, "one\n"]] }
   - query: SELECT path FROM moving_tag
-    expect-error: 'git'
+    expect-error: 'Failed to access Git repository'
   - start-source: remote
   - refresh: accelerated
   - query: SELECT path, content FROM accelerated
