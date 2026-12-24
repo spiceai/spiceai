@@ -1897,13 +1897,13 @@ async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join
         .expect("finish the seed's maintenance");
     let source = provider.get_current_snapshot_id();
     let committed = Arc::new(AtomicBool::new(false));
-    let acknowledged = Arc::new(AtomicU64::new(0));
+    let acks = Arc::new(AtomicU64::new(0));
     let buffered_at = Arc::new(parking_lot::Mutex::new(None));
     let before = last_commit(provider).await;
-    let acknowledger = provider.clone_for_write();
+    let writer = provider.clone_for_write();
     let (stop, count, began) = (
         Arc::clone(&committed),
-        Arc::clone(&acknowledged),
+        Arc::clone(&acks),
         Arc::clone(&buffered_at),
     );
     *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
@@ -1913,13 +1913,13 @@ async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join
                 // Past the instant between the buffering and the wait to join.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 while !stop.load(Ordering::SeqCst) {
-                    acknowledger
+                    writer
                         .catalog
-                        .commit_pending_for(acknowledger.table_id())
+                        .commit_pending_for(writer.table_id())
                         .await
                         .expect("acknowledge");
                     // Counted only while the pass's record is still uncommitted.
-                    if last_commit(&acknowledger).await == before {
+                    if last_commit(&writer).await == before {
                         count.fetch_add(1, Ordering::SeqCst);
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1943,7 +1943,7 @@ async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join
         "an acknowledgement committed the pass's record after {waited:?}"
     );
     assert!(
-        acknowledged.load(Ordering::SeqCst) > 0,
+        acks.load(Ordering::SeqCst) > 0,
         "premise: writes acknowledged while the record was left to join"
     );
     reads_the_same_until_folded(&placed, &rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)).await;
@@ -4126,26 +4126,26 @@ async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
             let _ = tx.send(last_commit(&writer).await);
         })
     }));
-    let acknowledger = provider.clone_for_write();
+    let other = provider.clone_for_write();
     // Spawned, so it acknowledges outside the caller's scope.
-    let acknowledged = tokio::spawn(async move {
+    let acks = tokio::spawn(async move {
         let before = rx.await.expect("the pass reached its commit");
         // Past the instant between the buffering and the wait to join.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let buffered = last_commit(&acknowledger).await - before;
-        acknowledger
+        let buffered = last_commit(&other).await - before;
+        other
             .catalog
-            .commit_pending_for(acknowledger.table_id())
+            .commit_pending_for(other.table_id())
             .await
             .expect("acknowledge");
-        (buffered, last_commit(&acknowledger).await - before)
+        (buffered, last_commit(&other).await - before)
     });
     assert!(
         crate::catalog::with_deferred_commits(small_file_pass(provider, |_| Box::pin(async {})))
             .await
     );
     assert_eq!(
-        acknowledged.await.expect("the acknowledgement finishes"),
+        acks.await.expect("the acknowledgement finishes"),
         (0, 1),
         "(commits before the acknowledgement, commits once it returned)"
     );
