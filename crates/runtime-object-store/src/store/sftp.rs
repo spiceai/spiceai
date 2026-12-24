@@ -743,6 +743,7 @@ impl ObjectStore for SFTPObjectStore {
             meta: object_meta,
             range: build_byte_range(start, end),
             attributes: Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 

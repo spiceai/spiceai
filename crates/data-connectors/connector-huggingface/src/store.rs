@@ -282,6 +282,7 @@ impl ObjectStore for HuggingFaceStore {
                 meta,
                 range: start..start,
                 attributes: Attributes::new(),
+                extensions: object_store::Extensions::default(),
             });
         }
 
@@ -319,6 +320,7 @@ impl ObjectStore for HuggingFaceStore {
             meta,
             range: read.range,
             attributes: Attributes::new(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -372,6 +374,7 @@ impl ObjectStore for HuggingFaceStore {
         let mut result = ListResult {
             common_prefixes: Vec::new(),
             objects: Vec::new(),
+            extensions: object_store::Extensions::default(),
         };
         for entry in entries.iter() {
             match entry.kind {

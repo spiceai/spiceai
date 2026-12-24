@@ -422,6 +422,7 @@ impl ObjectStore for ModeledStore {
         let meta = result.meta.clone();
         let range = result.range.clone();
         let attributes = result.attributes.clone();
+        let extensions = result.extensions.clone();
         let data = result.bytes().await?;
         self.stats.gets.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -434,6 +435,7 @@ impl ObjectStore for ModeledStore {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 

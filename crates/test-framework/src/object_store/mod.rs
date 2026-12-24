@@ -115,6 +115,7 @@ impl ObjectStore for MemoryObjectStore {
                 Ok(PutResult {
                     e_tag: Some(e_tag),
                     version: None,
+                    extensions: object_store::Extensions::default(),
                 })
             }
             PutMode::Create => {
@@ -137,6 +138,7 @@ impl ObjectStore for MemoryObjectStore {
                 Ok(PutResult {
                     e_tag: Some(e_tag),
                     version: None,
+                    extensions: object_store::Extensions::default(),
                 })
             }
             PutMode::Update(UpdateVersion { e_tag, version: _ }) => {
@@ -173,6 +175,7 @@ impl ObjectStore for MemoryObjectStore {
                 Ok(PutResult {
                     e_tag: Some(new_etag),
                     version: None,
+                    extensions: object_store::Extensions::default(),
                 })
             }
         }
@@ -244,6 +247,7 @@ impl ObjectStore for MemoryObjectStore {
             payload: GetResultPayload::Stream(Box::pin(stream)),
             range: range_start..range_end,
             attributes: Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -348,6 +352,7 @@ impl ObjectStore for MemoryObjectStore {
                 .map(|s| Path::from(s.trim_end_matches('/')))
                 .collect(),
             objects,
+            extensions: object_store::Extensions::default(),
         })
     }
 

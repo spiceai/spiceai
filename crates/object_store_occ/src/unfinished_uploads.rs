@@ -285,7 +285,7 @@ impl S3UnfinishedUploads {
             .body(HttpRequestBody::empty())
             .context(RequestUrlSnafu { url })
             .map_err(|error| generic(S3, error))?;
-        AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut request, None);
+        AwsAuthorizer::new(&credential, "s3", &self.region).try_authorize(&mut request, None)?;
         let response = self
             .client
             .execute(request)

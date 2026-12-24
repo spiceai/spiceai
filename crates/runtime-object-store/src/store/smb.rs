@@ -428,6 +428,7 @@ impl SMBObjectStore {
             return Ok(PutResult {
                 e_tag: Some(meta.etag),
                 version: None,
+                extensions: object_store::Extensions::default(),
             });
         }
 
@@ -451,6 +452,7 @@ impl SMBObjectStore {
         Ok(PutResult {
             e_tag: Some(meta.etag),
             version: None,
+            extensions: object_store::Extensions::default(),
         })
     }
 }
@@ -468,6 +470,7 @@ fn reroot_listing(share: &str, listing: ListResult) -> ListResult {
             .into_iter()
             .map(|meta| reroot_meta(share, meta))
             .collect(),
+        extensions: object_store::Extensions::default(),
     }
 }
 
@@ -560,6 +563,7 @@ impl ObjectStore for SMBObjectStore {
                 payload: GetResultPayload::Stream(Box::pin(stream)),
                 range: 0..0,
                 attributes: Attributes::default(),
+                extensions: object_store::Extensions::default(),
             });
         }
 
@@ -578,6 +582,7 @@ impl ObjectStore for SMBObjectStore {
             payload: GetResultPayload::Stream(Box::pin(stream)),
             range: build_byte_range(start, end),
             attributes: Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -768,6 +773,7 @@ impl MultipartUpload for SMBMultipartUpload {
         Ok(PutResult {
             e_tag: Some(meta.etag),
             version: None,
+            extensions: object_store::Extensions::default(),
         })
     }
 

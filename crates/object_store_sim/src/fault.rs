@@ -616,6 +616,7 @@ impl FaultStore {
                     .map(|_| PutResult {
                         e_tag: None,
                         version: None,
+                        extensions: object_store::Extensions::default(),
                     })
             }
         };

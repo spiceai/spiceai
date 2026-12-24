@@ -372,6 +372,7 @@ impl CachedObjectStore {
             meta,
             range,
             attributes: Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
