@@ -1,0 +1,80 @@
+name: append-overlap-full-text-search
+duration: 5s
+description: >
+  Known failing (found with #15542). Full-text search over a Cayenne
+  acceleration loaded by append refreshes with `refresh_append_overlap`. Such
+  a refresh reads the source rows inside the window again and drops the ones
+  it already holds. Without a primary key, a refresh that adds nothing must
+  leave `text_search` answering as before. With one, a row replaced by a
+  newer version must match on the text it holds now, as it does without the
+  window (search-null-key.yaml, cayenne-native-fts-append.yaml). PostgreSQL
+  answers each check.
+
+sources:
+  src: { kind: postgres }
+
+# The prototype object-native Cayenne metastore: with the SQLite metastore,
+# full-text search on a table with no primary key is refused when the dataset
+# loads.
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-overlap-full-text-search
+  datasets:
+    - from: postgres:public.notes
+      name: notes
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_append_overlap: 1h }
+      columns:
+        - name: body
+          full_text_search: { enabled: true }
+    - from: postgres:public.versions
+      name: versions
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: id, refresh_append_overlap: 1h }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE notes (id int NOT NULL, ts timestamptz NOT NULL, body text NOT NULL);
+        INSERT INTO notes VALUES (1, '2026-03-01 10:00:00+00', 'apple pie'), (2, '2026-03-01 10:00:01+00', 'pear tart'), (3, '2026-03-01 10:00:02+00', 'green apple');
+        CREATE TABLE versions (id int NOT NULL, ts timestamptz NOT NULL, body text NOT NULL);
+        INSERT INTO versions VALUES (1, '2026-03-01 10:00:00+00', 'apple one'), (2, '2026-03-01 10:00:00+00', 'apple two');
+  - start: {}
+  - query: SELECT id FROM text_search(notes, 'apple')
+    eventually: 30s
+    oracle-sql: SELECT id FROM notes WHERE body LIKE '%apple%'
+  # A refresh with nothing new adds nothing, and search answers as before.
+  - refresh: notes
+  - query: SELECT id FROM notes
+  - query: SELECT id FROM text_search(notes, 'apple')
+    oracle-sql: SELECT id FROM notes WHERE body LIKE '%apple%'
+  # Two newer versions of each key, one refresh apart, both inside the window.
+  - source-exec: { src: "INSERT INTO versions VALUES (1, '2026-03-01 10:01:00+00', 'banana one'), (2, '2026-03-01 10:01:00+00', 'banana two')" }
+  - refresh: versions
+  - query: SELECT id, body FROM text_search(versions, 'banana')
+    eventually: 30s
+    oracle-sql: SELECT id, body FROM versions WHERE body LIKE '%banana%'
+  - source-exec: { src: "INSERT INTO versions VALUES (1, '2026-03-01 10:02:00+00', 'cherry one'), (2, '2026-03-01 10:02:00+00', 'cherry two')" }
+  - refresh: versions
+  - query: SELECT id, body FROM versions
+    oracle-sql: SELECT id, body FROM versions WHERE body LIKE '%cherry%'
+  - query: SELECT id, body FROM text_search(versions, 'cherry')
+    eventually: 30s
+    oracle-sql: SELECT id, body FROM versions WHERE body LIKE '%cherry%'
+  - query: SELECT id FROM text_search(versions, 'banana')
+    expect-empty: true
+    oracle-sql: SELECT id FROM versions WHERE false

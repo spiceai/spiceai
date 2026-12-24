@@ -17,6 +17,16 @@
       "group": "append-and-retention"
     }
   ],
+  "append-overlap-full-text-search": [
+    {
+      "run": "append-overlap-full-text-search",
+      "who": "object-native",
+      "key": "query: SELECT id FROM text_search(notes, 'apple') #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Generic LocalFileSystem error: Requested range was invalid: Generic LocalFileSystem error: Requested range was invalid",
+      "group": "append-and-retention"
+    }
+  ],
   "append-same-time": [
     {
       "run": "append-same-time",
