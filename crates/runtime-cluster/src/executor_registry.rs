@@ -1568,6 +1568,24 @@ fn stamp_executor_statistics(
     statistics
 }
 
+/// `statistics` of a whole table scaled to a scan of `read` of its `total`
+/// partitions, as if rows spread evenly across partitions: row and byte counts
+/// scaled and inexact, column statistics inexact (their bounds still hold).
+fn share_of_statistics(statistics: Statistics, read: usize, total: usize) -> Statistics {
+    if total == 0 || read >= total {
+        return statistics;
+    }
+    // In u128, so the product of two `usize` values cannot overflow.
+    let scale = |count: usize| {
+        let scaled = count as u128 * read as u128 / total as u128;
+        usize::try_from(scaled).unwrap_or(usize::MAX)
+    };
+    let mut statistics = statistics.to_inexact();
+    statistics.num_rows = statistics.num_rows.map(scale);
+    statistics.total_byte_size = statistics.total_byte_size.map(scale);
+    statistics
+}
+
 /// Returns an empty list only when the table's partition metadata lists no
 /// partitions, or, with a `gate`, none that a query can read yet.
 ///
@@ -1647,6 +1665,44 @@ fn get_partitions_from_store(
     };
 
     if table_metadata.partitions.is_empty() {
+        // Executors sharing one copy can still hold rows after discovery lists
+        // no partition (the source was emptied before the copy refreshed), so
+        // one executor that loaded the table reads it whole.
+        if let Some(gate) = gate.filter(|gate| gate.shared) {
+            let Some((executor_id, (_, client))) = executors
+                .iter()
+                .filter(|(id, _)| gate.loaded(id).is_some())
+                .min_by_key(|(id, _)| id.as_str())
+            else {
+                if let Some(node_id) = node_id {
+                    metrics::record_query_planning_failure(
+                        node_id,
+                        metrics::PlanningFailure::NoExecutors,
+                    );
+                }
+                return Err(partitions_unavailable(format!(
+                    "Cannot query {table}: no ready executor has loaded it"
+                )));
+            };
+            if let Some(node_id) = node_id {
+                metrics::record_query_executor_count(node_id, 1);
+            }
+            let statistics =
+                stamp_executor_statistics(executor_statistics, executor_id, table, schema);
+            return Ok(Routed {
+                providers: vec![(
+                    flight_sql_table_provider(
+                        executor_id,
+                        (*client).clone(),
+                        table,
+                        Arc::clone(schema),
+                        statistics,
+                    ),
+                    Vec::new(),
+                )],
+                complete: Some(HashSet::new()),
+            });
+        }
         tracing::debug!("No partitions required for table {table}");
         return Ok(Routed {
             providers: Vec::new(),
@@ -1800,8 +1856,19 @@ fn get_partitions_from_store(
             // coordinator's planner can size joins. Project the reported per-column
             // stats onto the leaf's (possibly projected) schema by name, carrying
             // num_rows and per-column min/max.
-            let statistics =
+            let mut statistics =
                 stamp_executor_statistics(executor_statistics, executor_id, table, schema);
+            // On a shared copy each executor reports the whole table, and this scan
+            // reads only some of its partitions.
+            if gate.is_some_and(|gate| gate.shared) {
+                statistics = statistics.map(|statistics| {
+                    share_of_statistics(
+                        statistics,
+                        partition_values.len(),
+                        table_metadata.partitions.len(),
+                    )
+                });
+            }
             let provider = flight_sql_table_provider(
                 executor_id,
                 (*client).clone(),
@@ -1859,6 +1926,11 @@ impl TablePartitionProvider for FederatedPartitionProvider {
                 .accelerations_partition_store
                 .get_cached_table_metadata(&tbl.table_name)
                 .is_none()
+    }
+
+    /// Each executor reads its partitions from the source.
+    fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
+        false
     }
 
     fn get_partitions(
@@ -3085,8 +3157,6 @@ mod tests {
         assert_eq!(partitions.len(), 1);
     }
 
-    /// Each executor of a federated table is read for the partitions it serves,
-    /// so a scan filtered to them returns none of the rows it holds for others.
     /// A scan of `table` from a source with no rows.
     fn scan_of(table: &TableReference) -> TableScan {
         let source: Arc<dyn datafusion::catalog::TableProvider> =
@@ -3105,6 +3175,8 @@ mod tests {
         scan
     }
 
+    /// Each executor of a federated table is read for the partitions it serves,
+    /// so a scan filtered to them returns none of the rows it holds for others.
     #[tokio::test]
     async fn federated_scans_carry_the_partitions_their_executor_serves() {
         let registry = make_registry().await;
@@ -3275,6 +3347,46 @@ mod tests {
             .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("every partition is loaded");
         assert_eq!(partitions.len(), 1);
+    }
+
+    /// When discovery lists no partition, executors sharing one copy may still
+    /// hold its rows, so one executor that loaded the table reads it whole;
+    /// executors that each hold only their partitions read nothing.
+    #[tokio::test]
+    async fn a_shared_copy_with_no_discovered_partition_is_read_whole() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &[]).await;
+
+        let error = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, true)
+            .expect_err("no executor has loaded the table");
+        assert!(
+            error
+                .to_string()
+                .contains("no ready executor has loaded it"),
+            "unexpected error: {error}"
+        );
+        assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
+
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([("executor-2".to_string(), loaded("", &[]))]),
+        );
+        let partitions = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, true)
+            .expect("an executor loaded the table");
+        assert_eq!(partitions.len(), 1);
+        assert!(
+            partitions[0].1.is_empty(),
+            "the executor reads the whole table"
+        );
+
+        let partitions = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("no partition to read");
+        assert!(partitions.is_empty());
     }
 
     /// Partitions an earlier process of the executor reported loaded do not
@@ -3642,5 +3754,31 @@ mod tests {
             "got {err:?}"
         );
         assert!(!err.is_retryable());
+    }
+
+    /// A shared copy's whole-table statistics, scaled to the partitions a scan reads.
+    #[test]
+    fn a_scan_of_some_partitions_gets_their_share_of_the_statistics() {
+        let whole = Statistics {
+            num_rows: Precision::Exact(1_000),
+            total_byte_size: Precision::Exact(8_000),
+            column_statistics: vec![],
+        };
+        let half = super::share_of_statistics(whole.clone(), 2, 4);
+        assert_eq!(half.num_rows, Precision::Inexact(500));
+        assert_eq!(half.total_byte_size, Precision::Inexact(4_000));
+        assert_eq!(super::share_of_statistics(whole.clone(), 4, 4), whole);
+        assert_eq!(super::share_of_statistics(whole.clone(), 1, 0), whole);
+
+        // A count whose product with the share overflows `usize` still scales.
+        let huge = Statistics {
+            num_rows: Precision::Exact(usize::MAX),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![],
+        };
+        assert_eq!(
+            super::share_of_statistics(huge, 3, 4).num_rows,
+            Precision::Inexact(usize::MAX / 4 * 3 + (usize::MAX % 4) * 3 / 4)
+        );
     }
 }

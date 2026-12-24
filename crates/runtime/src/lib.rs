@@ -2484,6 +2484,10 @@ impl Runtime {
 
         Arc::clone(&self).set_components_initializing().await;
 
+        // Before any catalog or dataset loads: catalog loads can retry
+        // indefinitely, and the state location's log line waits for this.
+        self.declare_location_state().await;
+
         Arc::clone(&self).start_extensions().await;
 
         // Installed before anything can write: the forwarders resolve a table's

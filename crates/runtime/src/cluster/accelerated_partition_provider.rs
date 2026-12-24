@@ -91,6 +91,15 @@ impl TablePartitionProvider for AcceleratedPartitionProvider {
         executor_held_table(tbl).is_some()
     }
 
+    /// On a copy the executors share, every executor holds every row, and the
+    /// partitions were discovered from the source, which can differ from the
+    /// committed copy: a row whose value has left the source, or not reached it
+    /// yet when discovered, is in no listed partition until the next refresh.
+    fn reads_unlisted_partitions(&self, tbl: &TableScan) -> bool {
+        executor_held_table(tbl).is_some_and(AcceleratedTable::executors_share)
+            && self.is_discovered(&tbl.table_name)
+    }
+
     fn get_partitions(
         &self,
         scan: &TableScan,

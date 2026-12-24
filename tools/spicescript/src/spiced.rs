@@ -141,16 +141,6 @@ fn node_bind_port(args: &[String]) -> Option<u16> {
         .and_then(|(_, port)| port.parse().ok())
 }
 
-/// The `docker run --user` a container runs as, so that it may write in, and
-/// leave files the runner owns in, the instance directory owned by `uid:gid`.
-///
-/// A rootful daemon maps container IDs to the host's one for one, so the
-/// directory's own owner is the answer. A rootless daemon maps its own user to
-/// root and every other container ID to a subordinate ID the host never gave
-/// the directory, so a container under the owner's ID cannot create anything
-/// there: `spiced` then fails to take its instance lock with "Permission
-/// denied". Root in that namespace is the daemon's user, the one the runner
-/// shares the directory with.
 /// Runs `docker pause` or `docker unpause` on a container.
 async fn docker_pause(name: &str, verb: &str) -> Result<()> {
     let out = Command::new("docker").args([verb, name]).output().await?;
@@ -162,6 +152,16 @@ async fn docker_pause(name: &str, verb: &str) -> Result<()> {
     Ok(())
 }
 
+/// The `docker run --user` a container runs as, so that it may write in, and
+/// leave files the runner owns in, the instance directory owned by `uid:gid`.
+///
+/// A rootful daemon maps container IDs to the host's one for one, so the
+/// directory's own owner is the answer. A rootless daemon maps its own user to
+/// root and every other container ID to a subordinate ID the host never gave
+/// the directory, so a container under the owner's ID cannot create anything
+/// there: `spiced` then fails to take its instance lock with "Permission
+/// denied". Root in that namespace is the daemon's user, the one the runner
+/// shares the directory with.
 fn container_user(rootless: bool, uid: u32, gid: u32) -> String {
     if rootless {
         "0:0".to_string()
@@ -931,8 +931,13 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
-        // `docker kill` refuses a paused container.
-        self.resume_if_paused().await?;
+        // A paused process dies of SIGKILL where it stopped, never running
+        // again. `docker kill` refuses a paused container, which is unpaused
+        // first and so may run briefly before it dies.
+        if self.container.is_some() {
+            self.resume_if_paused().await?;
+        }
+        self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
         };

@@ -2677,9 +2677,6 @@ async fn executor_bind_app(
             .get(crate::builder::CAYENNE_VNEXT_PARAM)
             .is_some_and(|value| value == "enabled"),
     );
-    *rt.app.write().await = Some(app_def);
-    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
-
     // Create a cluster client for secrets. This channel outlives every secret
     // resolution on the executor, so it is the one that most needs the keepalive
     // settings the app's `cluster_grpc_*` params carry.
@@ -2692,9 +2689,14 @@ async fn executor_bind_app(
 
     // Datasets that keep state in `runtime.state.location` wait for its check,
     // which reads the location through the secrets bound above.
+    // It is installed before the Spicepod is published, so no dataset a
+    // concurrent load builds from the Spicepod misses it.
     if let Some(state) = &state {
         crate::state_location::install_executor_check(rt, state);
     }
+    *rt.app.write().await = Some(app_def);
+    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
+    rt.declare_location_state().await;
 
     // Published once the scheduler's secrets are bound, which the log exporter
     // resolves its header templates through, and before the components below

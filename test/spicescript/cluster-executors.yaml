@@ -145,6 +145,14 @@ steps:
     only: [federated, object-native]
   - corpus: corpus/cluster.sql
     only: [federated, object-native]
-  # The executors share each acceleration rather than falling back to SQLite.
+  # The executors share each acceleration in the state location rather than
+  # each keeping its own SQLite copy: the dataset's writer lease is there, and
+  # each executor's startup line says Cayenne keeps its state there.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/, contains: leases/writer.json }
+    only: object-native
+  - assert-log: { executor: 0, contains: 'Cayenne keeps the state of accelerated datasets in it' }
+    only: object-native
+  - assert-log: { executor: 1, contains: 'Cayenne keeps the state of accelerated datasets in it' }
+    only: object-native
   - assert-log: { lacks: 'SQLite Cayenne metastore|does not support cluster mode', executors: true }
     only: object-native

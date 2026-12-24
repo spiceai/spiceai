@@ -1040,9 +1040,13 @@ A step that acts on one cluster executor names it as:
 
 - `<n>` or `{ index: <n> }`: its position, from 0;
 - `{ writer: <dataset> }`: the executor holding the dataset's writer lease in
-  the object-native metastore, read from the lease in a `file://`
-  `runtime.state.location`, where the runner names each executor's identity
-  `<instance>-executor-<n>`;
+  the object-native metastore, read from the lease of the dataset's newest
+  folder in a `file://` `runtime.state.location` and matched whole against
+  each executor's `SPICE_INSTANCE_ID` (`<instance>-executor-<n>`), so another
+  instance's executor on the same location is none of this instance's. The
+  folder is found by the name Cayenne gives it (lowercased, other characters
+  than letters, digits and `_` as `-`, cut to 40), so a script names no two
+  datasets that share one, such as `sales.orders` and `sales-orders`;
 - `{ replica: <dataset> }`: the first running executor, not paused, that does
   not hold that lease;
 - `{ named: <name> }`: the executor an earlier `kill-executor` or

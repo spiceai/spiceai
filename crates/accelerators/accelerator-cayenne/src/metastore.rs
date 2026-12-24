@@ -469,13 +469,14 @@ impl CayenneAccelerator {
     /// dataset opens: a file-mode acceleration under
     /// `runtime.params.cayenne_vnext` the object-native metastore can hold,
     /// other than a caching population, which keeps them in this instance's own
-    /// directory, or a copy of written rows kept on `SQLite`. Never on a cluster
-    /// scheduler, which opens no acceleration.
+    /// directory, or a single instance's copy of written rows kept on `SQLite`.
+    /// On a cluster scheduler, which opens no acceleration, it is whether its
+    /// executors keep the dataset in the location.
     pub(super) async fn keeps_state_in_location(
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<bool> {
-        if matches!(self.cluster_role, Some(ClusterRole::Scheduler)) || !executors_share(source) {
+        if !executors_share(source) {
             return Ok(false);
         }
         ensure_object_native_supported(source).await?;
@@ -1275,10 +1276,6 @@ pub(super) fn executors_share(source: &dyn AccelerationSource) -> bool {
         )
 }
 
-/// The location holding `source`'s object-native catalog and data files: this
-/// instance's `.spice/data/.instance/` directory for a caching population
-/// ([`caches_locally`]), and the shared state location
-/// ([`effective_state_location`]) for any other acceleration.
 /// Refuses a file-mode acceleration the object-native metastore cannot hold
 /// under `runtime.params.cayenne_vnext`: a setting it does not support, or a
 /// state location it cannot keep data files in.
@@ -1396,6 +1393,10 @@ fn instance_state_location_refusal(location: &str) -> String {
     )
 }
 
+/// The location holding `source`'s object-native catalog and data files: this
+/// instance's `.spice/data/.instance/` directory for a caching population
+/// ([`caches_locally`]), and the shared state location
+/// ([`effective_state_location`]) for any other acceleration.
 pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<StateLocation> {
     if !caches_locally(source) {
         return effective_state_location(&source.app());

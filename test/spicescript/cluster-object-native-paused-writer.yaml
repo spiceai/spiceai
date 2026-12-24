@@ -46,8 +46,8 @@ steps:
     expect: { rows: [['1000', '1000']] }
     eventually: 90s
 
-  # Each executor's state-location line says Cayenne keeps state there; the
-  # scheduler's, which opens no dataset, says no accelerated dataset does.
+  # Each node's state-location line says Cayenne keeps state there: the
+  # executors' because they keep it, the scheduler's because its executors do.
   - assert-log:
       executor: 0
       count: { 'Cayenne keeps the state of accelerated datasets in it\.': 1 }
@@ -56,8 +56,8 @@ steps:
       count: { 'Cayenne keeps the state of accelerated datasets in it\.': 1 }
   - assert-log:
       count:
-        'Cayenne keeps the state of accelerated datasets in it': 0
-        'enforces conditional writes(\. No enabled feature| and holds state for .*\. No accelerated dataset) keeps state in it\.': 1
+        'enforces conditional writes and holds state for the cluster scheduler\. Cayenne keeps the state of accelerated datasets in it\.': 1
+        'No (enabled feature|accelerated dataset) keeps state in it': 0
 
   # Freeze the writer while the source changes; the other executor takes over.
   - background: { id: inserts, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }

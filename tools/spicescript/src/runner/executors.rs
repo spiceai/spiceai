@@ -89,7 +89,12 @@ fn writer(instance: &Instance, dataset: &str) -> Result<Option<usize>> {
         .with_context(|| format!("Failed to read {}", lease.display()))?;
     let holder =
         lease_holder(&text).with_context(|| format!("{} names no holder", lease.display()))?;
-    Ok(executor_of_identity(&holder, instance.executors.len()))
+    let identities: Vec<Option<&str>> = instance
+        .executors
+        .iter()
+        .map(|executor| executor.instance_id())
+        .collect();
+    Ok(executor_of_identity(&holder, &identities))
 }
 
 /// The local directory of `runtime.state.location`.
@@ -117,7 +122,7 @@ fn dataset_lease(root: &Path, dataset: &str) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("Failed to list {}", datasets.display())),
     };
-    let prefix = format!("{dataset}-");
+    let prefix = format!("{}-", folder_slug(dataset));
     let mut folders: Vec<String> = entries
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|name| is_folder_of(name, &prefix))
@@ -145,29 +150,61 @@ fn lease_holder(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The executor a `SPICE_INSTANCE_ID` belongs to: the runner names an
-/// executor's identity `<instance>-executor-<n>`, or `<instance>-executor`
-/// when there is only one.
-fn executor_of_identity(identity: &str, executors: usize) -> Option<usize> {
-    if executors == 1 && identity.ends_with("-executor") {
-        return Some(0);
+/// The executor whose `SPICE_INSTANCE_ID` is `identity`, compared whole, so an
+/// executor of another instance sharing the location matches none.
+fn executor_of_identity(identity: &str, identities: &[Option<&str>]) -> Option<usize> {
+    identities.iter().position(|id| *id == Some(identity))
+}
+
+/// The folder name Cayenne gives a dataset before its `-<UUIDv7>` suffix: the
+/// name lowercased, every character but an ASCII letter, digit or `_` replaced
+/// by `-`, cut to 40 characters (`registry.rs` `slug`). Two names can share one
+/// (`sales.orders`, `sales-orders`); a script names datasets that do not.
+fn folder_slug(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    if slug.is_empty() {
+        "dataset".to_string()
+    } else {
+        slug
     }
-    let (_, n) = identity.rsplit_once("-executor-")?;
-    n.parse().ok().filter(|&n| n < executors)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{executor_of_identity, is_folder_of, lease_holder};
+    use super::{executor_of_identity, folder_slug, is_folder_of, lease_holder};
 
     #[test]
-    fn an_identity_names_its_executor() {
-        assert_eq!(executor_of_identity("run-0-executor-1", 2), Some(1));
-        assert_eq!(executor_of_identity("run-0-executor-12", 13), Some(12));
-        assert_eq!(executor_of_identity("run-0-executor", 1), Some(0));
-        assert_eq!(executor_of_identity("run-0-executor-2", 2), None);
-        assert_eq!(executor_of_identity("run-0", 2), None);
-        assert_eq!(executor_of_identity("run-0-sidecar", 2), None);
+    fn an_identity_names_its_executor_only_when_whole() {
+        let ids = [Some("run-0-executor-0"), Some("run-0-executor-1")];
+        assert_eq!(executor_of_identity("run-0-executor-1", &ids), Some(1));
+        assert_eq!(executor_of_identity("run-0-executor-0", &ids), Some(0));
+        // Another instance's executor on the same location.
+        assert_eq!(executor_of_identity("other-0-executor-1", &ids), None);
+        assert_eq!(executor_of_identity("run-0-executor-2", &ids), None);
+        assert_eq!(executor_of_identity("run-0", &ids), None);
+        assert_eq!(
+            executor_of_identity("run-0-executor-1", &[None, None]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dataset_folder_is_named_as_cayenne_names_it() {
+        assert_eq!(folder_slug("acct"), "acct");
+        assert_eq!(folder_slug("Sales.Orders"), "sales-orders");
+        assert_eq!(folder_slug("a_b"), "a_b");
+        assert_eq!(folder_slug(""), "dataset");
+        assert_eq!(folder_slug(&"x".repeat(50)).len(), 40);
     }
 
     #[test]
