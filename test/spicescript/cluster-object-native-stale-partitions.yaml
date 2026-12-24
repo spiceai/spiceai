@@ -1,4 +1,5 @@
 name: cluster-object-native-stale-partitions
+duration: 17s
 description: >
   On a cluster of two executors sharing a Cayenne dataset in the object-native
   metastore, partitioned by a non-key column and refreshed in full only on
