@@ -35,12 +35,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::FutureExt;
-use object_store_occ::headlog::{Outcome, PreparedAttempt, Writer};
-use prost::Message;
+use object_store_occ::headlog::{PreparedAttempt, Writer};
 use tokio::sync::Notify;
 
 use super::{
-    Domain, Head, Inner, Pending, Stop, Unconfirmed, UnresolvedAttempt, fenced_message, invalid,
+    Domain, Head, Inner, Pending, Stop, Unconfirmed, invalid,
+    publish::{Sent, send_commit},
     subject,
 };
 use crate::catalog::{CatalogError, CatalogResult};
@@ -145,7 +145,9 @@ pub(super) struct InFlight {
 /// A commit in flight, holding the head writer lent to it.
 struct Flight {
     record: Record,
-    attempt: PreparedAttempt,
+    /// The prepared commit, once a head that names the record may have been
+    /// sent ([`send_commit`]).
+    attempt: Option<PreparedAttempt>,
     writer: Box<Writer>,
     ids: Vec<u64>,
 }
@@ -218,26 +220,30 @@ impl Inner {
         })
     }
 
-    /// Take the buffers due for `table` into one record, prepare its commit,
-    /// and lend the head writer to it, so changes keep buffering while it is
-    /// in flight. `None` when nothing is due.
-    async fn begin_flight(&mut self, table: Option<&str>) -> CatalogResult<Option<Flight>> {
+    /// Take the buffers due for `table` into one record, and lend the head
+    /// writer to its commit, so changes keep buffering, and nothing waits for
+    /// the state, while the commit uploads the record and writes the head.
+    /// `None` when nothing is due.
+    ///
+    /// Nothing here waits, so a caller cannot stop between taking the changes
+    /// and handing them to the commit, which runs to its end without it.
+    fn begin_flight(&mut self, table: Option<&str>) -> CatalogResult<Option<Flight>> {
         self.ensure_accepting()?;
         self.writer()?;
-        // The due changes are applied here and leave `pending` below. If the
-        // caller stops waiting before the commit is prepared, they would stay
-        // applied with nothing to commit them: the log stops first, as a
-        // commit with an unknown outcome does, so a cancelled caller leaves it
-        // to be reopened from what committed. Cleared once prepared.
-        self.stop = Some(Stop::Unresolved);
+        if !self.pending.iter().any(|buffer| due_for(buffer, table)) {
+            return Ok(None);
+        }
+        let writer = match std::mem::replace(&mut self.head, Head::Lent) {
+            Head::Writer(writer) => writer,
+            other => {
+                self.head = other;
+                return Err(invalid("the head writer was not available for a commit"));
+            }
+        };
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|buffer| due_for(buffer, table));
         self.pending = kept;
-        if due.is_empty() {
-            self.stop = None;
-            return Ok(None);
-        }
         let mut tables = BTreeSet::new();
         let mut ids = Vec::new();
         let mut actions = Vec::new();
@@ -260,56 +266,27 @@ impl Inner {
             message: self.stop_message(Stop::Unresolved),
             attempt: None,
         });
-        let record = Record {
-            committed_unix_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| {
-                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-                }),
-            actions,
-        };
-        let prepared = self
-            .writer_mut()?
-            .prepare_group(vec![record.encode_to_vec().into()])
-            .await;
-        let attempt = match prepared {
-            Ok(attempt) => {
-                self.stop = None;
-                attempt
-            }
-            Err(error) => {
-                // Nothing was sent. The changes are applied here and will
-                // never commit, so the log stops as an unknown outcome does,
-                // and is reopened from what committed.
-                let error = self.unresolved(&error.to_string());
-                self.unconfirmed_by(&error);
-                self.fail_all(ids, &error.to_string());
-                return Err(error);
-            }
-        };
-        // From here the attempt may land, even once the caller stops waiting:
-        // the recovery reads from the head whether it did before telling the
-        // scopes.
-        if let Some(unconfirmed) = &mut self.unconfirmed {
-            unconfirmed.attempt = Some(attempt.clone());
-        }
-        let Head::Writer(writer) = std::mem::replace(&mut self.head, Head::Lent) else {
-            return Err(invalid("the head writer was not available for a commit"));
-        };
         self.in_flight = Some(InFlight {
             tables,
             ids: ids.iter().copied().collect(),
         });
         Ok(Some(Flight {
-            record,
-            attempt,
+            record: Record {
+                committed_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| {
+                        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                    }),
+                actions,
+            },
+            attempt: None,
             writer,
             ids,
         }))
     }
 
-    /// Return the lent writer and record the commit's outcome.
-    async fn end_flight(&mut self, flight: Flight, outcome: CatalogResult<Outcome>) {
+    /// Return the lent writer and record what the commit came to.
+    async fn end_flight(&mut self, flight: Flight, sent: Sent) {
         let Flight {
             record,
             attempt,
@@ -318,55 +295,18 @@ impl Inner {
         } = flight;
         self.head = Head::Writer(writer);
         self.in_flight = None;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
-                let error = self.unresolved(&error.to_string());
-                self.unconfirmed_by(&error);
-                self.fail_all(ids, &error.to_string());
-                return;
-            }
-        };
-        match outcome {
-            Outcome::Accepted { commit } => {
-                self.accepted(commit, record).await;
-                self.outcomes.committed(ids);
-            }
-            Outcome::Unresolved => {
-                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
-                let error = self.unresolved("the outcome was unresolved");
-                self.unconfirmed_by(&error);
-                self.fail_all(ids, &error.to_string());
-            }
-            Outcome::Fenced { .. } | Outcome::Rejected => {
-                tracing::info!("{}", fenced_message(&self.dataset));
-                self.stop = Some(Stop::Fenced);
-                let message = format!(
-                    "{} The change was not saved (the commit was {outcome:?}).",
-                    fenced_message(&self.dataset)
-                );
-                self.unconfirmed_by(&CatalogError::InvalidOperationNoSource {
-                    message: message.clone(),
-                });
-                self.fail_all(ids, &message);
-                // Known not to have landed: its scopes learn so at the reload.
-                if let Some(unconfirmed) = &mut self.unconfirmed {
-                    unconfirmed.attempt = None;
-                }
-                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
-                    tracing::debug!(
-                        "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
-                        subject(&self.dataset)
-                    );
-                }
-            }
+        // An attempt that may have landed is looked for in the head before
+        // the log goes on and its scopes are told.
+        if let Some(unconfirmed) = &mut self.unconfirmed {
+            unconfirmed.attempt = attempt;
         }
+        // The writes waiting on the commit learn its outcome by their ids.
+        let _told_by_id = self.sent(record, ids, sent).await;
     }
 
     /// A commit failed: its changes, and every change buffered after them,
     /// which this node applied on top of them, will never commit.
-    fn fail_all(&mut self, ids: Vec<u64>, why: &str) {
+    pub(super) fn fail_all(&mut self, ids: Vec<u64>, why: &str) {
         let buffered: Vec<u64> = self
             .pending
             .iter()
@@ -421,7 +361,7 @@ impl Domain {
                 notified.await;
                 continue;
             }
-            let flight = match inner.begin_flight(table).await {
+            let flight = match inner.begin_flight(table) {
                 Ok(Some(flight)) => flight,
                 Ok(None) => continue,
                 Err(error) => {
@@ -430,36 +370,42 @@ impl Domain {
                 }
             };
             let lending = self.inner.lend();
-            let attempts = inner.config.publish_attempts;
-            let base = inner.config.retry_delay;
+            let config = inner.config;
             let dataset = Arc::clone(&inner.dataset);
             drop(inner);
             let slot = Arc::clone(&self.inner);
             // Spawned, so a cancelled caller cannot strand the lent writer.
             let commit = tokio::spawn(async move {
                 let mut flight = flight;
-                // A panic while the commit is sent leaves its outcome unknown:
-                // it is caught here, so the lent writer is returned and the
-                // log stops as it does for an unresolved commit, then learns
-                // the outcome from the head. Uncaught, the writer would stay
-                // lent and the log could never commit again.
-                let outcome = std::panic::AssertUnwindSafe(publish_lent(
+                // A panic while the commit is sent is caught here, so the lent
+                // writer is returned and the log is read back. Uncaught, the
+                // writer would stay lent and the log could never commit again.
+                let sent = std::panic::AssertUnwindSafe(send_commit(
                     &mut flight.writer,
-                    &flight.attempt,
-                    attempts,
-                    base,
+                    &flight.record,
+                    &mut flight.attempt,
+                    &config,
                     &dataset,
                 ))
                 .catch_unwind()
-                .await
-                .unwrap_or_else(|_| Err(invalid("the commit stopped while it was being sent")));
+                .await;
+                let sent = sent.unwrap_or_else(|_| {
+                    if flight.attempt.is_some() {
+                        Sent::Head(Err(invalid("the commit stopped while it was being sent")))
+                    } else {
+                        Sent::NotSaved {
+                            cause: "the commit stopped before it was sent".to_string(),
+                            reopen: true,
+                        }
+                    }
+                });
                 {
                     let mut inner = slot.take_for_flush().await;
                     // Declared after the state, so it drops first, by a panic
                     // too: once the state is returned the next commit can
                     // start, and this would end that commit's lending.
                     let _lending = lending;
-                    inner.end_flight(flight, outcome).await;
+                    inner.end_flight(flight, sent).await;
                     #[cfg(test)]
                     if let Some(hook) = slot.in_commit_return.lock().take() {
                         hook(&slot);
@@ -478,34 +424,6 @@ impl Domain {
             }
         }
     }
-}
-
-/// [`Inner::publish`] for a writer lent to a commit in flight: the same
-/// retries of the same bytes under the same condition, without the state.
-async fn publish_lent(
-    writer: &mut Writer,
-    attempt: &PreparedAttempt,
-    attempts: u32,
-    base: std::time::Duration,
-    dataset: &str,
-) -> CatalogResult<Outcome> {
-    let mut outcome = writer.commit(attempt).await;
-    for retry in 1..=attempts {
-        let error = match outcome {
-            Ok(Outcome::Unresolved) => "the outcome was unresolved".to_string(),
-            Ok(final_outcome) => return Ok(final_outcome),
-            Err(error) => error.to_string(),
-        };
-        let delay = base.saturating_mul(2_u32.pow(retry.min(6)));
-        tracing::warn!(
-            "{} could not confirm a commit ({error}), so it is checking whether the commit landed and retrying it in {} ms (attempt {retry} of {attempts})",
-            subject(dataset),
-            delay.as_millis()
-        );
-        tokio::time::sleep(delay).await;
-        outcome = writer.resolve(attempt).await;
-    }
-    outcome.map_err(invalid)
 }
 
 #[cfg(test)]
