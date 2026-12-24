@@ -30526,7 +30526,8 @@ impl CayenneTableProvider {
     /// clean-prefix check keeps it from pruning anything. Such a table fires here
     /// too; the pass that takes the trigger confirms the current snapshot holds
     /// rows before it rewrites, and leaves a table whose rows are all protected to
-    /// the bake. An explicit `deletion_mode: key` table keeps the bake alone.
+    /// the bake. An explicit `deletion_mode: key` table is
+    /// [`Self::deletion_vector_reclaim_decision`]'s.
     ///
     /// An `auto` table's whole-table reclaims, on position or key deletes, are paced
     /// to a small share of the time ([`AutoDeletionMode::reclaim_due`]): on key
@@ -30542,7 +30543,8 @@ impl CayenneTableProvider {
         // Excludes the tables that do not need this: a primary-key-less table
         // records no key tombstones at all, and an explicit key-delete table has
         // the bake, which is cheaper (it rewrites the settled protected prefix, not
-        // the whole current snapshot).
+        // the whole current snapshot), and below that only the reclaim of its vectors
+        // and of an index over the memory ceiling.
         let auto = self.pk_deletion_mode.auto();
         let key_reclaim = !self.pk_deletion_strategy.is_position_based()
             && auto.is_some_and(|auto| !auto.uses_positions());
@@ -30641,6 +30643,13 @@ impl CayenneTableProvider {
     /// without bound. Counted in files rather than tombstones because the files
     /// are what grows: the index keeps one entry a key. The pass that takes the
     /// trigger confirms the current snapshot holds rows before it rewrites.
+    ///
+    /// It is also due, whatever the count, while the index holds more than its share
+    /// of the query memory pool: the bake prunes nothing while the current snapshot
+    /// holds rows older than the tombstones, and a small-file pass committed in place
+    /// drops none. That one does not yield to the apply, but keeps the pace, since a
+    /// rewrite cannot drop a tombstone a datalake file still needs, and one that an
+    /// append overtakes drops nothing.
     fn deletion_vector_reclaim_decision(&self) -> ReclaimDecision {
         if self.pk_deletion_strategy.is_position_based()
             || self.pk_deletion_mode.auto().is_some()
@@ -30649,13 +30658,14 @@ impl CayenneTableProvider {
             return ReclaimDecision::NotDue;
         }
         let deletion_vector_files = self.context.key_deletion_vector_files();
-        if deletion_vector_files < DELETION_VECTOR_RECLAIM_TRIGGER {
+        let over_memory_ceiling = self.deletion_index_over_memory_ceiling();
+        if deletion_vector_files < DELETION_VECTOR_RECLAIM_TRIGGER && !over_memory_ceiling {
             return ReclaimDecision::NotDue;
         }
         if !self.context.whole_table_reclaim_pace().due(Instant::now()) {
             return ReclaimDecision::Paced;
         }
-        if self.context.whole_table_reclaim_should_defer_for_apply() {
+        if !over_memory_ceiling && self.context.whole_table_reclaim_should_defer_for_apply() {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
@@ -30663,6 +30673,13 @@ impl CayenneTableProvider {
                 "Deferring the whole-table deletion-vector reclaim: CDC apply at/over capacity (back-pressure)",
             );
             return ReclaimDecision::Backpressure;
+        }
+        if over_memory_ceiling {
+            return ReclaimDecision::Due(SnapshotMaintenanceTrigger::DeletionIndexSize {
+                deletion_index_len: self.pk_deletion_snapshot().delete_len(),
+                trigger_len: self.context.effective_reclaim_deletion_index_trigger(),
+                over_memory_ceiling,
+            });
         }
         ReclaimDecision::Due(SnapshotMaintenanceTrigger::DeletionVectorFiles {
             deletion_vector_files,
@@ -31628,15 +31645,7 @@ impl CayenneTableProvider {
         // so a delete that lands on a picked file during the pass aborts it rather than
         // being lost. A table with a primary key keeps its key tombstones across the
         // subset commit, which cannot retire its position deletes apart from them, so
-        // any closes the gate. So do key tombstones that hold more than their share of
-        // the query memory pool: only the full rewrite drops them. An explicit
-        // `deletion_mode: key` table has no reclaim its index's size triggers, and the
-        // bake prunes nothing while the current snapshot holds rows older than them.
-        if !self.pk_deletion_strategy.is_position_based()
-            && self.deletion_index_over_memory_ceiling()
-        {
-            return false;
-        }
+        // any closes the gate.
         let file_scoped_tombstones = self.subset_rewrite_closed_by_position_deletes();
         let protected_snapshots_to_fold =
             if self.subset_commits_in_place_beside_protected_snapshots() {
@@ -67862,16 +67871,19 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             return Ok(baked);
         }
         // Attempt a pass of compacting current (i.e. append-based) data files.
-        // When compaction runs, protected snapshots are folded in.
+        // A full rewrite folds the protected snapshots in; a subset committed in place
+        // leaves them.
         let compaction_ran = self
             .compact_current_snapshot_small_files()
             .await
             .map_err(|e| e.to_string())?;
-        if compaction_ran {
-            // Because that re-encode also folds in any protected snapshots and
-            // clears them (`clear_all_deletion_caches`), a committed pass leaves
-            // nothing for the protected subset path this tick, so return early on
-            // success and let the next tick re-evaluate.
+        if compaction_ran
+            && self.protected_snapshots.load().len() < self.protected_merge_min_inputs()
+        {
+            // A full rewrite folded the protected snapshots, or too few are left for
+            // the merge below. With enough of them left the merge runs in this pass
+            // too: appends can keep a subset pass due at every tick, and the merge
+            // would otherwise never run.
             return Ok(true);
         }
 
@@ -67915,14 +67927,14 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             // or a full rewrite that folded every run, may have left the note
             // with no merge to plan and retire it.
             self.retire_held_back_merge_note(merge_note_at_start);
-            return Ok(baked);
+            return Ok(baked || compaction_ran);
         }
 
         let leveled = self
             .compact_protected_snapshots_subset(usize::MAX)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(baked || leveled)
+        Ok(baked || compaction_ran || leveled)
     }
 
     fn compaction_target_name(&self) -> &str {

@@ -1139,6 +1139,24 @@ async fn upsert_row(provider: &CayenneTableProvider, id: i64, v: i64) {
     insert_batch(&upserting, row).await;
 }
 
+/// Makes a small-file pass due over the current snapshot's files, whatever their
+/// size. Returns the target file size it replaced.
+async fn small_files_are_due(provider: &CayenneTableProvider) -> i64 {
+    // A tier qualifies by its bytes too: a quarter of the target file size.
+    let bytes: u64 = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .iter()
+        .map(|(_, size)| *size)
+        .sum();
+    let default_target = i64::try_from(provider.context.target_file_size_bytes()).expect("fits");
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(bytes * 4).expect("fits"));
+    default_target
+}
+
 /// Runs the small-file pass itself, which picks its files and chooses between
 /// the subset and the full rewrite, with `during` run once it has encoded.
 /// Returns whether it committed.
@@ -1158,18 +1176,7 @@ async fn small_file_pass(
             hook_ran.store(true, Ordering::SeqCst);
         })
     }));
-    // A tier qualifies by its bytes too: a quarter of the target file size.
-    let bytes: u64 = provider
-        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
-        .await
-        .expect("list the current snapshot")
-        .iter()
-        .map(|(_, size)| *size)
-        .sum();
-    let default_target = i64::try_from(provider.context.target_file_size_bytes()).expect("fits");
-    provider
-        .context
-        .set_compaction_picker(2, i64::try_from(bytes * 4).expect("fits"));
+    let default_target = small_files_are_due(provider).await;
     let committed = provider
         .compact_current_snapshot_small_files()
         .await
@@ -1605,6 +1612,116 @@ async fn a_pass_over_the_ceiling_drops_the_deletes_of_a_table_with_no_protected_
     );
     let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     expected.retain(|(id, _)| ![5, 105, 205].contains(id));
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// A small-file pass in place folds no protected snapshot, so the compaction
+/// trigger that ran it goes on to merge them. Ended there, a table whose
+/// appends keep a small-file pass due at every tick would never merge them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_trigger_merges_protected_snapshots_after_a_pass_in_place() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_trigger_merges_protected", shape).await;
+    let provider = &placed.provider;
+    // Claimed, so no write starts a pass of its own: only the call below runs one.
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_RUNNING, Ordering::Release);
+    let count = provider.protected_merge_min_inputs().max(5);
+    let superseded: Vec<i64> = (0..i64::try_from(count).expect("fits")).collect();
+    for &id in &superseded {
+        upsert_row(provider, id, -id - 1).await;
+    }
+    assert_eq!(provider.protected_snapshot_ids().len(), count, "premise");
+    let source = provider.get_current_snapshot_id();
+    small_files_are_due(provider).await;
+    assert!(
+        crate::provider::compaction::CompactionRunner::run_compaction_trigger(provider)
+            .await
+            .expect("the trigger runs")
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let left = provider.protected_snapshot_ids().len();
+    assert!(left < count, "{left} of {count} protected snapshots left");
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if superseded.contains(id) {
+            *v = -*id - 1;
+        }
+    }
+    // Released, since a reopen waits for the table's own passes to end.
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_IDLE, Ordering::Release);
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
+/// Key deletes over the memory ceiling are reclaimed by a full rewrite with no
+/// small file due, and at the pace of whole-table reclaims: one that just ran
+/// long is not followed by another, and a small-file pass meanwhile commits in
+/// place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_ceiling_pace", shape).await;
+    let provider = &placed.provider;
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_RUNNING, Ordering::Release);
+    for id in [5, 105, 205] {
+        upsert_row(provider, id, -id).await;
+    }
+    *placed.pool.limit.lock() = Some(provider.pk_deletion_strategy.approx_resident_bytes());
+    assert!(
+        provider.deletion_index_over_memory_ceiling()
+            && !provider.new_current_files_above_compaction_threshold(),
+        "premise: over the ceiling with no small-file pass due"
+    );
+    let pace = provider.context.whole_table_reclaim_pace();
+    pace.record(Duration::from_secs(3_600), Instant::now());
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass runs"),
+        "a reclaim that ran for an hour just ended"
+    );
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::Subset
+    );
+    assert!(provider.has_pending_deletions(), "in place drops none");
+
+    pace.forget();
+    assert!(
+        provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the reclaim runs"),
+        "the reclaim is due"
+    );
+    assert!(!provider.has_pending_deletions(), "it drops the deletes");
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (id, v) in &mut expected {
+        if [5, 105, 205].contains(id) {
+            *v = -*id;
+        }
+    }
+    // Released, since a reopen waits for the table's own passes to end.
+    provider
+        .post_write_compaction_state
+        .store(COALESCED_TASK_IDLE, Ordering::Release);
     reads_the_same_until_folded(&placed, &expected).await;
 }
 
