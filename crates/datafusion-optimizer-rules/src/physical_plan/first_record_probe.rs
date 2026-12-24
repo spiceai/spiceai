@@ -62,6 +62,7 @@ use arrow::array::RecordBatch;
 use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalSortExpr};
@@ -160,6 +161,15 @@ impl FileSource for FirstRecordProbeSource {
         // A filter pushed into the wrapped scan must still run: it decides which
         // rows count, so it decides whether a file yields a probe row at all.
         self.inner.filter()
+    }
+
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        self.inner.exact_filter()
+    }
+
+    fn with_memory_pool(&self, memory_pool: &Arc<dyn MemoryPool>) -> Option<Arc<dyn FileSource>> {
+        let inner = self.inner.with_memory_pool(memory_pool)?;
+        Some(Arc::new(Self::new(inner)))
     }
 
     fn apply_expressions(

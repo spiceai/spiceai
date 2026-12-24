@@ -487,15 +487,19 @@ mod tests {
     /// issue reports and the one the join-input transform rebuilds.
     #[test]
     fn a_fetch_pushed_into_a_join_input_survives_unparsing() {
-        let left = LogicalPlanBuilder::scan_with_filters_fetch(
-            "left_table",
-            table_source(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new("name", DataType::Utf8, true),
-            ]),
-            None,
-            vec![col("left_table.id").eq(lit("a"))],
-            Some(5),
+        let left = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(
+                "left_table",
+                table_source(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("name", DataType::Utf8, true),
+                ]),
+            )
+            .with_projection(None)
+            .with_filters(vec![col("left_table.id").eq(lit("a"))])
+            .with_fetch(Some(5))
+            .build()
+            .expect("scan builds"),
         )
         .expect("scan left");
         let right = LogicalPlanBuilder::scan(
@@ -620,12 +624,16 @@ mod tests {
     /// the probe, bounded only when asked — the correlation's only qualifier is
     /// one the probe side also answers to.
     fn a_correlation_qualified_by_the_probe(fetch: Option<usize>) -> LogicalPlan {
-        let build = LogicalPlanBuilder::scan_with_filters_fetch(
-            "t",
-            table_source(exists_fetch_fields()),
-            None,
-            vec![],
-            fetch,
+        let build = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(
+                "t",
+                table_source(exists_fetch_fields()),
+            )
+            .with_projection(None)
+            .with_filters(vec![])
+            .with_fetch(fetch)
+            .build()
+            .expect("scan builds"),
         )
         .expect("scan build side")
         .build()
@@ -879,12 +887,16 @@ mod tests {
     /// the *right* input, so the outer query has to read `t2` and the `EXISTS`
     /// body `t1` — the same swap `RightSemi` and `RightAnti` take.
     fn a_right_mark_join(build_fetch: Option<usize>) -> LogicalPlan {
-        let build = LogicalPlanBuilder::scan_with_filters_fetch(
-            "t1",
-            table_source(exists_fetch_fields()),
-            Some(vec![0]),
-            vec![],
-            build_fetch,
+        let build = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(
+                "t1",
+                table_source(exists_fetch_fields()),
+            )
+            .with_projection(Some(vec![0]))
+            .with_filters(vec![])
+            .with_fetch(build_fetch)
+            .build()
+            .expect("scan builds"),
         )
         .expect("scan build side")
         .build()
@@ -1045,11 +1057,12 @@ mod tests {
     /// A scan of `name(id)` carrying `name.id = 'x'` as a scan filter, and one
     /// without, for the `FULL JOIN` shapes below.
     fn filtered_id_scan(name: &str) -> LogicalPlan {
-        LogicalPlanBuilder::scan_with_filters(
-            name,
-            id_source(),
-            Some(vec![0]),
-            vec![col(format!("{name}.id")).eq(lit("x"))],
+        LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new(name, id_source())
+                .with_projection(Some(vec![0]))
+                .with_filters(vec![col(format!("{name}.id")).eq(lit("x"))])
+                .build()
+                .expect("scan builds"),
         )
         .expect("filtered scan")
         .build()
@@ -2542,12 +2555,16 @@ mod tests {
     /// A build side bounded by `fetch`, and the same one without it.
     fn semi_join_with_build_side_fetch(fetch: Option<usize>) -> LogicalPlan {
         semi_join_over_build(
-            LogicalPlanBuilder::scan_with_filters_fetch(
-                "build",
-                table_source(vec![Field::new("c", DataType::Utf8, false)]),
-                None,
-                Vec::<Expr>::new(),
-                fetch,
+            LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new(
+                    "build",
+                    table_source(vec![Field::new("c", DataType::Utf8, false)]),
+                )
+                .with_projection(None)
+                .with_filters(Vec::<Expr>::new())
+                .with_fetch(fetch)
+                .build()
+                .expect("scan builds"),
             )
             .expect("scan build")
             .build()
@@ -4683,7 +4700,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

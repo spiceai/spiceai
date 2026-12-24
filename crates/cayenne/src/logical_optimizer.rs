@@ -491,10 +491,6 @@ impl OptimizerRule for CayenneInListToRangeRewrite {
         Some(ApplyOrder::BottomUp)
     }
 
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -735,10 +731,6 @@ impl OptimizerRule for CayennePushDownSemiJoin {
         // resulting scan-anchored `LeftSemi` is rejected on re-entry (its kept
         // side is a bare `TableScan`), so the rewrite is idempotent.
         Some(ApplyOrder::TopDown)
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -1741,7 +1733,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -1770,7 +1762,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

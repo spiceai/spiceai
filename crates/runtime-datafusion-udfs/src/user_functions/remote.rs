@@ -470,7 +470,7 @@ impl TableProvider for RemoteTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -510,7 +510,7 @@ impl TableProvider for RemoteTableProvider {
         let memory_source = MemorySourceConfig::try_new(
             &[vec![batch]],
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(Arc::new(DataSourceExec::new(Arc::new(memory_source))))
     }

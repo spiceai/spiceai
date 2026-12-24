@@ -265,8 +265,7 @@ fn query_to_stream(
 /// under `source_type`.
 fn column_field(name: String, type_str: String) -> Result<Field, clickhouse_rs::errors::Error> {
     let data_type = map_clickhouse_type_to_arrow(&type_str)?;
-    Ok(Field::new(name, data_type, true)
-        .with_metadata([(SOURCE_TYPE_METADATA_KEY.to_string(), type_str)].into()))
+    Ok(Field::new(name, data_type, true).with_metadata([(SOURCE_TYPE_METADATA_KEY, type_str)]))
 }
 
 /// Maps a column type, as `system.columns` names it, to the Arrow type `block_to_arrow`

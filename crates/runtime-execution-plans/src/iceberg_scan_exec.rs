@@ -412,7 +412,7 @@ impl ExecutionPlan for IcebergScanExec {
                             )
                             .state();
                             provider
-                                .scan(&session, projection.as_ref(), &filters, limit)
+                                .scan(&session, projection.as_deref(), &filters, limit)
                                 .await
                         })
                         .await?;

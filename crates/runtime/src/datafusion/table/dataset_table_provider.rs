@@ -256,7 +256,7 @@ impl TableProvider for DatasetTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        _projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
@@ -292,11 +292,9 @@ impl TableProvider for DatasetTableProvider {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> Result<datafusion::catalog::ScanResult, DataFusionError> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(datafusion::catalog::ScanResult::new(plan))
     }
 

@@ -1313,7 +1313,11 @@ mod tests {
         // No value was copied: the result holds the documents' buffers, and the
         // long value's view points into one of them.
         assert_eq!(values.data_buffers().len(), documents.data_buffers().len());
-        for (value, document) in values.data_buffers().iter().zip(documents.data_buffers()) {
+        for (value, document) in values
+            .data_buffers()
+            .iter()
+            .zip(documents.data_buffers().iter())
+        {
             assert_eq!(value.as_ptr(), document.as_ptr());
         }
     }

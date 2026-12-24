@@ -30,10 +30,12 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array};
 use arrow::compute::{filter, is_not_null};
-use arrow::datatypes::{DataType, Float64Type};
+use arrow::datatypes::{DataType, Field, Float64Type, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Accumulator;
-use datafusion_functions_aggregate::approx_percentile_cont::ApproxPercentileAccumulator;
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr::expressions::{col, lit};
+use datafusion_functions_aggregate::approx_percentile_cont::approx_percentile_cont_udaf;
 use datafusion_functions_aggregate_common::tdigest::{DEFAULT_MAX_SIZE, TDigest, sort_total_order};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -150,8 +152,24 @@ fn merge_comparison_sorted(digest: &TDigest, batch: &ArrayRef) -> TestResult<TDi
 }
 
 /// The digest an `approx_percentile_cont` accumulator holds.
-fn accumulator_digest(accumulator: &mut ApproxPercentileAccumulator) -> TestResult<TDigest> {
-    Ok(TDigest::from_scalar_state(&accumulator.state()?))
+fn accumulator_digest(accumulator: &mut dyn Accumulator) -> TestResult<TDigest> {
+    let mut state = accumulator.state()?;
+    // The percentile the accumulator answers follows the digest's fields.
+    assert_eq!(state.pop(), Some(ScalarValue::Float64(Some(0.99))));
+    Ok(TDigest::from_scalar_state(&state))
+}
+
+/// The accumulator `approx_percentile_cont(v, 0.99)` runs with over doubles.
+fn percentile_accumulator() -> TestResult<Box<dyn Accumulator>> {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, true)]));
+    let percentile = AggregateExprBuilder::new(
+        approx_percentile_cont_udaf(),
+        vec![col("v", &schema)?, lit(0.99)],
+    )
+    .schema(schema)
+    .alias("p99")
+    .build()?;
+    Ok(percentile.create_accumulator()?)
 }
 
 /// `approx_percentile_cont`'s accumulator, fed whole batches of durations and
@@ -164,8 +182,8 @@ fn approx_percentile_cont_digests_as_a_comparison_sort_does() -> TestResult {
     for groups in [1_usize, 8] {
         for kind in 0..5 {
             let mut accumulators = (0..groups)
-                .map(|_| ApproxPercentileAccumulator::new(0.99, DataType::Float64))
-                .collect::<Vec<_>>();
+                .map(|_| percentile_accumulator())
+                .collect::<TestResult<Vec<_>>>()?;
             let mut expected = vec![TDigest::new(DEFAULT_MAX_SIZE); groups];
             for batch in 0..4 {
                 let values = values(kind, 8_192, &mut rng);
@@ -196,7 +214,7 @@ fn approx_percentile_cont_digests_as_a_comparison_sort_does() -> TestResult {
                     accumulator.update_batch(std::slice::from_ref(&rows))?;
                     *expected = merge_comparison_sorted(expected, &rows)?;
                     assert_eq!(
-                        digest_bits(&accumulator_digest(accumulator)?),
+                        digest_bits(&accumulator_digest(accumulator.as_mut())?),
                         digest_bits(expected),
                         "{groups} groups, input kind {kind}, batch {batch}, group {group}"
                     );

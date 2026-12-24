@@ -325,7 +325,8 @@ impl CayenneJsonKeyRewrite {
         .with_projection(Some(new_projection))
         .with_filters(scan.filters.clone())
         .with_fetch(scan.fetch)
-        .with_statistics_requests(scan.statistics_requests.clone())
+        .with_skip(scan.skip)
+        .with_statistics_requests((*scan.statistics_requests).clone())
         .build()?;
         let input = replace_scan(&projection.input, LogicalPlan::TableScan(new_scan))?;
         let rewritten = Projection::try_new(exprs, Arc::new(input))?;
@@ -345,10 +346,6 @@ impl OptimizerRule for CayenneJsonKeyRewrite {
     fn apply_order(&self) -> Option<ApplyOrder> {
         // Walks the plan itself, subqueries included.
         None
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -651,7 +648,8 @@ impl CayenneJsonKeyRewrite {
         .with_projection(Some(new_projection))
         .with_filters(scan.filters.clone())
         .with_fetch(scan.fetch)
-        .with_statistics_requests(scan.statistics_requests.clone())
+        .with_skip(scan.skip)
+        .with_statistics_requests((*scan.statistics_requests).clone())
         .build() else {
             return Ok(None);
         };
@@ -1206,12 +1204,12 @@ impl TableProvider for JsonKeyScanTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let args = ScanArgs::default()
-            .with_projection(projection.map(Vec::as_slice))
+            .with_projection(projection)
             .with_filters(Some(filters))
             .with_limit(limit);
         Ok(self.scan_with_args(state, args).await?.into_inner())

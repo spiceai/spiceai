@@ -912,7 +912,7 @@ impl TableProvider for RerankUDTFProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -1028,11 +1028,9 @@ impl TableProvider for RerankUDTFProvider {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> DataFusionResult<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(datafusion::catalog::ScanResult::new(plan))
     }
 

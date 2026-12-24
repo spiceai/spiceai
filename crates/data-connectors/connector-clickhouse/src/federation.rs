@@ -1215,13 +1215,10 @@ mod tests {
 
     /// A column with this `ClickHouse` source type.
     fn sourced(name: &str, data_type: DataType, source_type: &str) -> Field {
-        Field::new(name, data_type, true).with_metadata(
-            [(
-                SOURCE_TYPE_METADATA_KEY.to_string(),
-                source_type.to_string(),
-            )]
-            .into(),
-        )
+        Field::new(name, data_type, true).with_metadata([(
+            SOURCE_TYPE_METADATA_KEY.to_string(),
+            source_type.to_string(),
+        )])
     }
 
     /// `left <op> ANY (SELECT <column> FROM t)` over the columns of

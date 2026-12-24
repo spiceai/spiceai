@@ -154,7 +154,7 @@ fn lookup_id(sample: usize, snapshots: usize) -> (i64, i64) {
 async fn plan_lookup(table: &dyn TableProvider, ctx: &SessionContext, id: i64) -> Duration {
     let start = Instant::now();
     let plan = table
-        .scan(&ctx.state(), Some(&vec![1]), &[col("id").eq(lit(id))], None)
+        .scan(&ctx.state(), Some(&[1]), &[col("id").eq(lit(id))], None)
         .await
         .expect("scan");
     let elapsed = start.elapsed();

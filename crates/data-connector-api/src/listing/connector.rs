@@ -490,7 +490,7 @@ impl LocationPruningListingTable {
         &self,
         state: &dyn Session,
         files: Vec<PartitionedFile>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         if files.is_empty() {
@@ -528,7 +528,7 @@ impl LocationPruningListingTable {
                     "Failed to apply metadata columns: {e}"
                 ))
             })?
-            .with_projection_indices(projection.cloned())
+            .with_projection_indices(projection.map(<[usize]>::to_vec))
             .map_err(|e| {
                 datafusion::error::DataFusionError::Internal(format!(
                     "Failed to apply projection indices: {e}"
@@ -693,7 +693,7 @@ impl TableProvider for LocationPruningListingTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion_expr::Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -833,7 +833,7 @@ impl TableProvider for LocationPruningListingTable {
         let plan = self
             .scan(
                 state,
-                args.projection().map(<[usize]>::to_vec).as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -8046,6 +8046,7 @@ mod tests {
                 attributes: object_store::Attributes::default(),
                 range: 0..0,
                 meta: self.meta.clone(),
+                extensions: object_store::Extensions::default(),
             })
         }
 
@@ -10443,6 +10444,7 @@ mod tests {
                     attributes: object_store::Attributes::default(),
                     range: 0..0,
                     meta,
+                    extensions: object_store::Extensions::default(),
                 })
             }
 

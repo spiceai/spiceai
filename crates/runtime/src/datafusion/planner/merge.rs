@@ -37,7 +37,7 @@ use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, BinaryOperator, Expr as SQLExpr, MergeAction, MergeClause, MergeClauseKind,
-    Statement as SQLStatement, TableFactor,
+    MergeUpdateKind, Statement as SQLStatement, TableFactor,
 };
 use datafusion_dml::{DmlExtensionNode, DmlNodeOp, MergeParams};
 
@@ -392,7 +392,11 @@ fn validate_and_extract_assignments(
             "MERGE UPDATE predicates are not supported".to_string(),
         ));
     }
-    let assignments = &update.assignments;
+    let MergeUpdateKind::Set(assignments) = &update.kind else {
+        return Err(DataFusionError::Plan(
+            "MERGE UPDATE SET * is not supported. List each column to update instead.".to_string(),
+        ));
+    };
 
     if assignments.is_empty() {
         return Err(DataFusionError::Plan(

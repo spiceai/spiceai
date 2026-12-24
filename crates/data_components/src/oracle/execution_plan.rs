@@ -60,7 +60,7 @@ pub struct OracleExecPlan {
 
 impl OracleExecPlan {
     pub fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &TableReference,
         pool: Arc<OracleConnectionPool>,
@@ -344,7 +344,7 @@ async fn query_arrow(
 
 fn project_schema_safe(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> DataFusionResult<SchemaRef> {
     let schema = match projection {
         Some(columns) => {

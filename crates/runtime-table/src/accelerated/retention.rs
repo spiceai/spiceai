@@ -908,7 +908,7 @@ mod tests {
         delete(col("a").not_eq(col("b")), &|r| r.a.abs() > 0.0).await;
 
         let plan = cayenne
-            .scan(&ctx.state(), Some(&vec![0]), &[], None)
+            .scan(&ctx.state(), Some(&[0]), &[], None)
             .await
             .expect("scan plan");
         let mut survivors: Vec<i64> = collect(plan, ctx.task_ctx())

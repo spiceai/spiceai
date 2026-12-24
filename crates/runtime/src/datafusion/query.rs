@@ -4333,7 +4333,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[datafusion::logical_expr::Expr],
                 limit: Option<usize>,
             ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -4894,7 +4894,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[datafusion::logical_expr::Expr],
                 limit: Option<usize>,
             ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -6349,7 +6349,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn datafusion::catalog::Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[datafusion::prelude::Expr],
             _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

@@ -289,7 +289,8 @@ fn resolve_scans_again(plan: &LogicalPlan, tables: &RegisteredTables) -> Result<
                         .with_projection(projection)
                         .with_filters(scan.filters)
                         .with_fetch(scan.fetch)
-                        .with_statistics_requests(scan.statistics_requests)
+                        .with_skip(scan.skip)
+                        .with_statistics_requests(*scan.statistics_requests)
                         .build()?,
                 )))
             }
@@ -332,7 +333,7 @@ impl TableProvider for SchemaFollowingView {
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

@@ -212,7 +212,7 @@ pub async fn list_index_names(
 async fn gather_and_limit_providers(
     providers: Vec<Arc<dyn TableProvider>>,
     state: &dyn Session,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {

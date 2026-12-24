@@ -83,11 +83,6 @@ impl OptimizerRule for CorrelatedFilterPushDown {
         self.inner.apply_order()
     }
 
-    #[expect(deprecated)]
-    fn supports_rewrite(&self) -> bool {
-        self.inner.supports_rewrite()
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,

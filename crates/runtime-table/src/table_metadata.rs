@@ -24,6 +24,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 
+use arrow::datatypes::Metadata;
 use data_components::{FieldMetadata, metadata_enriched_table_provider};
 use datafusion::datasource::TableProvider;
 use spicepod::semantic::Column;
@@ -47,9 +48,7 @@ pub fn table_provider_with_spicepod_metadata<S: std::hash::BuildHasher>(
         return provider;
     }
 
-    // `metadata_enriched_table_provider` takes the default hasher; rebuild once
-    // here rather than per layer.
-    let table_metadata: HashMap<String, String> = table_metadata
+    let table_metadata: Metadata = table_metadata
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
@@ -69,7 +68,7 @@ fn field_metadata_from_columns(columns: &[Column]) -> FieldMetadata {
         .iter()
         .filter_map(|column| {
             let metadata = column.metadata();
-            (!metadata.is_empty()).then(|| (column.name.clone(), metadata))
+            (!metadata.is_empty()).then(|| (column.name.clone(), metadata.into()))
         })
         .collect()
 }

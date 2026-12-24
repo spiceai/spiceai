@@ -98,7 +98,7 @@ impl TableProvider for ScanProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -125,7 +125,7 @@ impl TableProvider for ScanProvider {
             .next()
             .map_or_else(|| self.schema(), RecordBatch::schema);
         Ok(Arc::new(DataSourceExec::new(Arc::new(
-            MemorySourceConfig::try_new(&batches, schema, projection.cloned())?,
+            MemorySourceConfig::try_new(&batches, schema, projection.map(<[usize]>::to_vec))?,
         ))))
     }
 }

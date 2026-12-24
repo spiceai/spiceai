@@ -2840,7 +2840,7 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
 
     // These optimizations rely on shared mutable state within a single process and are
     // incorrect (or fatal) once a plan is split into stages that run in separate
-    // executor processes; `ballista_restricted_configuration` does not cover them.
+    // executor processes; `ballista_restricted_configuration` does not cover them all.
     {
         let opts = cfg.options_mut();
 
@@ -2848,8 +2848,8 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
         // runtime and pushes it into the probe-side scan via shared plan state; across
         // a stage boundary it can never be populated, and its serialized form carries
         // probe-side column indices that don't resolve against the receiving stage's
-        // schema. (TopK/aggregate dynamic filters stay enabled — they merely remain
-        // empty across stages rather than erroring.)
+        // schema. (TopK and aggregate dynamic filters are off too:
+        // `ballista_restricted_configuration` disables every dynamic filter.)
         opts.optimizer.enable_join_dynamic_filter_pushdown = false;
 
         // An uncorrelated scalar subquery is otherwise executed by a
@@ -2860,6 +2860,12 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
         // (DataFusion's documented escape hatch for distributed execution frameworks),
         // which distribute correctly.
         opts.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+        // Under memory pressure a nested loop join that emits unmatched left rows spills
+        // with state its partitions share. Each task polls one partition of its own copy,
+        // so the partitions never all finish and the join would hang; without the fallback
+        // it fails with a resource error instead.
+        opts.execution.enable_nlj_coordinated_fallback = false;
     }
 
     cfg
@@ -3217,6 +3223,7 @@ mod tests {
         // Single-process-only optimizations must be disabled for distributed execution.
         assert!(!opts.optimizer.enable_join_dynamic_filter_pushdown);
         assert!(!opts.optimizer.enable_physical_uncorrelated_scalar_subquery);
+        assert!(!opts.execution.enable_nlj_coordinated_fallback);
         // Ballista restricted configuration disables round-robin repartition.
         assert!(!opts.optimizer.enable_round_robin_repartition);
     }

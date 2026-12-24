@@ -851,9 +851,8 @@ mod tests {
     /// schema message: the batch itself, with a real IPC header. Building the messages by hand
     /// would let the test agree with the code about a header layout neither shares with a client.
     fn encoded_messages(batch: &RecordBatch) -> Vec<FlightData> {
-        let mut messages =
-            arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch.clone()])
-                .expect("encoding a batch as flight data");
+        let mut messages = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [batch])
+            .expect("encoding a batch as flight data");
         // The leading message declares the schema and carries no rows.
         messages.remove(0);
         messages
@@ -1260,7 +1259,7 @@ mod tests {
 
     /// The schema message and the data message a client would put on the wire for `batch`.
     fn flight_messages(batch: &RecordBatch) -> Vec<FlightData> {
-        arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), vec![batch.clone()])
+        arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [batch])
             .expect("encoding the batch")
     }
 

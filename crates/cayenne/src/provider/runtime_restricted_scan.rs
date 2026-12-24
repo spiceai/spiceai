@@ -38,7 +38,7 @@ use std::sync::Arc;
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::SortOrderPushdownResult;
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::execution_plan::{CardinalityEffect, LimitBehavior};
 use datafusion::physical_plan::expressions::PhysicalSortExpr;
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -286,8 +286,8 @@ impl ExecutionPlan for RuntimeRestrictedScanExec {
         Ok(Arc::clone(child_stats))
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        self.input.supports_limit_pushdown()
+    fn limit_behavior(&self) -> LimitBehavior {
+        util::execution_plan::wrapper_limit_behavior(&self.input)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

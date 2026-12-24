@@ -274,7 +274,7 @@ impl NativeTextQuery {
     async fn batches(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
@@ -474,11 +474,11 @@ impl NativeTextQuery {
         store: &Arc<dyn ObjectStore>,
         live: &BTreeMap<String, LiveFile>,
         hits: &[(String, u64, Option<f32>)],
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let table_fields = self.table.table_schema().fields().clone();
         let projection: Vec<usize> = projection
-            .cloned()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let output_schema = Arc::new(self.schema.project(&projection)?);
         let table_columns: Vec<usize> = projection
@@ -719,7 +719,7 @@ impl TableProvider for NativeTextQuery {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

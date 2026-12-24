@@ -106,7 +106,7 @@ impl TableProvider for S3VectorsQueryTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -167,7 +167,7 @@ impl DisplayAs for S3VectorsQueryExec {
 impl S3VectorsQueryExec {
     pub fn new(
         table: &S3VectorsTable,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: i64,
         query: Vec<f32>,
         filters: Vec<Expr>,

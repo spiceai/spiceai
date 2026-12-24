@@ -61,11 +61,12 @@ mod tests {
             Field::new("val", DataType::Utf8, true),
         ]));
         let source = Arc::new(LogicalTableSource::new(schema));
-        let plan = LogicalPlanBuilder::scan_with_filters(
-            "t",
-            source,
-            Some(vec![0]),
-            vec![udf_expr("typed_guard")],
+        let plan = LogicalPlanBuilder::table_scan(
+            datafusion::logical_expr::TableScanBuilder::new("t", source)
+                .with_projection(Some(vec![0]))
+                .with_filters(vec![udf_expr("typed_guard")])
+                .build()
+                .expect("scan builds"),
         )
         .expect("scan filter reads a column omitted by projection")
         .build()

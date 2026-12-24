@@ -60,7 +60,7 @@ use datafusion::physical_plan::aggregates::group_values::multi_group_by::{
 use datafusion::physical_plan::aggregates::group_values::{
     GroupValues, new_group_values, packs_group_keys,
 };
-use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -271,7 +271,7 @@ fn a_single_dictionary_group_key_holds_memory_for_its_values_not_its_rows() -> T
     let batch = view_dictionary(&keys, &values)?;
     let schema = view_dictionary_schema();
 
-    let mut single = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut single = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
     let mut groups = Vec::new();
     single.intern(std::slice::from_ref(&batch), &mut groups)?;
     assert_eq!(single.len(), values.len());
@@ -303,7 +303,7 @@ fn a_single_dictionary_group_key_holds_memory_for_its_values_not_its_rows() -> T
 #[test]
 fn a_single_dictionary_group_key_numbers_groups_by_their_first_rows() -> TestResult {
     let schema = view_dictionary_schema();
-    let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
     let mut groups = Vec::new();
 
     // Rows: "b", "c", NULL key, "b", "a", NULL value, "c".
@@ -393,14 +393,14 @@ fn dictionary_and_integer_group_keys_pack_into_one_integer() -> TestResult {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(
-            packs_group_keys(&schema, &GroupOrdering::None),
+            packs_group_keys(&schema, &GroupClustering::None),
             packs,
             "{fields:?}"
         );
     }
 
     let schema = view_dictionary_and_status_schema();
-    let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
     let mut groups = Vec::new();
     // Rows: (b, 200), (a, 200), (NULL key, 404), (b again under another key,
     // 200), (NULL value, 404), (a, NULL).
@@ -483,7 +483,7 @@ fn kept_groups_stay_findable_after_emitting_the_first_groups() -> TestResult {
     };
     let value = |code: usize| (code > 0).then(|| i64::try_from(code).expect("fits"));
     for round in 0..20 {
-        let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+        let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
         // Each kept group's key, by group index.
         let mut kept: Vec<[Option<i64>; 3]> = Vec::new();
         for step in 0..6 {

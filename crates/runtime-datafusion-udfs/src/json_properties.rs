@@ -1201,7 +1201,7 @@ impl TableProvider for FlattenJsonPropertiesTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -1213,7 +1213,7 @@ impl TableProvider for FlattenJsonPropertiesTable {
         let src = MemorySourceConfig::try_new(
             &[vec![batch]],
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(Arc::new(DataSourceExec::new(Arc::new(src))))
     }

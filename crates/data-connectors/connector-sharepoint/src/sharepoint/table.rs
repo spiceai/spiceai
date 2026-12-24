@@ -87,7 +87,7 @@ impl TableProvider for SharepointTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -114,7 +114,7 @@ struct SharepointListExec {
 impl SharepointListExec {
     pub fn new(
         client: SharepointClient,
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         limit: Option<usize>,
         formatter: Option<&Arc<dyn DocumentParser>>,
@@ -132,7 +132,7 @@ impl SharepointListExec {
             schema: projected_schema,
             properties,
             limit,
-            projections: projections.cloned(),
+            projections: projections.map(<[usize]>::to_vec),
             formatter: formatter.cloned(),
         })
     }

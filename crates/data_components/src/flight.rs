@@ -380,7 +380,7 @@ impl FlightTable {
 
     fn create_physical_plan(
         &self,
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         filters: &[Expr],
         limit: Option<usize>,
@@ -470,7 +470,7 @@ impl TableProvider for FlightTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -493,7 +493,7 @@ struct FlightExec {
 
 impl FlightExec {
     fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &RemoteTableRef,
         client: FlightClient,
@@ -799,11 +799,8 @@ mod tests {
             match self {
                 Payload::Map => {
                     let batch = nullable_entries_map_batch();
-                    arrow_flight::utils::batches_to_flight_data(
-                        batch.schema().as_ref(),
-                        vec![batch],
-                    )
-                    .map_err(|e| Status::internal(format!("encoding the map batch: {e}")))
+                    arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [&batch])
+                        .map_err(|e| Status::internal(format!("encoding the map batch: {e}")))
                 }
                 Payload::MapWithReorderedDictionaryIds => {
                     Ok(crate::flight::dictionary_id_fixture::reordered_ids_flight_data())

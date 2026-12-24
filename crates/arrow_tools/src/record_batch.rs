@@ -3100,11 +3100,8 @@ mod nullability_alignment_tests {
     fn a_changed_extension_type_is_not_relabelled() {
         let extension = |name: &str| {
             Arc::new(
-                Field::new("item", DataType::FixedSizeBinary(16), false).with_metadata(
-                    [("ARROW:extension:name".to_string(), name.to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
+                Field::new("item", DataType::FixedSizeBinary(16), false)
+                    .with_metadata([("ARROW:extension:name".to_string(), name.to_string())]),
             )
         };
 

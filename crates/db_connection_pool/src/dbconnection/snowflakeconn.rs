@@ -1726,11 +1726,7 @@ mod tests {
                 ),
                 true,
             )
-            .with_metadata(
-                [("logicalType".to_string(), "TIMESTAMP_LTZ".to_string())]
-                    .into_iter()
-                    .collect(),
-            ),
+            .with_metadata([("logicalType".to_string(), "TIMESTAMP_LTZ".to_string())]),
         ]));
 
         let batch = RecordBatch::try_new(schema, vec![timestamp_ltz_array])

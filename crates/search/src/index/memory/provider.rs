@@ -72,7 +72,7 @@ impl TableProvider for MemoryVectorListTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -118,11 +118,9 @@ impl TableProvider for MemoryVectorListTable {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> DataFusionResult<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(plan.into())
     }
 
@@ -246,10 +244,7 @@ impl MemoryVectorQueryTable {
         .alias(SEARCH_SCORE_COLUMN_NAME)
     }
 
-    fn projection_exprs(
-        &self,
-        projection: Option<&Vec<usize>>,
-    ) -> DataFusionResult<Vec<LogicalExpr>> {
+    fn projection_exprs(&self, projection: Option<&[usize]>) -> DataFusionResult<Vec<LogicalExpr>> {
         let schema = match projection {
             Some(indices) => Arc::new(
                 self.schema()
@@ -280,7 +275,7 @@ impl TableProvider for MemoryVectorQueryTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -353,11 +348,9 @@ impl TableProvider for MemoryVectorQueryTable {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> DataFusionResult<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(plan.into())
     }
 

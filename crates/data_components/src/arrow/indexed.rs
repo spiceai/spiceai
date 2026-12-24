@@ -764,7 +764,7 @@ impl TableProvider for IndexedMemTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -966,10 +966,8 @@ impl TableProvider for IndexedMemTable {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> Result<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
-        let limit = args.limit();
         let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
+            .scan(state, args.projection(), filters, args.limit())
             .await?;
         Ok(datafusion::catalog::ScanResult::new(plan))
     }

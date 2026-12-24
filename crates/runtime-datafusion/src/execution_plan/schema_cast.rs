@@ -29,7 +29,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
 use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{
-    CardinalityEffect, InvariantLevel, check_default_invariants,
+    CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
 };
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -547,8 +547,8 @@ impl ExecutionPlan for SchemaCastScanExec {
     }
 
     // Allow optimizer to push limits through to inputs
-    fn supports_limit_pushdown(&self) -> bool {
-        self.input.supports_limit_pushdown()
+    fn limit_behavior(&self) -> LimitBehavior {
+        util::execution_plan::wrapper_limit_behavior(&self.input)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -659,7 +659,7 @@ impl TableProvider for EnsureSchema {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -1267,14 +1267,14 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>> {
             let memory_tier = MemorySourceConfig::try_new_exec(
                 &self.memory_tier,
                 self.schema(),
-                projection.cloned(),
+                projection.map(<[usize]>::to_vec),
             )?;
             let file_tier: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(memory_tier.schema()));
             UnionExec::try_new(vec![file_tier, memory_tier])
@@ -1734,7 +1734,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2215,7 +2215,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2226,7 +2226,7 @@ mod tests {
                     MemorySourceConfig::try_new_exec(
                         std::slice::from_ref(partition),
                         self.schema(),
-                        projection.cloned(),
+                        projection.map(<[usize]>::to_vec),
                     )
                     .map(|scan| scan as Arc<dyn ExecutionPlan>)
                 })

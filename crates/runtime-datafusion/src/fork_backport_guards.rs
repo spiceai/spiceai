@@ -541,6 +541,10 @@ fn join_selection_keeps_the_order_of_a_join_with_a_dynamic_filter() {
             false,
         )
         .expect("join builds");
+        #[expect(
+            deprecated,
+            reason = "the guard sets the filter a pushdown would have set, without planning one"
+        )]
         let join = match dynamic_filter {
             Some(filter) => join
                 .with_dynamic_filter_expr(filter)
@@ -841,8 +845,10 @@ async fn an_ordered_aggregate_emits_its_remaining_groups_once() {
     use datafusion::logical_expr::EmitTo;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::col;
-    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
-    use datafusion::physical_plan::{ExecutionPlan, InputOrderMode, collect};
+    use datafusion::physical_plan::aggregates::{
+        AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
+    };
+    use datafusion::physical_plan::{ExecutionPlan, collect};
 
     let (schema, input) = ordered_aggregate_input();
     let (probe, emits) = emit_probe::probe();
@@ -866,11 +872,11 @@ async fn an_ordered_aggregate_emits_its_remaining_groups_once() {
     .expect("aggregate plans");
     assert!(
         matches!(
-            aggregate.input_order_mode(),
-            InputOrderMode::PartiallySorted(_)
+            aggregate.group_clustering_mode(),
+            GroupClusteringMode::Partial(_)
         ),
         "the guard needs the ordered aggregate path, got {:?}",
-        aggregate.input_order_mode()
+        aggregate.group_clustering_mode()
     );
 
     let config = get_df_default_config().with_batch_size(ORDERED_AGGREGATE_BATCH_SIZE);
@@ -915,8 +921,10 @@ async fn an_ordered_final_aggregate_returns_every_group_once() {
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
-    use datafusion::physical_plan::{ExecutionPlan, InputOrderMode, collect};
+    use datafusion::physical_plan::aggregates::{
+        AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
+    };
+    use datafusion::physical_plan::{ExecutionPlan, collect};
 
     let (schema, input) = ordered_aggregate_input();
     let group_by = PhysicalGroupBy::new_single(vec![
@@ -974,11 +982,11 @@ async fn an_ordered_final_aggregate_returns_every_group_once() {
     .expect("final aggregate plans");
     assert!(
         matches!(
-            aggregate.input_order_mode(),
-            InputOrderMode::PartiallySorted(_)
+            aggregate.group_clustering_mode(),
+            GroupClusteringMode::Partial(_)
         ),
         "the guard needs the ordered aggregate path, got {:?}",
-        aggregate.input_order_mode()
+        aggregate.group_clustering_mode()
     );
     let output = collect(Arc::new(aggregate) as Arc<dyn ExecutionPlan>, task)
         .await

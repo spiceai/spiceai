@@ -2715,7 +2715,7 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -3157,7 +3157,7 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion::logical_expr::Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -4601,7 +4601,7 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion::logical_expr::Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

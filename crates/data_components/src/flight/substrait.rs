@@ -33,7 +33,7 @@ use datafusion::{
     datasource::empty::EmptyTable,
     error::DataFusionError,
     execution::{TaskContext, context::SessionState},
-    logical_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder, TableScan},
+    logical_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableScanBuilder},
     optimizer::{Analyzer, AnalyzerRule},
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -684,7 +684,7 @@ impl FederationPlanner for SpiceFederation {
 
 pub(super) fn scan(
     table: &FlightTable,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -697,11 +697,11 @@ pub(super) fn scan(
     let source = datafusion::datasource::provider_as_source(Arc::new(EmptyTable::new(Arc::clone(
         &table.schema,
     ))));
-    let mut plan = LogicalPlanBuilder::scan_with_filters(
-        reference.clone(),
-        source,
-        projection.cloned(),
-        filters.to_vec(),
+    let mut plan = LogicalPlanBuilder::table_scan(
+        TableScanBuilder::new(reference.clone(), source)
+            .with_projection(projection.map(<[usize]>::to_vec))
+            .with_filters(filters.to_vec())
+            .build()?,
     )?;
     if let Some(limit) = limit {
         plan = plan.limit(0, Some(limit))?;
@@ -1394,11 +1394,15 @@ mod tests {
             ),
         ]));
         let scan = |projection: Option<Vec<usize>>| {
-            LogicalPlanBuilder::scan_with_filters(
-                "docs",
-                provider_as_source(Arc::new(EmptyTable::new(Arc::clone(&schema)))),
-                projection,
-                vec![col("value").gt(lit(0_i64))],
+            LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new(
+                    "docs",
+                    provider_as_source(Arc::new(EmptyTable::new(Arc::clone(&schema)))),
+                )
+                .with_projection(projection)
+                .with_filters(vec![col("value").gt(lit(0_i64))])
+                .build()
+                .expect("scan builds"),
             )
             .expect("scan")
             .build()

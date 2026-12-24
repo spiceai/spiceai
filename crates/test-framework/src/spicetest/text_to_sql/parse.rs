@@ -174,6 +174,7 @@ fn extract_table_from_factor(
         | TableFactor::NestedJoin { .. }
         | TableFactor::Pivot { .. }
         | TableFactor::Unpivot { .. }
+        | TableFactor::UnpivotExpr { .. }
         | TableFactor::MatchRecognize { .. }
         | TableFactor::XmlTable { .. }
         | TableFactor::SemanticView { .. } => {}

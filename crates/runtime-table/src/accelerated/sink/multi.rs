@@ -344,7 +344,7 @@ mod tests {
         async fn scan(
             &self,
             _: &dyn datafusion::catalog::Session,
-            _: Option<&Vec<usize>>,
+            _: Option<&[usize]>,
             _: &[datafusion::prelude::Expr],
             _: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

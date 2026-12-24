@@ -40,6 +40,7 @@ use datafusion::datasource::file_format::{FileFormat, FileMeta};
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSinkConfig, FileSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{
@@ -382,6 +383,15 @@ impl FileSource for NanSafeParquetSource {
         self.inner.filter()
     }
 
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        self.inner.exact_filter()
+    }
+
+    fn with_memory_pool(&self, memory_pool: &Arc<dyn MemoryPool>) -> Option<Arc<dyn FileSource>> {
+        let inner = self.inner.with_memory_pool(memory_pool)?;
+        Some(Arc::new(Self::new(inner)))
+    }
+
     fn projection(&self) -> Option<&ProjectionExprs> {
         self.inner.projection()
     }
@@ -552,6 +562,7 @@ impl FileSource for NanSafeParquetSource {
             physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
                 node: payload,
                 inputs: Vec::new(),
+                plan_name: None,
             })),
         }))
     }

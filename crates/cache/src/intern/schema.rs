@@ -96,12 +96,12 @@ use super::{SHARDS, SWEEP_INTERVAL};
 ///
 /// `arrow-schema` exposes `Fields::size` and `Field::size` but no
 /// `Schema::size`, so the metadata map is charged here the same way
-/// `Field::size` charges its own — by slots plus the bytes each string owns.
+/// `Field::size` charges its own — by entry plus the bytes each string owns.
 #[must_use]
 pub fn schema_deep_size(schema: &Schema) -> usize {
     size_of::<Schema>()
         + schema.fields().size()
-        + schema.metadata.capacity() * size_of::<(String, String)>()
+        + schema.metadata.len() * size_of::<(String, String)>()
         + schema
             .metadata
             .iter()

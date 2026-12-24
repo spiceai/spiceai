@@ -732,7 +732,6 @@ fn json_get_is_null_to_sql(unparser: &Unparser, args: &[Expr]) -> Result<Option<
         kind: ast::CastKind::SafeCast,
         expr: Box::new(token.clone()),
         data_type: ast::DataType::Int64,
-        array: false,
         format: None,
     }));
     let token_is_null = call_function(
@@ -1186,7 +1185,6 @@ fn json_get_number_to_sql(
                 ],
             )),
             data_type: cast_to,
-            array: false,
             format: None,
         },
     )
@@ -1494,7 +1492,6 @@ fn cast_null_to(data_type: ast::DataType) -> ast::Expr {
         kind: ast::CastKind::Cast,
         expr: Box::new(ast::Expr::Value(ast::Value::Null.into())),
         data_type,
-        array: false,
         format: None,
     }
 }
@@ -1677,14 +1674,6 @@ impl Dialect for SpiceBigQueryDialect {
 
     fn timestamp_cast_dtype(&self, time_unit: &TimeUnit, tz: &Option<Arc<str>>) -> ast::DataType {
         self.inner.timestamp_cast_dtype(time_unit, tz)
-    }
-
-    fn timestamp_literal_cast_dtype(
-        &self,
-        time_unit: &TimeUnit,
-        tz: &Option<Arc<str>>,
-    ) -> ast::DataType {
-        self.inner.timestamp_literal_cast_dtype(time_unit, tz)
     }
 
     fn decimal_type_to_sql(&self, precision: u64, scale: i64) -> Option<ast::DataType> {
@@ -2214,11 +2203,8 @@ mod tests {
         let column = |name: &str, bigquery_type: Option<&str>| {
             let mut field = datafusion::arrow::datatypes::Field::new(name, DataType::Utf8, true);
             if let Some(bigquery_type) = bigquery_type {
-                field = field.with_metadata(
-                    [("BIGQUERY:type".to_string(), bigquery_type.to_string())]
-                        .into_iter()
-                        .collect(),
-                );
+                field =
+                    field.with_metadata([("BIGQUERY:type".to_string(), bigquery_type.to_string())]);
             }
             field
         };
@@ -2303,7 +2289,7 @@ mod tests {
 
         let field = |name: &str, kind: &str| {
             Field::new(name, DataType::Utf8, true)
-                .with_metadata([("BIGQUERY:type".to_string(), kind.to_string())].into())
+                .with_metadata([("BIGQUERY:type".to_string(), kind.to_string())])
         };
         let scope = Arc::new(
             DFSchema::try_from(Schema::new(vec![
@@ -2953,11 +2939,7 @@ mod tests {
             datafusion::common::DFSchema::try_from(datafusion::arrow::datatypes::Schema::new(
                 vec![
                     datafusion::arrow::datatypes::Field::new("doc", DataType::Utf8, true)
-                        .with_metadata(
-                            [("BIGQUERY:type".to_string(), "STRING".to_string())]
-                                .into_iter()
-                                .collect(),
-                        ),
+                        .with_metadata([("BIGQUERY:type".to_string(), "STRING".to_string())]),
                 ],
             ))
             .expect("scope"),

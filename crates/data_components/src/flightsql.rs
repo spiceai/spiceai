@@ -549,7 +549,7 @@ impl FlightSQLTable {
 
     fn create_physical_plan(
         &self,
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         filters: &[Expr],
         limit: Option<usize>,
@@ -590,7 +590,7 @@ impl FlightSQLTable {
         // while keeping the bounds usable for join sizing.
         let exec = match &self.statistics {
             Some(stats) => {
-                let stats = stats.clone().project(projections);
+                let stats = stats.clone().project(projections.as_ref());
                 let stats = if filters.is_empty() && limit.is_none() {
                     stats
                 } else {
@@ -638,7 +638,7 @@ impl TableProvider for FlightSQLTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -690,7 +690,7 @@ impl FlightSqlExec {
     }
 
     pub fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &TableReference,
         client: FlightSqlClient,
@@ -1864,7 +1864,7 @@ mod tests {
                     let batch = map_batch(true);
                     let data = arrow_flight::utils::batches_to_flight_data(
                         batch.schema().as_ref(),
-                        vec![batch],
+                        [&batch],
                     )
                     .map_err(|e| Status::internal(format!("encoding the map batch: {e}")))?;
                     Ok(Response::new(Box::pin(futures::stream::iter(
@@ -1881,7 +1881,7 @@ mod tests {
                     let batch = marker_batch(marker);
                     let data = arrow_flight::utils::batches_to_flight_data(
                         batch.schema().as_ref(),
-                        vec![batch],
+                        [&batch],
                     )
                     .map_err(|e| Status::internal(format!("encoding the marker batch: {e}")))?;
                     Ok(Response::new(Box::pin(futures::stream::iter(
@@ -3195,7 +3195,7 @@ mod tests {
             }
             let batch = id_batch();
             let data =
-                arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), vec![batch])
+                arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [&batch])
                     .map_err(|e| Status::internal(format!("encoding the batch: {e}")))?;
             Ok(Response::new(Box::pin(futures::stream::iter(
                 data.into_iter().map(Ok),
