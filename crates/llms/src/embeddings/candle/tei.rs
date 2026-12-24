@@ -303,32 +303,34 @@ impl TeiEmbed {
         tracing::trace!("Embedding {batch_size} batches");
 
         let (max_input_length, truncation) = (self.max_input_length, self.truncation);
-        let inputs = if needs_check(&inputs, &self.tok, max_input_length) {
-            let tokenizer = Arc::clone(&self.tok);
+        let mut checked = Vec::with_capacity(batch_size);
+        for input in inputs {
+            if !needs_check(&input, &self.tok, max_input_length) {
+                checked.push(input);
+                continue;
+            }
+            // Taken for each input, so that requests take turns, and one that is cancelled stops.
             let permit = Arc::clone(&self.check_permit)
                 .acquire_owned()
                 .await
                 .map_err(|_| BackendError::Unhealthy)?;
-            tokio::task::spawn_blocking(move || {
+            let tokenizer = Arc::clone(&self.tok);
+            let input = tokio::task::spawn_blocking(move || {
                 // Held to the end, as the check goes on when its request is cancelled.
                 let _permit = permit;
-                inputs
-                    .into_iter()
-                    .map(|input| check_input(input, &tokenizer, max_input_length, truncation))
-                    .collect::<Result<Vec<EncodingInput>, _>>()
+                check_input(input, &tokenizer, max_input_length, truncation)
             })
             .await
-            .map_err(|_| BackendError::Unhealthy)??
-        } else {
-            inputs
-        };
+            .map_err(|_| BackendError::Unhealthy)??;
+            checked.push(input);
+        }
 
         // `embed_pooled` wants `truncate: bool` and `truncation_direction` as separate
         // arguments; the direction is meaningless when not truncating, so default it.
         let truncate = self.truncation.is_some();
         let truncation_direction = self.truncation.unwrap_or_default();
         let mut futures = Vec::with_capacity(batch_size);
-        for input in inputs {
+        for input in checked {
             let local_infer = infer.clone();
             futures.push(async move {
                 let permit = local_infer.acquire_permit().await;

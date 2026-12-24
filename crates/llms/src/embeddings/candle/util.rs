@@ -198,18 +198,20 @@ fn adds_no_special_tokens(tokenizer: &Tokenizer) -> bool {
 /// text, or, when truncating, cuts it first.
 const CHARACTERS_PER_TOKEN: usize = 250;
 
-/// Whether [`check_input`] has anything to check in `inputs`.
+/// Whether [`check_input`] has anything to check in `input`.
 pub(crate) fn needs_check(
-    inputs: &[EncodingInput],
+    input: &EncodingInput,
     tokenizer: &Tokenizer,
     max_input_length: usize,
 ) -> bool {
-    adds_no_special_tokens(tokenizer)
-        || inputs.iter().any(|input| match input {
-            EncodingInput::Single(text) => text.len() > max_input_length * CHARACTERS_PER_TOKEN,
-            EncodingInput::Dual(..) => false,
-            EncodingInput::Ids(_) => true,
-        })
+    match input {
+        EncodingInput::Single(text) => {
+            text.len() > max_input_length * CHARACTERS_PER_TOKEN
+                || adds_no_special_tokens(tokenizer)
+        }
+        EncodingInput::Dual(..) => false,
+        EncodingInput::Ids(_) => true,
+    }
 }
 
 /// `input`, checked to be one the TEI backend embeds as given.
@@ -220,9 +222,10 @@ pub(crate) fn needs_check(
 /// whole, as TEI truncates them after tokenizing: the part it keeps can start inside a word.
 ///
 /// TEI keeps the start of a text it cuts, whichever side it truncates, so this cuts the text on
-/// the side `truncation` names, before TEI would.
+/// the side `truncation` names, before TEI would. A cut that keeps only blank text is an error, as
+/// its embedding would say nothing about the input.
 ///
-/// Tokenizes, so call it from a thread that may block, for one request at a time.
+/// Tokenizes, so call it from a thread that may block, for one input at a time.
 ///
 /// # Errors
 ///
@@ -246,10 +249,21 @@ pub(crate) fn check_input(
                     ids.len()
                 )));
             }
-            if let Some(id) = ids.iter().find(|id| tokenizer.id_to_token(**id).is_none()) {
-                return Err(TextEmbeddingsError::Validation(format!(
-                    "`inputs` has token ID {id}, which is not in the model's vocabulary"
-                )));
+            // A few IDs can stand for a very long text, so bound that text before building it.
+            let max_bytes = max_input_length * CHARACTERS_PER_TOKEN;
+            let mut bytes = 0;
+            for id in &ids {
+                let Some(token) = tokenizer.id_to_token(*id) else {
+                    return Err(TextEmbeddingsError::Validation(format!(
+                        "`inputs` has token ID {id}, which is not in the model's vocabulary"
+                    )));
+                };
+                bytes += token.len();
+                if bytes > max_bytes {
+                    return Err(TextEmbeddingsError::Validation(format!(
+                        "`inputs` has token IDs for more than {max_bytes} bytes of text"
+                    )));
+                }
             }
             let text = tokenizer.decode(&ids, false)?;
             if tokenizer.encode_fast(text, false)?.get_ids() != ids {
@@ -272,6 +286,11 @@ pub(crate) fn check_input(
                     Some(TruncationDirection::Left) => {
                         text.drain(..text.ceil_char_boundary(text.len() - limit));
                     }
+                }
+                if text.trim().is_empty() {
+                    return Err(TextEmbeddingsError::Empty(
+                        "`inputs` is blank in the part that `truncate` keeps".to_string(),
+                    ));
                 }
             }
             if adds_no_special_tokens(tokenizer)

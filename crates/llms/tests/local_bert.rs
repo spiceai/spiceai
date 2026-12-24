@@ -231,8 +231,24 @@ async fn local_bert_cuts_a_very_long_text_on_the_side_asked_for() {
             Some(ids) => assert_embeds(&vector, &ids),
             None => assert_eq!(
                 vector.expect_err("a text cut to spaces"),
-                "Failed to create embedding: Input validation error: `inputs` has no tokens"
+                "Failed to create embedding: Input validation error: `inputs` is blank in the part \
+                 that `truncate` keeps"
             ),
         }
     }
+}
+
+/// A limit of 2 tokens allows 500 bytes of tokens, and "worlds" is 6.
+#[tokio::test]
+async fn local_bert_bounds_the_text_that_token_ids_stand_for() {
+    let dir = tempfile::tempdir().expect("model directory");
+    let model = load(dir.path(), Some(2), Some(TruncationDirection::Right)).await;
+    let vector = embed(&model, EmbeddingInput::IntegerArray(vec![2; 83])).await;
+    assert_embeds(&vector, &[2, 2]);
+    let vector = embed(&model, EmbeddingInput::IntegerArray(vec![2; 84])).await;
+    assert_eq!(
+        vector.expect_err("504 bytes of tokens"),
+        "Failed to create embedding: Input validation error: `inputs` has token IDs for more than \
+         500 bytes of text"
+    );
 }
