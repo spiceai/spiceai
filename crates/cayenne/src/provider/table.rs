@@ -46117,8 +46117,6 @@ impl CayenneTableProvider {
             })?;
         }
 
-        self.mark_maintained_aggregates_stale();
-
         // Fold `now()` before the predicate reaches physical planning: `create_physical_expr`
         // never runs `ExprSimplifier`, and `NowFunc::invoke` is an unconditional error, so an
         // unsimplified `retention_sql` predicate fails the whole pass. This has to happen per
@@ -46180,6 +46178,9 @@ impl CayenneTableProvider {
             }
         };
         let write_guard = self.write_lock.lock().await;
+        // Under the lock, which a rebuild takes to start: one that started before
+        // may have scanned the rows this pass deletes, and is abandoned here.
+        self.mark_maintained_aggregates_stale();
         self.checkpoint_mem_tier_for_delete()
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
