@@ -1,5 +1,5 @@
 name: model-worker-schedules
-duration: 30s
+duration: 45s
 description: >
   Scheduled prompts run against a direct model and a route. The next run
   follows a reloaded route. SQL still runs. Zero retention keeps inputs
@@ -90,6 +90,29 @@ steps:
     eventually: 30s
   - source-query: { api: json /second/v1/chat/completions /store last }
     expect: { rows: [['[false]']] }
+  - source-query: { api: json /second/v1/chat/completions /model last }
+    expect: { rows: [['["gpt-4o-mini"]']] }
+  - source-exec:
+      api:
+        - |
+          path: /second/v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"worker-fixture-direct","type":"invalid_request_error","param":null,"code":null}}'
+  - query: >
+      SELECT count(*) = 1 FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] = 'direct'
+      AND input = '[redacted]' AND error_message IS NOT NULL
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >
+      SELECT max(start_time) FILTER (WHERE error_message IS NULL) >
+             max(start_time) FILTER (WHERE error_message IS NOT NULL)
+      FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] = 'direct'
+    expect: { rows: [['true']] }
+    eventually: 30s
   - edit-spicepod:
       spicepod:
         models:

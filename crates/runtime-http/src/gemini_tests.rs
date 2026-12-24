@@ -588,17 +588,18 @@ async fn a_model_without_a_native_responses_api_answers_it_through_its_chat() {
 async fn a_route_answers_responses_through_its_chat() {
     let seen = Seen::default();
     let endpoint = start_provider(&seen).await;
-    let chat_model: Model =
+    let routed_model: Model =
         serde_json::from_value(json!({"name":"router","route":{"targets":["claude"]}}))
             .expect("route");
+    let scheduled_year = chrono::Datelike::year(&chrono::Utc::now()) + 2;
     let job = serde_json::from_value(
-        json!({"name":"daily","model":"router","cron":"0 0 8 * * *","params":{"prompt":"Report"}}),
+        json!({"name":"daily","model":"router","cron":format!("0 0 0 1 1 * {scheduled_year}"),"params":{"prompt":"Report"}}),
     )
     .expect("worker");
     let routes = runtime_with_workers(
         vec![
             model("claude", "anthropic:claude-sonnet-5", &endpoint, &[]),
-            chat_model,
+            routed_model,
         ],
         vec![job],
     )
