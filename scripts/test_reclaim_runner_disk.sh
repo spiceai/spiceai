@@ -418,6 +418,175 @@ result="$(env "RUNNER_WORKSPACE=$clean_sweep/spiceai" \
 pass_or_fail "succeeds when everything it found came off" \
   "$([[ "$result" == *"rc=0" ]] && echo 1 || echo 0)" "got: $result"
 
+echo "disk inventory"
+
+inv="$tmp/inventory"
+mkdir -p "$inv/spiceai/spiceai/target" "$inv/_tool" "$inv/_actions" "$inv/_temp" "$inv/spiceio/spiceio/target"
+# Distinct sizes so the ranking has something to order. 200 KiB vs 20 KiB.
+dd if=/dev/zero of="$inv/spiceai/spiceai/target/big.bin" bs=1024 count=200 status=none
+dd if=/dev/zero of="$inv/spiceio/spiceio/target/small.bin" bs=1024 count=20 status=none
+printf 'inventory-secret-token-do-not-print\n' >"$inv/spiceai/spiceai/secret.txt"
+
+output="$(env "RUNNER_WORKSPACE=$inv/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" 2>&1)"
+pass_or_fail "prints df for the work volume" \
+  "$([[ "$output" == *"df for the work volume:"* && "$output" == *"Filesystem"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "prints the work root size" \
+  "$([[ "$output" == *"$inv"* && "$output" == *"KiB"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "names the larger workspace ahead of the smaller one" \
+  "$([[ "$output" == *"largest directories measured:"* && "$output" == *"$inv/spiceai"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "does not print file contents" \
+  "$([[ "$output" != *"inventory-secret-token-do-not-print"* ]] && echo 1 || echo 0)" \
+  "inventory leaked a file's contents: $output"
+pass_or_fail "does not delete anything it measured" \
+  "$([[ -f "$inv/spiceai/spiceai/target/big.bin" && -f "$inv/spiceai/spiceai/secret.txt" ]] && echo 1 || echo 0)" \
+  "inventory removed a file"
+
+# A symlink to a tree outside the work root must not pull that tree's bytes
+# into the reading, and the inventory must not walk through it.
+mkdir -p "$tmp/outside-tree"
+dd if=/dev/zero of="$tmp/outside-tree/huge.bin" bs=1024 count=400 status=none
+ln -s "$tmp/outside-tree" "$inv/linked-outside"
+output="$(env "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" 2>&1)"
+# The parent of the work root is itself a candidate, and `outside-tree` lives
+# there as a real directory, so its path appearing in the parent listing is
+# not a followed symlink. What must not happen is the work root absorbing
+# those bytes, or the inventory naming a file inside the symlink target as
+# if it sat under the work root.
+pass_or_fail "does not follow a symlink out of the inventoried tree" \
+  "$([[ "$output" != *"$inv/linked-outside/huge.bin"* && "$output" != *"$tmp/outside-tree/huge.bin"* ]] && echo 1 || echo 0)" \
+  "inventory walked a symlink target: $output"
+# 400 KiB outside plus ~220 KiB inside: if the symlink were followed the work
+# root would report well above 500 KiB. Stay well below that.
+root_kib="$(printf '%s\n' "$output" | awk -v p="$inv" '$0 ~ p && $0 ~ /KiB/ { print $1; exit }')"
+pass_or_fail "symlink target bytes are not counted in the work root" \
+  "$([[ "$root_kib" =~ ^[0-9]+$ && "$root_kib" -lt 500 ]] && echo 1 || echo 0)" \
+  "work root reported ${root_kib:-no} KiB; got: $output"
+
+# du must be asked not to follow symlinks and not to cross filesystems.
+du_stub="$tmp/du-stub"
+mkdir -p "$du_stub"
+cat >"$du_stub/du" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${DU_ARGS_LOG}"
+# Minimal du -k output so the inventory can finish.
+path="${@: -1}"
+printf '4\t%s\n' "$path"
+EOF
+chmod +x "$du_stub/du"
+du_log="$tmp/du-args.log"
+: >"$du_log"
+env "PATH=$du_stub:$PATH" "DU_ARGS_LOG=$du_log" "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" >/dev/null 2>&1
+pass_or_fail "asks du not to cross filesystems" \
+  "$(grep -q -- '-x' "$du_log" && echo 1 || echo 0)" "du args: $(cat "$du_log")"
+pass_or_fail "asks du not to follow symlinks" \
+  "$(grep -q -- '-P' "$du_log" && echo 1 || echo 0)" "du args: $(cat "$du_log")"
+
+# An unreadable candidate is reported and the rest of the inventory continues.
+# The work root itself is the candidate; a nested directory is measured only
+# as part of its parent's walk.
+unreadable_root="$tmp/locked-root"
+mkdir -p "$unreadable_root/held"
+touch "$unreadable_root/held/file.bin"
+if [[ "$(id -u)" -eq 0 ]]; then
+  # root reads through chmod 000, so fail the walk the same way a permission
+  # error would: du exits non-zero and prints nothing for that path.
+  cat >"$du_stub/du" <<EOF
+#!/usr/bin/env bash
+path="\${@: -1}"
+if [[ "\$path" == "$unreadable_root" ]]; then
+  exit 1
+fi
+printf '4\t%s\n' "\$path"
+EOF
+  chmod +x "$du_stub/du"
+  output="$(env "PATH=$du_stub:$PATH" "RECLAIM_INVENTORY_HOST=0" \
+    bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$unreadable_root" 2>&1)"
+else
+  chmod 000 "$unreadable_root"
+  output="$(env "RECLAIM_INVENTORY_HOST=0" \
+    bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$unreadable_root" 2>&1)"
+  chmod 755 "$unreadable_root"
+fi
+pass_or_fail "reports an unreadable directory and keeps going" \
+  "$([[ "$output" == *"unreadable: $unreadable_root"* && "$output" == *"disk inventory complete"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# A walk that does not finish inside the per-path timeout is abandoned, and
+# the inventory still completes.
+cat >"$du_stub/du" <<'EOF'
+#!/usr/bin/env bash
+sleep 20
+path="${@: -1}"
+printf '4\t%s\n' "$path"
+EOF
+chmod +x "$du_stub/du"
+timeout_started=$SECONDS
+output="$(env "PATH=$du_stub:$PATH" "RECLAIM_INVENTORY_HOST=0" \
+  "RECLAIM_INVENTORY_PATH_TIMEOUT=1" "RECLAIM_INVENTORY_BUDGET_SEC=8" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" 2>&1)"
+timeout_elapsed=$((SECONDS - timeout_started))
+pass_or_fail "abandons a walk that exceeds the per-path timeout" \
+  "$([[ "$output" == *"timed out measuring:"* && "$output" == *"disk inventory complete"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "the timeout is actually bounded" \
+  "$([[ "$timeout_elapsed" -lt 15 ]] && echo 1 || echo 0)" \
+  "inventory ran ${timeout_elapsed}s against a 1s per-path timeout"
+
+# Host-wide candidates are listed when the work root is an Actions `_work`
+# directory, including paths the current sweep never walks.
+host_root="$tmp/github-runner/_work"
+mkdir -p "$host_root/spiceai"
+output="$(env "RECLAIM_INVENTORY_HOST=1" "HOME=$tmp/fake-home" \
+  bash -c 'source "$1"; inventory_candidate_paths "$2"' _ "$subject" "$host_root" 2>&1)"
+pass_or_fail "lists /var/tmp among host-wide candidates" \
+  "$([[ "$output" == *"/var/tmp"* ]] && echo 1 || echo 0)" "got: $output"
+pass_or_fail "lists the runner diag parent among candidates" \
+  "$([[ "$output" == *"$tmp/github-runner"* ]] && echo 1 || echo 0)" "got: $output"
+
+output="$(env "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_candidate_paths "$2"' _ "$subject" "$inv" 2>&1)"
+pass_or_fail "a temp work root does not pull in host-wide candidates" \
+  "$([[ "$output" != *"/var/tmp"* && "$output" == *"$inv"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# Below the floor the sweep prints the inventory; above it, it does not.
+# Dry-run still prints it: the inventory is how a full host is diagnosed.
+inv_run="$tmp/inv-run/_work"
+mkdir -p "$inv_run/spiceai/spiceai"
+touch "$inv_run/spiceai/spiceai/Cargo.toml"
+output="$(env "RUNNER_WORKSPACE=$inv_run/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  "RECLAIM_TEST_SECRET=env-secret-must-not-appear" \
+  bash "$subject" --root "$inv_run" --dry-run --free-gib 999999999 2>&1)"
+pass_or_fail "dry-run below the floor prints the inventory" \
+  "$([[ "$output" == *"disk inventory (read-only)"* && "$output" == *"df for the work volume:"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "dry-run inventory does not print environment values" \
+  "$([[ "$output" != *"env-secret-must-not-appear"* ]] && echo 1 || echo 0)" \
+  "inventory leaked an environment value: $output"
+pass_or_fail "dry-run inventory leaves the workspace in place" \
+  "$([[ -f "$inv_run/spiceai/spiceai/Cargo.toml" ]] && echo 1 || echo 0)" \
+  "dry-run inventory deleted the workspace"
+
+output="$(env "RUNNER_WORKSPACE=$inv_run/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$inv_run" --dry-run --free-gib 0 2>&1)"
+pass_or_fail "above the floor the inventory is skipped" \
+  "$([[ "$output" != *"disk inventory (read-only)"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# An unreadable df is treated as below the floor, matching the prune gate.
+output="$(env "PATH=$stub_dir:$PATH" "RUNNER_WORKSPACE=$inv_run/spiceai" \
+  "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$inv_run" --dry-run --free-gib 100 2>&1)"
+pass_or_fail "prints the inventory when free space cannot be measured" \
+  "$([[ "$output" == *"could not measure free space — printing disk inventory"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
 echo "argument handling"
 
 result="$(env "RUNNER_WORKSPACE=" bash "$subject" 2>&1; echo "rc=$?")"

@@ -33,6 +33,14 @@
 #      script there, so an age filter cannot select it -- but the rule is
 #      enforced explicitly as well rather than relying on that.
 #
+# When free space is below the floor, the sweep first prints a read-only disk
+# inventory: `df`, then the largest directories it can measure. The inventory
+# never deletes, never follows symlinks, never crosses filesystems, and never
+# prints file contents or environment values. It is time-bounded and treats a
+# permission error as "unreadable", not as a reason to stop. Dry-run still
+# prints it: a host below the floor needs the reading whether or not this run
+# is allowed to delete.
+#
 # Usage: scripts/reclaim_runner_disk.sh [--dry-run] [--root <dir>]
 #                                       [--max-age-days <n>] [--free-gib <n>]
 #
@@ -50,6 +58,15 @@
 #   RECLAIM_FREE_GIB     Free space (GiB) at or above which build output is left
 #                        alone entirely (default: 100), overridden by
 #                        --free-gib. See `reclaim_stale_build_output`.
+#   RECLAIM_INVENTORY_PATH_TIMEOUT
+#                        Seconds one inventory walk may run (default: 45).
+#   RECLAIM_INVENTORY_BUDGET_SEC
+#                        Seconds the whole inventory may run (default: 480).
+#   RECLAIM_INVENTORY_HOST
+#                        1 forces host-wide candidate paths; 0 restricts the
+#                        inventory to the work root. Unset, host paths are
+#                        included when the work root ends in `/_work`, which is
+#                        the layout Actions uses.
 #
 # Exit status:
 #   0   the sweep completed; everything it selected came off
@@ -75,6 +92,14 @@ readonly DEFAULT_MAX_AGE_DAYS=7
 # if the branch were broken. Trading that risk for space a host already has
 # would be a bad trade in both directions.
 readonly DEFAULT_FREE_GIB=100
+
+# Inventory bounds. A walk of a cargo target directory can take minutes; a
+# host whose volume is already in trouble cannot spend the job's whole
+# timeout on measurement. Per-path and overall caps keep the reading useful
+# without holding the runner.
+readonly DEFAULT_INVENTORY_PATH_TIMEOUT=45
+readonly DEFAULT_INVENTORY_BUDGET_SEC=480
+readonly INVENTORY_TOP_N=25
 
 # Exit status for a usage error, distinct from 1 so a caller can tell "this
 # script was invoked wrongly" from "the sweep hit a problem".
@@ -392,6 +417,348 @@ reclaim_stale_build_output() {
   info "build output directories swept: ${pruned}"
 }
 
+# Kill "$1" and every descendant. `ps` argument spelling differs between
+# macOS and Linux; listing pid and ppid is portable enough for a watchdog.
+kill_tree() {
+  local pid="$1" child
+  [[ -n "$pid" ]] || return 0
+  while IFS= read -r child; do
+    [[ -n "$child" && "$child" != "$pid" ]] || continue
+    kill_tree "$child"
+  done < <(ps -ax -o pid= -o ppid= 2>/dev/null | awk -v p="$pid" '$2 == p { print $1 }')
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+# Run "$@" and stream stdout. Returns 124 when the command is still running
+# after "$1" seconds, matching GNU `timeout`. Stderr is discarded: an
+# inventory walk of a live runner reports every unreadable directory, and
+# the log is for sizes, not for a permission dump.
+#
+# Does not write a temp file. The hosts this exists for are the ones whose
+# volume is already full, so the inventory must not need free space to run.
+run_timed() {
+  local secs="$1"
+  shift
+  local pid watcher rc
+  "$@" 2>/dev/null &
+  pid=$!
+  (
+    sleep "$secs"
+    kill_tree "$pid"
+    sleep 1
+    kill -KILL "$pid" 2>/dev/null || true
+  ) >/dev/null 2>&1 &
+  watcher=$!
+  wait "$pid"
+  rc=$?
+  kill_tree "$watcher"
+  wait "$watcher" 2>/dev/null || true
+  # A command killed by the watchdog exits 143 (TERM) or 137 (KILL). Treat
+  # either as a timeout so the caller can say so rather than "unreadable".
+  if (( rc == 143 || rc == 137 )); then
+    return 124
+  fi
+  return "$rc"
+}
+
+# Seconds left in the inventory budget that started at "$1". Prints 0 when
+# the budget is exhausted.
+inventory_remaining_sec() {
+  local started="$1" budget="$2" elapsed
+  elapsed=$((SECONDS - started))
+  if (( elapsed >= budget )); then
+    printf '0\n'
+    return 0
+  fi
+  printf '%s\n' "$((budget - elapsed))"
+}
+
+# True when the inventory should also measure host-wide caches, sibling
+# runner instances, and temporary directories. A work root ending in `/_work`
+# is the Actions layout; a unit-test `--root` under a temp directory is not,
+# so the suite does not walk the machine it happens to be running on.
+inventory_includes_host_paths() {
+  local root="$1"
+  case "${RECLAIM_INVENTORY_HOST:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  [[ "${root%/}" == */_work ]]
+}
+
+# Candidate directories the inventory measures. One path per line. Missing
+# paths are still listed so the log shows they were checked.
+inventory_candidate_paths() {
+  local root="$1"
+  local parent home candidate
+  root="${root%/}"
+  printf '%s\n' "$root"
+
+  parent=$(dirname "$root")
+  if [[ -n "$parent" && "$parent" != "$root" && "$parent" != "/" ]]; then
+    printf '%s\n' "$parent"
+  fi
+
+  inventory_includes_host_paths "$root" || return 0
+
+  # Sibling runner instances share the volume. The sweep never deletes
+  # outside this instance's work root; the inventory still has to see them,
+  # because that is one of the places the missing space can sit.
+  if [[ "$parent" == /opt/github-runner-* ]]; then
+    for candidate in /opt/github-runner-*; do
+      [[ -e "$candidate" || -L "$candidate" ]] || continue
+      printf '%s\n' "$candidate"
+    done
+  fi
+
+  for candidate in \
+    /var/tmp \
+    /var/tmp/spiceio-cache \
+    /private/tmp \
+    /tmp \
+    /opt/homebrew \
+    /usr/local/Homebrew \
+    /usr/local/Cellar \
+    /usr/local \
+    /Library/Caches \
+    /Users/runner \
+    /Users/runner/Library/Caches \
+    /Users/runner/Library/Developer/CoreSimulator \
+    /Users/runner/Library/Containers/com.docker.docker \
+    /Users/runner/.cargo \
+    /Users/runner/.rustup \
+    /home/runner \
+    /home/runner/.cargo \
+    /home/runner/.rustup \
+    /home/runner/.cache \
+    /var/lib/docker \
+    /opt/homebrew/var/homebrew
+  do
+    printf '%s\n' "$candidate"
+  done
+
+  # `$HOME` during the reclaim step is the runner user's home. During
+  # checkout, Actions overrides HOME to a directory under `_temp`; skip that
+  # so the inventory does not mistake job scratch for the cargo cache.
+  home="${HOME:-}"
+  if [[ -n "$home" && "$home" != "$root" && "$home" != "$root"/* ]]; then
+    for candidate in \
+      "$home" \
+      "$home/.cargo" \
+      "$home/.rustup" \
+      "$home/.cache" \
+      "$home/Library/Caches" \
+      "$home/Library/Developer/CoreSimulator" \
+      "$home/Library/Containers/com.docker.docker"
+    do
+      printf '%s\n' "$candidate"
+    done
+  fi
+
+  if [[ -n "${TMPDIR:-}" ]]; then
+    printf '%s\n' "${TMPDIR%/}"
+  fi
+}
+
+# Print `df` for the work volume and for every mounted filesystem. Read-only.
+inventory_print_df() {
+  local root="$1"
+  info "df for the work volume:"
+  if command -v df >/dev/null 2>&1; then
+    df -Pk "$root" 2>/dev/null | while IFS= read -r line; do
+      info "$line"
+    done
+    info "df for mounted filesystems:"
+    df -Pk 2>/dev/null | while IFS= read -r line; do
+      info "$line"
+    done
+  else
+    info "df is not available"
+  fi
+}
+
+# APFS local snapshots and purgeable space, when the host has the tools.
+# Names and sizes only.
+inventory_print_apfs() {
+  local root="$1" line
+  if command -v tmutil >/dev/null 2>&1; then
+    info "APFS local snapshots:"
+    if ! run_timed 15 tmutil listlocalsnapshots / 2>/dev/null | while IFS= read -r line; do
+      info "$line"
+    done; then
+      info "could not list APFS local snapshots"
+    fi
+  fi
+  if command -v diskutil >/dev/null 2>&1; then
+    info "volume space (including purgeable, when reported):"
+    # Size fields only. The rest of `diskutil info` is identifiers the
+    # inventory does not need.
+    diskutil info "$root" 2>/dev/null | awk '
+      /Volume Name|File System Personality|Disk Size|Volume Free Space|Volume Available Space|Container Free Space|Volume Used Space|Purgeable/ {
+        print
+      }
+    ' | while IFS= read -r line; do
+      info "$line"
+    done
+  fi
+}
+
+# Convert a `du -k` size to a short GiB string for the log.
+kib_to_gib() {
+  awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'
+}
+
+# Measure one directory without following symlinks or crossing filesystems.
+# Prints `du -k -d "$3"` output on stdout. Returns 0, 124 on timeout, or
+# non-zero when the path cannot be measured.
+measure_dir() {
+  local path="$1" timeout_sec="$2" depth="$3"
+  [[ -e "$path" || -L "$path" ]] || return 1
+  # A symlink is reported as a symlink and not walked: following it would
+  # attribute another tree's bytes to this path, or walk off the volume.
+  if [[ -L "$path" ]]; then
+    return 2
+  fi
+  [[ -d "$path" ]] || return 1
+  # `-P` never follows symlinks, `-x` never crosses filesystems, `-k` is
+  # 1024-byte units on both macOS and Linux.
+  run_timed "$timeout_sec" du -x -k -P -d "$depth" "$path"
+}
+
+# Read-only inventory of the work root and, on a runner, of the host paths
+# that sit outside the current sweep. Prints directory paths and sizes only.
+inventory_disk() {
+  local root="$1"
+  local path_timeout="${RECLAIM_INVENTORY_PATH_TIMEOUT:-$DEFAULT_INVENTORY_PATH_TIMEOUT}"
+  local budget="${RECLAIM_INVENTORY_BUDGET_SEC:-$DEFAULT_INVENTORY_BUDGET_SEC}"
+  local started remaining timeout_sec listing line size path depth rc entry
+  local seen="" total_kib=""
+  local ranked_count=0
+  local -a ranked=()
+
+  if [[ ! "$path_timeout" =~ ^[0-9]+$ ]] || (( 10#$path_timeout < 1 )); then
+    path_timeout="$DEFAULT_INVENTORY_PATH_TIMEOUT"
+  fi
+  if [[ ! "$budget" =~ ^[0-9]+$ ]] || (( 10#$budget < 1 )); then
+    budget="$DEFAULT_INVENTORY_BUDGET_SEC"
+  fi
+
+  info "disk inventory (read-only): measuring directory sizes without deleting"
+  inventory_print_df "$root"
+  inventory_print_apfs "$root"
+
+  started=$SECONDS
+  info "candidate directory sizes:"
+
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    case "${seen}" in
+      *"|${path}|"*) continue ;;
+    esac
+    seen="${seen}|${path}|"
+
+    remaining=$(inventory_remaining_sec "$started" "$budget")
+    if (( remaining == 0 )); then
+      info "inventory budget exhausted; remaining paths not measured"
+      break
+    fi
+    timeout_sec=$path_timeout
+    if (( remaining < timeout_sec )); then
+      timeout_sec=$remaining
+    fi
+
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+      info "absent: ${path}"
+      continue
+    fi
+    if [[ -L "$path" ]]; then
+      info "symlink, not followed: ${path}"
+      continue
+    fi
+    if [[ ! -d "$path" ]]; then
+      info "not a directory: ${path}"
+      continue
+    fi
+    if [[ ! -r "$path" || ! -x "$path" ]]; then
+      info "unreadable: ${path}"
+      continue
+    fi
+
+    # Depth 3 on the work root so a workspace checkout's `target/` is
+    # visible; depth 1 elsewhere, which still walks the tree to compute
+    # the total and reports immediate children.
+    depth=1
+    [[ "${path%/}" == "${root%/}" ]] && depth=3
+
+    listing=$(measure_dir "$path" "$timeout_sec" "$depth")
+    rc=$?
+    if (( rc == 124 )); then
+      info "timed out measuring: ${path}"
+      continue
+    fi
+    if [[ -z "$listing" ]]; then
+      info "unreadable: ${path}"
+      continue
+    fi
+
+    total_kib=""
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      size="${line%%$'\t'*}"
+      if [[ "$size" == "$line" ]]; then
+        size="${line%% *}"
+      fi
+      entry="${line#*$'\t'}"
+      if [[ "$entry" == "$line" ]]; then
+        entry="${line#* }"
+      fi
+      [[ "$size" =~ ^[0-9]+$ ]] || continue
+      if [[ "${entry%/}" == "${path%/}" ]]; then
+        total_kib="$size"
+      fi
+      ranked+=("${size}"$'\t'"${entry}")
+      ranked_count=$((ranked_count + 1))
+    done <<< "$listing"
+
+    if [[ -n "$total_kib" ]]; then
+      info "$(printf '%s KiB (%s GiB)\t%s' "$total_kib" "$(kib_to_gib "$total_kib")" "$path")"
+    else
+      info "unreadable: ${path}"
+    fi
+  done < <(inventory_candidate_paths "$root")
+
+  info "largest directories measured:"
+  if (( ranked_count == 0 )); then
+    info "none"
+  else
+    printf '%s\n' "${ranked[@]}" | sort -nr | awk -v n="$INVENTORY_TOP_N" '
+      NR <= n { print }
+    ' | while IFS= read -r line; do
+      size="${line%%$'\t'*}"
+      path="${line#*$'\t'}"
+      info "$(printf '%s KiB (%s GiB)\t%s' "$size" "$(kib_to_gib "$size")" "$path")"
+    done
+  fi
+
+  info "disk inventory complete"
+}
+
+# Inventory when free space is below the floor, including when `df` cannot
+# be read: an unreadable volume is not evidence of a healthy one. Dry-run
+# does not skip this; the inventory deletes nothing.
+maybe_inventory_disk() {
+  local root="$1" floor="$2" free
+  if free=$(free_gib "$root"); then
+    if (( 10#$free >= 10#$floor )); then
+      return 0
+    fi
+    info "free space is ${free} GiB, below the ${floor} GiB floor — printing disk inventory"
+  else
+    info "could not measure free space — printing disk inventory"
+  fi
+  inventory_disk "$root"
+}
+
 usage() {
   info "usage: $0 [--dry-run] [--root <dir>] [--max-age-days <n>] [--free-gib <n>]"
 }
@@ -455,6 +822,10 @@ main() {
   before=$(free_gib "$root") || before=""
   [[ -n "$before" ]] && info "free space before: ${before} GiB"
   info "sweeping ${root} for entries older than ${days}d (dry-run: ${DRY_RUN})"
+
+  # Before any removal, so the reading describes the volume the sweep found
+  # rather than the volume after it. Dry-run takes the same reading.
+  maybe_inventory_disk "$root" "$floor"
 
   reclaim_temp "$root" "$days"
   reclaim_workspaces "$root" "$days"

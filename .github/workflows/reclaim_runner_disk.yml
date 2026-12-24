@@ -66,9 +66,11 @@ jobs:
         # is swept on a later run instead.
         slot: [1, 2, 3, 4]
     runs-on: ${{ matrix.pool }}
-    # The sweep is a bounded directory walk and some deletes. Anything past this
-    # is wedged, and a wedged job on a self-hosted pool holds a slot until
-    # GitHub's 6-hour default expires it (#12717).
+    # The sweep is a bounded directory walk and some deletes. Below the free
+    # space floor it also prints a read-only inventory, capped at eight
+    # minutes. Anything past this timeout is wedged, and a wedged job on a
+    # self-hosted pool holds a slot until GitHub's 6-hour default expires it
+    # (#12717).
     timeout-minutes: 30
     permissions:
       # Reads the repository to get the script, and nothing else.
