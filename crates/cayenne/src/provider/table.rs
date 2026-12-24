@@ -2371,6 +2371,9 @@ struct RawScanInput {
     /// and counted here, so only a write that lands during the capture makes the
     /// version move past it.
     scan_input_version: u64,
+    /// Whether no change batch was partly visible while this was captured (see
+    /// [`BatchVisibility`]). One that was not is never served to later scans.
+    whole_batches: bool,
     /// Per-shard immutable mem-tier snapshots (`ArcSwap::load_full` per shard).
     /// Empty in file mode. At N==1 this is the single shard, matching the prior
     /// single `.tier().load_full()` capture.
@@ -2764,6 +2767,50 @@ impl CompletedScanView {
     fn last_access(&self) -> Instant {
         scan_view_instant_from_ns(self.last_access_ns.load(Ordering::Relaxed))
     }
+
+    /// Whether this view may serve a scan that asked at `requested_at`; see
+    /// [`ScanViewCache::try_serve_latest`].
+    fn serves(
+        &self,
+        reuse: ScanViewReuse,
+        current_input_only: bool,
+        (version_before, version_after): (u64, u64),
+        structural: u64,
+        requested_at: Instant,
+    ) -> bool {
+        // A live schema-evolution leaves the generation odd; never serve across it.
+        if structural & 1 == 1 {
+            return false;
+        }
+        match reuse {
+            ScanViewReuse::UntilInvalidated => {
+                version_before == version_after
+                    && self.order == version_after
+                    && self.view.structural_version == structural
+            }
+            ScanViewReuse::WithinLag(lag) => {
+                // Zero when the view was captured at or after the request.
+                requested_at.saturating_duration_since(self.captured_at) <= lag
+                    && self.view.structural_version == structural
+                    // An empty capture is reused only while nothing has been
+                    // published since. Otherwise a table's first load (a CDC
+                    // snapshot) stays invisible for up to `lag` after it lands,
+                    // and a dataset marked ready on that load answers with no
+                    // rows (#15038). Lag is an allowance for change, not for
+                    // missing the initial data; an empty view is cheap to
+                    // capture again. With `current_input_only` (a table
+                    // serving another instance's writes) every view is reused
+                    // only at the current input: one captured before this
+                    // instance's own acknowledged commit is stale at any age.
+                    && (!(self.view.captured_nothing || current_input_only)
+                        || (version_before == version_after && self.order == version_after))
+                    // A view never known current has no read deadline to meet, so a
+                    // replica's scan of it would stop at once (see `ReadDeadline`).
+                    && (!current_input_only
+                        || self.view.raw.scan_guard.current_at_boot_ns() != 0)
+            }
+        }
+    }
 }
 
 /// Drop `value` on Tokio's blocking pool when called from inside a runtime, or
@@ -2988,6 +3035,8 @@ struct ScanViewCache {
     /// the permit until it has published the view, so cancelling its caller
     /// cannot admit overlapping work and the next scan admitted sees the result.
     build_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Keeps queries from capturing part of a change batch.
+    batches: BatchVisibility,
     /// The previous build's merged (file ∪ mem-tier) deletion snapshot with the
     /// inputs it was computed from, so the next build folds in only the
     /// segments appended since instead of re-merging every resident tombstone.
@@ -3008,12 +3057,135 @@ struct ScanViewCache {
     after_drain_publish: ParkingMutex<Option<DrainPublishHook>>,
 }
 
+/// What queries read of a change batch whose parts (its deletes, then its
+/// upserts) become visible one after another: all of it or nothing. A query
+/// that captured the table in between would miss a row the batch deletes and
+/// inserts again.
+///
+/// Until a batch is wholly visible, queries read [`BeforeBatch`], the table as
+/// the batch found it. A query that cannot, because nothing was captured or the
+/// capture no longer serves it, waits for the batch holding `whole` for
+/// reading, which the batch holds for writing. It takes `whole` before
+/// `build_lock`: a rewrite waits for `build_lock` holding `write_lock`, which
+/// the batch may be waiting for. The batch's own scans read the table as it is
+/// ([`PartlyVisibleBatch::within`]).
+#[derive(Default)]
+struct BatchVisibility {
+    whole: Arc<tokio::sync::RwLock<()>>,
+    state: ParkingMutex<BatchVisibilityState>,
+}
+
+#[derive(Default)]
+struct BatchVisibilityState {
+    /// Batches of several parts shown so far, one being shown included.
+    shown: u64,
+    partly_visible: Option<PartlyVisible>,
+}
+
+/// The batch that is partly visible now.
+#[derive(Clone)]
+struct PartlyVisible {
+    /// When the table was last whole, and its write turnover then: while no
+    /// other write began or ended since, queries reuse a view that was fresh
+    /// enough then.
+    whole_at: Instant,
+    write_turnover: u64,
+    before: Option<Arc<BeforeBatch>>,
+}
+
+/// The table as a change batch found it, rows and deletions captured together
+/// ([`CayenneTableProvider::capture_before_batch`]).
+pub struct BeforeBatch {
+    raw: RawScanInput,
+    structural_version: u64,
+    order: u64,
+    captured_at: Instant,
+    /// The table's write turnover ([`super::hand_over::WriteAdmission::turnover`])
+    /// before the capture.
+    write_turnover: u64,
+}
+
+/// Where a query captures its view.
+enum CaptureFrom {
+    /// The table as it is, part of a batch included.
+    Table,
+    /// The table as it is, unless that turns out to hold part of a batch.
+    WholeTable,
+    /// The table as it is, which no batch can make partly visible meanwhile.
+    TableBetweenBatches(tokio::sync::OwnedRwLockReadGuard<()>),
+    /// The table before the batch that is partly visible.
+    BeforeBatch(Arc<BeforeBatch>),
+}
+
+impl BatchVisibility {
+    /// How long a query that has to waits for a batch to be wholly visible. A batch that
+    /// fails or is cancelled lets queries go at once; this bounds the wait for
+    /// one whose write stalls. The query then fails, since what it could read
+    /// is part of the batch.
+    const MAX_WAIT: Duration = Duration::from_secs(30);
+
+    /// The batches shown so far, and whether one is partly visible.
+    fn marker(&self) -> (u64, bool) {
+        let state = self.state.lock();
+        (state.shown, state.partly_visible.is_some())
+    }
+
+    fn partly_visible(&self) -> Option<PartlyVisible> {
+        self.state.lock().partly_visible.clone()
+    }
+}
+
+/// Held while the parts of one change batch become visible; see
+/// [`CayenneTableProvider::show_batch_whole`].
+#[must_use = "queries can read part of the batch once this is dropped"]
+pub struct PartlyVisibleBatch {
+    cache: Arc<ScanViewCache>,
+    table: String,
+    shown_at: Instant,
+    _whole: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+tokio::task_local! {
+    /// The scan-view cache of the table whose partly visible batch the running
+    /// task is part of ([`PartlyVisibleBatch::within`]).
+    static PART_OF_A_BATCH: Arc<ScanViewCache>;
+}
+
+impl PartlyVisibleBatch {
+    /// Run `work`, a part of the batch: its scans read the table as it is now,
+    /// with what the batch has written and published so far, instead of waiting
+    /// for the batch.
+    pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
+        PART_OF_A_BATCH.scope(Arc::clone(&self.cache), work).await
+    }
+}
+
+impl Drop for PartlyVisibleBatch {
+    fn drop(&mut self) {
+        let shown = self.cache.batches.state.lock().partly_visible.take();
+        // What it captured can hold the last reference to a large tombstone map.
+        release_off_async_worker(shown);
+        tracing::debug!(
+            target: "cayenne::batch_visibility",
+            table = self.table.as_str(),
+            elapsed_us = self.shown_at.elapsed().as_micros(),
+            "A change batch is wholly visible"
+        );
+    }
+}
+
+/// On a session's config, its scans capture the table as it is, a partly
+/// visible change batch included, for work that may run as part of that batch
+/// and would otherwise wait for itself.
+struct CapturePartOfABatch;
+
 impl Default for ScanViewCache {
     fn default() -> Self {
         Self {
             latest_complete: ArcSwapOption::empty(),
             in_flight: ParkingMutex::new(Vec::new()),
             build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            batches: BatchVisibility::default(),
             merged_deletions: ParkingMutex::new(None),
             visible_segments: ParkingMutex::new(None),
             #[cfg(test)]
@@ -3251,6 +3423,7 @@ impl ScanViewCache {
     /// Publish `view` as `latest_complete` if it is at least as new as the
     /// currently published slot (`order` is the scan-input version at capture).
     /// At the same version, retain the most recent validated capture time.
+    /// A view that holds part of a change batch is never published.
     /// Returns whether `view` was published; a view it replaces is released
     /// with [`release_completed_scan_view`].
     fn publish_completed(
@@ -3260,6 +3433,9 @@ impl ScanViewCache {
         captured_at: Instant,
         view: Arc<ScanView>,
     ) -> bool {
+        if !view.raw.whole_batches {
+            return false;
+        }
         let completed = Arc::new(CompletedScanView {
             key,
             order,
@@ -3316,40 +3492,14 @@ impl ScanViewCache {
         requested_at: Instant,
         candidate: Option<Arc<CompletedScanView>>,
     ) -> Option<Arc<ScanView>> {
-        // A live schema-evolution leaves the generation odd; never serve across it.
-        if structural & 1 == 1 {
-            return None;
-        }
         let current = candidate?;
-        let servable = match reuse {
-            ScanViewReuse::UntilInvalidated => {
-                version_before == version_after
-                    && current.order == version_after
-                    && current.view.structural_version == structural
-            }
-            ScanViewReuse::WithinLag(lag) => {
-                // Zero when the view was captured at or after the request.
-                requested_at.saturating_duration_since(current.captured_at) <= lag
-                    && current.view.structural_version == structural
-                    // An empty capture is reused only while nothing has been
-                    // published since. Otherwise a table's first load (a CDC
-                    // snapshot) stays invisible for up to `lag` after it lands,
-                    // and a dataset marked ready on that load answers with no
-                    // rows (#15038). Lag is an allowance for change, not for
-                    // missing the initial data; an empty view is cheap to
-                    // capture again. With `current_input_only` (a table
-                    // serving another instance's writes) every view is reused
-                    // only at the current input: one captured before this
-                    // instance's own acknowledged commit is stale at any age.
-                    && (!(current.view.captured_nothing || current_input_only)
-                        || (version_before == version_after && current.order == version_after))
-                    // A view never known current has no read deadline to meet, so a
-                    // replica's scan of it would stop at once (see `ReadDeadline`).
-                    && (!current_input_only
-                        || current.view.raw.scan_guard.current_at_boot_ns() != 0)
-            }
-        };
-        if !servable {
+        if !current.serves(
+            reuse,
+            current_input_only,
+            (version_before, version_after),
+            structural,
+            requested_at,
+        ) {
             return None;
         }
         current.touch(now);
@@ -34368,30 +34518,39 @@ impl CayenneTableProvider {
     /// the files. Only the instance that writes the dataset does this, and
     /// [`Self::quiesce`] waits for it.
     ///
-    /// A write's files stay unsketched until a statistics record names them,
-    /// so finding any means the instance that wrote them may have stopped
-    /// before its row count was recorded too: the record can count fewer
-    /// rows than are live. The writer stops serving the count as exact
-    /// before it serves any query, and records that durably before the
-    /// sketch; a later `Set` (a compaction or overwrite) restores it. The
-    /// count is distrusted on any instance that finds them, not only one
-    /// whose writes are admitted now: a writer whose lease is suspended at
-    /// open writes again on renewal without opening again, and a reader has
-    /// no better count to trust.
+    /// A write's files stay unsketched until a statistics record names them, so
+    /// finding any means the instance that wrote them may have stopped before
+    /// its row count was recorded too: the record can count fewer rows than are
+    /// live. Rows a write inlined leave no such file, so the count is also
+    /// compared with the rows the entries hold
+    /// ([`MetadataCatalog::row_count_misses_rows`]). The writer stops serving
+    /// the count as exact before it serves any query, and marks the record, if
+    /// there is one, before the sketch; every record after it is inexact too,
+    /// until one sets the count anew (a compaction or overwrite that knows it).
+    /// The count is distrusted on any instance that finds them, not only one
+    /// whose writes are admitted now: a writer whose lease is suspended at open
+    /// writes again on renewal without opening again, and a reader has no
+    /// better count to trust.
     async fn schedule_unsketched_files_sketch(&self) {
         if !self.data_in_object_native_location() || self.is_maintenance_closed() {
             return;
         }
-        match self
-            .catalog
-            .unsketched_files(&self.table_metadata.table_id)
-            .await
+        let table_id = &self.table_metadata.table_id;
+        // Unknown is treated as found: the count is distrusted until a
+        // record proves it.
+        let unsketched = !matches!(
+            self.catalog.unsketched_files(table_id).await,
+            Ok(keys) if keys.is_empty()
+        );
+        if !unsketched
+            && matches!(
+                self.catalog.row_count_misses_rows(table_id).await,
+                Ok(false)
+            )
         {
-            Ok(keys) if keys.is_empty() => return,
-            // Unknown is treated as found: the count is distrusted until a
-            // record proves it.
-            Ok(_) | Err(_) => self.arm_row_count_taint_retry(),
+            return;
         }
+        self.arm_row_count_taint_retry();
         let table = self.clone_for_write();
         tokio::spawn(async move {
             let _running = MaintenanceTickRunning::enter(&table.maintenance_ticks_running);
@@ -44880,9 +45039,12 @@ impl CayenneTableProvider {
         }
 
         // A scan through this session captures the table as it is now, never a
-        // view reused across later writes.
+        // view reused across later writes. A checkpoint that makes room for a
+        // change batch rebuilds as part of that batch.
         let ctx = SessionContext::new_with_config_rt(
-            util::session_state::session_config().with_extension(Arc::new(CurrentScanView)),
+            util::session_state::session_config()
+                .with_extension(Arc::new(CurrentScanView))
+                .with_extension(Arc::new(CapturePartOfABatch)),
             Arc::clone(self.context.runtime_env()),
         );
         let session_state = Arc::new(ctx.state());
@@ -52256,6 +52418,7 @@ impl CayenneTableProvider {
         let listing_fence_wait_start = Instant::now();
         let _fence = self.listing_fence.read().await;
         self.record_listing_fence_wait_duration(listing_fence_wait_start.elapsed());
+        let batches_before = self.scan_view_cache.batches.marker();
         let scan_input_version = self.scan_input_version.load(Ordering::Acquire);
 
         // Capture EVERY shard's in-memory CDC tier with a per-shard atomic `ArcSwap`
@@ -52412,8 +52575,12 @@ impl CayenneTableProvider {
             )
         };
 
+        let (_, partly_visible_before) = batches_before;
+        let whole_batches =
+            !partly_visible_before && self.scan_view_cache.batches.marker() == batches_before;
         Ok(RawScanInput {
             scan_input_version,
+            whole_batches,
             mem_tier_shards,
             maintained_aggregate_epoch,
             deletion_snapshot,
@@ -52851,7 +53018,7 @@ impl CayenneTableProvider {
                 // a view kept only when younger than a whole period could be
                 // reused at one round and expire before the next.
                 provider
-                    .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true)
+                    .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true, false)
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string())
@@ -53078,7 +53245,212 @@ impl CayenneTableProvider {
         &self,
         reuse: ScanViewReuse,
     ) -> datafusion_common::Result<Arc<ScanView>> {
-        self.scan_view_confirming_head(reuse, false).await
+        self.scan_view_confirming_head(reuse, false, false).await
+    }
+
+    /// The view a query on `state` reads, given what [`Self::prepare_scan`]
+    /// returned for it. It holds no change batch in part, except for a scan a
+    /// batch may be waiting for: one under `write_lock` (an UPDATE rereading
+    /// its rows), one of the batch itself ([`PartlyVisibleBatch::within`]), or
+    /// one on a [`CapturePartOfABatch`] session.
+    async fn scan_view_for_query(
+        &self,
+        state: &dyn Session,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+    ) -> datafusion_common::Result<Arc<ScanView>> {
+        let part_of_the_batch = PART_OF_A_BATCH
+            .try_with(|cache| Arc::ptr_eq(cache, &self.scan_view_cache))
+            .unwrap_or(false);
+        let reuse = if part_of_the_batch {
+            // An older view can miss what the batch wrote.
+            ScanViewReuse::UntilInvalidated
+        } else {
+            reuse
+        };
+        let whole_batches = !part_of_the_batch
+            && !super::write_lock_held::holds(&self.write_lock)
+            && state
+                .config()
+                .get_extension::<CapturePartOfABatch>()
+                .is_none();
+        self.scan_view_confirming_head(reuse, confirm_head, whole_batches)
+            .await
+    }
+
+    /// Wait until no change batch is partly visible, and keep the next one from
+    /// becoming so while the returned guard is held.
+    async fn wait_for_whole_batches(
+        &self,
+    ) -> datafusion_common::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let whole = &self.scan_view_cache.batches.whole;
+        if let Ok(guard) = Arc::clone(whole).try_read_owned() {
+            return Ok(guard);
+        }
+        let started = Instant::now();
+        let waited =
+            tokio::time::timeout(BatchVisibility::MAX_WAIT, Arc::clone(whole).read_owned()).await;
+        tracing::debug!(
+            target: "cayenne::batch_visibility",
+            table = self.table_metadata.table_name.as_str(),
+            elapsed_us = started.elapsed().as_micros(),
+            "A query waited for a change batch to be wholly visible"
+        );
+        waited.map_err(|_| {
+            DataFusionError::Execution(format!(
+                "Failed to query table {}: a batch of source changes has been partly applied for more than {} s, and reading the table now would return only part of it. Retry the query. If this repeats, check the log for what holds up writes to this table.",
+                self.table_metadata.table_name,
+                BatchVisibility::MAX_WAIT.as_secs()
+            ))
+        })
+    }
+
+    /// Capture the table for the queries that arrive while the next change
+    /// batch is partly visible ([`Self::show_batch_whole`]), before that batch
+    /// changes anything.
+    ///
+    /// `None` when no query has read the table lately, so that a table nobody
+    /// queries does not pay for it, or when the table did not hold still for a
+    /// capture. Queries then wait for the batch.
+    pub async fn capture_before_batch(&self) -> Option<BeforeBatch> {
+        const ATTEMPTS: usize = 3;
+        let latest = self.scan_view_cache.latest_complete.load_full()?;
+        let write_turnover = self.write_admission.turnover();
+        let version = self.scan_input_version.load(Ordering::Acquire);
+        if let Some((structural, ())) = self.structural_version.read_validated(|| ())
+            && latest.serves(
+                ScanViewReuse::UntilInvalidated,
+                true,
+                (version, version),
+                structural,
+                Instant::now(),
+            )
+        {
+            return Some(BeforeBatch {
+                raw: latest.view.raw.clone(),
+                structural_version: latest.view.structural_version,
+                order: latest.order,
+                captured_at: latest.captured_at,
+                write_turnover,
+            });
+        }
+        drop(latest);
+        let started = Instant::now();
+        for _ in 0..ATTEMPTS {
+            let write_turnover = self.write_admission.turnover();
+            let captured_at = Instant::now();
+            let boot_ns = crate::boot_clock::now_ns();
+            let captured = self
+                .structural_version
+                .read_validated_async(|| self.capture_raw_scan_input())
+                .await;
+            match captured {
+                Some((structural_version, Ok(raw)))
+                    if raw.whole_batches
+                        && raw.scan_input_version
+                            == self.scan_input_version.load(Ordering::Acquire) =>
+                {
+                    raw.scan_guard.files_current_at(boot_ns);
+                    tracing::debug!(
+                        target: "cayenne::batch_visibility",
+                        table = self.table_metadata.table_name.as_str(),
+                        elapsed_us = started.elapsed().as_micros(),
+                        "Captured the table before a change batch"
+                    );
+                    return Some(BeforeBatch {
+                        order: raw.scan_input_version,
+                        raw,
+                        structural_version,
+                        captured_at,
+                        write_turnover,
+                    });
+                }
+                Some((_, Err(error))) => {
+                    tracing::debug!(
+                        table = self.table_metadata.table_name.as_str(),
+                        %error,
+                        "Could not capture the table before a change batch; queries wait for the batch"
+                    );
+                    return None;
+                }
+                Some((_, Ok(_))) | None => tokio::task::yield_now().await,
+            }
+        }
+        None
+    }
+
+    /// Whether a query that asked at `requested_at` may read `before` now. A
+    /// structural change can have removed its files. It holds every write but
+    /// the batch until another one begins or ends; after that, only a query
+    /// that may read a view of its age can use it.
+    fn serves_before_batch(
+        &self,
+        before: &BeforeBatch,
+        reuse: ScanViewReuse,
+        requested_at: Instant,
+    ) -> bool {
+        self.structural_version
+            .read_validated(|| ())
+            .is_some_and(|(structural, ())| structural == before.structural_version)
+            && (before.write_turnover == self.write_admission.turnover()
+                || matches!(
+                    reuse,
+                    ScanViewReuse::WithinLag(lag)
+                        if requested_at.saturating_duration_since(before.captured_at) <= lag
+                ))
+    }
+
+    /// Where a query that must not read part of a change batch captures its
+    /// view. With `between_batches`, it captures the table as it is only while
+    /// no batch can become partly visible.
+    async fn capture_from(
+        &self,
+        reuse: ScanViewReuse,
+        requested_at: Instant,
+        between_batches: bool,
+    ) -> datafusion_common::Result<CaptureFrom> {
+        match self.scan_view_cache.batches.partly_visible() {
+            Some(PartlyVisible {
+                before: Some(before),
+                ..
+            }) if self.serves_before_batch(&before, reuse, requested_at) => {
+                Ok(CaptureFrom::BeforeBatch(before))
+            }
+            None if !between_batches => Ok(CaptureFrom::WholeTable),
+            Some(_) | None => Ok(CaptureFrom::TableBetweenBatches(
+                self.wait_for_whole_batches().await?,
+            )),
+        }
+    }
+
+    /// Keep queries from reading part of the change batch about to be applied,
+    /// whose parts become visible one after another. Until the returned guard
+    /// is dropped, queries read `before`, or wait for the batch, up to
+    /// [`BatchVisibility::MAX_WAIT`], when they cannot.
+    ///
+    /// While the batch holds the guard, it scans the table only inside
+    /// [`PartlyVisibleBatch::within`]: any other scan of its own would wait for
+    /// the batch.
+    pub async fn show_batch_whole(&self, before: Option<BeforeBatch>) -> PartlyVisibleBatch {
+        let batches = &self.scan_view_cache.batches;
+        let whole = Arc::clone(&batches.whole).write_owned().await;
+        let write_turnover = self.write_admission.turnover();
+        let shown_at = Instant::now();
+        {
+            let mut state = batches.state.lock();
+            state.shown += 1;
+            state.partly_visible = Some(PartlyVisible {
+                whole_at: shown_at,
+                write_turnover,
+                before: before.map(Arc::new),
+            });
+        }
+        PartlyVisibleBatch {
+            cache: Arc::clone(&self.scan_view_cache),
+            table: self.table_metadata.table_name.clone(),
+            shown_at,
+            _whole: whole,
+        }
     }
 
     /// [`Self::scan_view_at_current_input`], and with `confirm_head` a view
@@ -53091,10 +53463,14 @@ impl CayenneTableProvider {
     /// it gave up. Only the query path and the
     /// replica's background refresh confirm: maintenance does not run on a
     /// replica, and may hold `write_lock`, which a reload takes.
+    ///
+    /// With `whole_batches`, the view holds no change batch in part (see
+    /// [`BatchVisibility`]).
     async fn scan_view_confirming_head(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
+        whole_batches: bool,
     ) -> datafusion_common::Result<Arc<ScanView>> {
         let requested_at = Instant::now();
         // A write that holds this table's `write_lock` and reads the table (an
@@ -53115,6 +53491,19 @@ impl CayenneTableProvider {
         if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
             return Ok(view);
         }
+        // While a batch is partly visible, a view that was fresh enough when
+        // the table was last whole still is, unless another write moved it.
+        if whole_batches
+            && let Some(partly_visible) = self.scan_view_cache.batches.partly_visible()
+            && partly_visible.write_turnover == self.write_admission.turnover()
+            && let Some(view) = self.try_reuse_scan_view(
+                reuse,
+                confirm_head,
+                requested_at.min(partly_visible.whole_at),
+            )
+        {
+            return Ok(view);
+        }
 
         #[cfg(test)]
         {
@@ -53124,26 +53513,35 @@ impl CayenneTableProvider {
             }
         }
         let mut attempts = 0;
+        let mut retry = false;
         loop {
+            let from = if whole_batches {
+                self.capture_from(reuse, requested_at, retry).await?
+            } else {
+                CaptureFrom::Table
+            };
             if let Some(view) = self
-                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts)
+                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts, from)
                 .await?
             {
                 return Ok(view);
             }
+            retry = true;
             self.structural_version.wait_until_stable().await;
         }
     }
 
-    /// Returns `None` to retry after a replica index load or a structural
-    /// mutation. A writer may need build admission, so the caller waits for
-    /// structural stability outside this scope.
+    /// Returns `None` to retry after a replica index load, a structural
+    /// mutation, or a capture that holds part of a change batch it must not. A
+    /// writer may need build admission, so the caller waits for structural
+    /// stability outside this scope.
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
         requested_at: Instant,
         attempts: &mut u32,
+        from: CaptureFrom,
     ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
         // current input after admission, and can reuse a view completed while
@@ -53180,7 +53578,19 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
-        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
+        let whole_table = matches!(from, CaptureFrom::WholeTable);
+        let (mut between_batches, before) = match from {
+            CaptureFrom::Table | CaptureFrom::WholeTable => (None, None),
+            CaptureFrom::TableBetweenBatches(guard) => (Some(guard), None),
+            CaptureFrom::BeforeBatch(before) => (None, Some(before)),
+        };
+        let fresh_at = match &before {
+            Some(before) if before.write_turnover == self.write_admission.turnover() => {
+                requested_at.min(before.captured_at)
+            }
+            _ => requested_at,
+        };
+        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, fresh_at) {
             return Ok(Some(view));
         }
         // Keep the copy's catalog state stable across the reload and the raw
@@ -53209,6 +53619,7 @@ impl CayenneTableProvider {
             drop(reload_guard);
             if strict && let HeadConfirmation::Loading(completion) = confirmed {
                 drop(late_arrival_view.take());
+                drop(between_batches.take());
                 drop(build_permit);
                 Self::wait_replica_index(completion).await;
                 return Ok(None);
@@ -53231,13 +53642,18 @@ impl CayenneTableProvider {
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
             // completed in between pass for already included.
-            let captured_at = confirmed_at.map_or_else(Instant::now, |read| read.sent_at);
+            let captured_at = match &before {
+                Some(before) => before.captured_at,
+                None => confirmed_at.map_or_else(Instant::now, |read| read.sent_at),
+            };
             // When the captured files were known current: when a head read
             // that this capture follows was sent, or, on the instance that
             // writes the table, now, its own state being the head. A capture
             // of a table that serves another instance's writes without a head
             // read proves nothing.
             let files_current_at = match confirmed_at {
+                // Recorded when it was captured.
+                _ if before.is_some() => None,
                 Some(read) => read.boot_ns,
                 None if !self.serves_from_writer() => crate::boot_clock::now_ns(),
                 None => None,
@@ -53248,18 +53664,26 @@ impl CayenneTableProvider {
                 view.raw.scan_guard.files_current_at(files_current_at);
                 view
             };
-            let (structural_version, raw) = match self
-                .structural_version
-                .read_validated_async(|| async {
-                    let capture = self.capture_raw_scan_input();
-                    if confirm_head && let Some(view) = self.replica_catalog_view.load_full() {
-                        view.scope(capture).await
-                    } else {
-                        capture.await
-                    }
-                })
-                .await
-            {
+            let capture = async {
+                if let Some(before) = &before {
+                    // Build admission can take long enough for a write to
+                    // outdate the capture, or to remove its files.
+                    return self
+                        .serves_before_batch(before, reuse, requested_at)
+                        .then(|| (before.structural_version, Ok(before.raw.clone())));
+                }
+                self.structural_version
+                    .read_validated_async(|| async {
+                        let capture = self.capture_raw_scan_input();
+                        if confirm_head && let Some(view) = self.replica_catalog_view.load_full() {
+                            view.scope(capture).await
+                        } else {
+                            capture.await
+                        }
+                    })
+                    .await
+            };
+            let (structural_version, raw) = match capture.await {
                 Some((v0, Ok(raw))) => (v0, raw),
                 Some((_v0, Err(error))) => return Err(error),
                 None => {
@@ -53278,8 +53702,11 @@ impl CayenneTableProvider {
             #[cfg(test)]
             self.run_test_post_scan_input_capture_hook().await;
 
-            let order_after = self.scan_input_version.load(Ordering::Acquire);
-            if raw.scan_input_version != order_after {
+            let order_after = match &before {
+                Some(before) => before.order,
+                None => self.scan_input_version.load(Ordering::Acquire),
+            };
+            if before.is_none() && raw.scan_input_version != order_after {
                 if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
@@ -53299,7 +53726,11 @@ impl CayenneTableProvider {
                 }
             }
 
+            if whole_table && !raw.whole_batches {
+                return Ok(None);
+            }
             drop(late_arrival_view.take());
+            drop(between_batches.take());
             let key = raw.key(structural_version);
             let order = order_after;
 
@@ -65130,7 +65561,7 @@ impl CayenneTableProvider {
             self.last_query_ns
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
-        let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
+        let scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view
         // captured on that fence may hold state the catalog no longer has.
@@ -102703,6 +103134,219 @@ mod tests {
             vec![(7, 11), (8, 20)],
             "the matching file-resident row is incremented and the other row is unchanged"
         );
+    }
+
+    /// While a change batch is partly visible, a scan the batch may be waiting
+    /// for reads the table as it is instead of waiting: one that holds
+    /// `write_lock`, and the maintained-aggregate rebuild a checkpoint runs to
+    /// make room for the batch. The view either captures is not reused.
+    #[tokio::test]
+    async fn scans_a_partly_visible_batch_may_wait_for_do_not_wait_for_it() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_maintained_aggregates(
+            "partly_visible_batch",
+            ctx.runtime_env(),
+            vec![id_count_sum_spec()],
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(schema, &[7], &[10])).await;
+
+        let partly_visible = provider.show_batch_whole(None).await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(schema, &[8], &[20])).await;
+        let limit = std::time::Duration::from_secs(15);
+        let write_guard = Arc::new(provider.write_lock_arc().lock_owned().await);
+        let under_the_lock =
+            crate::provider::write_lock_held::scope(write_guard, scan_id_values(&provider));
+        assert_eq!(
+            tokio::time::timeout(limit, under_the_lock)
+                .await
+                .expect("a scan under write_lock does not wait for the batch"),
+            vec![(7, 10), (8, 20)]
+        );
+        tokio::time::timeout(
+            limit,
+            provider.rebuild_maintained_aggregates_from_visible_state(),
+        )
+        .await
+        .expect("the rebuild does not wait for the batch")
+        .expect("rebuild");
+        let published = provider.scan_view_cache.latest_complete.load_full();
+        assert!(
+            published.is_none_or(|published| published.view.raw.whole_batches),
+            "a view captured while the batch was partly visible is not published"
+        );
+        drop(partly_visible);
+        assert_eq!(scan_id_values(&provider).await, vec![(7, 10), (8, 20)]);
+        assert!(
+            provider
+                .scan_view_cache
+                .latest_complete
+                .load_full()
+                .is_some(),
+            "a view captured afterwards is"
+        );
+    }
+
+    /// While a change batch is partly visible, queries read the table from
+    /// before it at once, and a user's write that is acknowledged meanwhile
+    /// makes them wait for the whole batch instead of missing it, unless they
+    /// may read a view of that age.
+    #[tokio::test]
+    async fn queries_read_the_table_from_before_a_partly_visible_batch() {
+        let lagged = ScanViewReuse::WithinLag(std::time::Duration::from_secs(600));
+        for reuse in [
+            ScanViewReuse::WithinLag(std::time::Duration::ZERO),
+            ScanViewReuse::UntilInvalidated,
+            lagged,
+        ] {
+            let ctx = SessionContext::new();
+            let (mut provider, _catalog, _tmp) =
+                create_append_only_table("before_batch", ctx.runtime_env()).await;
+            provider.scan_view_reuse = reuse;
+            let schema = Arc::clone(&provider.table_metadata.schema);
+            assert!(
+                provider.capture_before_batch().await.is_none(),
+                "nobody queries the table yet"
+            );
+            insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[7], &[10])).await;
+            assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+
+            let permit = provider.admit_write().expect("admit the batch");
+            let before = provider.capture_before_batch().await;
+            assert!(before.is_some(), "the table was just queried");
+            let shown = provider.show_batch_whole(before).await;
+            permit
+                .within(insert_batch(
+                    &provider,
+                    id_value_batch(Arc::clone(&schema), &[8], &[20]),
+                ))
+                .await;
+            let limit = std::time::Duration::from_secs(15);
+            for _ in 0..2 {
+                assert_eq!(
+                    tokio::time::timeout(limit, scan_id_values(&provider))
+                        .await
+                        .expect("a query does not wait for the batch"),
+                    vec![(7, 10)],
+                    "{reuse:?}"
+                );
+            }
+
+            insert_batch(&provider, id_value_batch(schema, &[9], &[30])).await;
+            if reuse == lagged {
+                assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+                provider.scan_view_cache.latest_complete.store(None);
+                assert_eq!(
+                    tokio::time::timeout(limit, scan_id_values(&provider))
+                        .await
+                        .expect("what the batch captured is not too old for this query"),
+                    vec![(7, 10)]
+                );
+            }
+            // What a transaction or a read of its own writes asks for.
+            let current = SessionContext::new_with_config(
+                util::session_state::session_config().with_extension(Arc::new(CurrentScanView)),
+            );
+            let state = if reuse == lagged { &current } else { &ctx }.state();
+            let mut waiting = std::pin::pin!(provider.scan(&state, None, &[], None));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(300), waiting.as_mut())
+                    .await
+                    .is_err(),
+                "{reuse:?}: a query after a user's write waits for the batch"
+            );
+            drop(shown);
+            let plan = waiting.await.expect("scan");
+            let rows = collect(plan, ctx.task_ctx()).await.expect("collect");
+            assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        }
+    }
+
+    /// What a change batch captures for the queries that arrive meanwhile holds
+    /// every write acknowledged before it, also when queries reuse older views,
+    /// and is not read once a structural change can have removed its files.
+    #[tokio::test]
+    async fn the_table_from_before_a_batch_is_current_and_not_read_without_its_files() {
+        let ctx = SessionContext::new();
+        let (mut provider, _catalog, _tmp) =
+            create_append_only_table("captured_before", ctx.runtime_env()).await;
+        provider.scan_view_reuse = ScanViewReuse::WithinLag(std::time::Duration::from_secs(600));
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[7], &[10])).await;
+        assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+        insert_batch(&provider, id_value_batch(schema, &[8], &[20])).await;
+
+        let before = provider.capture_before_batch().await.expect("captured");
+        assert_eq!(
+            before.order,
+            provider.scan_input_version.load(Ordering::Acquire),
+            "the capture holds the acknowledged write the reused view misses"
+        );
+        let shown = provider.show_batch_whole(Some(before)).await;
+        let current = SessionContext::new_with_config(
+            util::session_state::session_config().with_extension(Arc::new(CurrentScanView)),
+        );
+        let state = current.state();
+        let building = Arc::clone(&provider.scan_view_cache.build_lock)
+            .lock_owned()
+            .await;
+        let mut waiting = std::pin::pin!(provider.scan(&state, None, &[], None));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(provider.structural_version.begin_mutation());
+        drop(building);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), waiting.as_mut())
+                .await
+                .is_err(),
+            "the query waits for the batch instead of reading files that can be gone"
+        );
+        drop(shown);
+        let plan = waiting.await.expect("scan");
+        let rows = collect(plan, ctx.task_ctx()).await.expect("collect");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    }
+
+    /// A query waits for a partly visible batch only so long, and is let go as
+    /// soon as the batch is dropped, finished or not.
+    #[tokio::test]
+    async fn a_query_waits_for_a_stalled_batch_only_so_long() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_append_only_table("stalled_batch", ctx.runtime_env()).await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(schema, &[7], &[10])).await;
+
+        let stalled = provider.show_batch_whole(None).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let error = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect_err("the query must not read part of the batch");
+        assert_eq!(started.elapsed().as_secs(), 30);
+        tokio::time::resume();
+        assert!(
+            error.to_string().contains(
+                "Failed to query table stalled_batch: a batch of source changes has been partly \
+                 applied for more than 30 s"
+            ),
+            "{error}"
+        );
+
+        let state = ctx.state();
+        let mut waiting = std::pin::pin!(provider.scan(&state, None, &[], None));
+        assert!(
+            futures::poll!(waiting.as_mut()).is_pending(),
+            "the query waits for the batch"
+        );
+        drop(stalled);
+        tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
+            .await
+            .expect("a dropped batch lets the query go")
+            .expect("scan");
+        assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
     }
 
     /// `write_cdc_pipelined` stages a `CurrentSnapshot` append and `finish`
