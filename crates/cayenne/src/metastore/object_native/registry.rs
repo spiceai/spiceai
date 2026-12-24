@@ -2146,7 +2146,10 @@ impl ObjectNativeCatalog {
         let domain = self.for_table(table_id);
         // Its outcome does not matter here: a change that failed will never
         // commit, and a log stopped by an unknown outcome is read back below.
-        if let Err(error) = domain.group_flush(Some(table_id), None).await {
+        if let Err(error) = domain
+            .group_flush(Some(table_id), super::group_commit::Flush::All)
+            .await
+        {
             tracing::debug!(
                 table_id,
                 %error,

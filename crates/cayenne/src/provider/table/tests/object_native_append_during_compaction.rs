@@ -1875,6 +1875,72 @@ async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
     reads_the_same_until_folded(&placed, &expected).await;
 }
 
+/// A write whose own changes have committed acknowledges without waiting for the
+/// record a keyed table's pass left to join a commit, and begins no commit for
+/// it: acknowledgements that keep arriving leave the record to its pass, which
+/// commits it once no write has carried it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_commit_not_awaited", shape).await;
+    let provider = &placed.provider;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    let source = provider.get_current_snapshot_id();
+    let committed = Arc::new(AtomicBool::new(false));
+    let acknowledged = Arc::new(AtomicU64::new(0));
+    let buffered_at = Arc::new(parking_lot::Mutex::new(None));
+    let acknowledger = provider.clone_for_write();
+    let (stop, count, began) = (
+        Arc::clone(&committed),
+        Arc::clone(&acknowledged),
+        Arc::clone(&buffered_at),
+    );
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            *began.lock() = Some(std::time::Instant::now());
+            tokio::spawn(async move {
+                // Past the instant between the buffering and the wait to join.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                while !stop.load(Ordering::SeqCst) {
+                    acknowledger
+                        .catalog
+                        .commit_pending_for(acknowledger.table_id())
+                        .await
+                        .expect("acknowledge");
+                    count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        })
+    }));
+    let waited = Arc::new(parking_lot::Mutex::new(None));
+    let (done, pass_waited) = (Arc::clone(&committed), Arc::clone(&waited));
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            done.store(true, Ordering::SeqCst);
+            *pass_waited.lock() = buffered_at.lock().map(|at| at.elapsed());
+        })
+    }));
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    let waited = waited.lock().expect("the pass committed its record");
+    assert!(
+        waited >= super::super::IN_PLACE_COMMIT_JOINS_FOR,
+        "an acknowledgement committed the pass's record after {waited:?}"
+    );
+    assert!(
+        acknowledged.load(Ordering::SeqCst) > 0,
+        "premise: writes acknowledged while the record was left to join"
+    );
+    reads_the_same_until_folded(&placed, &rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)).await;
+}
+
 /// A query that arrives while a change batch is partly visible reads the table as
 /// it was captured before the batch. A keyed table's pass that commits in place
 /// meanwhile leaves that capture readable: it names the files the pass merged,

@@ -20,6 +20,7 @@ use super::{
     super::actions,
     Domain,
     domain::{BlobHold, Blobs, inline_table_stats, table_stats_action},
+    group_commit::Flush,
     invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
     validate_uuid,
@@ -52,11 +53,11 @@ impl MetadataCatalog for Domain {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.group_flush(None, None).await
+        self.group_flush(None, Flush::All).await
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.group_flush(Some(table_id), None).await
+        self.group_flush(Some(table_id), Flush::Acknowledged).await
     }
 
     async fn commit_pending_for_joining(
@@ -65,7 +66,8 @@ impl MetadataCatalog for Domain {
         join_for: std::time::Duration,
     ) -> CatalogResult<()> {
         let begin_at = tokio::time::Instant::now() + join_for;
-        self.group_flush(Some(table_id), Some(begin_at)).await
+        self.group_flush(Some(table_id), Flush::Joining(begin_at))
+            .await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {

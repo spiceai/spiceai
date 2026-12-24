@@ -278,6 +278,9 @@ struct Inner {
     pending: Vec<Pending>,
     /// The changes the commit in flight carries, while the head writer is lent to it.
     in_flight: Option<group_commit::InFlight>,
+    /// The buffered changes whose scope lets them join a commit another flush
+    /// begins, by id, and until when ([`group_commit::Flush::Joining`]).
+    joining: std::collections::BTreeMap<u64, tokio::time::Instant>,
     /// The committed state, while [`Self::reader`] holds changes that have not
     /// committed yet; `None` when it holds none. Reads that readers share are
     /// served from it, so no reader sees a change before its commit.

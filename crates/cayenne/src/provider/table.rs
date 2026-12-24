@@ -33480,41 +33480,34 @@ impl CayenneTableProvider {
         self.current_sorted_snapshot.store(Arc::new(None));
         let outcome = CommitOutcomeGuard::arm(self);
         let receipts = crate::catalog::CommitReceipts::default();
-        let buffered = receipts
-            .within(crate::catalog::with_deferred_commits(
-                self.catalog.commit_replace_files(
-                    &self.table_metadata.table_id,
-                    source_snapshot_id,
-                    &picked,
-                    &retired_ids,
-                    crate::catalog::SnapshotManifest {
-                        files: &outputs,
-                        full_text_runs: &full_text_runs,
-                        lookup_runs: &lookup_runs,
-                    },
-                ),
-            ))
-            .await;
-        let committed = match buffered {
-            // A held writer cannot commit, so there is no commit to join.
-            Ok(()) if append_only => {
-                receipts
-                    .within(
-                        self.catalog
-                            .commit_pending_for(&self.table_metadata.table_id),
+        // The commit runs in the scope that buffered the record, so the catalog
+        // can tell the record from the changes of the writes beside it.
+        let committed = receipts
+            .within(crate::catalog::with_deferred_commits(async {
+                let table_id = &self.table_metadata.table_id;
+                self.catalog
+                    .commit_replace_files(
+                        table_id,
+                        source_snapshot_id,
+                        &picked,
+                        &retired_ids,
+                        crate::catalog::SnapshotManifest {
+                            files: &outputs,
+                            full_text_runs: &full_text_runs,
+                            lookup_runs: &lookup_runs,
+                        },
                     )
-                    .await
-            }
-            Ok(()) => {
-                receipts
-                    .within(self.catalog.commit_pending_for_joining(
-                        &self.table_metadata.table_id,
-                        IN_PLACE_COMMIT_JOINS_FOR,
-                    ))
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+                    .await?;
+                if append_only {
+                    // A held writer cannot commit, so there is no commit to join.
+                    self.catalog.commit_pending_for(table_id).await
+                } else {
+                    self.catalog
+                        .commit_pending_for_joining(table_id, IN_PLACE_COMMIT_JOINS_FOR)
+                        .await
+                }
+            }))
+            .await;
         #[cfg(test)]
         self.run_test_in_place_committed_hook().await;
         if let Err(error) = committed {
