@@ -24579,6 +24579,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "anyhow",
  "arrow-schema",
+ "arrow_tools",
  "async-trait",
  "bytes",
  "cpu-budget",

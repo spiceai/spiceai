@@ -2950,19 +2950,10 @@ fn batch_uncompressed_bytes(batch: &RecordBatch) -> DFResult<u64> {
     // of how many rows the slice actually covers. That over-counts the size-based
     // file-roll heuristic and rolls output files far below the target size (it
     // multiplied the merge's file count under DataFusion 54, where the merge
-    // read hands the writer such sliced sub-batches). `get_slice_memory_size`
-    // counts only the portion of each buffer the slice references, so the
-    // estimate scales with the rows actually written.
-    let mut total: usize = 0;
-    for column in batch.columns() {
-        let slice_bytes = column
-            .to_data()
-            .get_slice_memory_size()
-            .map_err(|e| exec_datafusion_err!("Failed to measure sink batch slice size: {e}"))?;
-        total = total.checked_add(slice_bytes).ok_or_else(|| {
-            exec_datafusion_err!("RecordBatch slice size overflow while sizing sink output")
-        })?;
-    }
+    // read hands the writer such sliced sub-batches). `slice_memory_size`
+    // counts only what the slice references, so the estimate scales with the
+    // rows actually written.
+    let total = arrow_tools::record_batch::slice_memory_size(batch);
     u64::try_from(total)
         .map_err(|_| exec_datafusion_err!("RecordBatch slice size does not fit in u64: {total}"))
 }
@@ -3043,6 +3034,7 @@ mod tests {
     use datafusion::arrow::array::Int8Array;
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::array::RecordBatch;
+    use datafusion::arrow::array::StringViewArray;
     use datafusion::assert_batches_sorted_eq;
     use datafusion::datasource::DefaultTableSource;
     use datafusion::logical_expr::Expr;
@@ -3086,6 +3078,7 @@ mod tests {
     use crate::persistent::sink::ShardSpec;
     use crate::persistent::sink::WriteOutputOptions;
     use crate::persistent::sink::WrittenFile;
+    use crate::persistent::sink::batch_uncompressed_bytes;
     use crate::persistent::sink::finish_file_writer;
     use crate::persistent::sink::get_record_batch_memory_size;
     use crate::persistent::sink::range_partition;
@@ -3410,6 +3403,24 @@ mod tests {
         Ok(())
     }
 
+    /// A slice of string views keeps its parent's value buffers. It weighs what its own
+    /// values weigh, so writing a large batch in slices does not roll a file per slice.
+    #[test]
+    fn a_slice_of_string_views_weighs_its_own_values() -> anyhow::Result<()> {
+        let values = StringViewArray::from_iter_values((0..100).map(|i| format!("{i:01000}")));
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "v",
+                DataType::Utf8View,
+                false,
+            )])),
+            vec![Arc::new(values)],
+        )?;
+        // Two 16-byte views and two 1000-byte values.
+        assert_eq!(batch_uncompressed_bytes(&batch.slice(40, 2))?, 2032);
+        Ok(())
+    }
+
     /// Reproduction by <https://github.com/vortex-data/vortex/issues/4315>.
     /// Uses a 1MB target file size to exercise file splitting behavior.
     ///
@@ -3418,7 +3429,7 @@ mod tests {
     /// data (5 MiB -> 5, 10 MiB -> ~9 after the writer recalibrates its size
     /// estimate from the first finished file). They are intentionally lower than
     /// `bytes / target` would naively suggest: `batch_uncompressed_bytes` now
-    /// measures `get_slice_memory_size` rather than the backing buffers'
+    /// measures `slice_memory_size` rather than the backing buffers'
     /// `get_array_memory_size`, so sliced scan batches no longer over-count and
     /// roll files below the target size.
     #[rstest]

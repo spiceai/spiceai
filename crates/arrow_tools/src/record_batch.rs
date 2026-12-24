@@ -573,14 +573,13 @@ const COMPACTION_RETENTION_RATIO: usize = 2;
 const COMPACTION_MIN_RECLAIMED_BYTES: usize = 4 * 1024;
 
 /// Whether a type holds data in variadic buffers, which
-/// [`ArrayData::get_slice_memory_size`] does not walk.
+/// [`ArrayData::get_slice_memory_size`] counts whole.
 ///
-/// The view types are the ones that do: they keep their bytes in data buffers
-/// the layout does not describe, so `get_slice_memory_size` counts only their
-/// 16-byte views. A *top-level* view column is measured and compacted by the
+/// The view types are the ones that do, and slicing one keeps every data
+/// buffer. A *top-level* view column is measured and compacted by the
 /// view-specific path below; one nested inside a container is reachable by
-/// neither, so such a column would be measured as if its data buffers were
-/// free, and must be left alone rather than copied on every store for nothing.
+/// neither, so such a column would be measured as if its rows used all of its
+/// data buffers, and is left alone.
 fn contains_view_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8View | DataType::BinaryView => true,
@@ -711,11 +710,10 @@ fn reclaimable_bytes(column: &ArrayRef) -> Option<usize> {
     match column.data_type() {
         DataType::Utf8View => return view_reclaimable_bytes::<StringViewType>(column),
         DataType::BinaryView => return view_reclaimable_bytes::<BinaryViewType>(column),
-        // `rebuild_view_leaves` can copy a container's views, but nothing
-        // measures a *slice* of one: `get_slice_memory_size` counts a view's
-        // views buffer without the data it points into, and `compacted_memory_size`
-        // feeds an admission pre-check from this estimate, so guessing here would
-        // under-predict what the entry holds. A foreign one is still decoupled —
+        // `rebuild_view_leaves` can copy a container's views, but nothing here
+        // measures a *slice* of one: `get_slice_memory_size` counts all of a
+        // view's data buffers, so it finds nothing to reclaim. A foreign one is
+        // still decoupled —
         // that path runs off `columns_to_decouple`, not off this measurement.
         data_type if contains_view_type(data_type) => return None,
         // A top-level dictionary goes to `rebuild_dictionary`, and its size is
@@ -2439,11 +2437,8 @@ mod test {
     ///
     /// `rebuild_view_leaves` can copy such a column — that is what decouples one
     /// arriving over Flight — but nothing measures how much a *slice* of it
-    /// retains. `get_slice_memory_size` counts a view's views buffer without the
-    /// data it points into, and `compacted_memory_size` feeds the admission
-    /// pre-check from that estimate, so measuring the container that way would
-    /// under-predict what the entry holds. Until the per-container windowing is
-    /// written, the reclaim is passed up rather than guessed at.
+    /// retains: `get_slice_memory_size` counts all of a view's data buffers. Until
+    /// the per-container windowing is written, the reclaim is passed up.
     #[test]
     fn compact_retained_buffers_leaves_a_nested_view_column_alone() {
         let inner: ArrayRef = Arc::new(StringViewArray::from_iter_values(payloads(2_000, 4_096)));
@@ -3225,6 +3220,10 @@ pub fn buffers_in_batch(batch: &RecordBatch) -> usize {
 /// [`ArrayData::get_slice_memory_size`] counts only the part of each buffer that
 /// the slice references, so the total scales with the rows actually present.
 ///
+/// The value buffers of a string or binary view are the exception: a slice
+/// keeps them all, and Arrow counts them all. Here they count for the values the
+/// slice's views refer to.
+///
 /// The result is an accounting estimate: it saturates instead of overflowing,
 /// and a column whose size cannot be measured falls back to
 /// [`Array::get_array_memory_size`].
@@ -3232,19 +3231,72 @@ pub fn buffers_in_batch(batch: &RecordBatch) -> usize {
 pub fn slice_memory_size(batch: &RecordBatch) -> usize {
     batch.columns().iter().fold(0usize, |total, column| {
         let data = column.to_data();
-        let bytes = data
-            .get_slice_memory_size()
-            .unwrap_or_else(|_| column.get_array_memory_size());
+        let bytes = data.get_slice_memory_size().map_or_else(
+            |_| column.get_array_memory_size(),
+            |bytes| bytes.saturating_sub(unreferenced_view_bytes(&data)),
+        );
         total.saturating_add(bytes)
     })
+}
+
+/// The bytes of value buffers that `data`'s views, or those of its children,
+/// keep but do not refer to.
+fn unreferenced_view_bytes(data: &arrow::array::ArrayData) -> usize {
+    let own = match (data.data_type(), data.buffers()) {
+        (DataType::Utf8View | DataType::BinaryView, [views, values @ ..]) => {
+            let kept: usize = values.iter().map(Buffer::capacity).sum();
+            let referenced = views
+                .typed_data::<u128>()
+                .iter()
+                .skip(data.offset())
+                .take(data.len())
+                // The low 32 bits of a view are its value's length; a value of up
+                // to 12 bytes is stored in the view itself.
+                .map(|view| (view & u128::from(u32::MAX)) as usize)
+                .filter(|length| *length > 12)
+                .fold(0usize, usize::saturating_add);
+            kept.saturating_sub(referenced)
+        }
+        _ => 0,
+    };
+    data.child_data()
+        .iter()
+        .map(unreferenced_view_bytes)
+        .fold(own, usize::saturating_add)
 }
 
 #[cfg(test)]
 mod slice_memory_size_tests {
     use super::slice_memory_size;
-    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::array::{
+        ArrayRef, Int64Array, RecordBatch, StringArray, StringViewArray, StructArray,
+    };
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
+
+    /// Ten rows of 1000 bytes sliced to two hold 2000 bytes of values and two
+    /// 16-byte views, at the top level and inside a struct.
+    #[test]
+    fn a_slice_of_string_views_counts_only_the_values_it_refers_to() {
+        let views: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..10).map(|i| format!("{i}").repeat(1000)),
+        ));
+        let field = Field::new("s", DataType::Utf8View, false);
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(field.clone()),
+            Arc::clone(&views),
+        )]));
+        for column in [views, nested] {
+            let schema = Schema::new(vec![Field::new("c", column.data_type().clone(), false)]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![column]).expect("valid batch");
+            assert_eq!(slice_memory_size(&batch.slice(3, 2)), 2 * (1000 + 16));
+        }
+        // Values of up to 12 bytes are stored in the view itself.
+        let short: ArrayRef = Arc::new(StringViewArray::from_iter_values(["short", "values"]));
+        let schema = Schema::new(vec![field]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![short]).expect("valid batch");
+        assert_eq!(slice_memory_size(&batch), 2 * 16);
+    }
 
     fn parent_batch(rows: usize) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
