@@ -1348,21 +1348,27 @@ fn add_width(bytes: usize, field: &Field) -> Option<usize> {
     bytes.checked_add(width + 1)
 }
 
-/// About what one split of `config`'s files holds of the string or binary column
-/// `column`, from the size of its rows in the files' statistics.
+/// About what one split of any of `config`'s files holds of the string or binary column
+/// `column`, from the average size of a row in the file's statistics.
 fn text_split_bytes(config: &FileScanConfig, column: usize) -> usize {
-    let row_bytes = config
+    let row_bytes = |file: &PartitionedFile| {
+        let statistics = file.statistics.as_ref()?;
+        let rows = *statistics.num_rows.get_value()?;
+        let bytes = *statistics
+            .column_statistics
+            .get(column)?
+            .byte_size
+            .get_value()?;
+        // A file keeps its size when deletes leave it without rows.
+        (rows > 0).then(|| bytes.div_ceil(rows))
+    };
+    config
         .file_groups
         .iter()
         .flat_map(FileGroup::iter)
-        .map(|file| {
-            let statistics = file.statistics.as_ref()?;
-            let column = statistics.column_statistics.get(column)?;
-            let rows = *statistics.num_rows.get_value()?;
-            (rows > 0).then_some(column.byte_size.get_value()?.div_ceil(rows))
-        })
-        .try_fold(0, |widest, row_bytes| Some(row_bytes?.max(widest)));
-    text_data_block_bytes(row_bytes.filter(|row_bytes| *row_bytes > 0))
+        .map(|file| text_data_block_bytes(row_bytes(file)))
+        .max()
+        .unwrap_or_else(|| text_data_block_bytes(None))
 }
 
 /// The splits each of `streams` streams may have in flight while it waits for a
@@ -1394,7 +1400,7 @@ fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) ->
         return 0;
     };
     let rows = usize::try_from(DEFAULT_MAX_SPLIT_ROWS).unwrap_or(usize::MAX);
-    // A split ends where a data block of any column it reads ends.
+    // A split of a whole file range ends where a data block of any column it reads ends.
     let filtered = collect_columns(&filter)
         .iter()
         .filter_map(|column| table.index_of(column.name()).ok())
@@ -1715,7 +1721,7 @@ mod tests {
                          setting,
                          filter: Option<&PhysicalExprRef>,
                          output: &[&PhysicalExprRef],
-                         body_bytes: Option<usize>,
+                         bodies: &[(usize, Option<usize>)],
                          pool| {
             let mut source = VortexSource::new(
                 TableSchema::from(Arc::clone(&schema)),
@@ -1739,16 +1745,19 @@ mod tests {
                 .expect("push the projection")
                 .expect("the projected source");
             let url = ObjectStoreUrl::parse("cayenne://logs").expect("store");
-            let mut statistics = Statistics::new_unknown(&schema);
-            statistics.num_rows = Precision::Exact(1000);
-            if let Some(bytes) = body_bytes {
-                statistics.column_statistics[2].byte_size = Precision::Exact(1000 * bytes);
+            let mut config = FileScanConfigBuilder::new(url, source);
+            for (file, (rows, body_bytes)) in bodies.iter().enumerate() {
+                let mut statistics = Statistics::new_unknown(&schema);
+                statistics.num_rows = Precision::Exact(*rows);
+                if let Some(bytes) = body_bytes {
+                    statistics.column_statistics[2].byte_size = Precision::Exact(*bytes);
+                }
+                config = config.with_file(
+                    PartitionedFile::new(format!("{file}.vortex"), 100)
+                        .with_statistics(Arc::new(statistics)),
+                );
             }
-            let file =
-                PartitionedFile::new("new.vortex", 100).with_statistics(Arc::new(statistics));
-            let config = FileScanConfigBuilder::new(url, source)
-                .with_file(file)
-                .build();
+            let config = config.build();
             let mut matched = matched(
                 DataSourceExec::from_data_source(config.clone()),
                 config,
@@ -1774,32 +1783,44 @@ mod tests {
         let body_is = equals(&body, Arc::new(Literal::new(ScalarValue::from("x"))));
         let [large, small, tiny] = [7168, 512, 64];
 
-        for (expected, filter, output, body_bytes, mib) in [
-            (SPLITS_IN_FLIGHT, &id_is, &[][..], None, large),
-            (SPLITS_IN_FLIGHT, &id_is, &[&id], None, large),
-            (4, &id_is, &[&id], None, small),
+        // The rows of each file and the bytes of their bodies.
+        let logs: &[(usize, Option<usize>)] = &[(1000, Some(200 * 1000))];
+        for (expected, filter, output, bodies, mib) in [
+            (SPLITS_IN_FLIGHT, &id_is, &[][..], logs, large),
+            (SPLITS_IN_FLIGHT, &id_is, &[&id], logs, large),
+            (4, &id_is, &[&id], logs, small),
             // 18 bytes a row: 1.8 MB for a split of 100,000 rows.
-            (2, &id_is, &[&id, &time], None, small),
-            (2, &id_is, &[&time], None, small),
-            (0, &id_is, &[&id], None, tiny),
+            (2, &id_is, &[&id, &time], logs, small),
+            (2, &id_is, &[&time], logs, small),
+            (0, &id_is, &[&id], logs, tiny),
             // Text that only the filter reads: a block of 1 MiB and 8,192 rows more,
             // of at most 4 MiB, or of one row.
-            (SPLITS_IN_FLIGHT, &body_is, &[], Some(200), large),
-            (1, &body_is, &[], Some(200), small),
-            (14, &body_is, &[], Some(3000), large),
-            (14, &body_is, &[], None, large),
-            (3, &body_is, &[], Some(16 * MIB), large),
+            (SPLITS_IN_FLIGHT, &body_is, &[], logs, large),
+            (1, &body_is, &[], logs, small),
+            (14, &body_is, &[], &[(1000, Some(3000 * 1000))], large),
+            (3, &body_is, &[], &[(8, Some(8 * 16 * MIB))], large),
+            // Files without the size, and without a row left.
+            (14, &body_is, &[], &[], large),
+            (14, &body_is, &[], &[(1000, None)], large),
+            (14, &body_is, &[], &[(0, Some(200 * 1000))], large),
+            (
+                3,
+                &body_is,
+                &[],
+                &[(1000, None), (8, Some(8 * 16 * MIB))],
+                large,
+            ),
             // Text that is returned, and text a number is read from.
-            (0, &id_is, &[&body], Some(200), large),
-            (0, &id_is, &[&number], Some(200), large),
+            (0, &id_is, &[&body], logs, large),
+            (0, &id_is, &[&number], logs, large),
         ] {
             assert_eq!(
-                in_flight(true, auto, Some(filter), output, body_bytes, pool(mib)),
+                in_flight(true, auto, Some(filter), output, bodies, pool(mib)),
                 expected
             );
         }
         let read_id =
-            |remote, setting, filter| in_flight(remote, setting, filter, &[&id], None, pool(large));
+            |remote, setting, filter| in_flight(remote, setting, filter, &[&id], logs, pool(large));
         assert_eq!(read_id(true, auto, None), 0);
         assert_eq!(read_id(false, auto, Some(&id_is)), 0);
         for set in [ScanConcurrency::Off, ScanConcurrency::Explicit(2)] {
@@ -1811,7 +1832,7 @@ mod tests {
                 auto,
                 Some(&id_is),
                 &[&id],
-                None,
+                logs,
                 Arc::new(NoLimitKnown)
             ),
             0
