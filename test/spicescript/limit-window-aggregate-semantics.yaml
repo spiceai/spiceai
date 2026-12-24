@@ -5,8 +5,9 @@ description: >
   rows away that the rest of the query needs: a window counts all rows and
   groups, `DISTINCT` over the `min` of each group returns as many values as the
   limit asks for, and row numbers ordered by a `UNION ALL` arm's constant or by
-  a grouping set's key follow that order. The tables are multi-file Parquet, read
-  in place and accelerated into Cayenne.
+  a grouping set's key follow that order. The `min` and `max` of floats put
+  `NaN` above `Infinity`, with and without a limit. The tables are Parquet
+  files, read in place and accelerated into Cayenne.
 
 sources:
   lake: { kind: files }
@@ -128,3 +129,39 @@ steps:
       FROM (SELECT * FROM t WHERE id < 30000 UNION ALL SELECT * FROM t WHERE id >= 30000) LIMIT 1000
     contains: ['SortExec: expr=[grp@1 ASC NULLS LAST, id@0 ASC NULLS LAST]']
     omits: ['TopK(']
+
+  # A group of only `Infinity` has that `min`, and a `NaN` is above it.
+  - query: >-
+      SELECT x, min(v) AS lo, max(v) AS hi FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) GROUP BY x ORDER BY x
+  - query: >-
+      SELECT id % 5 AS k, min(v) AS lo, max(v) AS hi FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) GROUP BY id % 5 ORDER BY k
+  # Under a limit, a `NaN` at the last id loses the ascending `min`, and one at
+  # the first id wins the descending `max`.
+  - query: >-
+      SELECT id, min(CASE id WHEN 40 THEN CAST('NaN' AS DOUBLE) ELSE CAST(id AS DOUBLE) END) AS m
+      FROM few GROUP BY id ORDER BY m LIMIT 1
+  - query: >-
+      SELECT id, max(CASE id WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 40 THEN CAST('Infinity' AS DOUBLE) ELSE CAST(id AS DOUBLE) END) AS m
+      FROM few GROUP BY id ORDER BY m DESC NULLS LAST LIMIT 1
+  # The rows with a `NaN` are one group, the last of the ascending order.
+  - query: >-
+      SELECT DISTINCT v FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) ORDER BY v LIMIT 3
+  - query: >-
+      SELECT DISTINCT v FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) ORDER BY v DESC NULLS LAST LIMIT 3
+  - query: >-
+      SELECT DISTINCT m FROM (SELECT id, max(v) AS m FROM (
+        SELECT id, x, CASE x WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE)
+          WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few
+      ) GROUP BY id) ORDER BY m LIMIT 3
