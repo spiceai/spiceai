@@ -31,8 +31,10 @@ use super::{
 use arrow::{
     array::RecordBatch,
     datatypes::SchemaRef,
+    error::ArrowError,
     json::{ReaderBuilder, reader::infer_json_schema_from_iterator},
 };
+use data_connector_api::declared_types::with_declared_types;
 use graphql_parser::query::{
     Definition, Document, Field, InlineFragment, OperationDefinition, Query, Selection,
     SelectionSet, Text, parse_query,
@@ -885,6 +887,8 @@ pub struct GraphQLClient {
     unnest_parameters: UnnestParameters,
     auth: Option<Auth>,
     schema: Option<SchemaRef>,
+    /// The types the dataset declares for its columns, applied to an inferred schema.
+    declared_types: Option<SchemaRef>,
     rate_limiter: Option<Arc<dyn RateLimiter>>,
     rate_controller: Option<Arc<RateController>>,
     semaphore: Option<Arc<Semaphore>>,
@@ -1105,6 +1109,7 @@ impl GraphQLClient {
             unnest_parameters,
             auth,
             schema,
+            declared_types: None,
             rate_limiter,
             rate_controller,
             semaphore,
@@ -1183,6 +1188,53 @@ impl GraphQLClient {
     pub(crate) fn with_nested_pager(mut self, pager: Option<NestedConnectionPager>) -> Self {
         self.nested_pager = pager;
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_declared_types(mut self, declared_types: Option<SchemaRef>) -> Self {
+        self.declared_types = declared_types;
+        self
+    }
+
+    /// Resolve the schema a page's rows are parsed with: per-query override, then the schema
+    /// configured on the client, then inference from the rows themselves with the dataset's
+    /// declared types applied.
+    ///
+    /// An empty `rows` means there is nothing to infer from, so the last step yields an empty
+    /// schema rather than guessing one.
+    fn json_schema(
+        &self,
+        schema_override: Option<&SchemaRef>,
+        rows: &[Value],
+    ) -> Result<SchemaRef> {
+        if let Some(schema) = schema_override.or(self.schema.as_ref()) {
+            return Ok(Arc::clone(schema));
+        }
+
+        if rows.is_empty() {
+            tracing::debug!("Cannot infer schema from empty array, using empty schema");
+            return Ok(Arc::new(arrow::datatypes::Schema::empty()));
+        }
+
+        let inferred = infer_json_schema_from_iterator(rows.iter().map(Result::Ok))
+            .context(ArrowInternalSnafu)?;
+        Ok(with_declared_types(
+            Arc::new(inferred),
+            self.declared_types.as_deref(),
+        ))
+    }
+
+    /// The error for a response row that does not decode into `Self`'s schema. A type taken
+    /// from the first response is only as wide as the values it held, which the dataset can
+    /// widen; a configured schema is not the user's to change.
+    fn row_decode_error(&self, source: ArrowError) -> Error {
+        if self.schema.is_some() {
+            return Error::ArrowInternal { source };
+        }
+        Error::ValueDoesNotFitColumn {
+            dataset: self.dataset_label(),
+            source,
+        }
     }
 
     #[must_use]
@@ -1616,7 +1668,7 @@ impl GraphQLClient {
             records: vec![],
             limit_reached: false,
             // No rows to infer from, so this resolves to the override or the configured schema.
-            schema: get_json_schema(self.schema.as_ref(), schema, &[])?,
+            schema: self.json_schema(schema, &[])?,
             cursor,
             stall,
         })
@@ -1859,7 +1911,7 @@ impl GraphQLClient {
             }
         };
 
-        let schema = get_json_schema(self.schema.as_ref(), schema, &unwrapped)?;
+        let schema = self.json_schema(schema, &unwrapped)?;
 
         let mut res = vec![];
         for v in unwrapped {
@@ -1897,8 +1949,7 @@ impl GraphQLClient {
                     );
                     tracing::debug!("The row is {v}, read with schema {schema:?}");
 
-                    // Preserve the original ArrowError to maintain error classification
-                    return Err(Error::ArrowInternal { source: e });
+                    return Err(self.row_decode_error(e));
                 }
             }
         }
@@ -2268,36 +2319,6 @@ fn check_health_payload(json_pointer: &str, response: &Value) -> Result<()> {
             })
         }
     }
-}
-
-/// Resolve the schema a page's rows are parsed with: per-query override, then the schema
-/// configured on the client, then inference from the rows themselves.
-///
-/// An empty `json_iter` means there are no rows to infer from, so the last step yields an empty
-/// schema rather than guessing one.
-fn get_json_schema(
-    client_schema: Option<&SchemaRef>,
-    schema_override: Option<&SchemaRef>,
-    json_iter: &[Value],
-) -> Result<SchemaRef> {
-    if let Some(schema) = schema_override {
-        return Ok(Arc::clone(schema));
-    }
-
-    if let Some(schema) = client_schema {
-        return Ok(Arc::clone(schema));
-    }
-
-    // Handle empty array case
-    if json_iter.is_empty() {
-        tracing::debug!("Cannot infer schema from empty array, using empty schema");
-        return Ok(Arc::new(arrow::datatypes::Schema::empty()));
-    }
-
-    let schema = infer_json_schema_from_iterator(json_iter.iter().map(Result::Ok))
-        .context(ArrowInternalSnafu)?;
-
-    Ok(Arc::new(schema))
 }
 
 fn request_with_auth(request_builder: RequestBuilder, auth: Option<&Auth>) -> RequestBuilder {

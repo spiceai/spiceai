@@ -108,7 +108,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | Fork | Pinned revision | Branch |
 |---|---|---|
 | [arrow-adbc](#arrow-adbc) | `7caad4ccc7050b0721778a426eef38f0f151fef9` | `spiceai-25` |
-| [arrow-rs](#arrow-rs) | `ca5de5e072ffd9e85a7281244bb92aa48506db32` | `spiceai-59.3.2` |
+| [arrow-rs](#arrow-rs) | `4118f701321f088eca0caac910856211e09d20b3` | `spiceai-59.3.2` |
 | [async-openai](#async-openai) | `652040f216286ae8dff15c128fdcc58388a83ed3` | `spiceai` |
 | [candle](#candle-and-its-kernel-crates) | `829b57522e601ea169b04e2d4a375c3abe3ed58c` | `spiceai` |
 | [candle-cublaslt](#candle-and-its-kernel-crates) | `c41bf9c6e87195749c2262d16ca320af2bbebbfe` | `main` |
@@ -568,7 +568,8 @@ path (`parquet/src/util/push_buffers.rs` and its callers), in the page decoder
 (`parquet/src/parquet_thrift.rs`,
 `parquet/src/file/metadata/thrift/mod.rs`,
 `parquet/src/file/page_index/offset_index.rs`), in
-`arrow-buffer/src/buffer/immutable.rs`, in the type-string parser
+`arrow-buffer/src/buffer/immutable.rs`, in the JSON reader
+(`arrow-json/src/reader/primitive_array.rs`), in the type-string parser
 (`arrow-schema/src/datatype_parse.rs`), in the cast kernel
 (`arrow-cast/src/cast/mod.rs`), and in the Flight SQL client
 (`arrow-flight/src/sql/client.rs`).
@@ -587,6 +588,7 @@ path (`parquet/src/util/push_buffers.rs` and its callers), in the page decoder
 | Thrift list lengths in Parquet metadata are bounded by the bytes left in the input: `list_capacity` refuses a declared count the remaining bytes cannot encode, and caps the reservation where the input length is unknown ([spiceai/arrow-rs#32](https://github.com/spiceai/arrow-rs/pull/32)) | Every footer list (`schema`, `row_groups`, `key_value_metadata`, `column_orders`) and the offset index's `page_locations` decodes into a `Vec` sized from the element count in its Thrift list header. A file of a few bytes can declare `i32::MAX` elements, so the reader reserves room for all of them before reading one — during schema inference at dataset initialization, and again on every refresh of that dataset | not silent (memory exhaustion takes the runtime down) | `crates/data-connector-api/src/listing/connector.rs::an_oversized_footer_list_length_is_a_parquet_error_and_not_an_allocation` |
 | `schema_from_array_helper` refuses a footer schema nested more than 100 levels below its root ([spiceai/arrow-rs#33](https://github.com/spiceai/arrow-rs/pull/33)) | The footer's flat schema element list is rebuilt into a tree by recursing once per nesting level, with no bound. A Parquet file of a few KiB that declares a few hundred nested levels overflows the stack during schema inference at dataset initialization, and again on every refresh of that dataset | not silent (stack overflow aborts the runtime) | `crates/data-connector-api/src/listing/connector.rs::a_footer_schema_nested_past_the_depth_limit_is_a_parquet_error` |
 | `check_run_ends` validates against the REE parent's `offset+len` (upstreamed in apache/arrow-rs#11668 / #11740, present in `59.3.2`; was [spiceai/arrow-rs#35](https://github.com/spiceai/arrow-rs/pull/35); RUSTSEC-2026-0442). Carried by the 59.3.2 merge in [spiceai/arrow-rs#36](https://github.com/spiceai/arrow-rs/pull/36) | A RunEndEncoded array whose logical length past the last run end still validated; reading those rows indexed past the values child (OOB read) | silent (memory) | `crates/arrow_tools/src/schema.rs::tests::run_end_encoded_past_last_run_is_rejected` |
+| The JSON reader refuses a number with a fractional part for an integer column, and evaluates `2.0` and `2e3` exactly ([spiceai/arrow-rs#40](https://github.com/spiceai/arrow-rs/pull/40)) | The reader truncates: a column whose sampled values were whole numbers is inferred as `Int64`, and a later `2.5` reads as `2` with no error, for JSON files and the GraphQL, Azure Cosmos DB and Kafka connectors ([#17768](https://github.com/spiceai/spiceai/issues/17768)) | silent (wrong data) | `crates/dataformat-json/src/file_format.rs::tests::a_fractional_number_is_refused_for_an_integer_column` |
 | The type-string parser (`DataType::from_str`) refuses a type nested more than 64 levels deep ([spiceai/arrow-rs#34](https://github.com/spiceai/arrow-rs/pull/34)) | The parser recurses once per nesting level with no bound. `arrow_cast` and `arrow_try_cast` parse their type argument at planning time, and the SQL text check bounds only a type string written as a literal in the query. A type string that reaches the parser any other way, such as a dataset's declared column type, is parsed unbounded, and a deep one overflows the stack | not silent (stack overflow aborts the runtime) | `crates/runtime-query-engine/src/sql_depth_guard.rs::tests::arrow_type_string_past_the_parser_depth_limit_is_a_parse_error` |
 
 ## datafusion-ballista
