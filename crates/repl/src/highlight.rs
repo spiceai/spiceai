@@ -66,16 +66,34 @@ fn is_opener(ch: char) -> bool {
 
 /// Highlight SQL keywords, string literals, comments, and the active bracket pair.
 pub(crate) fn highlight_sql(line: &str, cursor_pos: usize) -> Cow<'_, str> {
-    if !ansi_colors::colors_enabled() || line.is_empty() {
+    if !ansi_colors::colors_enabled() {
         return Cow::Borrowed(line);
     }
+    let spans = colored_spans(line, cursor_pos);
+    if spans.iter().all(|(_, color)| color.is_none()) {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + 32);
+    for (text, color) in spans {
+        if let Some(color) = color {
+            let _ = write!(out, "{}", color.paint(text));
+        } else {
+            out.push_str(text);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Split `line` into consecutive spans and the color of each, whether or not the terminal shows color.
+/// Empty for meta-commands, which are not SQL.
+fn colored_spans(line: &str, cursor_pos: usize) -> Vec<(&str, Option<Color>)> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('.')
         || trimmed
             .get(..4)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nql "))
     {
-        return Cow::Borrowed(line);
+        return Vec::new();
     }
 
     let bytes = line.as_bytes();
@@ -211,38 +229,27 @@ pub(crate) fn highlight_sql(line: &str, cursor_pos: usize) -> Cow<'_, str> {
         None => (None, None),
     };
 
-    let mut any_painted = false;
-    let mut out = String::with_capacity(line.len() + 32);
-    for (start, end, kind) in spans {
-        let slice = &line[start..end];
-        let color = match kind {
-            SpanKind::Plain => None,
-            SpanKind::Keyword => Some(KEYWORD_COLOR),
-            SpanKind::String => Some(STRING_COLOR),
-            SpanKind::Comment => Some(COMMENT_COLOR),
-            SpanKind::Bracket(idx) => {
-                if matched_pair.is_some_and(|(a, b)| idx == a || idx == b) {
-                    Some(MATCHED_BRACKET_COLOR)
-                } else if unmatched_idx == Some(idx) {
-                    Some(UNMATCHED_BRACKET_COLOR)
-                } else {
-                    None
+    spans
+        .into_iter()
+        .map(|(start, end, kind)| {
+            let color = match kind {
+                SpanKind::Plain => None,
+                SpanKind::Keyword => Some(KEYWORD_COLOR),
+                SpanKind::String => Some(STRING_COLOR),
+                SpanKind::Comment => Some(COMMENT_COLOR),
+                SpanKind::Bracket(idx) => {
+                    if matched_pair.is_some_and(|(a, b)| idx == a || idx == b) {
+                        Some(MATCHED_BRACKET_COLOR)
+                    } else if unmatched_idx == Some(idx) {
+                        Some(UNMATCHED_BRACKET_COLOR)
+                    } else {
+                        None
+                    }
                 }
-            }
-        };
-        if let Some(color) = color {
-            any_painted = true;
-            let _ = write!(out, "{}", color.paint(slice));
-        } else {
-            out.push_str(slice);
-        }
-    }
-
-    if any_painted {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(line)
-    }
+            };
+            (&line[start..end], color)
+        })
+        .collect()
 }
 
 fn active_bracket_index(
@@ -265,66 +272,86 @@ fn active_bracket_index(
 mod tests {
     use super::*;
 
+    // Asserts on spans, not escape codes: those depend on whether the test's stdout is a terminal.
+    fn colored(line: &str, cursor_pos: usize) -> Vec<(&str, Color)> {
+        let spans = colored_spans(line, cursor_pos);
+        assert_eq!(
+            spans.iter().map(|(text, _)| *text).collect::<String>(),
+            line,
+            "highlighting must not change the text"
+        );
+        spans
+            .into_iter()
+            .filter_map(|(text, color)| color.map(|color| (text, color)))
+            .collect()
+    }
+
     #[test]
     fn highlights_keywords_and_strings_but_not_identifiers_or_substrings() {
         let line =
             r#"SELECT foo, selected, t.from, "where", `order` FROM bar WHERE baz='it''s SELECT'"#;
-        let out = highlight_sql(line, 0);
-        let cyan = "\x1b[36m";
-        let green = "\x1b[32m";
-        let reset = "\x1b[0m";
-
-        assert!(out.contains(&format!("{cyan}SELECT{reset}")));
-        assert!(out.contains(&format!("{cyan}FROM{reset}")));
-        assert!(out.contains(&format!("{cyan}WHERE{reset}")));
-        assert!(out.contains(&format!("{green}'it''s SELECT'{reset}")));
-        assert!(out.contains("selected,"));
-        assert!(out.contains("t.from,"));
-        assert!(out.contains(r#""where","#));
-        assert!(out.contains("`order`"));
+        assert_eq!(
+            colored(line, 0),
+            [
+                ("SELECT", KEYWORD_COLOR),
+                ("FROM", KEYWORD_COLOR),
+                ("WHERE", KEYWORD_COLOR),
+                ("'it''s SELECT'", STRING_COLOR),
+            ]
+        );
     }
 
     #[test]
     fn highlights_matching_and_unmatched_brackets() {
         let line = "SELECT (1 + (2))";
-        let yellow = "\x1b[33m";
-        let reset = "\x1b[0m";
 
         // Cursor on the outer opening paren at byte 7 highlights both outer parens.
-        let out = highlight_sql(line, 7);
-        assert_eq!(out.matches(&format!("{yellow}({reset}")).count(), 1);
-        assert_eq!(out.matches(&format!("{yellow}){reset}")).count(), 1);
-        assert!(out.ends_with(&format!("{yellow}){reset}")));
+        let brackets: Vec<_> = colored_spans(line, 7)
+            .into_iter()
+            .filter(|(text, _)| matches!(*text, "(" | ")"))
+            .map(|(_, color)| color)
+            .collect();
+        assert_eq!(
+            brackets,
+            [
+                Some(MATCHED_BRACKET_COLOR),
+                None,
+                None,
+                Some(MATCHED_BRACKET_COLOR)
+            ]
+        );
 
         // Cursor away from brackets highlights no brackets.
-        let plain = highlight_sql(line, 2);
-        assert!(!plain.contains(yellow));
+        assert_eq!(colored(line, 2), [("SELECT", KEYWORD_COLOR)]);
 
         // Unmatched closing bracket highlights red.
         let bad = "SELECT (1))";
-        let red = "\x1b[31m";
-        let bad_out = highlight_sql(bad, bad.len());
-        assert!(bad_out.ends_with(&format!("{red}){reset}")));
+        assert_eq!(
+            colored(bad, bad.len()),
+            [("SELECT", KEYWORD_COLOR), (")", UNMATCHED_BRACKET_COLOR)]
+        );
     }
 
     #[test]
     fn ignores_comments_utf8_and_meta_commands() {
-        let commented = "SELECT (1 -- )\n)";
-        let yellow = "\x1b[33m";
-        let dim = "\x1b[38;5;8m";
-        let reset = "\x1b[0m";
-        let out = highlight_sql(commented, 7);
-        assert!(out.contains(&format!("{dim}-- ){reset}")));
-        assert!(out.contains(&format!("{yellow}({reset}")));
-        assert!(out.ends_with(&format!("{yellow}){reset}")));
-
-        let block = "SELECT /* WHERE 'x' ( */ 'café'";
-        let block_out = highlight_sql(block, 2);
-        assert!(block_out.contains(&format!("{dim}/* WHERE 'x' ( */{reset}")));
-        assert!(block_out.contains("\x1b[32m'café'\x1b[0m"));
-        assert!(!block_out.contains("\x1b[36mWHERE\x1b[0m"));
-
-        assert_eq!(highlight_sql(".exit", 0), ".exit");
-        assert_eq!(highlight_sql("nql SELECT foo", 0), "nql SELECT foo");
+        assert_eq!(
+            colored("SELECT (1 -- )\n)", 7),
+            [
+                ("SELECT", KEYWORD_COLOR),
+                ("(", MATCHED_BRACKET_COLOR),
+                ("-- )", COMMENT_COLOR),
+                (")", MATCHED_BRACKET_COLOR),
+            ]
+        );
+        assert_eq!(
+            colored("SELECT /* WHERE 'x' ( */ 'café'", 2),
+            [
+                ("SELECT", KEYWORD_COLOR),
+                ("/* WHERE 'x' ( */", COMMENT_COLOR),
+                ("'café'", STRING_COLOR),
+            ]
+        );
+        assert_eq!(colored_spans(".exit", 0), Vec::new());
+        assert_eq!(colored_spans("nql SELECT foo", 0), Vec::new());
     }
 }
