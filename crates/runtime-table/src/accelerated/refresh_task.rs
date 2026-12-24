@@ -4973,6 +4973,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn changed_data_file_is_a_permanent_refresh_error() {
+        use object_store::{GetOptions, ObjectStoreExt, memory::InMemory, path::Path};
+
+        let store = Arc::new(InMemory::new());
+        let file = Path::from("data/orders/a.vortex");
+        let tag = store
+            .put(&file, "old".into())
+            .await
+            .expect("write")
+            .e_tag
+            .expect("written ETag");
+        store.put(&file, "new".into()).await.expect("replace");
+        let storage = cayenne::dataset_storage::DatasetStorage::new(
+            "orders",
+            "s3://bucket/data/orders",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            store,
+            cayenne::catalog::DataWriteGate::closed(),
+        )
+        .expect("dataset storage");
+        let error = storage
+            .store()
+            .get_opts(&file, GetOptions::new().with_if_match(Some(tag)))
+            .await
+            .expect_err("refuse changed file");
+        assert!(
+            error.to_string().contains("changed after Spice wrote it"),
+            "{error}"
+        );
+        let classified = retry_from_df_error(DataFusionError::External(Box::new(error)));
+        assert!(
+            matches!(classified, RetryError::Permanent(_)),
+            "{classified:?}"
+        );
+    }
+
     #[test]
     fn object_generation_change_is_a_transient_refresh_error() {
         let precondition = DataFusionError::External(Box::new(std::io::Error::other(

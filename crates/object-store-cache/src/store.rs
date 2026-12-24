@@ -355,8 +355,6 @@ impl CachedObjectStore {
             });
         let meta = if let Some(meta) = known {
             meta
-        } else if options.if_match.is_some() {
-            return self.pass(location, options).await;
         } else {
             self.head(location).await?
         };

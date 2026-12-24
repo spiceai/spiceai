@@ -236,13 +236,6 @@ impl VortexSource {
         self
     }
 
-    // Immutable paths identify files within each cache. A read without a pin
-    // must never supply segments or key blocks to one that requires If-Match.
-    fn pinned_store_key(&self, config: &FileScanConfig) -> Option<Arc<str>> {
-        self.expected_etags
-            .then(|| Arc::from(format!("{}#if-match", config.object_store_url.as_str())))
-    }
-
     fn reader_factory(&self, object_store: Arc<dyn ObjectStore>) -> Arc<dyn VortexReaderFactory> {
         self.vortex_reader_factory.as_ref().map_or_else(
             || {
@@ -427,12 +420,6 @@ impl VortexSource {
             self.vx_metrics_registry.as_ref(),
             labels.clone(),
         );
-        let object_store_url = file
-            .object_meta
-            .e_tag
-            .as_ref()
-            .and_then(|_| self.pinned_store_key(base_config))
-            .unwrap_or_else(|| Arc::from(base_config.object_store_url.as_str()));
         let vxf = open_vortex_file(
             &self.session,
             reader,
@@ -440,7 +427,7 @@ impl VortexSource {
             &self.vx_metrics_registry,
             labels,
             self.segment_cache.as_ref(),
-            &object_store_url,
+            &Arc::from(base_config.object_store_url.as_str()),
             self.file_metadata_cache.as_ref(),
         )
         .await?;
@@ -547,7 +534,6 @@ impl FileSource for VortexSource {
             file_metadata_cache: self.file_metadata_cache.as_ref().map(Arc::clone),
             segment_cache: self.segment_cache.as_ref().map(Arc::clone),
             object_store_url: Arc::from(base_config.object_store_url.as_str()),
-            pinned_store_url: self.pinned_store_key(base_config),
             projection_pushdown: self.options.projection_pushdown.enabled(),
             scan_concurrency: Some(scan_concurrency),
             runtime_access_plan_provider: self

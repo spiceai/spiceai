@@ -12,6 +12,8 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
+use vortex::error::VortexResult;
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::VortexReadAt;
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
@@ -57,6 +59,25 @@ impl VortexReaderFactory for DefaultVortexReaderFactory {
             self.expected_etags,
         ))
     }
+}
+
+/// Open a file of known size, requiring the writer's version when supplied.
+/// Pass an `ETag` only when it came from the file's commit.
+///
+/// # Errors
+///
+/// Returns the read or decode error if the file cannot be opened.
+pub async fn open_object_meta(
+    session: &VortexSession,
+    store: &Arc<dyn ObjectStore>,
+    object: &ObjectMeta,
+) -> VortexResult<VortexFile> {
+    let reader = object_store_reader(Arc::clone(store), object, session, true);
+    session
+        .open_options()
+        .with_file_size(object.size)
+        .open(reader)
+        .await
 }
 
 pub(super) fn object_store_reader(

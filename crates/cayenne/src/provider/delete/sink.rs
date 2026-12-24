@@ -731,6 +731,11 @@ impl DeleteScanTable {
             .file_groups
             .into_iter()
             .flat_map(FileGroup::into_inner)
+            .map(|mut file| {
+                // A directory listing supplies no committed version to check.
+                file.object_meta.e_tag = None;
+                file
+            })
             .collect())
     }
 
@@ -1148,7 +1153,7 @@ impl CayenneDeletionSink {
                     && self.catalog.keeps_retirement_record(),
                 self.owner
                     .as_ref()
-                    .is_none_or(|table| table.check_file_etags),
+                    .is_some_and(|table| table.check_file_etags),
             )
             .await?
         } else {

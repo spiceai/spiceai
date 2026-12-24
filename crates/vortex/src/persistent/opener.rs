@@ -137,7 +137,6 @@ pub(crate) struct VortexOpener {
     /// key: `ObjectMeta::location` is store-relative, and the cache is shared by
     /// every table, so two stores could otherwise collide on the same path.
     pub object_store_url: Arc<str>,
-    pub pinned_store_url: Option<Arc<str>>,
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
     pub scan_concurrency: Option<usize>,
@@ -180,12 +179,7 @@ impl FileOpener for VortexOpener {
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
         let file_metadata_cache = self.file_metadata_cache.as_ref().map(Arc::clone);
         let segment_cache = self.segment_cache.as_ref().map(Arc::clone);
-        let object_store_url = Arc::clone(
-            self.pinned_store_url
-                .as_ref()
-                .filter(|_| file.object_meta.e_tag.is_some())
-                .unwrap_or(&self.object_store_url),
-        );
+        let object_store_url = Arc::clone(&self.object_store_url);
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let batch_size = self.batch_size;
@@ -1489,7 +1483,6 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
-            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2346,7 +2339,6 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
-            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2427,7 +2419,6 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
-            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2582,7 +2573,6 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
-            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2644,7 +2634,6 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
-            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -2880,7 +2869,6 @@ mod tests {
             file_metadata_cache: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
-            pinned_store_url: None,
             projection_pushdown: false,
             scan_concurrency: None,
             runtime_access_plan_provider: None,
@@ -3268,7 +3256,6 @@ mod tests {
         }
     }
 
-    #[deny(clippy::missing_trait_methods)]
     impl VortexReaderFactory for CountingReaderFactory {
         fn create_reader(
             &self,

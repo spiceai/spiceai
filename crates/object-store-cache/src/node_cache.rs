@@ -1351,8 +1351,7 @@ impl Pin {
 pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
-/// touched, the object's metadata as reported by a GET the read made or
-/// awaited (`None` when every block was resident), and
+/// touched, the object's metadata from a GET or a concurrent fill, and
 /// the version every block was checked to be of, as far as it is known.
 pub(crate) struct Served {
     pub parts: Vec<Bytes>,
@@ -2453,7 +2452,8 @@ impl NodeCache {
         self.check_resident(ctx, &mut version)?;
         Ok(Served {
             parts,
-            fetched_meta,
+            // A concurrent fill can satisfy the entire probe without another GET.
+            fetched_meta: fetched_meta.or_else(|| record.map(|info| info.meta)),
             version,
             warm,
         })

@@ -1066,9 +1066,9 @@ impl DatasetScopedStore {
         }
     }
 
-    fn changed(path: String, object: String, dataset: &str, location: &str) -> ObjectStoreError {
-        ObjectStoreError::Precondition {
-            path,
+    fn changed(object: String, dataset: &str, location: &str) -> ObjectStoreError {
+        ObjectStoreError::Generic {
+            store: STORE_NAME,
             source: Box::new(DataFileError::Unreadable {
                 dataset: dataset.to_owned(),
                 kind: DataFileKind::Data,
@@ -1104,8 +1104,8 @@ impl DatasetScopedStore {
                     location: self.table_path.to_string(),
                 }),
             },
-            ObjectStoreError::Precondition { path, .. } if kind == DataFileKind::Data => {
-                Self::changed(path, object, &self.dataset, &self.table_path)
+            ObjectStoreError::Precondition { .. } if kind == DataFileKind::Data => {
+                Self::changed(object, &self.dataset, &self.table_path)
             }
             error => {
                 // A read past the end of the object: it is shorter than the file
@@ -1266,7 +1266,7 @@ impl ObjectStore for DatasetScopedStore {
                     .map_err(move |error| match error {
                         ObjectStoreError::Precondition { path, .. } => {
                             let object = relative_object(&prefix, &path);
-                            Self::changed(path, object, &dataset, &table)
+                            Self::changed(object, &dataset, &table)
                         }
                         other => other,
                     })
@@ -1553,7 +1553,7 @@ mod tests {
                 assert_eq!(bytes, "replicated");
             } else {
                 assert!(
-                    matches!(read, Err(ObjectStoreError::Precondition { .. })),
+                    matches!(&read, Err(ObjectStoreError::Generic { source, .. }) if source.is::<DataFileError>()),
                     "{read:?}"
                 );
             }
@@ -1594,8 +1594,8 @@ mod tests {
             .await
             .expect("replace");
         let error = result.bytes().await.expect_err("second chunk must fail");
-        let ObjectStoreError::Precondition { source, .. } = error else {
-            panic!("expected a precondition failure, got {error}");
+        let ObjectStoreError::Generic { source, .. } = error else {
+            panic!("expected an unreadable data file, got {error}");
         };
         assert_eq!(
             source.to_string(),

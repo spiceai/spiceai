@@ -118,7 +118,14 @@ async fn writer_with_offset(
         new_dataset_folder(TABLE)
     );
     let writer = SessionContext::new();
+    let config = VortexConfig {
+        compaction_background_interval_ms: 0,
+        inline_max_rows: 0,
+        inline_max_bytes: 0,
+        ..config
+    };
     let table = builder(&bucket, &data_url, writer_catalog, &writer)
+        .with_context(CayenneContext::new(&config, writer.runtime_env(), TABLE))
         .create(CreateTableOptions {
             table_name: TABLE.to_string(),
             schema: schema(),
@@ -126,12 +133,7 @@ async fn writer_with_offset(
             on_conflict: None,
             base_path: data_url.clone(),
             partition_column: None,
-            vortex_config: VortexConfig {
-                compaction_background_interval_ms: 0,
-                inline_max_rows: 0,
-                inline_max_bytes: 0,
-                ..config
-            },
+            vortex_config: config,
         })
         .await
         .expect("create the writer's table");
@@ -952,15 +954,14 @@ async fn values(ctx: &SessionContext) -> datafusion_common::Result<Vec<i64>> {
         .collect())
 }
 
-#[tokio::test]
-async fn changed_data_file_is_refused_except_on_a_copy_or_with_checks_disabled() {
-    let (store, data_url, writer, _table) = writer().await;
+async fn replace_data_file(store: &Arc<dyn ObjectStore>) -> (ObjectStorePath, String) {
     let config = VortexConfig {
         data_file_digests: false,
         ..VortexConfig::default()
     };
-    let (other, _, _other_writer, other_table) = writer_with_offset(1, config.clone()).await;
-    let (path, original) = data_file(&store).await;
+    let (other, _, _other_writer, other_table) = writer_with_offset(1, config).await;
+    assert!(!other_table.check_file_etags);
+    let (path, original) = data_file(store).await;
     let (other_path, replacement) = data_file(&other).await;
     let recorded = other_table
         .snapshot_rows_by_name(&other_table.get_current_snapshot_id())
@@ -991,6 +992,111 @@ async fn changed_data_file_is_refused_except_on_a_copy_or_with_checks_disabled()
         .await
         .expect("replace the file outside Spice");
     assert_ne!(replaced.e_tag.as_deref(), Some(written.as_str()));
+    (path, written)
+}
+
+async fn manifest(table: &CayenneTableProvider) -> cayenne_metastore_actions::proto::Action {
+    let id = &table.table_metadata.table_id;
+    let snapshot = table.get_current_snapshot_id();
+    let files = table
+        .catalog
+        .get_snapshot_files(id, &snapshot)
+        .await
+        .expect("manifest");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].row_count, 100);
+    assert!(
+        table
+            .catalog
+            .get_table_delete_files(id)
+            .await
+            .expect("deletes")
+            .is_empty()
+    );
+    crate::metastore::actions::add_files(id, &snapshot, &files, false)
+}
+
+async fn refuse_delete(predicate: &str) {
+    let (store, _, ctx, table) = writer().await;
+    let before = manifest(&table).await;
+    let (path, _) = replace_data_file(&store).await;
+    let result = ctx
+        .sql(&format!("DELETE FROM orders WHERE {predicate}"))
+        .await
+        .expect("plan delete")
+        .collect()
+        .await;
+    let error = result
+        .expect_err("refuse delete on changed data")
+        .to_string();
+    assert!(error.contains("changed after Spice wrote it"), "{error}");
+    assert!(
+        error.contains(path.filename().expect("file name")),
+        "{error}"
+    );
+    assert_eq!(manifest(&table).await, before);
+}
+
+#[tokio::test]
+async fn changed_data_file_delete_all_matches() {
+    refuse_delete("v % 10 = 1").await;
+}
+
+#[tokio::test]
+async fn changed_data_file_delete_some_matches() {
+    refuse_delete("v % 20 = 1").await;
+}
+
+#[tokio::test]
+async fn changed_data_file_compaction_publishes_nothing() {
+    let (store, _, _ctx, table) = writer().await;
+    let before = manifest(&table).await;
+    replace_data_file(&store).await;
+    let error = table
+        .force_full_compaction()
+        .await
+        .expect_err("refuse compaction");
+    assert!(
+        error.to_string().contains("changed after Spice wrote it"),
+        "{error}"
+    );
+    assert_eq!(manifest(&table).await, before);
+}
+
+#[tokio::test]
+async fn changed_data_file_lookup_build_publishes_nothing() {
+    let (store, url, ctx, _table) = writer().await;
+    let (path, _) = replace_data_file(&store).await;
+    let catalog = open_catalog(&store, Access::Replica).await;
+    let indexed = builder(&store, &url, catalog, &ctx)
+        .with_secondary_indexes(vec![vec!["v".to_string()]])
+        .open(TABLE)
+        .await
+        .expect("open with an empty index");
+    indexed.catch_up_lookup_index().await;
+    let counts = indexed.lookup_index_counters().expect("lookup index");
+    assert_eq!(counts.builds_started, 1);
+    assert_eq!(counts.builds_published, 0);
+    assert_eq!(counts.builds_unpublished, 1);
+    assert_eq!(counts.index_bytes, 0);
+    assert!(
+        !indexed
+            .lookup_index
+            .as_ref()
+            .expect("index")
+            .published()
+            .covers(path.as_ref())
+    );
+}
+
+#[tokio::test]
+async fn changed_data_file_is_refused_except_on_a_copy_or_with_checks_disabled() {
+    let (store, data_url, writer, _table) = writer().await;
+    let (path, written) = replace_data_file(&store).await;
+    let config = VortexConfig {
+        data_file_digests: false,
+        ..VortexConfig::default()
+    };
     let changed = (1..=100).map(|id| id * 10 + 1).collect::<Vec<_>>();
     let result = values(&writer).await;
 
