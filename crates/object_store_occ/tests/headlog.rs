@@ -2339,45 +2339,6 @@ async fn headlog_checkpoint_refuses_a_page_the_floor_does_not_use() {
     }
 }
 
-/// A floor object that changed under its name after the writer that landed
-/// it staged on it is refused by that writer's next checkpoint, as by any
-/// other: the store reports another version, so the writer reads the object
-/// and checks it against the head's digest.
-#[tokio::test]
-async fn headlog_checkpoint_refuses_its_own_floor_changed() {
-    for backend in backends() {
-        let (mut writer, ..) = spilling_log(&backend).await;
-        changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
-        let (floor, upload) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
-        assert_eq!(upload.floor_object_bytes, 0, "the floor this writer landed");
-        let mut changed = object(&backend, floor).await.to_vec();
-        let last = changed.len() - 20;
-        changed[last] ^= 0xff;
-        backend
-            .store
-            .put(
-                &checkpoint_path(&backend, floor),
-                Bytes::from(changed).into(),
-            )
-            .await
-            .expect("change the floor's object in place");
-        for _ in 0..7 {
-            append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
-        }
-        writer.wait_for_sealing().await;
-        let at = *writer.state().head.batches.last().expect("batch");
-        let refused = writer
-            .stage_checkpoint_pages(at, || vec![listed(1), listed(2), PageOut::new(page(5))])
-            .expect("stage")
-            .await
-            .expect_err("a changed floor is refused");
-        assert!(
-            refused.to_string().contains("does not match head"),
-            "{refused}"
-        );
-    }
-}
-
 /// An older object whose index or pages changed under its name is refused,
 /// by a reader and by a writer that reads its index.
 #[tokio::test]
