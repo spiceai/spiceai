@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `23f0cf5d2a7ab3fbc3e8a1348b3666804a24a796` | `spiceai-55` |
+| [vortex](#vortex) | `685d6dbf2335c28aca87044e0b8f822dad8b2a87` | `spiceai-55` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -201,6 +201,11 @@ dictionary writer (`vortex-compressor`, `vortex-btrblocks`, `vortex-layout`'s `d
 `vortex-file`'s write strategy) and the fork's ledger. It keeps every row below and adds one,
 an encoding choice shared by a column's dictionary runs.
 
+The move to spiceai/vortex#124's merge, which includes spiceai/vortex#122 and #125, changes
+only the dictionary writer's runs (`vortex-layout`'s `dict`), tests in `vortex-compressor`,
+the fork's CI workflows, an expected TPC-DS plan in `vortex-sqllogictest`, and the fork's
+ledger. It keeps every row below and adds one: a dictionary run's search runs on the CPU pool.
+
 Fork PR #33, which made the sink honour `target_file_size_mb`, is one of those
 vendored patches — it touches `vortex-datafusion` and nothing else — so it has no
 row here. Its behaviour is covered where the code lives, by
@@ -234,6 +239,7 @@ row here. Its behaviour is covered where the code lives, by
 | Plan reuse keeps a replay when the fresh search picks the encoding it replayed (spiceai/vortex#120) | A block that is due for a search is compressed twice with the same encoding, so a write of columns whose neighbouring blocks compress very differently costs more CPU with plan reuse than without it. The bytes are the same | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::a_maintenance_write_compresses_no_data_block_again_for_reusing_its_encoding` (20 data blocks of one string column whose search always picks the same encoding: the write compresses as many blocks as with reuse off, and two more without the patch) |
 | A sample's winning encoding compresses it once (`vortex-compressor` `Winner::compressed`; spiceai/vortex#119) | Each sample a write takes to choose an encoding is compressed a second time with the encoding that won, at every level of nesting. The bytes are the same | silent (perf) | **GAP** — a perf-only row; the fork's `compressing_a_sample_compresses_the_winner_once` counts the compressions |
 | The dictionary runs of a column share the choice of encoding for their values (`vortex-compressor` `RunCompressor`, `vortex-layout` `DictStrategy::with_run_compressor`; spiceai/vortex#121) | A dictionary-encoded column is written as one dictionary per ~1 MiB of distinct values, and per-column plan reuse does not reach across them, so a write searches every string scheme again for each. The files read back the same | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::a_maintenance_write_reuses_the_encoding_choice_across_dictionary_runs` (20 dictionary runs of one string column: 24 searches without the patch, at most 8 allowed; the same write with reuse off must search every run, and the reusing file must be within 5% of it) |
+| A dictionary run due for an encoding search runs that search on the CPU pool (`vortex-layout` `dict/runs.rs` `RunChoices::next_run`, `Handle::spawn_cpu`; spiceai/vortex#124) | The search runs on the task that polls the column's dictionary stream, so that task takes no new run while every string scheme is tried on a run's values, and the runs after it wait. The bytes are the same | silent (latency) | **GAP** — no test here can see a writer task held up without timing it; the fork's `dict::runs::tests::a_due_search_runs_on_the_cpu_pool_and_does_not_hold_up_the_runs_after_it` and `::a_run_waiting_for_a_held_search_is_woken_when_it_runs` hold the CPU pool and check that the runs go on |
 | Chunked reads skip the chunks a known mask excludes. Upstreamed at 0.93 as `MaskFuture::peek` and `ChunkedReader`'s skip of a completed mask's unselected chunks | A key-block point read asks for every capped block of the 8,192-row range that holds its key, so on a wide column it reads more than with no cap at all (6.05 MB vs 5.72 MB in the guard) | silent (perf) | `crates/vortex/src/persistent/opener.rs::a_point_read_of_a_wide_column_reads_one_capped_block` |
 | File statistics on top of each column's defaults (`VortexWriteOptions::with_additional_file_statistics`). 0.93 records no `Sum` in a file's statistics by default, and replacing the defaults with one list would trade a string column's byte-bounded min/max for unbounded ones | Cayenne's metadata fold stops answering whole-table `SUM` and `AVG` from file statistics for every file written after the loss, and scans them instead | silent (perf) | `crates/vortex/src/persistent/sink.rs::a_written_file_records_its_column_sums` |
 | Weak in-flight/live sharing (`WeakArraySlot`) in `FlatReader` and `DictReader` (`vortex-layout`, `vortex-array`; spiceai/vortex#111) | Strong `OnceLock`/`DashMap` caches in `FlatReader` and `DictReader` pin every scanned chunk's decoded segment and canonicalized dictionary for the entire file scan lifetime, causing multi-gigabyte untracked anonymous RSS spikes and OOMKills during concurrent multi-file scans | silent (memory) | `crates/vortex/src/persistent/mod.rs::layout_reader_releases_flat_and_dict_segments_after_reads_drop` |
@@ -1128,7 +1134,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**82 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**83 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1291,8 +1297,8 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism, OnPair `LIKE` on the codes and a sample's winner
-    compressed once; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism, OnPair `LIKE` on the codes, a sample's winner
+    compressed once and a dictionary run's search on the CPU pool; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
