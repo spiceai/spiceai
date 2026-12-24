@@ -725,6 +725,7 @@ impl RuntimeBuilder {
                 partition_assignments: Arc::new(RwLock::new(HashMap::new())),
                 assignment_updates: Arc::default(),
                 outbound_broadcaster: crate::cluster::ExecutorOutboundBroadcaster::default(),
+                model_placements: Arc::default(),
             }),
             None => None, // No cluster config means we're running in standalone mode
         };
@@ -1392,8 +1393,10 @@ fn compacts_into_carved_pool(
 ) -> bool {
     use spicepod::acceleration::Mode;
 
-    matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-        && profile.needs_compaction
+    matches!(
+        accel.mode(),
+        Mode::File | Mode::FileCreate | Mode::FileUpdate
+    ) && profile.needs_compaction
 }
 
 /// How many enabled Cayenne accelerations can compact into the carved pool, for the
@@ -2320,7 +2323,7 @@ mod test {
         spicepod::acceleration::Acceleration {
             enabled,
             engine: Some(engine.to_string()),
-            mode: spicepod::acceleration::Mode::File,
+            mode: Some(spicepod::acceleration::Mode::File),
             ..spicepod::acceleration::Acceleration::default()
         }
     }
@@ -2492,7 +2495,7 @@ mod test {
         // yet it holds its whole dataset in the in-memory tier, which is precisely the
         // case that most needs the host RAM left for it.
         let memory_cdc = workload(vec![spicepod::acceleration::Acceleration {
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             ..accel_with(RefreshMode::Changes, None)
         }]);
         assert!(
@@ -2557,6 +2560,44 @@ mod test {
             !w.uses_cdc_tier() && !w.needs_compaction(),
             "an explicit refresh_mode: full overrides the connector's changes default"
         );
+    }
+
+    /// An unset `mode` is filled in by the dataset's connector before the app's
+    /// accelerations are classified. A `from: otlp:<signal>` dataset is stored in files
+    /// when its block names no mode, so it is among the accelerations that compact; read
+    /// as the Spicepod default, `memory`, it would be budgeted no compaction pool.
+    #[test]
+    fn cayenne_workload_honors_connector_unset_mode_defaults() {
+        use spicepod::acceleration::Mode;
+
+        let workload_for = |from: &str, mode: Option<Mode>| {
+            let accel = spicepod::acceleration::Acceleration {
+                mode,
+                ..cayenne_test_accel("cayenne", true)
+            };
+            let ds = cayenne_test_dataset_from(from, "ds", accel);
+            cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
+        };
+
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+            let unset = workload_for(from, None);
+            assert!(
+                !unset.uses_cdc_tier() && unset.needs_compaction(),
+                "{from} with no mode is stored in files, which compact"
+            );
+            assert!(
+                !workload_for(from, Some(Mode::Memory)).needs_compaction(),
+                "{from} keeps an explicit mode: memory, which writes no files"
+            );
+        }
+
+        // Every other connector keeps an unset mode in memory, `sink` included.
+        for from in ["sink", "sink:t", "postgres:public.t"] {
+            assert!(
+                !workload_for(from, None).needs_compaction(),
+                "{from} with no mode is in memory"
+            );
+        }
     }
 
     /// The dedicated CDC-apply pool is `cores - 1` threads for a loop only
@@ -2704,7 +2745,7 @@ mod test {
             dataset.acceleration = Some(Acceleration {
                 enabled,
                 engine: Some(engine.to_string()),
-                mode,
+                mode: Some(mode),
                 refresh_mode,
                 refresh_check_interval: refresh_check_interval.map(ToString::to_string),
                 ..Acceleration::default()
@@ -2717,7 +2758,7 @@ mod test {
             view.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
                 ..Acceleration::default()
             });
@@ -3006,7 +3047,7 @@ mod test {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
                 refresh_mode: Some(RefreshMode::Changes),
-                mode,
+                mode: Some(mode),
                 params: (!params.is_empty()).then(|| {
                     spicepod::param::Params::from_string_map(
                         params

@@ -1246,7 +1246,7 @@ pub struct HttpStep {
     pub background: Option<String>,
 }
 
-/// Checks the instance's `spiced.log`, across every start.
+/// Checks the instance's `spiced.log`, or one cluster executor's, across every start.
 #[derive(Debug, Clone)]
 pub struct LogStep {
     /// No line reports an error or a failure (`error` or `failed`, in any
@@ -4339,6 +4339,33 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Duplicate tag `long`; list each tag only once"
+        );
+    }
+
+    #[test]
+    fn assert_log_checks_the_log_of_the_executor_it_names() {
+        let script = |step: &str| {
+            Script::parse(&format!(
+                "name: s\nspicepod: {{}}\nsteps:\n  - assert-log: {step}"
+            ))
+        };
+        let executor_of = |step: &str| {
+            let parsed = script(step).expect("an assert-log step");
+            let Action::AssertLog(log) = &parsed.steps[0].action else {
+                panic!("expected assert-log");
+            };
+            log.executor
+        };
+        assert_eq!(executor_of("{ contains: loaded }"), None);
+        assert_eq!(executor_of("{ contains: loaded, executor: 1 }"), Some(1));
+        let refused = format!(
+            "{:#}",
+            script("{ contains: loaded, executor: first }")
+                .expect_err("an executor is named by its index")
+        );
+        assert!(
+            refused.contains("`executor` is an executor's index"),
+            "{refused}"
         );
     }
 

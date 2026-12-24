@@ -25,6 +25,8 @@ pub(crate) mod codec;
 #[cfg(unix)]
 pub(crate) mod objects;
 #[cfg(unix)]
+pub(crate) mod read_pool;
+#[cfg(unix)]
 pub(crate) mod slab;
 
 use std::fmt::Debug;
