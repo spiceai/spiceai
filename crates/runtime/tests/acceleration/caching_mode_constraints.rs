@@ -160,7 +160,7 @@ fn caching_dataset_with(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Caching),
         primary_key: primary_key.map(ToString::to_string),
         on_conflict,
