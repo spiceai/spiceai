@@ -588,7 +588,7 @@ impl CayenneAccelerationExec {
     ///
     /// See [`partition_decode_share`] for how a total that does not divide evenly
     /// is split, and [`output_decode_share`] for when a share may be zero.
-    fn decode_fan_out(&self, partition: usize) -> Option<usize> {
+    pub(super) fn decode_fan_out(&self, partition: usize) -> Option<usize> {
         let total = (*self
             .decode_concurrency
             .get_or_init(|| plan_decode_concurrency(&self.inner)))?;

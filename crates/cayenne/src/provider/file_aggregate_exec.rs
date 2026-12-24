@@ -1371,8 +1371,10 @@ fn ordinary_plan(
     replace_scan(input, &matched.scan, &scan, &[])
 }
 
-/// `input` with `old` replaced by `new` and each of `empty` by an empty input of
-/// its schema, every node above rebuilt.
+/// `input` with `old` replaced by `new` and each of `empty` by an input of its
+/// schema without partitions, every node above rebuilt. A scan charges the ranges
+/// it decodes to its partitions in equal shares, so a partition without rows
+/// would take a share and release it unused.
 fn replace_scan(
     input: &Arc<dyn ExecutionPlan>,
     old: &Arc<dyn ExecutionPlan>,
@@ -1385,8 +1387,8 @@ fn replace_scan(
                 return Ok(Transformed::yes(Arc::clone(new)));
             }
             if empty.iter().any(|branch| Arc::ptr_eq(&node, branch)) {
-                let replacement: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(node.schema()));
-                return Ok(Transformed::yes(replacement));
+                let replacement = EmptyExec::new(node.schema()).with_partitions(0);
+                return Ok(Transformed::yes(Arc::new(replacement)));
             }
             Ok(Transformed::no(node))
         })
@@ -1396,7 +1398,12 @@ fn replace_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::scalar::ScalarValue;
+    use datafusion_datasource::TableSchema;
+    use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+    use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_physical_expr::expressions::{Column, Literal};
 
     fn lit(value: i64) -> PhysicalExprRef {
@@ -1476,5 +1483,49 @@ mod tests {
         assert_eq!(excluded(&[1, 2]), excluded(&[1, 2]));
         let decided = VortexAccessPlan::default().with_decided_conjuncts(vec![lit(1)]);
         assert_eq!(deleted_rows(Some(&decided)), None);
+    }
+    /// The plan of one file of a table that also has in-memory rows: its only
+    /// partition decodes the file, and charges every range decoded at once.
+    #[test]
+    fn a_files_own_plan_charges_every_range_it_decodes() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let file = PartitionedFile::new("f.vortex", 100);
+        let source = VortexSource::new(
+            TableSchema::from(Arc::clone(&schema)),
+            crate::provider::delta_encoding::write_session(),
+        );
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .with_file_group(FileGroup::new(vec![file.clone()]))
+        .build();
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
+        let memory: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![], vec![]], schema, None).expect("memory");
+        let union =
+            UnionExec::try_new(vec![Arc::clone(&memory), Arc::clone(&scan)]).expect("union");
+        let input: Arc<dyn ExecutionPlan> = Arc::new(CayenneAccelerationExec::new(union));
+        let matched = Matched {
+            cache: Arc::default(),
+            scan,
+            config,
+            source,
+            memory: vec![memory],
+            plan: Arc::from(Vec::new()),
+            state: StateForm {
+                small: true,
+                row_count: None,
+            },
+            rows: None,
+        };
+
+        let plan = file_plan(&input, &matched, &[file], 8).expect("the file's plan");
+
+        let scan = plan
+            .downcast_ref::<CayenneAccelerationExec>()
+            .expect("the Cayenne scan");
+        assert_eq!(scan.decode_fan_out(0), Some(8));
+        assert_eq!(plan.output_partitioning().partition_count(), 1);
     }
 }
