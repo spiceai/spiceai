@@ -973,6 +973,7 @@ mod tests {
         use arrow::datatypes::{Float32Type, Int32Type};
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::arrow::arrow_reader::ArrowReaderMetadata;
+        use datafusion::parquet::file::metadata::PageIndexPolicy;
         use datafusion::parquet::file::properties::WriterProperties;
 
         let int = || Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
@@ -1018,8 +1019,9 @@ mod tests {
             ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
         writer.write(&batch).expect("write parquet");
         writer.close().expect("close parquet");
-        let footer = ArrowReaderMetadata::load(&Bytes::from(file), ArrowReaderOptions::new())
-            .expect("read footer");
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let footer = ArrowReaderMetadata::load(&Bytes::from(file), options).expect("read footer");
+        assert!(footer.metadata().column_index().is_some());
 
         let bounded = |metadata: &ParquetMetaData| -> Vec<String> {
             metadata
@@ -1050,6 +1052,10 @@ mod tests {
         };
         let all = hide(&["int", "double", "half", "list", "dict", "s"]);
         assert_eq!(bounded(&all), ["int", "s.i"]);
+        assert!(
+            all.column_index().is_none(),
+            "a loaded index has the bounds of every page"
+        );
         assert_eq!(bounded(&hide(&["s"])).len(), 6);
         // A filter on no float column costs no copy of the footer.
         assert!(Arc::ptr_eq(&hide(&["int"]), footer.metadata()));

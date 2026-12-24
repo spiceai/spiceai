@@ -7356,6 +7356,15 @@ mod tests {
         )
     }
 
+    /// The cells of a formatted table with one column.
+    fn cells(rows: &str) -> Vec<&str> {
+        rows.lines()
+            .skip(3)
+            .filter_map(|line| line.strip_prefix('|'))
+            .map(|line| line.trim_end_matches('|').trim())
+            .collect()
+    }
+
     async fn plan_of(
         ctx: &SessionContext,
         sql: &str,
@@ -7411,13 +7420,7 @@ mod tests {
             ),
         ] {
             let (rows, got) = rows_and_scan_metric(plan_of(&ctx, sql).await, &ctx, metric).await;
-            let cells: Vec<&str> = rows
-                .lines()
-                .skip(3)
-                .filter_map(|line| line.strip_prefix('|'))
-                .map(|line| line.trim_end_matches('|').trim())
-                .collect();
-            assert_eq!(cells, row.into_iter().collect::<Vec<_>>(), "{sql}");
+            assert_eq!(cells(&rows), row.into_iter().collect::<Vec<_>>(), "{sql}");
             assert_eq!(got, value, "{metric} of {sql}");
         }
     }
@@ -7428,51 +7431,88 @@ mod tests {
     #[tokio::test]
     async fn listing_parquet_keeps_the_nan_of_a_file_with_another_column_type() {
         use crate::listing::NanSafeListingPhysicalCodec;
-        use arrow::array::{BooleanArray, Float64Array, Int64Array};
+        use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array};
         use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
         use datafusion_proto::physical_plan::AsExecutionPlan;
         use datafusion_proto::protobuf::PhysicalPlanNode;
 
-        let write = |path: std::path::PathBuf, ids: Vec<i64>, column: arrow::array::ArrayRef| {
-            let batch = RecordBatch::try_from_iter([
-                (
-                    "id",
-                    Arc::new(Int64Array::from(ids)) as arrow::array::ArrayRef,
-                ),
-                ("b", column),
-            ])
-            .expect("valid batch");
+        let write = |path: std::path::PathBuf, ids: std::ops::Range<i64>, column: ArrayRef| {
+            let ids = Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("id", ids), ("b", column)]).expect("batch");
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(10))
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
             let file = std::fs::File::create(path).expect("create parquet");
-            let mut writer =
-                ArrowWriter::try_new(file, batch.schema(), None).expect("parquet writer");
+            let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))
+                .expect("parquet writer");
             writer.write(&batch).expect("write parquet");
             writer.close().expect("close parquet");
         };
         let dir = tempfile::tempdir().expect("tempdir");
         write(
             dir.path().join("bool.parquet"),
-            vec![1, 2],
+            1..3,
             Arc::new(BooleanArray::from(vec![true, false])),
         );
         let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        // One partition reads the row groups in order, so the top-K filter is
+        // set before the last one.
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+        // `true` in the first and in the last of four row groups, there as `NaN`.
         write(
             dir.path().join("double.parquet"),
-            vec![3, 4],
-            Arc::new(Float64Array::from(vec![0.0, f64::NAN])),
+            10..50,
+            Arc::new(Float64Array::from_iter_values((10..50).map(
+                |id| match id {
+                    10 => 1.0,
+                    45 => f64::NAN,
+                    _ => 0.0,
+                },
+            ))),
         );
 
-        let plan = plan_of(&ctx, "SELECT id FROM t WHERE b > false ORDER BY id").await;
         let codec = NanSafeListingPhysicalCodec;
-        let decoded = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
-            .expect("encode")
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("decode");
-        for plan in [plan, decoded] {
-            let (rows, _) = rows_and_scan_metric(plan, &ctx, "row_groups_pruned_statistics").await;
-            assert_eq!(
-                rows,
-                ["+----+", "| id |", "+----+", "| 1  |", "| 4  |", "+----+"].join("\n")
-            );
+        for (sql, ids, metric, value) in [
+            (
+                "SELECT id FROM (SELECT id, b FROM t ORDER BY b DESC NULLS LAST LIMIT 3) ORDER BY id",
+                vec!["1", "10", "45"],
+                "row_groups_pruned_dynamic_filter",
+                "0",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false ORDER BY id",
+                vec!["1", "10", "45"],
+                "row_groups_pruned_statistics",
+                "5 total → 5 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false AND id >= 40",
+                vec!["45"],
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false AND id >= 44",
+                vec!["45"],
+                "page_index_rows_pruned",
+                "10 total → 6 matched",
+            ),
+        ] {
+            let plan = plan_of(&ctx, sql).await;
+            let decoded = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
+                .expect("encode")
+                .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+                .expect("decode");
+            for plan in [plan, decoded] {
+                let (rows, got) = rows_and_scan_metric(plan, &ctx, metric).await;
+                assert_eq!(cells(&rows), ids, "{sql}");
+                assert_eq!(got, value, "{metric} of {sql}");
+            }
         }
     }
 
@@ -7494,7 +7534,7 @@ mod tests {
             .expect("decode");
         let (rows, metric) =
             rows_and_scan_metric(decoded, &ctx, "row_groups_pruned_statistics").await;
-        assert!(rows.contains("NaN"), "{rows}");
+        assert_eq!(cells(&rows), ["NaN"]);
         assert_eq!(metric, "4 total → 1 matched");
     }
 
