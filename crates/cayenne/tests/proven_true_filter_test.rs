@@ -273,12 +273,11 @@ fn cases() -> Vec<Case> {
             (format!("ts >= {}", ts_lit(0)), true),
         ],
     };
-    // `DataFusion` rewrites a short `NOT IN` list as one inequality per value,
-    // and the scan receives each as a conjunct of its own.
+    // The scan receives a `NOT IN` list as one conjunct.
     let not_in = Case {
         name: "not_in",
         predicate: "k NOT IN (5, 6)".to_string(),
-        conjuncts: vec![("k <> 5".to_string(), true), ("k <> 6".to_string(), true)],
+        conjuncts: vec![("k NOT IN (5, 6)".to_string(), true)],
     };
     let like = Case {
         name: "like_is_not_covered",

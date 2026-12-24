@@ -3095,6 +3095,12 @@ mod tests {
         }
     }
 
+    /// How often `sql` calls the random function, which `BigQuery` and `MySQL`
+    /// name `rand()`.
+    fn random_calls(sql: &str) -> usize {
+        sql.matches("random()").count() + sql.matches("rand()").count()
+    }
+
     /// The single-evaluation half of the volatile arm above, asserted separately
     /// because it is a different failure: inlining the producing expression at the
     /// point of use would also make the statement bind, while answering the query
@@ -3120,13 +3126,13 @@ mod tests {
                     continue;
                 }
                 let sql = unparse_with(dialect_name, dialect.as_ref(), &plan);
-                // The call renders as `random()`; a reference to its output renders as
+                // The call renders as `random()` or `rand()`; a reference to its output renders as
                 // a quoted identifier, so counting the unquoted call counts evaluations.
                 let quoted =
                     sql.matches("\"random()\"").count() + sql.matches("`random()`").count();
                 // Saturating so a dialect that renders the call some other way reports 0
                 // evaluations against the SQL rather than overflowing the subtraction.
-                let evaluations = sql.matches("random()").count().saturating_sub(quoted);
+                let evaluations = random_calls(&sql).saturating_sub(quoted);
                 assert_eq!(
                     evaluations, 1,
                     "{dialect_name}/{scope_kind}: the volatile call is evaluated {evaluations} \
@@ -3439,8 +3445,8 @@ mod tests {
                 "{dialect_name}: the predicate has to be applied from the SELECT that reads the \
                  derived table, not inside it beside the SELECT list it cannot see: {sql}"
             );
-            // The output is named `r`, so every `random()` in the SQL is a call.
-            let evaluations = sql.matches("random()").count();
+            // The output is named `r`, so every such call in the SQL is an evaluation.
+            let evaluations = random_calls(&sql);
             assert_eq!(
                 evaluations, 1,
                 "{dialect_name}: the volatile call is evaluated {evaluations} times, so the \
@@ -3585,8 +3591,8 @@ mod tests {
                     continue;
                 }
                 let sql = unparse_with(dialect_name, dialect.as_ref(), &plan);
-                // The output is named `r`, so every `random()` in the SQL is a call.
-                let evaluations = sql.matches("random()").count();
+                // The output is named `r`, so every such call in the SQL is an evaluation.
+                let evaluations = random_calls(&sql);
                 assert_eq!(
                     evaluations, 1,
                     "{arm}: the volatile call is evaluated {evaluations} times, so the rows are \
@@ -3849,7 +3855,7 @@ mod tests {
                 "{dialect_name}: the EXISTS body keeps a sort whose order nothing observes: {sql}"
             );
             assert_eq!(
-                sql.matches("random()").count(),
+                random_calls(&sql),
                 1,
                 "{dialect_name}: the volatile output has to be computed once: {sql}"
             );
@@ -5648,7 +5654,7 @@ mod tests {
         );
         assert_eq!(
             render(ScalarValue::TimestampSecond(Some(771_683_400), None)),
-            "CAST('1994-06-15 12:30:00' AS DATETIME(0))"
+            "CAST('1994-06-15 12:30:00' AS DATETIME)"
         );
     }
 }

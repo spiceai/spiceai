@@ -767,7 +767,7 @@ mod tests {
                 .await
                 .planned(),
             vec![vec![
-                "CAST(id AS Int64) * Int64(2) = Int64(4) OR CAST(id AS Int64) * Int64(2) = Int64(8)".to_string()
+                "CAST(id AS Int64) * Int64(2) IN ([Int64(4), Int64(8)])".to_string()
             ]]
         );
         assert_eq!(

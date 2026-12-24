@@ -1120,8 +1120,12 @@ async fn a_cast_to_a_type_nested_past_the_limit_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cast_to_a_mixed_array_and_struct_type_past_the_limit_is_refused() {
     // PostgreSQL, the dialect Spice sessions default to, has no `STRUCT<…>` type syntax.
+    // The parser's own recursion limit, lower than 64, would refuse the type first.
     let ctx = spice_session(|config| {
-        config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::Generic;
+        let parser = &mut config.options_mut().sql_parser;
+        parser.dialect = datafusion::common::config::Dialect::Generic;
+        parser.recursion_limit =
+            datafusion::common::config::ConfigNonZeroUsize::try_new(200).expect("not zero");
     });
     let nested = |levels: usize| {
         (0..levels).fold("INT".to_string(), |inner, level| {
