@@ -1518,6 +1518,68 @@ async fn an_any_or_all_subquery_over_the_outer_table_reads_its_own_rows() {
     }
 }
 
+/// spiceai/datafusion#357. `x = ANY (array)` answered false, and not NULL, for a value
+/// that is not found beside a NULL, so its negation kept rows it must drop.
+/// `array_has` keeps answering false.
+#[tokio::test(flavor = "multi_thread")]
+async fn eq_any_over_an_array_with_a_null_is_null_when_the_value_is_not_found() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE eq_any(id INT, a INT[], x INT) AS VALUES \
+           (1, [1, 2], 2), (2, [1, 2], 3), (3, [1, NULL], 1), (4, [1, NULL], 3), \
+           (5, NULL, 1), (6, [1, 2], NULL)"],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, x = ANY (a) FROM eq_any",
+            &["1,true", "2,false", "3,true", "4,NULL", "5,NULL", "6,NULL"][..],
+        ),
+        ("SELECT id FROM eq_any WHERE NOT (x = ANY (a))", &["2"][..]),
+        (
+            "SELECT id FROM eq_any WHERE NOT array_has(a, x) AND x IS NOT NULL",
+            &["2", "4"][..],
+        ),
+    ] {
+        assert_eq!(
+            sorted_answer(&ctx, sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// spiceai/datafusion#357. `DISTINCT ON` computes each selected value on its own, so a
+/// volatile sort chose a different row for each, and the result mixed values of several
+/// rows. One selected value beside the keys is still answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_on_with_a_volatile_sort_does_not_mix_rows() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE distinct_on_volatile(k INT, i INT, j INT) AS VALUES (1, 1, 1), (1, 2, 2)"],
+    )
+    .await;
+
+    let error = answer(
+        &ctx,
+        "SELECT DISTINCT ON (k) k, i, j FROM distinct_on_volatile ORDER BY k, random()",
+    )
+    .await
+    .expect_err("several selected values under a volatile sort must be refused");
+    assert!(error.contains("DISTINCT ON"), "{error}");
+
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(*) FROM (SELECT DISTINCT ON (k) k, i FROM distinct_on_volatile ORDER BY k, random())",
+        )
+        .await,
+        Ok(vec!["1".to_string()])
+    );
+}
+
 /// spiceai/datafusion#311 (apache/datafusion#25391, #26544 and #26677).
 /// Decorrelating an aggregate without `GROUP BY` dropped the outer rows with no
 /// inner row, although `count(*)` still returns a row for them.

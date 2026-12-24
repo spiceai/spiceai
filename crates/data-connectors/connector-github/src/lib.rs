@@ -1966,7 +1966,11 @@ pub(crate) fn expr_to_match(expr: &Expr) -> Option<(Column, ScalarValue, Operato
             _ => None,
         },
         Expr::ScalarFunction(func) => {
-            if func.args.len() != 2 || !func.func.aliases().contains(&"list_contains".to_string()) {
+            // `value = ANY(column)` is `array_eq_any`. As a filter it keeps the same rows as
+            // `array_has`: they differ only in false and NULL.
+            let is_contains = func.func.name() == "array_eq_any"
+                || func.func.aliases().contains(&"list_contains".to_string());
+            if func.args.len() != 2 || !is_contains {
                 None
             } else {
                 match (func.args[0].clone(), func.args[1].clone()) {

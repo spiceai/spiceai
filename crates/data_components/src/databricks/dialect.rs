@@ -20,6 +20,7 @@ limitations under the License.
 //! syntax, including function translations like `array_has` -> `array_contains`.
 
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::utils::is_volatile_over;
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::{
@@ -80,6 +81,7 @@ impl Dialect for DatabricksDialect {
     ) -> datafusion::error::Result<Option<ast::Expr>> {
         match func_name {
             "array_has" | "list_has" => array_has_to_array_contains(unparser, args),
+            "array_eq_any" => array_eq_any_to_sql(unparser, args).map(Some),
             "strpos" => function_call(unparser, "instr", args).map(Some),
             _ => Ok(None),
         }
@@ -113,6 +115,49 @@ fn array_has_to_array_contains(
     }
 
     function_call(unparser, "array_contains", args).map(Some)
+}
+
+/// `element = ANY(array)` in Spark SQL, which has the operator only over a subquery.
+///
+/// `array_contains` has the same NULL rule, except that a NULL element makes it NULL over an
+/// empty array too, where `= ANY` is false. `size(array) <> 0` covers that case; for a NULL
+/// array it is true or NULL, by the server's settings, and both leave the result NULL.
+fn array_eq_any_to_sql(
+    unparser: &Unparser<'_>,
+    args: &[Expr],
+) -> datafusion::error::Result<ast::Expr> {
+    let [array, element] = args else {
+        return Err(DataFusionError::Plan(format!(
+            "= ANY over an array requires exactly 2 arguments, got {}",
+            args.len()
+        )));
+    };
+
+    let contains = function_call(unparser, "array_contains", args)?;
+    if matches!(element, Expr::Literal(value, _) if !value.is_null()) {
+        return Ok(contains);
+    }
+    if is_volatile_over(array, &[])? {
+        return Err(DataFusionError::NotImplemented(
+            "= ANY over a volatile array in Databricks, which would read the array more than once"
+                .to_string(),
+        ));
+    }
+
+    let not_empty = ast::Expr::BinaryOp {
+        left: Box::new(function_call(
+            unparser,
+            "size",
+            std::slice::from_ref(array),
+        )?),
+        op: ast::BinaryOperator::NotEq,
+        right: Box::new(ast::Expr::value(ast::Value::Number("0".to_string(), false))),
+    };
+    Ok(ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
+        left: Box::new(not_empty),
+        op: ast::BinaryOperator::And,
+        right: Box::new(contains),
+    })))
 }
 
 /// A call of the Spark SQL function `name` with `args` in the order given.
@@ -292,6 +337,34 @@ mod tests {
         assert!(
             result_str.contains("array_contains"),
             "Expected 'array_contains' in result for list_has, got: {result_str}"
+        );
+    }
+
+    /// The oracle for the NULL cases is the PostgreSQL manual, "9.25.3. ANY/SOME (array)", and
+    /// the Spark SQL reference of `array_contains` and `size`.
+    #[test]
+    fn eq_any_keeps_the_sql_null_rule() {
+        use datafusion::functions_nested::expr_fn::array_eq_any;
+        use datafusion::prelude::{col, random};
+
+        let dialect = create_dialect();
+        let unparser = Unparser::new(&dialect);
+        let sql = |expr: &Expr| unparser.expr_to_sql(expr).map(|sql| sql.to_string());
+
+        assert_eq!(
+            sql(&array_eq_any(col("tags"), lit("a"))).expect("literal element"),
+            "array_contains(`tags`, 'a')"
+        );
+        assert_eq!(
+            sql(&!array_eq_any(col("tags"), col("tag"))).expect("nullable element"),
+            "NOT (size(`tags`) <> 0 AND array_contains(`tags`, `tag`))"
+        );
+
+        let volatile = datafusion::functions_nested::expr_fn::make_array(vec![random()]);
+        let err = sql(&array_eq_any(volatile, col("x"))).expect_err("volatile array");
+        assert!(
+            matches!(&err, DataFusionError::NotImplemented(message) if message.contains("volatile array")),
+            "{err}"
         );
     }
 

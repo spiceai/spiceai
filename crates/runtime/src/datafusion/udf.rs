@@ -1200,6 +1200,7 @@ mod tests {
             "array_has",      // canonical name
             "array_contains", // alias the planner actually puts in the plan (the reported bug)
             "list_has",       // another array_has alias
+            "array_eq_any",   // `x = ANY(array)`, which compares with a DataFusion array
             "make_array",     // PostgreSQL uses `ARRAY[...]` syntax
             "array_concat",   // PostgreSQL spells it `array_cat`
             "array_cat",      // ...and that DataFusion spelling is only an alias here
