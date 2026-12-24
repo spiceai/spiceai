@@ -9,8 +9,8 @@ description: >
   matches DuckDB's and Flight's: a NULL among the subquery's values selects no
   row, an empty subquery selects every row with NULL probes included, and
   otherwise a NULL probe is not selected. The plain anti join reads the
-  subquery twice, so a subquery whose rows can differ between reads (a
-  volatile expression or a LIMIT) keeps the null-aware join. A nested loop
+  subquery twice, so a subquery with a LIMIT keeps the null-aware join. One
+  with a volatile function is refused. A nested loop
   join that emits build rows (LEFT, FULL, anti) over the four-file probes
   table, and a null-aware anti join under an aggregate, emit each of those
   rows once, as DuckDB does.
@@ -134,17 +134,16 @@ steps:
         - { pointer: /status, equals: SUCCEEDED }
     eventually: 60s
 
-  # A subquery whose rows can differ between reads is not read twice: it keeps the null-aware join.
+  # A subquery whose rows can differ between reads is refused, and the error says what to write instead.
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE random() < 0.5)"}' }
     expect: { status: 202 }
     capture: { volatile: /query_id }
   - http: { method: GET, path: '/v1/queries/${captured.volatile}' }
     expect:
       status: 200
-      body-matches: [distributed_plan, null_aware]
-      body-lacks: [__ballista_not_in]
+      body-matches: ['ANY, ALL or IN over a subquery with a volatile function', 'AS MATERIALIZED']
       json:
-        - { pointer: /status, equals: SUCCEEDED }
+        - { pointer: /status, equals: FAILED }
     eventually: 60s
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)"}' }
     expect: { status: 202 }

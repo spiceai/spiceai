@@ -183,8 +183,7 @@ mod null_aware_anti_join {
 
     /// A NULL among the values makes every `NOT IN` UNKNOWN, so the join selects
     /// nothing — here with the build side larger, the arrangement that makes a swap
-    /// look profitable. A swapped `RightAnti` cannot carry `null_aware` at all, so
-    /// losing that half of the patch fails the plan outright.
+    /// look profitable.
     #[tokio::test]
     async fn a_null_among_the_values_leaves_no_row_selected() {
         let plan = optimized(not_in_join(&ascending(0..512), &[None, Some(7)]));
