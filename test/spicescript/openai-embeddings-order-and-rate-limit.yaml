@@ -1,0 +1,117 @@
+name: openai-embeddings-order-and-rate-limit
+duration: 3s
+description: >
+  A dataset embedded by an `openai:` model keeps each vector beside the text it
+  embeds. An endpoint that answers in another order, and says so in `index`,
+  gives the same rows as one that answers in order, and vectors whose `index`
+  matches no text fail the refresh instead of being stored. A rate limit
+  (HTTP 429, code `rate_limit_exceeded`) is retried by the model, so the
+  refresh it interrupts still succeeds at its first attempt.
+
+sources:
+  # An OpenAI-compatible embeddings API. `/turned` answers three texts in the
+  # order 2, 0, 1, `/twice` numbers two vectors 1, and `/limited` refuses one
+  # request. The vector of the text of row n is [n, 1].
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: openai-embeddings-order-and-rate-limit
+  embeddings:
+    - from: openai:text-embedding-3-small-mock
+      name: turned
+      params: { endpoint: '${sources.api.url}/turned/v1', openai_api_key: test }
+    - from: openai:text-embedding-3-small-mock
+      name: twice
+      params: { endpoint: '${sources.api.url}/twice/v1', openai_api_key: test }
+    - from: openai:text-embedding-3-small-mock
+      name: limited
+      params: { endpoint: '${sources.api.url}/limited/v1', openai_api_key: test }
+  datasets:
+    - &docs
+      from: 'file://${sources.lake.path}/docs.csv'
+      name: turned_docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: turned, row_id: [id] }]
+    - <<: *docs
+      name: twice_docs
+      columns:
+        - name: body
+          embeddings: [{ from: twice, row_id: [id] }]
+    - <<: *docs
+      name: limited_docs
+      columns:
+        - name: body
+          embeddings: [{ from: limited, row_id: [id] }]
+
+steps:
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,one\n2,two\n3,three\n"
+  - source-exec:
+      api:
+        - |
+          path: /turned/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]},{"object":"embedding","index":1,"embedding":[2,1]},{"object":"embedding","index":2,"embedding":[3,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /twice/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]},{"object":"embedding","index":1,"embedding":[2,1]},{"object":"embedding","index":2,"embedding":[3,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /limited/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]},{"object":"embedding","index":1,"embedding":[2,1]},{"object":"embedding","index":2,"embedding":[3,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+  - start: {}
+
+  # New texts, which no cache holds: rows 11 to 13, with vectors [11, 1] to [13, 1].
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n11,eleven\n12,twelve\n13,thirteen\n"
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /turned/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":2,"embedding":[13,1]},{"object":"embedding","index":0,"embedding":[11,1]},{"object":"embedding","index":1,"embedding":[12,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /twice/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[11,1]},{"object":"embedding","index":1,"embedding":[12,1]},{"object":"embedding","index":1,"embedding":[12,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        - |
+          path: /limited/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[11,1]},{"object":"embedding","index":1,"embedding":[12,1]},{"object":"embedding","index":2,"embedding":[13,1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+        # Later routes come first: the first request is refused, as OpenAI refuses it.
+        - |
+          path: /limited/v1/embeddings
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Rate limit reached for requests","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+
+  # Each vector is beside its own text, though the endpoint sent row 13's first.
+  - refresh: turned_docs
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM turned_docs ORDER BY id
+    expect: { rows: [['11', '11.0', '1.0'], ['12', '12.0', '1.0'], ['13', '13.0', '1.0']] }
+
+  # Two vectors numbered 1 and none numbered 2: nothing is stored, and the rows
+  # of the last good refresh are still served.
+  - refresh: { dataset: twice_docs, expect-error: true }
+  - assert-log: { contains: ['returned 3 vectors, and `index` 1 of one is repeated or out of range'] }
+  - query: SELECT id, array_element(body_embedding, 1) AS e0 FROM twice_docs ORDER BY id
+    expect: { rows: [['1', '1.0'], ['2', '2.0'], ['3', '3.0']] }
+
+  # The model waits out the rate limit, so the refresh does not fail.
+  - refresh: limited_docs
+  - source-query: { api: count /limited/v1/embeddings }
+    expect: { rows: [['5']] }
+  - assert-log: { lacks: ['Failed to load data for dataset limited_docs'] }
+  - query: SELECT id, array_element(body_embedding, 1) AS e0 FROM limited_docs ORDER BY id
+    expect: { rows: [['11', '11.0'], ['12', '12.0'], ['13', '13.0']] }

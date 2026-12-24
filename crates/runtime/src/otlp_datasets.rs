@@ -438,7 +438,7 @@ impl StoreAcceleration {
                 Some(engine) => Engine::try_from(engine).ok(),
             },
             refresh_mode: acceleration.refresh_mode.clone().map(RefreshMode::from),
-            file_update: acceleration.mode == spicepod::acceleration::Mode::FileUpdate,
+            file_update: acceleration.mode() == spicepod::acceleration::Mode::FileUpdate,
             refresh_sql: acceleration.refresh_sql.is_some(),
             primary_key,
             indexed,
@@ -1387,6 +1387,38 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_dataset_whose_acceleration_names_no_mode_is_built_in_file_mode() {
+        use crate::component::dataset::builder::DatasetBuilder;
+        use spicepod::acceleration::{Acceleration as Spec, Mode as SpecMode};
+
+        // The mode of the dataset the runtime builds from a Spicepod dataset alone, with no
+        // app in between.
+        let built = |from: &str, mode: Option<SpecMode>| {
+            let mut dataset = spicepod_dataset(from, &[]);
+            dataset.acceleration = Some(Spec {
+                engine: Some("cayenne".to_string()),
+                mode,
+                ..Spec::default()
+            });
+            DatasetBuilder::try_from(dataset)
+                .expect("the dataset is built")
+                .acceleration
+                .expect("the dataset keeps its acceleration")
+                .mode
+        };
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+            assert_eq!(built(from, None), Mode::File, "from: {from}");
+            assert_eq!(
+                built(from, Some(SpecMode::Memory)),
+                Mode::Memory,
+                "from: {from}"
+            );
+        }
+        assert_eq!(built("sink:t", None), Mode::Memory);
+        assert_eq!(built("postgres:public.t", None), Mode::Memory);
+    }
+
+    #[test]
     fn from_names_a_signal_only_through_the_otlp_connector() {
         assert_eq!(signal_of_from("otlp:logs"), Some(Ok(OtlpSignal::Logs)));
         assert_eq!(
@@ -1618,7 +1650,7 @@ mod tests {
         assert_eq!(
             check(
                 Some(Spec {
-                    mode: SpecMode::FileUpdate,
+                    mode: Some(SpecMode::FileUpdate),
                     ..Spec::default()
                 }),
                 None
@@ -1626,7 +1658,7 @@ mod tests {
             Err(rebuilding_mode_message(OtlpSignal::Traces))
         );
         assert!(loads(Some(Spec {
-            mode: SpecMode::File,
+            mode: Some(SpecMode::File),
             ..Spec::default()
         })));
         assert_eq!(

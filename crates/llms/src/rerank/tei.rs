@@ -149,7 +149,16 @@ impl TeiRerank {
             .context(LocalModelLoadFailedSnafu {
                 model: name.clone(),
             })?;
-        let token = loaded.tokenization;
+        let crate::embeddings::candle::util::LoadedTokenization::Tei {
+            tokenization: token,
+            ..
+        } = loaded
+        else {
+            return Err(Error::LocalModelLoadFailed {
+                model: name.clone(),
+                source: "EmbeddingGemma 2 produces embeddings. Use a sequence classification model for reranking.".into(),
+            });
+        };
 
         // A cross-encoder reranker is a sequence-classification model: load it
         // with `Classifier` (no pooling) so `Infer::predict` — gated on

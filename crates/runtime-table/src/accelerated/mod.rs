@@ -152,6 +152,10 @@ pub enum Error {
     ))]
     FailedToRefreshDataset { source: DataFusionError },
 
+    /// The parent committed, but an index or synchronized copy failed.
+    #[snafu(display("{source}"))]
+    RefreshFailedAfterCommit { source: Box<Error> },
+
     /// A refresh the dataset's own configuration refused to apply. The message is the
     /// complete cause, with its fix and docs link, so it is shown without the generic
     /// data-connector advice `FailedToRefreshDataset` adds.
@@ -1702,7 +1706,11 @@ impl Builder {
         refresher.disable_federation(self.disable_federation);
         refresher.with_metrics(self.metrics);
         if let Some(synchronize_with) = &self.synchronize_with {
-            refresher.synchronize_with(synchronize_with.clone());
+            refresher.synchronize_with(
+                synchronize_with
+                    .clone()
+                    .with_engine_type_rewrites(self.engine_type_rewrites),
+            );
         }
         if let Some(semaphore) = self.refresh_semaphore {
             refresher.semaphore(semaphore);
@@ -2226,6 +2234,7 @@ impl AcceleratedTable {
                 let claims = Arc::clone(&self.in_flight_revalidations);
                 let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
+                let refresh_write = Arc::clone(&self.refresher.refresh_write);
                 let runtime_status = Arc::clone(self.refresher.runtime_status());
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
@@ -2238,6 +2247,11 @@ impl AcceleratedTable {
                                 "Failed to stop change ingestion for dataset '{dataset}': {error}"
                             )));
                         }
+                    }
+                    // A save can outlive its refresh runner. The replacement must
+                    // see its commit before deciding which rows to append.
+                    if !runtime_status.is_shutdown() {
+                        drop(refresh_write.lock().await);
                     }
                     // A started initial-load snapshot reads this generation's
                     // storage, so it finishes before that storage closes.

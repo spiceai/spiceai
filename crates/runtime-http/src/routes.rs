@@ -680,11 +680,12 @@ pub(crate) fn routes(
         .layer(Extension(config));
 
     // Apply request body size limit to prevent DoS attacks via unbounded request payloads
-    // This must be applied as a route layer before auth.
-    // axum's extractors (`Bytes`, `String`, `Json`) enforce their own 2 MiB `DefaultBodyLimit`
-    // unless it is set, so both limits are set to the same value.
+    // This must be applied as a route layer before auth
+    //
+    // axum's extractors (`Bytes`, `String`, `Json`) also refuse a body over 2 MiB unless that
+    // default is disabled, which would make 2 MiB the limit whatever this layer is given.
     authenticated_router = authenticated_router
-        .route_layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT))
+        .route_layer(DefaultBodyLimit::disable())
         .route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
 
     // Inside the auth and mTLS layers added below, so only a caller they admitted learns the
