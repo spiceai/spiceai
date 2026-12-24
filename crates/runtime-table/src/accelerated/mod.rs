@@ -2226,6 +2226,7 @@ impl AcceleratedTable {
                 let claims = Arc::clone(&self.in_flight_revalidations);
                 let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
+                let refresh_write = Arc::clone(&self.refresher.refresh_write);
                 let runtime_status = Arc::clone(self.refresher.runtime_status());
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
@@ -2238,6 +2239,11 @@ impl AcceleratedTable {
                                 "Failed to stop change ingestion for dataset '{dataset}': {error}"
                             )));
                         }
+                    }
+                    // A save can outlive its refresh runner. The replacement must
+                    // see its commit before deciding which rows to append.
+                    if !runtime_status.is_shutdown() {
+                        drop(refresh_write.lock().await);
                     }
                     // A started initial-load snapshot reads this generation's
                     // storage, so it finishes before that storage closes.

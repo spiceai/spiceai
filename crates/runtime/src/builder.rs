@@ -725,6 +725,7 @@ impl RuntimeBuilder {
                 partition_assignments: Arc::new(RwLock::new(HashMap::new())),
                 assignment_updates: Arc::default(),
                 outbound_broadcaster: crate::cluster::ExecutorOutboundBroadcaster::default(),
+                model_placements: Arc::default(),
             }),
             None => None, // No cluster config means we're running in standalone mode
         };

@@ -378,8 +378,11 @@ pub struct NativeCatalogConfig {
     /// commit it before it aborts it instead, so its client gets an answer and
     /// its datasets accept other changes again.
     pub transaction_deadline: std::time::Duration,
-    /// How many times a commit whose outcome is not known is resolved and
-    /// retried before the log reopens in the background instead.
+    /// How many times a commit is retried: the upload of what its head names,
+    /// after which the change is reported as not saved and the log goes on
+    /// without it, and then the head write, whose outcome is not known once
+    /// its answer is lost, so it is resolved and retried before the log
+    /// reopens in the background instead.
     pub publish_attempts: u32,
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
@@ -534,6 +537,15 @@ pub(crate) fn unknown_outcome_message(dataset: &str, cause: &str) -> String {
     };
     format!(
         "The outcome of this change to {target} is unknown: Spice could not confirm whether it was saved, so check whether its rows are visible before retrying it. The {owner} accepts no change until it has read its state back, which it retries in the background. Cause: {cause}"
+    )
+}
+
+/// What a writer whose change is known not to have committed is told, and
+/// what is logged.
+pub(crate) fn not_saved_message(dataset: &str, cause: &str) -> String {
+    format!(
+        "{} did not save this change, so queries do not show it: it could not be written to the state location. Check that the state location is reachable, then make the change again. Cause: {cause}",
+        subject(dataset)
     )
 }
 

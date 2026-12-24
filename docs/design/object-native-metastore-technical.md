@@ -138,19 +138,29 @@ bounded by the byte budget H:
 | Field | Meaning | Why it is there |
 |---|---|---|
 | `format` | The encoding version of the head, records and batches. | A reader that does not know it refuses the dataset (I11), and every sealer must produce identical batch bytes. |
-| `features` | The named features the records use, beyond those `format` implies. Today one: `paged-checkpoints`, listed from the first floor whose checkpoint lists its root as pages. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`: a reader that cannot assemble pages refuses the log rather than read an empty root. |
+| `features` | The named features the records use, beyond those `format` implies. Today two: `paged-checkpoints`, listed from the first floor whose checkpoint lists its root as pages, and `newest-payload`, listed from the first head that holds its newest record's payload. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`: a reader that cannot assemble pages refuses the log rather than read an empty root. |
 | `incarnation` | A random 16-byte id fixed when the log is created. | A dataset recreated under the same name never mixes with the old one's objects or attempts. |
 | `commit` | The commit number of the newest accepted record. | Names the current state. Readers, recovery and GC compare commit numbers. |
 | `window` | The newest accepted records, ending at `commit`, oldest first, each as its original bytes. | One-request polls, two-round-trip commits, and records leave in batches. |
 | `batches` | The last commit number of each sealed batch, in order, covering `floor + 1` to the window's first commit − 1. A batch is named by its first commit. | Variable-length batches cannot be named by arithmetic, and readers fetch only what is listed. |
 | `floor` | The commit number of the newest published checkpoint. | Readers start from it, and GC reclaims below it. |
 | `floor_checkpoint` | The BLAKE3 digest of the floor's checkpoint object. | A collector and a reader trust only that object: once a collection deletes a checkpoint, a fenced writer's delayed upload can create it again with other bytes. |
+| `newest_payload` | The payload of the newest record, when that record stores its payload as an object and the payload is within a size bound. Set only in the head that commits the record, and outside H. | That head's CAS need not wait for the payload's object: the two are written side by side, and a reader takes the payload from the head, since the object may not exist yet. |
 | `lease` | The generation of the dataset's writer lease. Whoever takes the lease raises it, with one CAS of the head. | A stale writer learns it must stop, and a takeover changes the head even with nothing committed. Other leased units, such as maintenance units, keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). |
 
 Each record holds the attempt id, the writer's lease generation, and its
 payload: the Cayenne actions, with their guards, and the BLAKE3 digest and
-length of every blob they reference, and its key under the table's directory. A record above a size bound stores its
-payload as an object, `records/<commit>-<attempt>`, verified by its digest.
+length of every blob they reference, and its key under the table's directory.
+A record above a size bound stores its
+payload as an object, `records/<commit>-<attempt>`, verified by its digest. A
+payload within a second bound is also held by the head that commits its record
+(`newest_payload`), and the object is written beside that head's CAS instead of
+before it. The next head holds no payload, so whoever prepares it first makes
+sure the object exists: the writer waits for the write it started, or writes
+the object from the head's copy when that write failed, and a writer taking the
+log over writes it before its own CAS. A version that does not know
+`newest-payload` would drop the field on its next head and leave a reference to
+an object that may never have been written, so it refuses the log.
 Per-table `seq` high-water marks, unresolved `Prepare` reservations and source
 positions live in the dataset state, so the head does not grow with tables,
 partitions or transactions.
@@ -161,9 +171,10 @@ Internal constants, not head fields and not user settings:
 
 | Constant | Meaning | Value |
 |---|---|---|
-| H | Head byte budget | 128 KiB |
+| H | Head byte budget, without the newest record's payload | 128 KiB |
 | B, K | Batch byte budget and record-count limit | 64 KiB, 64 records |
 | R | Largest record | 32 KiB; a record above 16 KiB stores its payload as an object |
+| Newest payload bound | Largest payload stored as an object that the head committing its record also holds | 4 MiB |
 | M | Head content outside the window (fields, envelopes, the batch index at its largest, 1,024 entries) | Derived |
 | Checkpoint cadence | Batches above the floor before the writer checkpoints | 8 |
 | Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
@@ -231,7 +242,9 @@ for compatibility and stable-directory requirements.
 These barriers implement the local backend's conditional-write contract; they
 do not extend Cayenne's deployment guarantee to OS crashes or power loss.
 
-A head is written only after every object it references has returned. Local
+A head is written only after every object it references has returned, except
+the object of a payload the head itself holds, which is written beside it and
+exists before any later head. Local
 reads used to resolve commit evidence sync the returned file descriptor and
 its directory ancestry before accepting a visible head after an uncertain
 write. These backend rules implement the store contract below; the head CAS,
@@ -639,7 +652,9 @@ same way; see
   starts over from the newer head; it returns that head's state, never a mix.
   A replica on a replicated copy treats a missing listed batch, spilled
   record or checkpoint page as pending replication. It retries at the gap,
-  leaving the read position at the last commit it has read. It ignores a
+  leaving the read position at the last commit it has read. A payload its
+  head carries (`newest_payload`) is read from that head, so the replica
+  waits for that record's object only under a later head. It ignores a
   head with a lower commit or floor in the same
   incarnation, and handles incarnation changes as in the shared location.
 - **A data file the committed state names and the store cannot serve fails the
@@ -1393,6 +1408,12 @@ write, the object-native placement did not show the file. The same test counted
   across generations) and `staged-stamps-takeover-keeps-buffer-2-exhaust`
   (a takeover keeping the changes buffered before it), each of which names a
   deleted file.
+  A batch that carries its rows in place of files is recorded under the same
+  gate. No sweep can remove its rows, but the other instance may have
+  committed the same batch and written its inline entry to a data file: the
+  table then holds no entry under the batch's id, a slice's position only
+  moves up, and a record made after the take-back would store the rows a
+  second time.
 - **A keyless commit round holds the listing fence only to publish.** The
   round holds the write lock and the visibility lock throughout. On a keyless
   table every change to the current snapshot or its files takes one of them,
@@ -1408,6 +1429,15 @@ write, the object-native placement did not show the file. The same test counted
   currency. The round withdraws both before it records anything. A failed
   commit costs only the claim, until the next sorted rewrite, and an
   aggregate rebuild.
+  A round whose batches all carry their rows adds no file: it holds neither
+  the visibility lock nor the fence until its record committed, and takes
+  both to publish its inline entries, which no scan reads before that. A
+  round that holds batches of files and batches that carry their rows commits
+  one record for each run of one kind, in the slices' number order, and
+  publishes each and answers its batches before it records the next: one
+  record holding both would show a scan its files without its inline rows, or
+  keep the fence, and every query that starts meanwhile, through its commit.
+  When a record does not commit, the round records nothing after it.
 - **Recovery has nothing to finish.** After a crash, a keyed write is either in
   a committed record or not at all. Files it uploaded with no record are
   orphans. At open, an inactive tombstone stays inactive, because no record
@@ -2303,7 +2333,7 @@ Model: `window-storage*`.
   datasets/<slug>-<uuidv7>/                # the dataset's folder (new_dataset_folder)
     head                                   # mutable, CAS only: commit, window, batch index, floor, lease generation
     wal/<first commit>                     # batches: immutable records first..last, in order
-    records/<commit>-<attempt>             # a record's payload above the spill bound
+    records/<commit>-<attempt>             # a record's payload above the spill bound; the head holds the newest one too, up to its bound
     checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
     pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
     objects/blobs/<blake3>                 # blobs of a table whose data path is not in the location, by content hash
