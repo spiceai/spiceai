@@ -1601,8 +1601,9 @@ deletes are pending: the full rewrite encodes the same rows and drops those dele
 The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
 current snapshot, which no bake reaches and no pass in place frees: once their vectors
 pile up, or once they hold more than a quarter of the query memory pool. On a
-`deletion_mode: key` table those runs take at most a tenth of the time. A pass in place
-leaves the protected snapshots, so the trigger that ran it goes on to merge them.
+`deletion_mode: key` table those runs take at most a tenth of the time, except that an
+index over its share of the pool waits only after a run that left it there. A pass in
+place leaves the protected snapshots, so the trigger that ran it goes on to merge them.
 
 **Index runs.** A full-text search reads every run its scan captured and fails
 when a live file has no run covering it, so the record that makes the outputs

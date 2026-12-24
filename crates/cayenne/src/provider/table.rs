@@ -30647,9 +30647,9 @@ impl CayenneTableProvider {
     /// It is also due, whatever the count, while the index holds more than its share
     /// of the query memory pool: the bake prunes nothing while the current snapshot
     /// holds rows older than the tombstones, and a small-file pass committed in place
-    /// drops none. That one does not yield to the apply, but keeps the pace, since a
-    /// rewrite cannot drop a tombstone a datalake file still needs, and one that an
-    /// append overtakes drops nothing.
+    /// drops none. That one does not yield to the apply, and keeps the pace only after
+    /// a reclaim that left the index over the ceiling
+    /// (`WholeTableReclaimPace::due_over_ceiling`).
     fn deletion_vector_reclaim_decision(&self) -> ReclaimDecision {
         if self.pk_deletion_strategy.is_position_based()
             || self.pk_deletion_mode.auto().is_some()
@@ -30662,7 +30662,13 @@ impl CayenneTableProvider {
         if deletion_vector_files < DELETION_VECTOR_RECLAIM_TRIGGER && !over_memory_ceiling {
             return ReclaimDecision::NotDue;
         }
-        if !self.context.whole_table_reclaim_pace().due(Instant::now()) {
+        let pace = self.context.whole_table_reclaim_pace();
+        let due = if over_memory_ceiling {
+            pace.due_over_ceiling(Instant::now())
+        } else {
+            pace.due(Instant::now())
+        };
+        if !due {
             return ReclaimDecision::Paced;
         }
         if !over_memory_ceiling && self.context.whole_table_reclaim_should_defer_for_apply() {
@@ -39212,9 +39218,11 @@ impl CayenneTableProvider {
                 auto.record_kept_compacted();
             }
         } else if reclaim {
-            self.context
-                .whole_table_reclaim_pace()
-                .record(pass_start.elapsed(), Instant::now());
+            self.context.whole_table_reclaim_pace().record(
+                pass_start.elapsed(),
+                Instant::now(),
+                self.deletion_index_over_memory_ceiling(),
+            );
         }
         // A committed rewrite dropped the deletion vectors it applied; the next
         // trigger counts what is left.

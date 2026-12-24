@@ -1664,9 +1664,10 @@ async fn the_trigger_merges_protected_snapshots_after_a_pass_in_place() {
 }
 
 /// Key deletes over the memory ceiling are reclaimed by a full rewrite with no
-/// small file due, and at the pace of whole-table reclaims: one that just ran
-/// long is not followed by another, and a small-file pass meanwhile commits in
-/// place.
+/// small file due. After one that left them over it, the next waits for the pace
+/// of whole-table reclaims, and a small-file pass meanwhile commits in place;
+/// after one that brought them under it, the next runs as soon as they are over
+/// it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
     let shape = Shape {
@@ -1688,13 +1689,13 @@ async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
         "premise: over the ceiling with no small-file pass due"
     );
     let pace = provider.context.whole_table_reclaim_pace();
-    pace.record(Duration::from_secs(3_600), Instant::now());
+    pace.record(Duration::from_secs(3_600), Instant::now(), true);
     assert!(
         !provider
             .compact_current_snapshot_small_files()
             .await
             .expect("the pass runs"),
-        "a reclaim that ran for an hour just ended"
+        "a reclaim that ran for an hour and left the index over just ended"
     );
     assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
     assert_eq!(
@@ -1715,9 +1716,32 @@ async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
     );
     assert!(!pace.due(started), "the reclaim records the time it took");
     assert!(!provider.has_pending_deletions(), "it drops the deletes");
+
+    for id in [6, 106, 206] {
+        upsert_row(provider, id, -id).await;
+    }
+    assert!(
+        provider.deletion_index_over_memory_ceiling() && !pace.due(started),
+        "premise: over the ceiling again within the pace"
+    );
+    // As if the reclaim had just ended after an hour, so only its outcome can make
+    // the next one due.
+    pace.record(Duration::from_secs(3_600), Instant::now(), false);
+    assert!(
+        provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the reclaim runs"),
+        "the last reclaim brought the index under the ceiling"
+    );
+    assert!(!provider.has_pending_deletions(), "it drops the deletes");
+    assert!(
+        pace.due_over_ceiling(started),
+        "a reclaim that brought the index under the ceiling records so"
+    );
     let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     for (id, v) in &mut expected {
-        if [5, 105, 205].contains(id) {
+        if [5, 6, 105, 106, 205, 206].contains(id) {
             *v = -*id;
         }
     }
