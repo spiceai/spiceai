@@ -343,13 +343,31 @@ impl SubstraitProducer for SpiceProducer {
         };
         let read = read_columns(scan)?;
         let mut rel = from_table_scan(self, &read)?;
-        if let Some(RelType::Read(read)) = &mut rel.rel_type
-            && let Some(ReadType::NamedTable(table)) = &mut read.read_type
-        {
-            table.names = names;
-        }
+        rename_read(&mut rel, names)?;
         Ok(rel)
     }
+}
+
+/// Names the table `rel` reads. A scan with a limit or an offset is a read below
+/// a fetch.
+fn rename_read(rel: &mut Rel, names: Vec<String>) -> Result<()> {
+    match &mut rel.rel_type {
+        Some(RelType::Fetch(fetch)) => {
+            if let Some(input) = &mut fetch.input {
+                return rename_read(input, names);
+            }
+        }
+        Some(RelType::Read(read)) => {
+            if let Some(ReadType::NamedTable(table)) = &mut read.read_type {
+                table.names = names;
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(DataFusionError::Internal(
+        "Substrait table scan producer returned an unexpected relation".into(),
+    ))
 }
 
 /// The clause of `window_fn` the Substrait window encoding would drop or
@@ -465,6 +483,7 @@ fn read_columns(scan: &TableScan) -> Result<Cow<'_, TableScan>> {
     )
     .with_projection(Some(projection))
     .with_filters(scan.filters.clone())
+    .with_skip(scan.skip)
     .with_fetch(scan.fetch)
     .build()
     .map(Cow::Owned)
@@ -1367,7 +1386,10 @@ mod tests {
         datatypes::{DataType, Field, Schema},
     };
 
-    use super::{Reads, conform_batch, encode_plan};
+    use super::{
+        Reads, SpiceProducer, conform_batch, encode_plan, from_table_scan, read_columns,
+        rename_read,
+    };
 
     /// A read names only the columns it uses: its projection and the columns
     /// its filters reference. An embedding column the scan does not read is
@@ -1442,6 +1464,59 @@ mod tests {
         let error = encode_plan(&scan(Some(vec![0, 2])), Reads::Direct)
             .expect_err("Substrait has no fixed-size list type");
         assert!(error.to_string().contains("FixedSizeList"), "{error}");
+    }
+
+    /// A scan that carries a limit or an offset is read under the table's remote
+    /// name, and keeps both, whether or not it reads every column.
+    #[test]
+    fn a_limited_scan_reads_the_remote_table() {
+        use datafusion::{
+            datasource::{empty::EmptyTable, provider_as_source},
+            logical_expr::{TableScanBuilder, TableSource},
+        };
+        use datafusion_substrait::substrait::proto::{read_rel::ReadType, rel::RelType};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, true),
+        ]));
+        let source: Arc<dyn TableSource> =
+            provider_as_source(Arc::new(EmptyTable::new(Arc::clone(&schema))));
+        for projection in [None, Some(vec![0])] {
+            for (skip, fetch) in [(None, Some(1)), (Some(2), Some(1)), (Some(2), None)] {
+                let scan = TableScanBuilder::new("orders", Arc::clone(&source))
+                    .with_projection(projection.clone())
+                    .with_skip(skip)
+                    .with_fetch(fetch)
+                    .build()
+                    .expect("scan builds");
+                let read = read_columns(&scan).expect("a read");
+                assert_eq!((read.skip, read.fetch), (skip, fetch));
+
+                let mut producer = SpiceProducer {
+                    reads: Reads::Direct,
+                    ..Default::default()
+                };
+                let mut rel = from_table_scan(&mut producer, &read).expect("encodes");
+                rename_read(&mut rel, vec!["remote_orders".to_string()]).expect("renames");
+                let Some(RelType::Fetch(limit)) = &rel.rel_type else {
+                    panic!("a fetch: {rel:?}");
+                };
+                assert_eq!(limit.offset_mode.is_some(), skip.is_some());
+                assert_eq!(limit.count_mode.is_some(), fetch.is_some());
+                let Some(RelType::Read(read)) = limit
+                    .input
+                    .as_ref()
+                    .and_then(|input| input.rel_type.as_ref())
+                else {
+                    panic!("a read: {rel:?}");
+                };
+                let Some(ReadType::NamedTable(table)) = &read.read_type else {
+                    panic!("a named table: {read:?}");
+                };
+                assert_eq!(table.names, vec!["remote_orders".to_string()]);
+            }
+        }
     }
 
     /// Code 10,000 is custom, so another server reporting it is not taken to
