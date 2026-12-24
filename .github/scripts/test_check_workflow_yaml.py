@@ -1194,6 +1194,10 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         job = yaml.safe_load(workflow.read_text())["jobs"]["run-cluster-bench"]
         self.assertTrue((job["steps"][0].get("with") or {}).get("images"))
         self.assertEqual(job["permissions"], {"contents": "read", "packages": "read", "id-token": "write"})
+        # Its caller grants the call the same, so the called job cannot get a write scope back alone.
+        caller = yaml.safe_load(workflow.with_name("testoperator_run_cluster_bench.yml").read_text())["jobs"]["run-cluster-bench"]
+        self.assertEqual(caller["uses"], "spiceai/spiceai/.github/workflows/testoperator_run_cluster_bench_aws.yml@trunk")
+        self.assertEqual(caller["permissions"], job["permissions"])
 
     def test_a_ci_role_job_is_held_by_its_own_rule_alone(self):
         download = (

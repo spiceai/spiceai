@@ -188,15 +188,11 @@ jobs:
   run-cluster-bench:
     # Assumes a CI AWS role, so it runs from testoperator_run_cluster_bench_aws.yml; see that file.
     permissions:
-      # `write` on contents + pull-requests so the "Open snapshot-update PR" step
-      # can push a branch and open a PR. `packages: read` covers the spidapter
-      # GHCR image pull.
-      contents: write
+      # What the called job holds, and no more: it runs an image, so it has the read-only
+      # role on every ref and holds no scope that can write the repository (see that file).
+      # `packages: read` covers the spidapter GHCR image pull.
+      contents: read
       packages: read
-      pull-requests: write
-      # `actions: write` approves the PR's held pull_request runs
-      # (.github/scripts/approve_bot_pr_runs.sh).
-      actions: write
       # `compute: ec2` assumes the sandbox benchmark role over OIDC.
       id-token: write
     uses: spiceai/spiceai/.github/workflows/testoperator_run_cluster_bench_aws.yml@trunk
