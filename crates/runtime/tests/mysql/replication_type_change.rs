@@ -162,9 +162,9 @@ async fn start_runtime(
         enabled: true,
         engine: Some(engine.to_string()),
         mode: if engine == "cayenne" {
-            spicepod::acceleration::Mode::File
+            Some(spicepod::acceleration::Mode::File)
         } else {
-            spicepod::acceleration::Mode::Memory
+            Some(spicepod::acceleration::Mode::Memory)
         },
         params: accel_params,
         refresh_mode: Some(RefreshMode::Changes),

@@ -110,17 +110,6 @@ pub(crate) type UnnestHandler = Box<dyn Fn(&Value) -> Result<Vec<Value>> + Send 
 /// `hasNextPage: false`. GitHub never sends this key.
 pub const NESTED_DELIVERED_BEFORE_KEY: &str = "__spice_delivered_before";
 
-/// The error a scan reports for a failed page: a response refused as a compression bomb
-/// keeps its type, so callers classify it as a refusal of the data (see
-/// `data_components::refusal`); any other failure keeps its message.
-fn scan_error(error: Error) -> DataFusionError {
-    if data_components::refusal::is_compression_refusal(&error) {
-        DataFusionError::External(Box::new(error))
-    } else {
-        DataFusionError::Execution(error.to_string())
-    }
-}
-
 pub enum UnnestBehavior {
     Depth(usize),
     Custom(UnnestHandler),
@@ -1161,6 +1150,24 @@ impl GraphQLClient {
         )
     }
 
+    /// The error a scan reports for a failed page: a response refused as a compression bomb
+    /// keeps its type, so callers classify it as a refusal of the data (see
+    /// `data_components::refusal`); any other failure keeps its message, after the dataset's
+    /// name when the message does not give it.
+    fn scan_error(&self, error: Error) -> DataFusionError {
+        if data_components::refusal::is_compression_refusal(&error) {
+            return DataFusionError::External(Box::new(error));
+        }
+        DataFusionError::Execution(match error {
+            Error::ResponseBody { .. } | Error::IncompletePages { .. } => error.to_string(),
+            error => format!(
+                "Failed to query {} ({}). {error}",
+                self.dataset_label(),
+                self.connector
+            ),
+        })
+    }
+
     #[must_use]
     pub(crate) fn with_source(
         mut self,
@@ -1582,6 +1589,7 @@ impl GraphQLClient {
                 .map_err(|e| {
                     map_retriable_error(
                         e,
+                        &self.dataset_label(),
                         &close_conn,
                         shrink_page_size.then_some(&page_size_override_ref),
                         query,
@@ -1627,7 +1635,7 @@ impl GraphQLClient {
         // Validate JSON pointer is not empty
         if json_pointer.is_empty() {
             return Err(Error::InvalidJsonPointer {
-                pointer: "JSON pointer cannot be empty".to_string(),
+                pointer: String::new(),
             });
         }
 
@@ -1790,15 +1798,18 @@ impl GraphQLClient {
         let extracted_data = response
             .pointer(json_pointer)
             .ok_or_else(|| {
-                // If we can't find the data at the expected path, check if there are errors in the response
-                let error_msg = if let Some(errors) = response.get("errors") {
-                    format!("GraphQL query failed. Errors: {errors}")
-                } else {
-                    format!("Invalid JSON pointer: '{json_pointer}'. The expected data path was not found in the response.")
-                };
-                tracing::error!("Failed to extract data from response. Full response: {}", serde_json::to_string_pretty(response).unwrap_or_else(|_| format!("{response:?}")));
-                Error::InvalidJsonPointer {
-                    pointer: error_msg,
+                tracing::debug!("No data at '{json_pointer}' in the GraphQL response: {response}");
+                // `null` and `[]` report no error, and an array of errors has already failed the
+                // request, so this is an `errors` in some other shape.
+                match response.get("errors").filter(|errors| {
+                    !errors.is_null() && errors.as_array().is_none_or(|e| !e.is_empty())
+                }) {
+                    Some(errors) => Error::ErrorsWithoutData {
+                        errors: errors.to_string(),
+                    },
+                    None => Error::InvalidJsonPointer {
+                        pointer: json_pointer.to_string(),
+                    },
                 }
             })?
             .to_owned();
@@ -1880,13 +1891,11 @@ impl GraphQLClient {
                         "The response data does not match the expected schema. This may indicate an API error or unexpected response format.".to_string()
                     };
 
-                    let sample = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
-                    let error_msg = format!(
-                        "Failed to parse response into record batch. {error_context}\n\nOriginal error: {e}\n\nResponse data sample: {sample}"
+                    tracing::error!(
+                        "Failed to read a row of the GraphQL response for {}: {e}. {error_context}",
+                        self.dataset_label()
                     );
-
-                    tracing::error!("{}", error_msg);
-                    tracing::debug!("Schema being used: {:?}", schema);
+                    tracing::debug!("The row is {v}, read with schema {schema:?}");
 
                     // Preserve the original ArrowError to maintain error classification
                     return Err(Error::ArrowInternal { source: e });
@@ -1941,7 +1950,7 @@ impl GraphQLClient {
                 query_cost,
             )
             .await
-            .map_err(scan_error)?;
+            .map_err(|e| self.scan_error(e))?;
 
             let first_page_rows: usize = result.records.iter().map(RecordBatch::num_rows).sum();
             total_rows += first_page_rows;
@@ -2015,7 +2024,7 @@ impl GraphQLClient {
                     query_cost,
                 )
                 .await
-                .map_err(scan_error)?;
+                .map_err(|e| self.scan_error(e))?;
 
                 let page_rows: usize = result.records.iter().map(RecordBatch::num_rows).sum();
                 total_rows += page_rows;
@@ -2043,7 +2052,7 @@ impl GraphQLClient {
             if let Some(stall) = result.stall
                 && limit.is_none_or(|requested| total_rows < requested)
             {
-                return Err(scan_error(Error::IncompletePages {
+                return Err(self.scan_error(Error::IncompletePages {
                     dataset: self.dataset_label(),
                     connector: self.connector,
                     rows: total_rows,
@@ -2131,6 +2140,7 @@ impl GraphQLClient {
                     .map_err(|e| {
                         map_retriable_error(
                             e,
+                            &client.dataset_label(),
                             &close_conn,
                             Some(&page_size_override_ref),
                             query,
@@ -2150,6 +2160,7 @@ impl GraphQLClient {
 /// pooled connection for the next attempt.
 fn map_retriable_error(
     e: Error,
+    dataset: &str,
     close_conn: &Arc<AtomicBool>,
     page_size_override: Option<&Arc<std::sync::Mutex<Option<usize>>>>,
     query: &GraphQLQuery,
@@ -2163,7 +2174,9 @@ fn map_retriable_error(
     // backoff crate does not count a `Some(retry_after)` delay against
     // `max_retries`, so an upstream that always sends `Retry-After` would loop.
     if attempt >= PAGE_RETRY_MAX_ATTEMPTS {
-        tracing::warn!("Page fetch failed after {PAGE_RETRY_MAX_ATTEMPTS} retries: {e}");
+        tracing::warn!(
+            "Failed to fetch a page of {dataset} after {PAGE_RETRY_MAX_ATTEMPTS} retries: {e}"
+        );
         return RetryError::permanent(e);
     }
 
@@ -2210,10 +2223,10 @@ fn map_retriable_error(
     };
     if let Some((current, next)) = shrunk {
         tracing::info!(
-            "Page fetch failed, so Spice will retry with a smaller page ({current} -> {next}): {e}"
+            "Failed to fetch a page of {dataset}, so Spice will retry with a smaller page ({current} -> {next}): {e}"
         );
     } else {
-        tracing::info!("Page fetch failed, will retry: {e}");
+        tracing::info!("Failed to fetch a page of {dataset}, will retry: {e}");
     }
     match error_retry_after(&e) {
         Some(retry_after) => RetryError::Transient {
@@ -2248,15 +2261,10 @@ fn check_health_payload(json_pointer: &str, response: &Value) -> Result<()> {
         }
         Some(_) => Ok(()),
         None => {
-            tracing::error!(
-                "Health check response has no data at '{json_pointer}'. Full response: {}",
-                serde_json::to_string_pretty(response).unwrap_or_else(|_| format!("{response:?}"))
-            );
+            tracing::debug!("No data at '{json_pointer}' in the health check response: {response}");
 
             Err(Error::InvalidJsonPointer {
-                pointer: format!(
-                    "Invalid JSON pointer: '{json_pointer}'. The expected data path was not found in the response."
-                ),
+                pointer: json_pointer.to_string(),
             })
         }
     }
@@ -2337,13 +2345,13 @@ fn handle_http_error(
         return match status {
             StatusCode::UNAUTHORIZED => Err(Error::InvalidCredentialsOrPermissions {
                 message: format!(
-                    "The API failed with status code {status}. Verify the provided credentials are correct."
+                    "The API failed with status code {status}. Verify the provided credentials are correct. Details: {message}"
                 ),
                 kind: RefusalKind::Explicit,
             }),
             StatusCode::FORBIDDEN => Err(Error::InvalidCredentialsOrPermissions {
                 message: format!(
-                    "The API failed with status code {status}. Verify the provided credentials have the necessary permissions."
+                    "The API failed with status code {status}. Verify the provided credentials have the necessary permissions. Details: {message}"
                 ),
                 kind: RefusalKind::Explicit,
             }),
