@@ -138,6 +138,9 @@ pub type SchedulerPeers = HashMap<String, SchedulerEntry>;
 /// expires; both entries carry the same address.
 #[must_use]
 pub fn remote_scheduler_addresses(peers: &SchedulerPeers, local: &str) -> Vec<String> {
+    let local = local
+        .split_once("://")
+        .map_or(local, |(_, address)| address);
     let addresses: std::collections::BTreeSet<&str> = peers
         .values()
         .map(|peer| peer.advertise_address.as_str())
@@ -3423,10 +3426,18 @@ mod tests {
             ),
             ("sched-b".to_string(), entry("sched-b", "10.0.0.2:50052")),
             ("sched-a".to_string(), entry("sched-a", "10.0.0.1:50052")),
+            ("sched-c".to_string(), entry("sched-c", "10.0.0.1:50053")),
         ]);
-        assert_eq!(
-            remote_scheduler_addresses(&peers, "10.0.0.1:50052"),
-            ["10.0.0.2:50052"]
-        );
+        for local in [
+            "10.0.0.1:50052",
+            "https://10.0.0.1:50052",
+            "http://10.0.0.1:50052",
+        ] {
+            assert_eq!(
+                remote_scheduler_addresses(&peers, local),
+                ["10.0.0.1:50053", "10.0.0.2:50052"],
+                "{local}"
+            );
+        }
     }
 }
