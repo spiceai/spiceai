@@ -124,7 +124,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `e346482a8afec23659874ad51d110332e51facda` | `spiceai-0.11.0-df-55` |
-| [llama.cpp](#llamacpp) | `02023236e25865bc4a9a6859f3b95a087633d184` | `lukim/glm54-tensor` (TEMPORARY: spiceai/llama.cpp#59) |
+| [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `d9632e7ae973456c81c660c04e5f55cc86489bcb` | `spiceai-0.9` |
@@ -1017,10 +1017,10 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 Upstream [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The fork carries
 upstream releases with the Spice patches below: each `spiceai-<release>` branch is the previous
 Spice branch with the upstream release tag merged in, and the pin is its tagged tip,
-`<release>-spiceai.<n>`, or a commit on that branch. Spice pins `02023236e258` (spiceai/llama.cpp#59) on top
+`<release>-spiceai.<n>`, or a commit on that branch. Spice pins `ae6713cbe257` (spiceai/llama.cpp#59) on top
 of `2224c35e0c96`, the merge of upstream `b13702` into the development branch `spiceai-v1.3.0`
 (spiceai/llama.cpp#58). The Cargo source package for this build is `1.2.13702`.
-The branch started at `1d1d48874943`, the merge of
+The `spiceai-v1.3.0` branch started at `1d1d48874943`, the merge of
 spiceai/llama.cpp#56 into `spiceai-v1.2.0`. Its parent is `v1.2.0-spiceai.1` (`15692611698b`), the merge
 of spiceai/llama.cpp#55 into `spiceai-v1.2.0` at `309f7ebd2d`, the merge of spiceai/llama.cpp#54, which merged upstream
 `v1.2.0` (b13368) into `spiceai-v1.2.0`, a branch made at `599260367`, the tip of `spiceai-b13358` (the merge of
