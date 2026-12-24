@@ -9669,11 +9669,12 @@ fn vectors_cover_delete_row(
 /// - no whole-table layout to keep (`needs_whole_table_layout`: `cayenne_cluster_by`,
 ///   or sort columns schema inference supplied, whose order the full rewrite
 ///   chooses from observed filters at rewrite time),
-/// - no protected snapshots (those are leveled by the protected-subset path;
-///   folding them is the full rewrite's job),
+/// - no protected snapshots to fold (`protected_snapshots_to_fold`): a commit that
+///   publishes a new snapshot leaves folding them to the full rewrite, while one
+///   made in place changes only the files it names and has none to fold,
 /// - candidate has at least 2 paths (a meaningful merge) and is a proper subset
 ///   (the write-amplification win over the full rewrite), unless
-///   `append_only`.
+///   `whole_table_as_subset`.
 ///
 /// Sort columns from the spicepod do not close the gate: the subset pass sorts
 /// its candidate by them, so each file it writes is sorted. No snapshot it
@@ -9681,25 +9682,23 @@ fn vectors_cover_delete_row(
 /// its flip clears the attestation, so no scan advertises an order the carried
 /// files do not share.
 ///
-/// `append_only` is a table with no primary key, whose only deletes are position
-/// deletes. Its subset commit retires those of the files it picks, carries the rest
-/// with their files, and carries the files appended during the encode. It holds
-/// writers off only for the commit, while the full rewrite holds them off for the
-/// whole encode, so for such a table a candidate covering every current file still
-/// takes the subset rewrite: it is the full rewrite without the stall.
+/// `whole_table_as_subset` says a candidate covering every current file is still
+/// better taken as a subset ([`CayenneTableProvider::covering_pick_is_a_subset`]):
+/// it encodes the same rows as the full rewrite, without holding writers off for the
+/// encode or losing it to an append that finishes meanwhile.
 #[must_use]
 const fn subset_rewrite_eligibility(
     file_scoped_tombstones: bool,
     needs_whole_table_layout: bool,
-    protected_snapshot_count: usize,
+    protected_snapshots_to_fold: usize,
     candidate_paths: usize,
     total_current_files: usize,
-    append_only: bool,
+    whole_table_as_subset: bool,
 ) -> bool {
-    if file_scoped_tombstones || needs_whole_table_layout || protected_snapshot_count > 0 {
+    if file_scoped_tombstones || needs_whole_table_layout || protected_snapshots_to_fold > 0 {
         return false;
     }
-    candidate_paths >= 2 && (candidate_paths < total_current_files || append_only)
+    candidate_paths >= 2 && (candidate_paths < total_current_files || whole_table_as_subset)
 }
 
 /// The files of `files` a partitioned table's small-file pass can merge: those
@@ -30756,9 +30755,9 @@ impl CayenneTableProvider {
     // settled files into the new snapshot — see
     // [`Self::rewrite_current_snapshot_small_file_subset`]. Takes the full rewrite
     // instead when the subset gate closes ([`subset_rewrite_eligibility`]): a
-    // primary-key table's position deletes, protected snapshots to fold, a layout
-    // the table keeps whole, or a keyed table's candidate covering every current
-    // file (no amp to save).
+    // primary-key table's position deletes, protected snapshots to fold where the
+    // commit is not made in place, a layout the table keeps whole, or a keyed
+    // table's candidate covering every current file while key deletes are pending.
     #[doc(hidden)]
     pub async fn compact_current_snapshot_small_files(&self) -> Result<bool> {
         // Outcomes for this pass are reported under the `subset_current` kind,
@@ -31629,16 +31628,54 @@ impl CayenneTableProvider {
         // so a delete that lands on a picked file during the pass aborts it rather than
         // being lost. A table with a primary key keeps its key tombstones across the
         // subset commit, which cannot retire its position deletes apart from them, so
-        // any closes the gate.
+        // any closes the gate. So do key tombstones that hold more than their share of
+        // the query memory pool: only the full rewrite drops them. An explicit
+        // `deletion_mode: key` table has no reclaim its index's size triggers, and the
+        // bake prunes nothing while the current snapshot holds rows older than them.
+        if !self.pk_deletion_strategy.is_position_based()
+            && self.deletion_index_over_memory_ceiling()
+        {
+            return false;
+        }
         let file_scoped_tombstones = self.subset_rewrite_closed_by_position_deletes();
+        let protected_snapshots_to_fold =
+            if self.subset_commits_in_place_beside_protected_snapshots() {
+                0
+            } else {
+                self.protected_snapshots.load().len()
+            };
         subset_rewrite_eligibility(
             file_scoped_tombstones,
             self.subset_rewrite_breaks_the_table_order(),
-            self.protected_snapshots.load().len(),
+            protected_snapshots_to_fold,
             candidate.paths.len(),
             files.len(),
-            self.pk_deletion_strategy.is_position_based(),
+            self.covering_pick_is_a_subset(),
         )
+    }
+
+    /// Whether a pick of every current file is taken as a subset rewrite rather than
+    /// the full one.
+    ///
+    /// On a table with no primary key, always: the subset commit retires the position
+    /// deletes of the files it picks, so it is the full rewrite without the stall. On a
+    /// table with a primary key, only where the commit is made in place and no key
+    /// delete is pending: the subset commit keeps every key tombstone, while the full
+    /// rewrite drops those it applied for the same encode.
+    fn covering_pick_is_a_subset(&self) -> bool {
+        self.pk_deletion_strategy.is_position_based()
+            || (self.data_in_object_native_location() && !self.has_pending_deletions())
+    }
+
+    /// Whether a subset rewrite commits beside the table's protected snapshots, leaving
+    /// them as they are.
+    ///
+    /// It does where a table with a primary key commits in place
+    /// ([`Self::commit_subset_rewrite_in_place`]): the key tombstones a protected
+    /// snapshot's rows superseded older versions with stay, and hide those versions in
+    /// the outputs as they did in the inputs.
+    fn subset_commits_in_place_beside_protected_snapshots(&self) -> bool {
+        !self.pk_deletion_strategy.is_position_based() && self.data_in_object_native_location()
     }
 
     /// Whether merging some of the current snapshot's files would break the layout the
@@ -32437,11 +32474,11 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
-        // A table in the object-native location with no primary key replaces the
-        // picked files in the current snapshot in place: the commit names only the
-        // files it merged and the files it wrote, so it neither restates the files
-        // it leaves nor carries the ones appended during the encode.
-        if flat && append_only {
+        // A table in the object-native location replaces the picked files in the
+        // current snapshot in place: the commit names only the files it merged and
+        // the files it wrote, so it neither restates the files it leaves nor
+        // carries, or aborts on, the ones appended during the encode.
+        if flat {
             return self
                 .commit_subset_rewrite_in_place(SubsetInPlace {
                     pass_start,
@@ -32458,10 +32495,6 @@ impl CayenneTableProvider {
                 .await;
         }
 
-        let full_text_runs = self
-            .stage_compaction_full_text_runs(&new_snapshot_id)
-            .await?;
-
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. The picked
         //    files' position deletes are retired with the flip; the rest stay
@@ -32470,8 +32503,7 @@ impl CayenneTableProvider {
         // An append-only table holds writers off from here through the flip, and reconciles
         // the source snapshot with what the pass listed (`hold_writers_and_carry_appends`).
         // The source snapshot's files this pass read: the ones it listed, and
-        // any it carries into its snapshot. Its commit lands only while the
-        // source snapshot names no other file with rows.
+        // any it carries into its snapshot.
         let mut read_files: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
         let (writer_guards, carried_files, carried_compaction_eligible, generation_before) =
             if append_only {
@@ -32544,7 +32576,7 @@ impl CayenneTableProvider {
         let mut new_snapshot_eligible = None;
         // The new snapshot's files with their sizes, when the manifest listed them.
         let mut new_snapshot_listed = None;
-        let (manifest_authored, native_manifest) = match self
+        let manifest_authored = match self
             .prepare_rewrite_manifest(
                 &new_snapshot_id,
                 ManifestSequenceTag::Uniform {
@@ -32555,7 +32587,7 @@ impl CayenneTableProvider {
             )
             .await
         {
-            Ok((listed, manifest)) => {
+            Ok((listed, _)) => {
                 new_snapshot_files = Some(listed.len());
                 let tiers = self.context.compaction_picker_config().tiers;
                 new_snapshot_eligible = Some(
@@ -32567,14 +32599,7 @@ impl CayenneTableProvider {
                         .count(),
                 );
                 new_snapshot_listed = Some(listed);
-                (true, manifest)
-            }
-            // A table in the object-native location scans only its manifest, so
-            // its compaction does not commit a snapshot the manifest lacks.
-            Err(error) if self.data_in_object_native_location() => {
-                self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
-                    .await;
-                return Err(Error::Catalog { source: error });
+                true
             }
             Err(error) => {
                 tracing::warn!(
@@ -32585,19 +32610,9 @@ impl CayenneTableProvider {
                     "Failed to author snapshot manifest before subset small-file compaction commit; \
                      scan falls back to directory listing"
                 );
-                (false, None)
+                false
             }
         };
-
-        let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
-        let native_manifest =
-            native_manifest
-                .as_deref()
-                .map(|files| crate::catalog::SnapshotManifest {
-                    files,
-                    full_text_runs: &full_text_runs,
-                    lookup_runs: &lookup_runs,
-                });
 
         // The delete rows the catalog holds, read with writers held. A row of a picked
         // file must be a position delete the scan applied, and the commit retires it by
@@ -32637,7 +32652,7 @@ impl CayenneTableProvider {
                 &applied_lengths,
                 &carried_names,
                 &held_lengths,
-                (!flat).then_some((source_snapshot_id, new_snapshot_id.as_str())),
+                Some((source_snapshot_id, new_snapshot_id.as_str())),
             );
             // A row the in-memory vectors lack: retired with a merged file, it would
             // drop a delete the scan did not apply; kept with a carried file, it is a
@@ -32748,9 +32763,6 @@ impl CayenneTableProvider {
             }
 
             let outcome = CommitOutcomeGuard::arm(self);
-            let fenced_files = self
-                .data_in_object_native_location()
-                .then_some(read_files.as_slice());
             // A pass that applied position deletes retires their rows by id with the
             // pointer flip, and one that links the files it carries into the new
             // snapshot's folder points their rows at the links. It clears no protected
@@ -32771,8 +32783,8 @@ impl CayenneTableProvider {
                             relink: &subset_deletes.relinked,
                         },
                         &[],
-                        fenced_files,
-                        native_manifest,
+                        None,
+                        None,
                     )
                     .await
             } else {
@@ -32781,8 +32793,8 @@ impl CayenneTableProvider {
                         &self.table_metadata.table_id,
                         source_snapshot_id,
                         &new_snapshot_id,
-                        fenced_files,
-                        native_manifest,
+                        None,
+                        None,
                     )
                     .await
             };
@@ -32835,16 +32847,13 @@ impl CayenneTableProvider {
                 }
             }
 
-            if native_manifest.is_some() {
-                self.uncommitted_files.forget(&new_snapshot_id);
-            }
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id_after_rewrite(&new_snapshot_id);
             outcome.disarm();
             if append_only {
                 self.retire_position_deletes(
                     &picked_names,
-                    (!flat).then_some((source_snapshot_id, new_snapshot_id.as_str())),
+                    Some((source_snapshot_id, new_snapshot_id.as_str())),
                 );
             }
             // As for a subset merge of protected snapshots: key tombstones stay, and
@@ -32959,17 +32968,28 @@ impl CayenneTableProvider {
         Ok(true)
     }
 
-    /// Commits a subset pass of a table in the object-native location with no
-    /// primary key in place ([`Self::rewrite_current_snapshot_small_file_subset`]):
+    /// Commits a subset pass of a table in the object-native location in place
+    /// ([`Self::rewrite_current_snapshot_small_file_subset`]):
     /// one `ReplaceFiles` record retires the picked files and the position
     /// deletes the scan applied to them, and adds the files the pass wrote, in
     /// the current snapshot. The files the pass left, and those appended during
     /// its encode, stay where they are and are not named, so the commit's record
     /// and the checkpoint pages it changes are sized by the pass, not the table.
     ///
-    /// Holds writers through the commit, as the snapshot commit does: a delete
-    /// planned against a picked file while the commit was in flight would be
-    /// refused as lost, and the delete path does not plan again on that error.
+    /// On a table with no primary key it holds writers through the commit, as the
+    /// snapshot commit does: a delete planned against a picked file while the
+    /// commit was in flight would be refused as lost, and the delete path does not
+    /// plan again on that error.
+    ///
+    /// On a key-delete table it holds the listing fence through the commit
+    /// instead, as that table's snapshot commit does, and so waits for no write in
+    /// flight. Its deletes name keys, not files: a scan applies every key
+    /// tombstone to every file of the current snapshot, so a delete that landed
+    /// during the encode hides its rows in the outputs as it did in the inputs.
+    /// The tombstones stay, and a row inserted again after its delete is in a
+    /// protected snapshot, which the replace does not touch. Each output keeps the
+    /// sequence range of the files it merged, so a bake prunes a tombstone only
+    /// where it could have with the inputs.
     /// `Ok(false)` when the pass lost to a concurrent change: its outputs are
     /// deleted and the next pass picks again.
     async fn commit_subset_rewrite_in_place(&self, pass: SubsetInPlace<'_>) -> Result<bool> {
@@ -33124,10 +33144,21 @@ impl CayenneTableProvider {
             })
             .collect();
 
-        // Writers held: `write_lock`, which a write holds for its whole change,
-        // then `visibility_lock`, in the order writers take them.
-        let write = self.write_lock_arc().lock_owned().await;
-        let visibility = self.visibility_lock_arc().lock_owned().await;
+        // With no primary key, writers held: `write_lock`, which a write holds for
+        // its whole change, then `visibility_lock`, in the order writers take them.
+        // With key deletes, the listing fence, which every publish takes.
+        let append_only = self.pk_deletion_strategy.is_position_based();
+        let (writers, commit_fence) = if append_only {
+            let write = self.write_lock_arc().lock_owned().await;
+            let visibility = self.visibility_lock_arc().lock_owned().await;
+            let guards = PositionRewriteGuards {
+                _write: write,
+                _visibility: visibility,
+            };
+            (Some(guards), None)
+        } else {
+            (None, Some(self.listing_fence.write().await))
+        };
         let lost = |reason: &str| {
             tracing::debug!(
                 target: "cayenne::compaction",
@@ -33138,7 +33169,7 @@ impl CayenneTableProvider {
         };
         if self.get_current_snapshot_id() != source_snapshot_id {
             lost("a replacement of the snapshot landed during the encode");
-            drop((visibility, write));
+            drop((commit_fence, writers));
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33148,10 +33179,12 @@ impl CayenneTableProvider {
         // deletes. Eligibility refuses such tables, and a table without a
         // primary key publishes none (its staged writes clone into a new
         // snapshot, which the check above catches); this keeps that true if a
-        // write path ever publishes one during the encode.
-        if !self.protected_snapshots.load().is_empty() {
+        // write path ever publishes one during the encode. A key-delete table's
+        // upserts publish them at any time; its commit retires no vector, and the
+        // record's own guard refuses an input a protected snapshot names.
+        if append_only && !self.protected_snapshots.load().is_empty() {
             lost("a protected snapshot was published during the encode");
-            drop((visibility, write));
+            drop((commit_fence, writers));
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33162,7 +33195,7 @@ impl CayenneTableProvider {
             || self.refuses_work_until_reload()
         {
             lost("an earlier commit's outcome is unknown");
-            drop((visibility, write));
+            drop((commit_fence, writers));
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33177,7 +33210,7 @@ impl CayenneTableProvider {
                 .map(|(name, _)| name.to_owned())
                 .collect();
             lost("a delete of a file it picked landed during the encode");
-            drop((visibility, write));
+            drop((commit_fence, writers));
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33186,49 +33219,47 @@ impl CayenneTableProvider {
         // the record's guard refuses it ([`CatalogError::ChangeOvertaken`]), so
         // writers are not held for a listing of the whole snapshot.
         // The catalog's delete rows of the picked files, which the record retires:
-        // each must be a vector the scan applied.
-        let rows = match self
-            .catalog
-            .get_table_delete_files(&self.table_metadata.table_id)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(source) => {
-                drop((visibility, write));
+        // each must be a vector the scan applied. A key-delete table retires none:
+        // the pass read no position delete, and the record's guard refuses an input
+        // that has one.
+        let (writers, retired) = if let Some(guards) = writers {
+            let rows = match self
+                .catalog
+                .get_table_delete_files(&self.table_metadata.table_id)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(source) => {
+                    drop(guards);
+                    self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                        .await;
+                    return Err(Error::Catalog { source });
+                }
+            };
+            let rows_listed = rows.clone();
+            let no_carried = HashSet::new();
+            let Ok(split) = split_subset_delete_rows(
+                rows,
+                picked_names,
+                applied_lengths,
+                &no_carried,
+                &HashMap::new(),
+                None,
+            ) else {
+                lost("the catalog holds a delete of a file it picked that it did not read");
+                // The reload releases the writers; the outputs are deleted after,
+                // so writers do not wait on the store's deletes.
+                let reloaded = self
+                    .reload_deletes_unless_sealed(guards, rows_listed, picked_names, &no_carried)
+                    .await;
                 self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                     .await;
-                return Err(Error::Catalog { source });
-            }
+                return reloaded;
+            };
+            (Some(guards), split.retired)
+        } else {
+            (None, Vec::new())
         };
-        let rows_listed = rows.clone();
-        let no_carried = HashSet::new();
-        let Ok(split) = split_subset_delete_rows(
-            rows,
-            picked_names,
-            applied_lengths,
-            &no_carried,
-            &HashMap::new(),
-            None,
-        ) else {
-            lost("the catalog holds a delete of a file it picked that it did not read");
-            // The reload releases the writers; the outputs are deleted after,
-            // so writers do not wait on the store's deletes.
-            let reloaded = self
-                .reload_deletes_unless_sealed(
-                    PositionRewriteGuards {
-                        _write: write,
-                        _visibility: visibility,
-                    },
-                    rows_listed,
-                    picked_names,
-                    &no_carried,
-                )
-                .await;
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
-                .await;
-            return reloaded;
-        };
-        let retired = split.retired;
         let retired_ids: Vec<String> = retired
             .iter()
             .map(|row| row.delete_file_id.clone())
@@ -33242,8 +33273,11 @@ impl CayenneTableProvider {
             }
         }
         // Before the record is buffered: once buffered, any commit of the log may
-        // carry it, and a scan may then list the outputs.
-        self.withdraw_file_set_claims_before_files_added();
+        // carry it, and a scan may then list the outputs. Only the claim that the
+        // files form one sorted run is withdrawn: the outputs hold the rows the
+        // inputs showed, so the maintained aggregates still describe the table.
+        // Compaction passes, which alone set the claim, run one at a time.
+        self.current_sorted_snapshot.store(Arc::new(None));
         let outcome = CommitOutcomeGuard::arm(self);
         let receipts = crate::catalog::CommitReceipts::default();
         let buffered = receipts
@@ -33294,7 +33328,7 @@ impl CayenneTableProvider {
             };
             if !landed {
                 outcome.disarm();
-                drop((visibility, write));
+                drop((commit_fence, writers));
                 if let CatalogError::ChangeOvertaken { guard, .. } = &error {
                     tracing::debug!(
                         target: "cayenne::compaction",
@@ -33315,7 +33349,10 @@ impl CayenneTableProvider {
 
         // Accepted: from here scans list the outputs in place of the inputs.
         {
-            let _fence = self.listing_fence.write().await;
+            let _fence = match commit_fence {
+                Some(fence) => fence,
+                None => self.listing_fence.write().await,
+            };
             self.uncommitted_files.forget(new_snapshot_id);
             // A pass that built merged states dropped no row, so when it wrote one
             // file it holds exactly the picked files' rows, and their merged
@@ -33330,7 +33367,15 @@ impl CayenneTableProvider {
                     .file_aggregate_cache()
                     .carry(states, file_name_of(path), *size);
             }
-            self.invalidate_scan_views_before_file_removal();
+            if append_only {
+                self.invalidate_scan_views_before_file_removal();
+            } else {
+                // The structural version serializes changes made under
+                // `write_lock`, which this commit does not hold. A scan captures
+                // its view under the listing fence, so expiring the listing and
+                // the publish below are enough, as for a snapshot commit.
+                self.expire_cached_snapshot_listing();
+            }
             // A removal evicts the cached listing rather than adding to it.
             drop(self.last_moved_snapshot_files.lock().take());
             // Also leaves the sorted-run claim withdrawn: the outputs overlap the
@@ -33352,8 +33397,8 @@ impl CayenneTableProvider {
             // The compaction-eligible files the pass left, and the credits of those
             // appended during its encode, stay on the trigger counter, so a
             // remaining backlog still triggers a pass; the files it wrote owe none.
-            // Writers are held, so the counter holds every credit added since the
-            // pass sampled it. A file another change removed during the encode
+            // The counter is updated in one step, so a credit a key-delete table's
+            // writer adds meanwhile is kept. A file another change removed during the encode
             // stays counted, which costs a listing, never a missed pass.
             let tiers = self.context.compaction_picker_config().tiers;
             let eligible = |size: u64| super::compaction::Tier::classify(size, &tiers).is_some();
@@ -33362,17 +33407,16 @@ impl CayenneTableProvider {
                 .iter()
                 .filter(|(path, size)| !picked_set.contains(path.as_str()) && eligible(*size))
                 .count();
-            let appended = self
-                .new_files_since_last_compaction
-                .load(Ordering::Acquire)
-                .saturating_sub(credits_seen);
-            self.new_files_since_last_compaction
-                .store(left.saturating_add(appended), Ordering::Release);
+            let _ = self.new_files_since_last_compaction.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |credits| Some(left.saturating_add(credits.saturating_sub(credits_seen))),
+            );
             let outputs_eligible = written.iter().filter(|(_, size)| eligible(*size)).count();
             self.small_files_owing_no_pass
                 .store(outputs_eligible, Ordering::Release);
         }
-        drop((visibility, write));
+        drop(writers);
         if !retired.is_empty() {
             self.refresh_deletion_memory_accounting();
             self.remove_dropped_deletion_vector_files(retired);
@@ -43590,11 +43634,26 @@ impl CayenneTableProvider {
             if watermark.is_some_and(|w| w >= prefix_cutoff) {
                 continue;
             }
-            let files = self
+            let files = match self
                 .catalog
                 .get_snapshot_files(&self.table_metadata.table_id, id)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(files) => files,
+                // An unread manifest is not an empty one: the snapshot may hold
+                // rows at or below T, so nothing is pruned.
+                Err(error) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_metadata.table_name.as_str(),
+                        snapshot_id = id.as_str(),
+                        %error,
+                        "Could not read a snapshot's manifest; its rows are not proven newer \
+                         than the tombstones a bake would prune"
+                    );
+                    return (false, watermark.or(Some(-1)));
+                }
+            };
             if files.is_empty() {
                 if id == &current_snapshot_id {
                     continue; // genesis current snapshot: no rows to resurrect

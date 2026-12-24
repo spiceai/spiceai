@@ -10719,6 +10719,130 @@ async fn a_scan_between_a_rounds_commit_and_its_publish_keeps_order_by_correct()
     );
 }
 
+/// A compaction committed in place writes the rows its inputs showed, without
+/// those a position delete hid, so the
+/// table's maintained count still describes it, and queries keep being answered
+/// from it. Only a rebuild, a scan of the whole table, brings back a count
+/// marked stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_keeps_the_maintained_aggregates_current() {
+    use crate::maintained_aggregate::{MaintainedAggregateExpr, MaintainedAggregateFunction};
+    const NAME: &str = "in_place_aggregates";
+    let ctx = SessionContext::new();
+    let spec = MaintainedAggregateSpec {
+        group_by: Vec::new(),
+        aggregates: vec![MaintainedAggregateExpr {
+            function: MaintainedAggregateFunction::Count,
+            column: None,
+        }],
+        filter: None,
+    };
+    let fixture = Fixture::with_aggregates(
+        NAME,
+        &ctx,
+        VortexConfig {
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+        vec![spec.clone()],
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[10, 20], [30, 40], [50, 60]] {
+        insert_batch(provider, id_value_batch(schema(), &ids, &ids)).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    // Hides a row of the first file, which the pass merges: the aggregate leaves
+    // it out before the pass, and the pass drops it.
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("id").eq(datafusion_expr::lit(10_i64))],
+        )
+        .await
+        .expect("plan the DELETE");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("DELETE");
+    assert!(
+        !provider
+            .pk_deletion_strategy
+            .position_cache()
+            .load()
+            .is_empty(),
+        "premise: a position delete"
+    );
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild the maintained aggregates");
+    let maintained_count = || {
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let epoch = provider.maintained_aggregate_epoch.load(Ordering::Acquire);
+        provider
+            .maintained_aggregates
+            .batch_for_spec(&spec, epoch, output)
+            .expect("read the maintained count")
+            .map(|served| {
+                served
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an Int64 count")
+                    .value(0)
+            })
+    };
+    assert_eq!(maintained_count(), Some(5), "premise: current before");
+
+    let snapshot = provider.get_current_snapshot_id();
+    // Named by UUIDv7, so in the order they were written.
+    let mut files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the snapshot's files");
+    files.sort();
+    assert_eq!(files.len(), 3, "precondition: one file per write");
+    let candidate = crate::provider::compaction::CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: vec![files[0].0.as_str(), files[1].0.as_str()],
+        total_bytes: files[0].1 + files[1].1,
+    };
+    let committed = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot,
+            provider.current_dir_generation.load(Ordering::Acquire),
+            provider
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire),
+        )
+        .await
+        .expect("the pass runs");
+    assert!(committed, "premise: the pass committed");
+    assert_eq!(provider.get_current_snapshot_id(), snapshot, "in place");
+    assert!(
+        provider
+            .pk_deletion_strategy
+            .position_cache()
+            .load()
+            .is_empty(),
+        "premise: the pass applied the position delete"
+    );
+    assert_eq!(maintained_count(), Some(5));
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![20, 30, 40, 50, 60]
+    );
+}
+
 /// A compaction committed in place is accepted before its publish, and a scan
 /// that lists the snapshot from the catalog's manifest in between reads the file
 /// it wrote in place of the two it merged. The table's files were one sorted

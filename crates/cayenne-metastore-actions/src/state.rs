@@ -1074,8 +1074,9 @@ impl DatasetState {
         }
         // No protected snapshot names an input: the applied vectors retire
         // table-wide, so such a snapshot would lose its deletes. Only the
-        // protected snapshots' own files are read, so a table with none (every
-        // table that compacts in place) pays nothing here.
+        // protected snapshots' own files are read, so a table with none pays
+        // nothing here; a table with a primary key may compact in place beside
+        // some, and pays for the files they hold.
         let protected_input = table
             .groups
             .keys()

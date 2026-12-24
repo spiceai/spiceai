@@ -29,6 +29,7 @@ mod read_programs;
 mod reads;
 mod registry_create;
 mod replace_in_place;
+mod replace_in_place_keyed;
 mod replicas;
 mod retention;
 mod schema;
@@ -3192,6 +3193,34 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "",
         ),
+        (
+            "replace-in-place-keyed",
+            "replace-in-place-keyed",
+            "base",
+            1,
+            "",
+        ),
+        (
+            "replace-in-place-keyed-no-tombstones-kept",
+            "replace-in-place-keyed",
+            "no-tombstones-kept",
+            1,
+            "a scan sees each key's last written version once",
+        ),
+        (
+            "replace-in-place-keyed-range-from-landing",
+            "replace-in-place-keyed",
+            "range-from-landing",
+            1,
+            "a scan sees each key's last written version once",
+        ),
+        (
+            "replace-in-place-keyed-range-from-capture",
+            "replace-in-place-keyed",
+            "range-from-capture",
+            1,
+            "",
+        ),
         ("position-delete", "position-deletes", "positions", 1, ""),
         (
             "position-delete-no-position-remap-silent-drop",
@@ -4353,6 +4382,7 @@ where
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
         || run.family == "replace-in-place"
+        || run.family == "replace-in-place-keyed"
         || run.family == "mem-tier"
         || run.family.ends_with("-progress")
         || run.mode.contains("symmetry")
@@ -4501,7 +4531,19 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "a refused delete plans again and lands"
                 | "replace refused by a delete on an input"
                 | "a resent replace is refused after its first copy landed",
+            )
+            | (
+                "replace-in-place-keyed",
+                "a pass lands over an append committed after its capture"
+                | "a pass lands over a delete of a row its output holds"
+                | "a pass lands beside a protected snapshot"
+                | "a pass leaves a file whose row a tombstone hides"
+                | "a bake prunes after a pass landed",
             ) => true,
+            (
+                "replace-in-place-keyed",
+                "a bake prunes while the snapshot holds a file a pass wrote",
+            ) => run.mode == "range-from-capture",
             ("replace-in-place", "replace refused after an overwrite") => {
                 run.mode.contains("overwrite") && !run.mode.contains("no-snapshot-guard")
             }
@@ -4757,6 +4799,7 @@ where
                 || run.family == "remote-maintenance"
                 || run.family == "position-deletes"
                 || run.family == "replace-in-place"
+                || run.family == "replace-in-place-keyed"
                 || run.family == "cold-promotion"
                 || run.family == "seq-order"
                 || run.family == "mem-tier"
@@ -4860,6 +4903,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         ),
         "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
         "replace-in-place" => v.visit(replace_in_place::Protocol::new(r.mode), r, None),
+        "replace-in-place-keyed" => v.visit(replace_in_place_keyed::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
             r,
@@ -5253,7 +5297,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 16] = [
+    const TEXT_ONLY: [&str; 17] = [
         "action-compatibility",
         "checkpoint-pages",
         "group-commit",
@@ -5267,6 +5311,7 @@ mod explorer_tests {
         "predicate-progress",
         "read-delivery",
         "replace-in-place",
+        "replace-in-place-keyed",
         "schema",
         "state-rules",
         "unknown-outcome",
@@ -5368,7 +5413,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 42, "{:?}", render.families);
+        assert_eq!(render.families.len(), 43, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

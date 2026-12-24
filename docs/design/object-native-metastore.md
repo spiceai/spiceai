@@ -543,8 +543,10 @@ needs file-level actions, such as replacing a compaction's input files with its
 outputs, guarded by the inputs being live, so that compaction can run beside
 other writers and conflict only with commits that touch its inputs. A
 compaction commits this way: `ReplaceFiles` swaps its inputs for its outputs in
-the current snapshot, appends commute with it, and it neither restates the
-table's other files nor holds writers while it commits.
+the current snapshot, appends commute with it, and it does not restate the
+table's other files. It holds a table's writers for the commit alone, and on a
+table with a primary key, whose deletes name keys rather than files, only their
+publishes.
 *Details:* [Compaction in place](object-native-metastore-technical.md#compaction-in-place).
 
 ## Data files

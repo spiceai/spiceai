@@ -1548,9 +1548,11 @@ A protected snapshot can name a file under an input's path, and retiring the
 applied vectors table-wide would drop its deletes. A table without a primary
 key publishes none (its staged writes clone into a new snapshot, which the
 first check catches), and the pass is not picked while one exists; the last
-check keeps that true if a write path ever publishes one during an encode. It withdraws the sorted-run claim and the
-maintained aggregates of the current file set, buffers the record and commits
-it by its own head CAS. It holds the writers through the commit, as the
+check keeps that true if a write path ever publishes one during an encode. A
+table with a primary key differs in what it holds and checks (*With a primary
+key*, below). It withdraws the sorted-run claim, but not the maintained
+aggregates, since the outputs hold the rows the inputs showed. Then it buffers
+the record and commits it by its own head CAS. Without a primary key it holds the writers through the commit, as the
 snapshot commit did: a delete that planned against an input while the CAS was
 in flight would be refused as lost, and the delete path does not yet plan
 again on that error. Accepted, it publishes the change to the in-memory
@@ -1566,6 +1568,40 @@ not if the head still names every input, and the pass then deletes its
 outputs, which the head does not name. Anything else (outputs and inputs both
 gone, as when a later replace by another writer retired the outputs) leaves
 the table reloading from its catalog, with the outputs kept.
+
+**With a primary key.** The deletes of such a table name keys, not files. A scan
+hides a row of the current snapshot when any key tombstone names its key, so a
+tombstone recorded during the encode hides the row in the output as it did in the
+input, and the pass has no delete to check or retire:
+
+- *It retires no tombstone.* The output lacks the rows the tombstones hid at the
+  capture, but a file the pass left may still hold a row that one of them hides.
+  A tombstone goes only with a bake or a full rewrite.
+- *Its outputs keep the `seq` range of their inputs.* A bake prunes a tombstone
+  only when every row of the current snapshot was written after it, which it reads
+  from those ranges. An output that recorded a range starting at its landing would
+  let a bake prune the tombstone of a delete that landed during the encode, and the
+  output still holds that row.
+- *It commits beside protected snapshots and leaves them.* An upsert publishes its
+  row as one, under a tombstone for the version it replaces. The pass changes only
+  the files it names, and the guard on an input that a protected snapshot names
+  still applies.
+- *It holds the listing fence through the commit, not the writers.* The pass does not
+  wait for a write in flight to finish, and commits beside an append that finished
+  during its encode. A write or a scan that reaches the fence while the pass commits
+  waits for that commit, and the pass waits for one already holding the fence.
+
+A table with a primary key that holds position deletes does not compact in place:
+its key tombstones and position deletes cannot be retired apart.
+
+**Which pass runs.** The small-file pass rewrites the files it picked, in place, and
+takes the full rewrite only for a table clustered or sorted as a whole, for a keyed
+table with position deletes, and for a pick of every file of a keyed table while key
+deletes are pending: the full rewrite encodes the same rows and drops those deletes.
+A keyed table also takes it once its key deletes hold more than a quarter of the query
+memory pool, since a pass in place frees none of them.
+The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
+current snapshot, which no bake reaches.
 
 **Index runs.** A full-text search reads every run its scan captured and fails
 when a live file has no run covering it, so the record that makes the outputs
@@ -1597,6 +1633,15 @@ comes from that capture, never from a second read by snapshot id, which can
 name other files. Caches that outlive a view are keyed
 by immutable objects (a data file, a run) or by the listing generation an
 in-place commit bumps.
+
+With a primary key, model: `replace-in-place-keyed` holds;
+`replace-in-place-keyed-no-tombstones-kept` (the pass retires the tombstones it
+applied, and a row in a file it left comes back) and
+`replace-in-place-keyed-range-from-landing` (a bake prunes the tombstone of a delete
+that landed during the encode) each find a violation.
+`replace-in-place-keyed-range-from-capture` holds: an output may record that it starts
+above every sequence at its capture, whose deletes it applied. The engine records the
+inputs' lower range, so a bake prunes less than it could.
 
 Model: `replace-in-place`, `replace-in-place-overwrite`,
 `replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;

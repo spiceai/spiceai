@@ -743,12 +743,12 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
 /// A pinned append reads the snapshot it writes into and begins its write at
 /// final keys under the listing fence, which a compaction holds from its check
 /// for pinned writes through its flip. A compaction run between the append's
-/// read and its begin therefore cannot finish before the write begins, and
-/// once the write is open it declines, leaving the snapshot the append chose
-/// current. The subset rewrite of a table with a primary key takes no
+/// read and its begin therefore cannot finish before the write begins. Once the
+/// write is open the subset rewrite commits in place, which leaves the snapshot
+/// the append chose current. On a table with a primary key it takes no
 /// `write_lock`, so only the fence holds it off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_it_began_writing() {
+async fn a_compaction_keeps_the_snapshot_a_pinned_append_chose_before_it_began_writing() {
     let (provider, _uploads) = keyed_table("pinned_choice_and_begin").await;
     for i in 0..4 {
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
@@ -829,7 +829,7 @@ async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_i
             current == snapshot_id,
             held_off,
         ),
-        (true, true, false, false, true, true),
+        (true, true, false, true, true, true),
         "(chose the current snapshot, compaction reached its commit, finished before the write \
          began, committed, snapshot unchanged, the pinned write holds it off)"
     );
@@ -1612,8 +1612,8 @@ async fn a_subset_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
 }
 
 /// Which pass compacts the current snapshot: a full rewrite replaces it; a
-/// subset pass replaces it, or, on a table in the object-native location with
-/// no primary key, changes its files in place.
+/// subset pass replaces it, or, on a table in the object-native location,
+/// changes its files in place.
 #[derive(Clone, Copy, Debug)]
 enum Rewrite {
     Full,
