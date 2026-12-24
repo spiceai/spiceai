@@ -2512,16 +2512,18 @@ mod tests {
         use datafusion::functions_nested::expr_fn::{
             array_append, array_concat, array_distinct, array_eq_any, array_has, array_has_all,
             array_has_any, array_intersect, array_length, array_max, array_resize, array_sort,
-            array_to_string, flatten, make_array, string_to_array,
+            array_to_string, make_array, string_to_array,
         };
         use datafusion::prelude::random;
         let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)));
+        let floats = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
         let fields = || {
             vec![
                 Field::new("a", list.clone(), true),
                 Field::new("b", list.clone(), true),
                 Field::new("x", DataType::Int64, true),
                 Field::new("s", DataType::Utf8, true),
+                Field::new("f", floats.clone(), true),
             ]
         };
         let different = [
@@ -2531,18 +2533,18 @@ mod tests {
             array_resize(col("a"), col("x"), lit(ScalarValue::Int64(None))),
             array_has(col("a"), col("x")),
             array_has(col("a"), lit(ScalarValue::Int64(None))),
+            array_has(col("f"), lit(0.0_f64)),
             array_has_any(col("a"), col("b")),
             array_has_all(col("a"), col("b")),
             array_max(col("a")),
+            array_sort(col("a"), lit("ASC"), lit("NULLS LAST")),
+            array_to_string(col("f"), lit(",")),
             string_to_array(col("s"), lit(","), lit(ScalarValue::Utf8(None))),
         ];
         let same = [
             array_append(col("a"), col("x")),
             array_has(col("a"), lit(1_i64)),
             array_length(col("a")),
-            array_to_string(col("a"), lit(",")),
-            array_sort(col("a"), lit("ASC"), lit("NULLS LAST")),
-            flatten(make_array(vec![col("a"), col("b")])),
             array_eq_any(col("a"), col("x")),
         ];
         for support in [

@@ -271,6 +271,10 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
         self.inner.array_function_is_equivalent(func_name, args)
     }
 
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
+    }
+
     fn binary_operator_to_sql(
         &self,
         op: Operator,

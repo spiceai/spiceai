@@ -257,32 +257,29 @@ pub fn duckdb_can_translate(call: &ScalarFunction, scope: Option<&DFSchema>) -> 
 /// Whether `DuckDB` answers this call as `DataFusion` does, for a call that is sent under its
 /// own name. Every function that is not a nested one of `DataFusion` passes.
 ///
-/// The list names what may federate, because most of the other nested functions do not exist
-/// in `DuckDB`, and some do and answer differently: `array_distinct` and `array_intersect`
-/// drop NULLs, `string_to_array` splits an empty text into one element. The unparser also
-/// refuses a whole plan that has one of them beside `= ANY (array)`, which this check of a
-/// single call cannot see. Measured on `DuckDB` 2.0.1.
+/// The dialect lists the ones that may federate, because most of the others do not exist in
+/// `DuckDB`, and some do and answer differently: `array_distinct` and `array_intersect` drop
+/// NULLs, `string_to_array` splits an empty text into one element. The unparser also refuses
+/// a whole plan that has one of them beside `= ANY (array)`, which this check of a single
+/// call cannot see.
 fn array_function_agrees_in_duckdb(call: &ScalarFunction) -> bool {
     let name = call.func.name();
     if !datafusion_nested_function_names().iter().any(|n| n == name) {
         return true;
     }
-    match name {
-        // A NULL element in an empty array is NULL here, and false there.
-        "array_has" => call
+    if name == "array_has" {
+        // A NULL is NULL here and false there in an empty array, and the engines do not
+        // agree on `-0.0` or on an array as the element.
+        return call
             .args
             .get(1)
             .and_then(literal_value)
-            .is_some_and(|element| !element.is_null()),
-        // A NULL on both sides is a match here, and not there.
-        "array_has_any" | "array_has_all" => false,
-        // NULLs come first here by default, and last there.
-        "array_sort" => call.args.len() == 3,
-        // Takes no text for NULL there.
-        "array_to_string" => call.args.len() == 2,
-        "flatten" => true,
-        _ => DUCKDB_DIALECT.array_function_is_equivalent(name, &call.args),
+            .is_some_and(|element| {
+                let data_type = element.data_type();
+                !element.is_null() && !data_type.is_floating() && !data_type.is_nested()
+            });
     }
+    DUCKDB_DIALECT.array_function_is_equivalent(name, &call.args)
 }
 
 /// Whether this aggregate call can be handed to `DuckDB`.

@@ -115,7 +115,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `bcb344b8771036d64a8484ab9566689a8b2c8169` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
+| [datafusion](#datafusion) | `901756394184f19c72bb8ba279c27fdb0325be2b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
 | [datafusion-ballista](#datafusion-ballista) | `4f5ba7354fdcc50e199a79d1a55f75841eb53222` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `14b6140000fa29ef76a40ea9fa811231e8fafb3b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `e1457fa8cfae7e52c82d725546485ee31b0e72c5` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
@@ -235,14 +235,14 @@ row here. Its behaviour is covered where the code lives, by
 
 Upstream [apache/datafusion](https://github.com/apache/datafusion), branch
 `sgrebnov/spiceai-56-patches` (spiceai/datafusion#357): upstream `56.0.0` merged into the
-`spiceai-55` line, which was at spiceai/datafusion#356. The fork now carries its own audit,
+`spiceai-55` line at spiceai/datafusion#356, and the `heap.rs` fix of #358 on top. The fork now carries its own audit,
 `SPICE_PATCHES.md`, with one row per patch and what happened to it in the merge.
 
 Upstream `56.0.0` has the patches of these pull requests, so their rows are dropped:
 spiceai/datafusion#235, #252, #262, #273, #277, #296, #312, #326, #335 and #338, with the
 `DataFusion` fixes backported beside #235. Their tests in this repository stay, most of them in
 `crates/runtime-datafusion/src/fork_backport_guards.rs`, and now guard the release. The fixes of
-#347, #348, #350 and #356 are upstream too.
+#347, #348, #350 and #356, and the rest of #358, are upstream too.
 
 Two patches have no row below: #315 supports `Decimal256` in `avg`, Parquet bloom filters and hash
 join keys, and #337 adds `Dialect::timestamp_at_time_zone_to_sql_with_input_type`, a
@@ -400,6 +400,7 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | `GroupValuesPacked::intern` inserts a new group through `insert_group`, which is `#[cold]` and `#[inline(never)]` (spiceai/datafusion#325; not upstream) | With `insert_accounted` `#[inline]` (row above), the insert and its table growth inline into the per-row lookup loop, which grows (`GroupValuesPacked<u64>::intern` 484 → 820 bytes) and runs slower for every row that finds its group, so a packed `GROUP BY` of few groups over many rows costs more CPU: the same rows at more CPU | silent (perf) | **GAP** — performance only, see [Open gaps](#open-gaps): the symbol table (an out-of-line `insert_group` instantiated for the packed keys) and the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs` |
 | A limit does not pass a window that reads all of its input, nor a window over a sort that keeps several partitions (backports of apache/datafusion#27532 and #26719; spiceai/datafusion#351 and #352) | The window sees only the rows of the limit: `count(*) OVER ()` returns the limit, and a group's later rows are numbered from 1 | silent (wrong data) | `test/spicescript/limit-window-aggregate-semantics.yaml`, the steps on `PARTITION BY grp` and on `count(*) OVER ()` over a `UNION ALL`; in the fork, `window_limits.slt` |
 | A sort without a fetch over several partitions also keeps a key that is constant in each partition but differs between them (spiceai/datafusion#353). The grouping-set half is upstream (apache/datafusion#24422), as is the same rule for a sort with a fetch | A limit set on that sort later lets its partitions share one threshold without the constant, so a `UNION ALL` arm loses rows that sort first | silent (wrong data) | `test/spicescript/limit-window-aggregate-semantics.yaml`, the steps on the arm's constant and on grouping sets; in the fork, `partitioned_sort_without_fetch_keeps_a_constant_that_differs_between_partitions` and `union_topk_partition_constant.slt`. `test/spicescript/union-all-topk-arm-constant.yaml` guards the upstream half |
+| A TopK aggregation admits a value by the total order that its heap keeps (`aggregates/topk/heap.rs` in `physical-plan`; the part of spiceai/datafusion#358 that upstream lacks) | `min(x)` or `max(x)` per group with `ORDER BY ... LIMIT` over a `NaN` returns the wrong groups | silent (wrong data) | `test/spicescript/limit-window-aggregate-semantics.yaml`, the steps on floats under a `LIMIT`; in the fork, `should_admit_floats_by_total_order` and `aggregates_topk.slt` |
 | A TopK limit reaches only the aggregate it is for: not through a window, not into an aggregate below that one, and by the index of the sort column, not its name (ports of apache/datafusion#25066 and #27430; spiceai/datafusion#354) | An inner aggregate drops groups the query needs: `count(*) OVER ()` returns the limit, and `SELECT DISTINCT` over a `MIN` per group returns too few rows | silent (wrong data) | `test/spicescript/limit-window-aggregate-semantics.yaml`, the steps on windows over groups, `DISTINCT` and the computed column; in the fork, `aggregates_topk.slt` |
 | A filter with a `TRY_CAST` never marks a Parquet row group or page as fully matched, and a comparison through a `TRY_CAST` or a safe cast that can overflow is not rewritten onto the column (spiceai/datafusion#355 and #357) | A value the cast cannot convert is NULL and does not pass the filter. Without the first rule such rows are returned, or counted for a `LIMIT` that then returns too few; without the second the rewritten comparison returns them | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_try_cast_that_gives_null_does_not_count_for_a_limit` for the limit; **GAP** for the rewrite; in the fork, `limit_pruning.slt` and `test_no_unwrap_try_cast_that_can_overflow` |
 | Unparser: a mark join whose mark a projection over a join passes up is refused (spiceai/datafusion#250) | The mark join is dropped and the enclosing query reads a mark that nothing binds, as in `SELECT a.id FROM a LEFT OUTER JOIN (b) … WHERE NOT c.mark` | silent (query failure) | **GAP** — no guard here yet; in the fork, the mark join cases in `plan_to_sql.rs` |
