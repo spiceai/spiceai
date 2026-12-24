@@ -120,6 +120,20 @@ impl InlineMutationPolicy {
     }
 }
 
+impl CayenneTableProvider {
+    /// Whether an append's rows may be kept in this table's inline tier: not
+    /// in a table with a partition column or with retention delete filters,
+    /// whose appends are written as data files.
+    pub(crate) fn append_inline_policy(&self) -> InlineMutationPolicy {
+        InlineMutationPolicy::from_blocking_conditions([
+            false,
+            false,
+            self.metadata().partition_column.is_some(),
+            self.has_retention_delete_filters(),
+        ])
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InlineBatchBuffer {
     schema: SchemaRef,
@@ -1477,12 +1491,7 @@ impl<'a> AppendMutationWriter<'a> {
             has_on_conflict_deletions
         );
 
-        let inline_policy = InlineMutationPolicy::from_blocking_conditions([
-            false,
-            false,
-            self.table.metadata().partition_column.is_some(),
-            self.table.has_retention_delete_filters(),
-        ]);
+        let inline_policy = self.table.append_inline_policy();
 
         // Size estimate for the staged write. Populated from the inline buffer
         // whenever we attempt to inline first: an exact size when the buffer

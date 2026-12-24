@@ -54,9 +54,9 @@ use runtime_proto::{
     CancelTasksCommand, ExecutorControlMessage, ExpandSecretRequest, ExpandSecretResponse,
     GetAppDefinitionRequest, GetAppDefinitionResponse, GetDdlCatchupRequest, GetDdlCatchupResponse,
     GetMetricsRequest, GetMetricsResponse, GetSchedulersRequest, GetSchedulersResponse,
-    GetTaskHistoryRequest, GetTaskHistoryResponse, PollNowCommand, SchedulerControlMessage,
-    SchedulerInstance, TaskCancelInfo, cluster_service_server::ClusterService,
-    executor_control_message::Message as ExecutorMessage,
+    GetTaskHistoryRequest, GetTaskHistoryResponse, ModelChatReply, ModelChatRequest,
+    PollNowCommand, SchedulerControlMessage, SchedulerInstance, TaskCancelInfo,
+    cluster_service_server::ClusterService, executor_control_message::Message as ExecutorMessage,
     scheduler_control_message::Message as SchedulerMessage,
 };
 use runtime_secrets::{SECRETS, Secrets, iter_secret_references};
@@ -83,7 +83,7 @@ use crate::datafusion::{
 };
 use crate::task_history::{DEFAULT_TASK_HISTORY_TABLE, LOCAL_TASK_HISTORY_TABLE};
 use runtime_cluster::peer::PeerCertificate;
-use runtime_cluster::{ExecutorRegistration, Registered};
+use runtime_cluster::{ExecutorRegistration, GpuReport, Registered};
 use telemetry::metrics_reader::MetricsReader;
 
 /// How long a scheduler waits for any message on an executor's control stream
@@ -804,6 +804,22 @@ impl ClusterService for ClusterServiceImpl {
                                                 .await;
                                             }
                                         }
+                                        ExecutorMessage::GpuInventory(inventory) => {
+                                            record_executor_gpus(
+                                                &executor_registry,
+                                                &executor_id,
+                                                &process_id,
+                                                inventory.clone(),
+                                            );
+                                        }
+                                        ExecutorMessage::HeldModels(held) => {
+                                            // A change wakes the model placer.
+                                            let _ = executor_registry.record_held_models(
+                                                &executor_id,
+                                                &process_id,
+                                                held.clone(),
+                                            );
+                                        }
                                         ExecutorMessage::Shutdown(_) => {
                                             handle_executor_message(
                                                 &executor_id,
@@ -1104,6 +1120,56 @@ impl ClusterService for ClusterServiceImpl {
 
         Ok(Response::new(GetDdlCatchupResponse { ddl_statements }))
     }
+
+    type ModelChatStream = Pin<Box<dyn Stream<Item = Result<ModelChatReply, Status>> + Send>>;
+
+    async fn model_chat(
+        &self,
+        request: Request<ModelChatRequest>,
+    ) -> Result<Response<Self::ModelChatStream>, Status> {
+        let certificate = PeerCertificate::from_request(&request);
+        let request = request.into_inner();
+        if !self.executor_registry.is_connected_as(
+            &request.executor_id,
+            certificate.as_ref().map(PeerCertificate::identity),
+        ) {
+            let message = format!(
+                "The scheduler runs a model only for a connected executor: '{}' is not one, or {} is not the node it registered from.",
+                request.executor_id,
+                certificate.as_ref().map_or_else(
+                    || "a node without a cluster certificate".to_string(),
+                    |c| format!("the node with certificate {}", c.identity())
+                )
+            );
+            tracing::warn!("{message}");
+            return Err(Status::permission_denied(message));
+        }
+        relay_model_chat(&self.executor_registry, &request.body).await
+    }
+}
+
+#[cfg(feature = "models")]
+async fn relay_model_chat(
+    registry: &Arc<ExecutorRegistry>,
+    body: &[u8],
+) -> Result<Response<<ClusterServiceImpl as ClusterService>::ModelChatStream>, Status> {
+    let replies = super::model_forward::relay(Arc::clone(registry), body).await?;
+    Ok(Response::new(Box::pin(replies.map(|reply| {
+        reply.map(|body| ModelChatReply {
+            body: body.to_vec(),
+        })
+    }))))
+}
+
+#[cfg(not(feature = "models"))]
+#[expect(clippy::unused_async, reason = "the same signature as with models")]
+async fn relay_model_chat(
+    _registry: &Arc<ExecutorRegistry>,
+    _body: &[u8],
+) -> Result<Response<<ClusterServiceImpl as ClusterService>::ModelChatStream>, Status> {
+    Err(Status::failed_precondition(
+        "This scheduler was built without models, so it runs no model.",
+    ))
 }
 
 /// Creates the Flight SQL client the scheduler sends executor-bound scans
@@ -1140,6 +1206,53 @@ async fn register_executor_flight_endpoint(
             tracing::warn!("Failed to create Flight SQL client for executor {executor_id}: {e}");
         }
     }
+}
+
+/// Records the GPUs the process `process_id` of `executor_id` reported, for
+/// placing models that run on GPUs, and logs them when they are new or changed.
+fn record_executor_gpus(
+    executor_registry: &ExecutorRegistry,
+    executor_id: &str,
+    process_id: &str,
+    inventory: runtime_proto::GpuInventory,
+) {
+    let listed = describe_gpus(&inventory.gpus);
+    match executor_registry.record_gpus(executor_id, process_id, inventory) {
+        GpuReport::Changed => tracing::info!("Executor '{executor_id}' has {listed}."),
+        GpuReport::Unchanged => {
+            tracing::debug!("Executor '{executor_id}' still has {listed}.");
+        }
+        GpuReport::Refused => tracing::debug!(
+            "Ignoring the GPUs of a replaced process of executor '{executor_id}': {listed}"
+        ),
+    }
+}
+
+/// `2 GPUs: NVIDIA H100 80GB HBM3 (79.2 GiB free of 79.6 GiB), ...`, or `no GPU`.
+fn describe_gpus(gpus: &[runtime_proto::Gpu]) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "a size shown to one decimal")]
+    let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / f64::from(1_u32 << 30));
+    if gpus.is_empty() {
+        return "no GPU".to_string();
+    }
+    let each = gpus
+        .iter()
+        .map(|gpu| {
+            format!(
+                "{} ({} free of {})",
+                gpu.description,
+                gib(gpu.free_bytes),
+                gib(gpu.total_bytes)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = if gpus.len() == 1 {
+        "1 GPU".to_string()
+    } else {
+        format!("{} GPUs", gpus.len())
+    };
+    format!("{count}: {each}")
 }
 
 fn create_executor_flight_client(
@@ -1200,6 +1313,14 @@ async fn handle_executor_message(
             tracing::warn!(
                 "Unexpected Flight endpoint in handle_executor_message for {executor_id}"
             );
+        }
+        ExecutorMessage::GpuInventory(_) => {
+            // Handled in the stream handler, as the Flight endpoint is.
+            tracing::warn!("Unexpected GPUs in handle_executor_message for {executor_id}");
+        }
+        ExecutorMessage::HeldModels(_) => {
+            // Handled in the stream handler, as the GPUs are.
+            tracing::warn!("Unexpected held models in handle_executor_message for {executor_id}");
         }
         ExecutorMessage::PartitionsLoaded(loaded) => {
             handle_partitions_loaded(executor_id, process_id, loaded, datafusion).await;
@@ -1821,6 +1942,24 @@ mod tests {
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Channel;
 
+    #[test]
+    fn an_executors_gpus_are_logged_with_their_free_memory() {
+        let gpu = |description: &str, free: u64| runtime_proto::Gpu {
+            description: description.to_string(),
+            total_bytes: 80 << 30,
+            free_bytes: free,
+        };
+        assert_eq!(describe_gpus(&[]), "no GPU");
+        assert_eq!(
+            describe_gpus(&[gpu("NVIDIA H100 80GB HBM3", 79 << 30)]),
+            "1 GPU: NVIDIA H100 80GB HBM3 (79.0 GiB free of 80.0 GiB)"
+        );
+        assert_eq!(
+            describe_gpus(&[gpu("NVIDIA L40S", 40 << 30), gpu("NVIDIA L40S", 3 << 29)]),
+            "2 GPUs: NVIDIA L40S (40.0 GiB free of 80.0 GiB), NVIDIA L40S (1.5 GiB free of 80.0 GiB)"
+        );
+    }
+
     /// Fixed-map secret store for `ExpandSecret` allowlist tests.
     struct FakeSecretStore(HashMap<String, String>);
 
@@ -2104,6 +2243,93 @@ mod tests {
         let app = AppBuilder::new("empty").build();
         let keys = expandable_secret_keys(&app);
         assert!(keys.is_empty(), "expected empty allowlist, got {keys:?}");
+    }
+
+    /// A `ModelChat` request for model `qwen`, encoded as an executor sends it.
+    fn model_chat_request(executor_id: &str) -> ModelChatRequest {
+        ModelChatRequest {
+            executor_id: executor_id.to_string(),
+            body: serde_json::to_vec(&serde_json::json!({
+                "model": "qwen",
+                "stream": false,
+                "request": {
+                    "model": "qwen",
+                    "messages": [{"role": "user", "content": "What is 12 times 12?"}],
+                },
+            }))
+            .expect("the request encodes"),
+        }
+    }
+
+    #[tokio::test]
+    async fn model_chat_runs_a_model_only_for_a_connected_executor() {
+        let service = make_test_service().await;
+        let (mut client, shutdown) = serve_test_service(service).await;
+
+        let refused = client
+            .model_chat(Request::new(model_chat_request("executor-1")))
+            .await
+            .expect_err("a node that registered no executor is refused");
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+        assert!(
+            refused
+                .message()
+                .contains("'executor-1' is not one, or a node without a cluster certificate is not the node it registered from"),
+            "{}",
+            refused.message()
+        );
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn model_chat_answers_an_executor_with_why_rank_zero_cannot_serve_yet() {
+        let service = make_test_service().await;
+        let (tx, _rx) = mpsc::channel(1);
+        service
+            .executor_registry
+            .register("executor-1".to_string(), "run-1", None, tx)
+            .await;
+        let (mut client, shutdown) = serve_test_service(service).await;
+
+        let mut replies = client
+            .model_chat(Request::new(model_chat_request("executor-1")))
+            .await
+            .expect("a connected executor is answered")
+            .into_inner();
+        let reply = replies
+            .message()
+            .await
+            .expect("the answer arrives")
+            .expect("the answer has a message");
+        let reply: serde_json::Value =
+            serde_json::from_slice(&reply.body).expect("the answer is JSON");
+        assert_eq!(
+            reply
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str),
+            Some("Model 'qwen' is not loaded on any executor yet. Retry once it is ready.")
+        );
+        assert_eq!(
+            reply
+                .pointer("/error/type")
+                .and_then(serde_json::Value::as_str),
+            Some("service_unavailable")
+        );
+        assert!(
+            replies.message().await.expect("the answer ends").is_none(),
+            "an answer that is an error is one message"
+        );
+
+        let refused = client
+            .model_chat(Request::new(ModelChatRequest {
+                executor_id: "executor-1".to_string(),
+                body: b"not a request".to_vec(),
+            }))
+            .await
+            .expect_err("a request that is not a chat request is refused");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        shutdown.cancel();
     }
 
     #[tokio::test]
