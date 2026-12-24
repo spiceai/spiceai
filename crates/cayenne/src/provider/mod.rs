@@ -195,10 +195,10 @@ pub use staged_files::{
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
-    CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
-    sort_fits_one_merge,
+    BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
+    FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
+    LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
+    SnapshotDirPins, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
