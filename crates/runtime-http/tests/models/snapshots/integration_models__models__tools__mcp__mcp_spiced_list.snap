@@ -1,5 +1,5 @@
 ---
-source: crates/runtime/tests/models/tools.rs
+source: crates/runtime-http/tests/models/tools.rs
 expression: tools_list
 ---
 [
@@ -127,7 +127,7 @@ expression: tools_list
           "type": "string"
         },
         "limit": {
-          "description": "The number of rows to return.",
+          "description": "The number of random rows to return.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -205,9 +205,10 @@ expression: tools_list
         },
         "limit": {
           "default": null,
-          "description": "Number of documents to return for each dataset",
+          "description": "Number of documents to return for each dataset, from 1 to 10000 (default 3). A response can therefore hold up to 10,000 rows for each dataset searched.",
           "format": "uint",
-          "minimum": 0,
+          "maximum": 10000,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -241,7 +242,7 @@ expression: tools_list
       "additionalProperties": false,
       "properties": {
         "query": {
-          "description": "The SQL query to run, written in the Spice.ai SQL Dialect (`DataFusion` SQL using PostgreSQL-dialect with Spice.ai functions). Double quote all select columns and never select columns ending in '_embedding'. The `table_catalog` is 'spice'. Always use it in the query.",
+          "description": "The SQL query to run, written in the Spice.ai SQL Dialect (`DataFusion` SQL using PostgreSQL-dialect with Spice.ai functions). Double quote all select columns and never select columns ending in '_embedding'. `spice.public` is the default schema: `my_table` and `spice.public.my_table` name the same table. Qualify a table in any other catalog or schema.",
           "type": "string"
         }
       },
@@ -339,7 +340,7 @@ expression: tools_list
           "type": "string"
         },
         "limit": {
-          "description": "The number of rows to return.",
+          "description": "The number of random rows to return.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -417,9 +418,10 @@ expression: tools_list
         },
         "limit": {
           "default": null,
-          "description": "Number of documents to return for each dataset",
+          "description": "Number of documents to return for each dataset, from 1 to 10000 (default 3). A response can therefore hold up to 10,000 rows for each dataset searched.",
           "format": "uint",
-          "minimum": 0,
+          "maximum": 10000,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -453,7 +455,7 @@ expression: tools_list
       "additionalProperties": false,
       "properties": {
         "query": {
-          "description": "The SQL query to run, written in the Spice.ai SQL Dialect (`DataFusion` SQL using PostgreSQL-dialect with Spice.ai functions). Double quote all select columns and never select columns ending in '_embedding'. The `table_catalog` is 'spice'. Always use it in the query.",
+          "description": "The SQL query to run, written in the Spice.ai SQL Dialect (`DataFusion` SQL using PostgreSQL-dialect with Spice.ai functions). Double quote all select columns and never select columns ending in '_embedding'. `spice.public` is the default schema: `my_table` and `spice.public.my_table` name the same table. Qualify a table in any other catalog or schema.",
           "type": "string"
         }
       },
