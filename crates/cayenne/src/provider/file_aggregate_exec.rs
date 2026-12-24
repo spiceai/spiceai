@@ -1220,8 +1220,7 @@ fn take_from_cache(
 ) -> Result<Option<CachedRun>> {
     let Classified { files, plans } = classified;
     let schema = input.schema();
-    let concurrency = matched.source.resolved_scan_concurrency(&matched.config);
-    let mut fills: Vec<Item> = Vec::new();
+    let mut misses: Vec<(&ScanFile, Arc<Fill>)> = Vec::new();
     let mut hits: Vec<Item> = Vec::new();
     let mut taken: HashSet<Path> = HashSet::new();
     let mut unproven_files = 0_u64;
@@ -1251,24 +1250,37 @@ fn take_from_cache(
                 hits.push(Item::Hit(batches));
                 taken.insert(file.location.clone());
             }
-            Lookup::Fill(fill) => {
-                let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
-                    continue;
-                };
-                if plan.schema() != schema {
-                    continue;
-                }
-                let partitions = plan.output_partitioning().partition_count();
-                fills.extend((0..partitions).map(|partition| Item::Fill {
-                    plan: Arc::clone(&plan),
-                    partition,
-                    partitions,
-                    fill: Arc::clone(&fill),
-                }));
-                taken.insert(file.location.clone());
-            }
+            Lookup::Fill(fill) => misses.push((file, fill)),
             Lookup::Busy => {}
         }
+    }
+
+    // A file answered from the cache decodes nothing, so its share of the scan's
+    // fan-out goes to the files this run reads.
+    let planned_reads = files
+        .iter()
+        .filter(|file| !taken.contains(&file.location))
+        .map(|file| file.splits.len())
+        .sum();
+    let concurrency = matched
+        .source
+        .resolved_scan_concurrency_reading(&matched.config, planned_reads);
+    let mut fills: Vec<Item> = Vec::new();
+    for (file, fill) in misses {
+        let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
+            continue;
+        };
+        if plan.schema() != schema {
+            continue;
+        }
+        let partitions = plan.output_partitioning().partition_count();
+        fills.extend((0..partitions).map(|partition| Item::Fill {
+            plan: Arc::clone(&plan),
+            partition,
+            partitions,
+            fill: Arc::clone(&fill),
+        }));
+        taken.insert(file.location.clone());
     }
     let ordinary_files = (files.len() - taken.len()) as u64;
     matched.cache.record_fresh(ordinary_files, unproven_files);
@@ -1295,7 +1307,7 @@ fn take_from_cache(
 
 /// `input` with its file scan listing only `splits`, one per partition, and its
 /// in-memory rows left out: the plan that aggregates one file. Each split
-/// decodes `concurrency` ranges at once, as it would in the whole scan.
+/// decodes `concurrency` ranges at once.
 fn file_plan(
     input: &Arc<dyn ExecutionPlan>,
     matched: &Matched,
