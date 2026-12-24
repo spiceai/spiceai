@@ -26,11 +26,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 use object_store::aws::AmazonS3Builder;
 use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{BackoffConfig, ObjectStore, ObjectStoreExt, PutMode, PutOptions, RetryConfig};
 use object_store_occ::headlog::{Error, HeadLog, HeadLogConfig, Writer};
 use object_store_occ::probe_conditional_writes_with_error;
 use object_store_sim::{Op, fault::FaultStore};
@@ -46,10 +47,17 @@ struct Server {
     /// The writes that arrived on a connection the server had given up on. The client
     /// resends any other request by itself.
     cut_writes: AtomicUsize,
+    /// The reads that did.
+    cut_reads: AtomicUsize,
 }
 
 impl Server {
     fn start() -> (Arc<Self>, Arc<dyn ObjectStore>) {
+        Self::start_with(RetryConfig::default())
+    }
+
+    /// Starts a server whose client resends requests as `retry` says.
+    fn start_with(retry: RetryConfig) -> (Arc<Self>, Arc<dyn ObjectStore>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback port");
         let address = listener.local_addr().expect("bound address");
         let server = Arc::new(Self::default());
@@ -67,6 +75,7 @@ impl Server {
             .with_region("us-east-1")
             .with_access_key_id("key")
             .with_secret_access_key("secret")
+            .with_retry(retry)
             .build()
             .expect("S3 client");
         (server, Arc::new(store))
@@ -129,6 +138,8 @@ impl Server {
                 reader.get_ref().peek(&mut next).ok()?;
                 if next == *b"PUT " {
                     self.cut_writes.fetch_add(1, Ordering::SeqCst);
+                } else if next == *b"GET " {
+                    self.cut_reads.fetch_add(1, Ordering::SeqCst);
                 }
                 return None;
             }
@@ -222,6 +233,47 @@ async fn the_probe_gets_past_closed_connections() {
         assert!(support.is_enforced(), "{support:?}");
         assert!(error.is_none(), "{error:?}");
         assert_eq!(server.cut_writes.load(Ordering::SeqCst), connections);
+    }
+}
+
+/// The read that follows a refusal meets more closed connections than the client
+/// resends it over, which other datasets' refusals left in the pool since the write.
+#[tokio::test]
+async fn the_probe_reads_back_over_closed_connections() {
+    const OTHERS: usize = 12;
+    for max_retries in [0, 10] {
+        let pause = Duration::from_millis(1);
+        let (server, store) = Server::start_with(RetryConfig {
+            backoff: BackoffConfig {
+                init_backoff: pause,
+                max_backoff: pause,
+                ..BackoffConfig::default()
+            },
+            max_retries,
+            ..RetryConfig::default()
+        });
+        let taken = Path::from("taken");
+        let create = || store.put_opts(&taken, "body".into(), PutOptions::from(PutMode::Create));
+        create().await.expect("created");
+        // The probe's first refusal is answered together with the others.
+        server.refuse_together(OTHERS + 1);
+        let prefix = Path::from("state");
+        let ((support, error), others) = tokio::join!(
+            probe_conditional_writes_with_error(store.as_ref(), &prefix),
+            futures::future::join_all((0..OTHERS).map(|_| create())),
+        );
+        assert!(
+            others
+                .iter()
+                .all(|other| matches!(other, Err(object_store::Error::AlreadyExists { .. }))),
+            "{others:?}"
+        );
+        assert!(support.is_enforced(), "{max_retries} retries: {support:?}");
+        assert!(error.is_none(), "{max_retries} retries: {error:?}");
+        assert!(
+            server.cut_reads.load(Ordering::SeqCst) > max_retries,
+            "the reads met too few closed connections"
+        );
     }
 }
 

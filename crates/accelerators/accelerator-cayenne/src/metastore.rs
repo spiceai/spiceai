@@ -1412,10 +1412,10 @@ fn open_failure(
     match problem {
         Some((problem, cause)) => Error::StateLocationUnusable {
             message: state_location_unusable_message(location, problem, &cause),
-            // The store answered the probe with a problem to correct, which its error
-            // does not show when it is a generic one: a caller that classifies the
-            // source would retry it as an outage.
-            source: if lost_probe(source.as_ref()) {
+            // The store answered with a problem to correct, which a generic store error
+            // does not show: a caller that classifies the source would retry it as an
+            // outage.
+            source: if runtime_acceleration::is_transient_object_store_failure(source.as_ref()) {
                 cause.into()
             } else {
                 source
@@ -1423,16 +1423,6 @@ fn open_failure(
         },
         None => Error::AccelerationInitializationFailed { source },
     }
-}
-
-/// Whether `error` is a failure of a request of the probe that checks the store.
-fn lost_probe(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(|error| {
-        matches!(
-            error.downcast_ref::<object_store_occ::headlog::Error>(),
-            Some(object_store_occ::headlog::Error::UnconfirmedStore { .. })
-        )
-    })
 }
 
 fn pending_state(message: String) -> Error {
@@ -1528,6 +1518,9 @@ fn state_location_problem(
                 object_store::Error::PermissionDenied { .. } => {
                     Some(problem_named_in(&answer).unwrap_or(StateLocationProblem::RefusedRequest))
                 }
+                // The client reports a refusal without an error kind of its own, such as
+                // S3's 400 for an expired token, as a generic error.
+                object_store::Error::Generic { .. } => problem_named_in(&answer),
                 _ => problem_named_in(&answer)
                     .filter(|problem| *problem == StateLocationProblem::MissingBucket),
             };
@@ -2460,7 +2453,9 @@ mod replica_open_tests {
         ));
     }
 
-    fn failed_attempts() -> [(String, object_store::Error); 3] {
+    /// Failed attempts of the startup check: what a dataset reports for each, and whether
+    /// its load retries it.
+    fn failed_attempts() -> [(String, object_store::Error, bool); 5] {
         let missing = object_store::Error::NotFound {
             path: "state/_spice/probe".into(),
             source: "404 Not Found: <Code>NoSuchBucket</Code>".into(),
@@ -2469,6 +2464,14 @@ mod replica_open_tests {
             path: "state/_spice/format.json".into(),
             source: "403 Forbidden: <Code>SignatureDoesNotMatch</Code>".into(),
         };
+        // S3 answers an expired token with a 400, which the store client reports as a
+        // generic error, as it does an outage.
+        let refused = |code: &str| object_store::Error::Generic {
+            store: "S3",
+            source: format!("400 Bad Request: <Code>{code}</Code>").into(),
+        };
+        let expired = refused("ExpiredToken");
+        let no_bucket = refused("NoSuchBucket");
         let down = object_store::Error::Generic {
             store: "S3",
             source: "connection refused".into(),
@@ -2479,17 +2482,34 @@ mod replica_open_tests {
                     "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {missing}"
                 ),
                 missing,
+                false,
             ),
             (
                 format!(
                     "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {denied}"
                 ),
                 denied,
+                false,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {expired}"
+                ),
+                expired,
+                false,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {no_bucket}"
+                ),
+                no_bucket,
+                false,
             ),
             (
                 "Acceleration initialization failed: Generic S3 error: connection refused"
                     .to_string(),
                 down,
+                true,
             ),
         ]
     }
@@ -2500,7 +2520,7 @@ mod replica_open_tests {
         let check = StateLocationCheck::new("s3://bucket/state/");
         let dataset = source(directory.path(), "orders", &check);
         let accelerator = CayenneAccelerator::new();
-        for (expected, error) in failed_attempts() {
+        for (expected, error, _) in failed_attempts() {
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),
@@ -2524,8 +2544,7 @@ mod replica_open_tests {
         let check = StateLocationCheck::new("s3://bucket/state/");
         let dataset = source(directory.path(), "orders", &check);
         let location = object_native_location(&dataset).expect("shared location");
-        for (expected, error) in failed_attempts() {
-            let outage = matches!(error, object_store::Error::Generic { .. });
+        for (expected, error, outage) in failed_attempts() {
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),

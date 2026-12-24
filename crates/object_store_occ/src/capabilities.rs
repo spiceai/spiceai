@@ -221,7 +221,7 @@ async fn run_probe(
     (ConditionalWriteSupport { create, update }, first_error)
 }
 
-/// How many times [`put`] sends a write again after its connection was cut. Each
+/// How many times the probe sends a request again after its connection was cut. Each
 /// cut takes one dead connection out of the client's pool, which can hold one for
 /// every request that ran side by side, as when many datasets open at once.
 const RESENDS: usize = 32;
@@ -299,18 +299,33 @@ async fn put(
 }
 
 /// The version the probe object is at if it holds `body`, or `None` if it holds what
-/// another step wrote.
+/// another step wrote. The client resends a read by itself, but it can give up before
+/// the pool is out of dead connections.
 async fn landed(
     store: &dyn ObjectStore,
     location: &Path,
     body: &str,
 ) -> Result<Option<UpdateVersion>, ObjectStoreError> {
-    let object = store.get(location).await?;
-    let version = UpdateVersion {
-        e_tag: object.meta.e_tag.clone(),
-        version: object.meta.version.clone(),
+    let read = || async {
+        let object = store.get(location).await?;
+        let version = UpdateVersion {
+            e_tag: object.meta.e_tag.clone(),
+            version: object.meta.version.clone(),
+        };
+        Ok((object.bytes().await? == body.as_bytes()).then_some(version))
     };
-    Ok((object.bytes().await? == body.as_bytes()).then_some(version))
+    let mut resends = 0;
+    loop {
+        match read().await {
+            Err(err) if resends < RESENDS && connection_was_cut(&err) => {
+                resends += 1;
+                tracing::debug!(
+                    "Reading the conditional-write probe {location} again ({resends} of {RESENDS}): {err}"
+                );
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Whether the connection was cut before the store answered, which leaves unknown
