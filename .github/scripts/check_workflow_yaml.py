@@ -1226,8 +1226,25 @@ def unavailable_contexts(condition: object, available: frozenset[str]) -> list[s
     return found
 
 
+def _has_text_around_braces(condition: object) -> bool:
+    """Whether an `if:` holds a `${{ }}` and text outside it, so that it is no expression."""
+    text = str(condition or "").strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.S)
+    return "${{" in (match.group(1) if match else text)
+
+
 def _condition_problem(where: str, condition: object, available: frozenset[str]) -> str | None:
-    """Describe one `if:` that names an unavailable context, or None if it is fine."""
+    """Describe one `if:` that names an unavailable context or is no expression, or None if it is fine.
+
+    With text around a `${{ }}`, GitHub fills the braces in and reads the result as a string,
+    which is true whenever it is not empty: `${{ a }} && b` runs whatever `a` and `b` are.
+    """
+    if _has_text_around_braces(condition):
+        return (
+            f"{where} has an `if:` with text around a `${{{{ }}}}` (`{condition}`); GitHub reads that as a "
+            "string, which is true whenever it is not empty, so the condition keeps nothing from running. "
+            "Put the whole condition inside one `${{ }}`, or write it with none"
+        )
     unavailable = unavailable_contexts(condition, available)
     if not unavailable:
         return None

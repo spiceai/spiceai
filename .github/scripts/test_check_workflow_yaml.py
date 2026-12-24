@@ -2127,6 +2127,37 @@ class CheckConditionContextTest(unittest.TestCase):
     def test_a_condition_without_any_if_key_is_not_invented(self):
         self.assertEqual(check_workflow_yaml.check_workflow(_workflow_with_conditions()), [])
 
+    def test_a_condition_with_text_around_its_braces_is_reported_wherever_it_is(self):
+        """GitHub reads such an `if:` as a string that is not empty, so it is always true."""
+        around = (
+            "${{ inputs.fast }} && github.ref != 'refs/heads/trunk'",
+            "github.ref != 'refs/heads/trunk' && ${{ inputs.fast }}",
+            "${{ always() }} && ${{ inputs.fast }}",
+            "'${{ !cancelled() }}' == 'true'",
+            "it's ${{ always() }} here's",
+        )
+        for condition in around:
+            quoted = '"' + condition + '"'
+            for where, text in (
+                ("job `gate` step `Run the checks`", _workflow_with_conditions(step_if=quoted)),
+                ("job `gate`", _workflow_with_conditions(job_if=quoted)),
+            ):
+                with self.subTest(condition=condition, where=where):
+                    problems = check_workflow_yaml.check_workflow(text)
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn(f"{where} has an `if:` with text around a `${{{{ }}}}` (`{condition}`)", problems[0])
+            action = (
+                "name: Set up thing\ndescription: d\n\nruns:\n  using: composite\n  steps:\n"
+                f"    - name: Configure\n      shell: bash\n      if: {quoted}\n      run: echo hello\n"
+            )
+            with self.subTest(condition=condition, where="action"):
+                problems = check_workflow_yaml.check_action(action)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("step `Configure` has an `if:` with text around", problems[0])
+        for condition in ("${{ inputs.fast && github.ref != 'refs/heads/trunk' }}", "inputs.fast && always()", "${{ format('{0}', inputs.a) == 'x' }}"):
+            with self.subTest(condition=condition):
+                self.assertEqual(check_workflow_yaml.check_workflow(_workflow_with_conditions(step_if='"' + condition + '"')), [])
+
     def test_secrets_in_a_composite_action_step_condition_is_reported(self):
         action = (
             "name: Set up thing\ndescription: d\n\nruns:\n  using: composite\n  steps:\n"
