@@ -479,7 +479,7 @@ stateright = "=0.31.0"
 suppaftp = { version = "12.2.1", features = ["tokio"] }
 syn = { version = "2", features = ["full", "extra-traits"] }
 sysinfo = "0.38.4"
-system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "8a90555dcb14e2bbbde8263d225f2c4e7ee547fc", features = ["client", "server"] }
+system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "fd65da90c436dc107669e62a7c3501c444d7729e", features = ["client", "server"] } # branch: sgrebnov/arrow-60 TEMPORARY: fork PR to follow at finalization
 tantivy = "0.26.0"
 tantivy-fst = "0.5.0"
 tempfile = "3"
@@ -558,7 +558,7 @@ vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "528fe50
 vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "528fe50a8ae8ea9e5212919ae9f750c4eb58e84d" } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
 
 x509-certificate = "0.25.0"
-spiceai = "5.1.0"
+spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "e4b7280ec01526e679e84a6ef0481ccb04ccdc64" } # branch: sgrebnov/spiceai-60 TEMPORARY: fork PR to follow at finalization
 
 [profile.release-lto]
 inherits = "release"
