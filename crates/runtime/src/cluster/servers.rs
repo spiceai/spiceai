@@ -397,6 +397,11 @@ pub async fn start_executor_flight_server(
         .ok()
         .and_then(|executor| executor.as_ref().map(|e| e.work_dir().to_string()));
     let composite_service = CompositeFlightService::new(spice_service, shuffle_work_dir);
+    #[cfg(feature = "models")]
+    let composite_service = match rt.model_placements_handle() {
+        Some(models) => composite_service.with_models(models),
+        None => composite_service,
+    };
 
     // Wrap the auth in session-awareness to accept session IDs as bearer tokens
     let session_aware_auth = session_auth::with_session_awareness(
