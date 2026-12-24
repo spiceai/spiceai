@@ -11886,7 +11886,7 @@ mod tests {
         );
         let full_schema = provider.schema();
         let projected =
-            HttpTableProvider::get_projected_schema(&full_schema, Some(&vec![])).expect("schema");
+            HttpTableProvider::get_projected_schema(&full_schema, Some(&[])).expect("schema");
         assert_eq!(
             projected.fields().len(),
             1,

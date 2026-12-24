@@ -348,6 +348,7 @@ impl GapInfo {
     ///
     /// If `local` is at the limits of the known timestamps the fields `begin` or `end` in
     /// [`GapInfo`] will be `None`.
+    #[must_use]
     pub fn new(local: &NaiveDateTime, tz: &Tz) -> Option<Self> {
         let timestamp = local.and_utc().timestamp();
         let timespans = tz.timespans();
@@ -359,36 +360,30 @@ impl GapInfo {
             return None;
         };
 
-        let begin = match end_idx {
-            0 => None,
-            _ => {
-                let start_idx = end_idx - 1;
+        let begin = end_idx.checked_sub(1).and_then(|start_idx| {
+            timespans
+                .local_span(start_idx)
+                .end
+                .and_then(|start_time| DateTime::from_timestamp(start_time, 0))
+                .map(|start_time| {
+                    (
+                        start_time.naive_local(),
+                        TzOffset::new(*tz, timespans.get(start_idx)),
+                    )
+                })
+        });
 
-                timespans
-                    .local_span(start_idx)
-                    .end
-                    .and_then(|start_time| DateTime::from_timestamp(start_time, 0))
-                    .map(|start_time| {
-                        (
-                            start_time.naive_local(),
-                            TzOffset::new(*tz, timespans.get(start_idx)),
-                        )
-                    })
-            }
-        };
-
-        let end = match end_idx {
-            _ if end_idx >= timespans.len() => None,
-            _ => {
-                timespans
-                    .local_span(end_idx)
-                    .begin
-                    .and_then(|end_time| DateTime::from_timestamp(end_time, 0))
-                    .and_then(|date_time| {
-                        // we create the DateTime from a timestamp that exists in the timezone
-                        tz.from_local_datetime(&date_time.naive_local()).single()
-                    })
-            }
+        let end = if end_idx < timespans.len() {
+            timespans
+                .local_span(end_idx)
+                .begin
+                .and_then(|end_time| DateTime::from_timestamp(end_time, 0))
+                .and_then(|date_time| {
+                    // we create the DateTime from a timestamp that exists in the timezone
+                    tz.from_local_datetime(&date_time.naive_local()).single()
+                })
+        } else {
+            None
         };
 
         Some(Self { begin, end })

@@ -462,6 +462,10 @@ impl CatalogProvider for RefreshingCatalogProvider {
     ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::SchemaProvider>>> {
         self.inner.deregister_schema(name, cascade)
     }
+
+    fn prepare_deregister_catalog(&self, cascade: bool) -> datafusion::error::Result<()> {
+        self.inner.prepare_deregister_catalog(cascade)
+    }
 }
 
 impl Drop for RefreshingCatalogProvider {

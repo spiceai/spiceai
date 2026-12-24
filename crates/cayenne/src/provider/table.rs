@@ -44810,7 +44810,7 @@ impl CayenneTableProvider {
         let plan = match <Self as TableProvider>::scan(
             self,
             session_state.as_ref(),
-            Some(&columns.to_vec()),
+            Some(columns.as_ref()),
             &[],
             None,
         )

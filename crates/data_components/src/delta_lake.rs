@@ -475,11 +475,10 @@ impl DeltaTable {
         logical_to_physical: &HashMap<String, String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // this is needed to pass the plan_extension
-        let projection = Some(
-            projection
-                .map(<[usize]>::to_vec)
-                .unwrap_or((0..self.arrow_schema.fields().len()).collect::<Vec<_>>()),
-        );
+        let projection = Some(projection.map_or_else(
+            || (0..self.arrow_schema.fields().len()).collect::<Vec<_>>(),
+            <[usize]>::to_vec,
+        ));
 
         let new_projections = projection.map(|projection| {
             projection

@@ -3272,7 +3272,7 @@ impl data_accelerator_api::AccelerationRead for AcceleratedTable {
     }
 
     fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
-        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+        AcceleratedTable::scan_output_schema(self, Some(projection))
     }
 }
 

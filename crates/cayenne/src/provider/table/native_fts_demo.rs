@@ -477,9 +477,10 @@ impl NativeTextQuery {
         projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let table_fields = self.table.table_schema().fields().clone();
-        let projection: Vec<usize> = projection
-            .map(<[usize]>::to_vec)
-            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let projection: Vec<usize> = projection.map_or_else(
+            || (0..self.schema.fields().len()).collect(),
+            <[usize]>::to_vec,
+        );
         let output_schema = Arc::new(self.schema.project(&projection)?);
         let table_columns: Vec<usize> = projection
             .iter()
