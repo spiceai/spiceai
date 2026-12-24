@@ -2233,9 +2233,15 @@ mod tests {
         assert!(app.runtime.zero_data_retention.is_enabled());
 
         let path = dir.path().join("spicepod.yml");
-        assert!(super::executor_spicepod(&path).await.is_err());
+        assert!(matches!(
+            super::executor_spicepod(&path).await,
+            Err(super::Error::UnableToConstructSpiceApp { .. })
+        ));
         std::fs::write(&path, "runtime: [").expect("write");
-        assert!(super::build_app(&args).await.is_err());
+        assert!(matches!(
+            super::build_app(&args).await,
+            Err(super::Error::UnableToConstructSpiceApp { .. })
+        ));
     }
 
     #[cfg(unix)]
@@ -2244,7 +2250,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         std::os::unix::fs::symlink("missing.yaml", dir.path().join("spicepod.yaml"))
             .expect("symlink");
-        assert!(super::executor_spicepod(dir.path()).await.is_err());
+        assert!(matches!(
+            super::executor_spicepod(dir.path()).await,
+            Err(super::Error::UnableToConstructSpiceApp { .. })
+        ));
     }
 
     #[tokio::test]
