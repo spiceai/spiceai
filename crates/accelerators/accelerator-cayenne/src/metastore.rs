@@ -314,26 +314,12 @@ impl CayenneAccelerator {
         if matches!(self.cluster_role, Some(ClusterRole::Scheduler)) {
             return Ok(Metastore::Sqlite);
         }
-        let clustered = self.cluster_role.is_some();
         let recreated = source
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
         let table_name = source.name().to_string();
         if vnext {
-            ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
-            ensure_state_location_is_shared(source).await?;
-            let location_supported = url::Url::parse(&object_native_location(source)?.location)
-                .is_ok_and(|location| {
-                    location_datasets_url(&location, &object_store::path::Path::default()).is_some()
-                });
-            ensure!(
-                location_supported,
-                InvalidConfigurationSnafu {
-                    detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
-                        &table_name
-                    )),
-                }
-            );
+            ensure_object_native_supported(source).await?;
         }
         // With the flag on, a copy an earlier release kept in the SQLite metastore is
         // neither read nor written, not even opened (opening it writes its files):
@@ -352,20 +338,15 @@ impl CayenneAccelerator {
         // serves again with the flag off. A cluster forwards no write that goes
         // only to an acceleration, so no executor copy holds rows that arrived
         // by write.
-        let keeps_written_rows = vnext
-            && !clustered
-            && source.acceleration().is_some_and(|acceleration| {
-                resolved_refresh_mode(source, acceleration) == RefreshMode::Disabled
-            });
-        if (!vnext || keeps_written_rows)
-            && path_exists(format!("{metadata_dir}/cayenne.db")).await
+        if vnext
             && self
-                .catalog_holds(metadata_dir, Metastore::Sqlite, source, &table_name)
+                .keeps_written_rows_on_sqlite(source, metadata_dir)
                 .await?
         {
-            if keeps_written_rows {
-                self.vnext_notice(&table_name, "keeps the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled: its rows arrived by write rather than from its source, so the new metastore could not load them again.");
-            }
+            self.vnext_notice(&table_name, "keeps the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled: its rows arrived by write rather than from its source, so the new metastore could not load them again.");
+            return Ok(Metastore::Sqlite);
+        }
+        if !vnext && self.sqlite_holds(source, metadata_dir).await? {
             return Ok(Metastore::Sqlite);
         }
         // A table only the object-native catalog holds stays there: with the flag off
@@ -481,6 +462,62 @@ impl CayenneAccelerator {
             // this line is for the operator, like the auto-tuned config line.
             tracing::info!(target: "spiced::acceleration::cayenne", "Dataset '{dataset}' {outcome}");
         }
+    }
+
+    /// Whether `source`'s acceleration keeps its metastore and data files in the
+    /// shared state location, as [`Self::metastore_type_for`] decides when the
+    /// dataset opens: a file-mode acceleration under
+    /// `runtime.params.cayenne_vnext` the object-native metastore can hold,
+    /// other than a caching population, which keeps them in this instance's own
+    /// directory, or a copy of written rows kept on `SQLite`. Never on a cluster
+    /// scheduler, which opens no acceleration.
+    pub(super) async fn keeps_state_in_location(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool> {
+        if matches!(self.cluster_role, Some(ClusterRole::Scheduler)) || !executors_share(source) {
+            return Ok(false);
+        }
+        ensure_object_native_supported(source).await?;
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
+        Ok(!self
+            .keeps_written_rows_on_sqlite(source, &metadata_dir)
+            .await?)
+    }
+
+    /// Whether `source` stays on the copy an earlier release kept in the `SQLite`
+    /// metastore under `runtime.params.cayenne_vnext`: a single instance's
+    /// dataset no refresh loads (refresh mode `disabled`, such as a `sink`),
+    /// whose rows arrived by write and which its source cannot give back. A
+    /// cluster executor keeps no such copy (see [`Self::metastore_type_for`]).
+    async fn keeps_written_rows_on_sqlite(
+        &self,
+        source: &dyn AccelerationSource,
+        metadata_dir: &str,
+    ) -> Result<bool> {
+        let written = self.cluster_role.is_none()
+            && source.acceleration().is_some_and(|acceleration| {
+                resolved_refresh_mode(source, acceleration) == RefreshMode::Disabled
+            });
+        Ok(written && self.sqlite_holds(source, metadata_dir).await?)
+    }
+
+    /// Whether the `SQLite` metastore in `metadata_dir` holds `source`'s table,
+    /// opening it only when its file exists.
+    async fn sqlite_holds(
+        &self,
+        source: &dyn AccelerationSource,
+        metadata_dir: &str,
+    ) -> Result<bool> {
+        Ok(path_exists(format!("{metadata_dir}/cayenne.db")).await
+            && self
+                .catalog_holds(
+                    metadata_dir,
+                    Metastore::Sqlite,
+                    source,
+                    &source.name().to_string(),
+                )
+                .await?)
     }
 
     async fn catalog_holds(
@@ -1224,8 +1261,6 @@ pub(super) fn caches_locally(source: &dyn AccelerationSource) -> bool {
     })
 }
 
-/// The refusal of a dataset no refresh loads whose rows a cluster executor keeps
-/// in its own SQLite copy, which the cluster's shared copy would leave behind.
 /// Whether the instances of a cluster share `source`'s acceleration through the
 /// state location: a file-mode acceleration under `runtime.params.cayenne_vnext`,
 /// other than a caching population ([`caches_locally`]), which each instance
@@ -1244,6 +1279,28 @@ pub(super) fn executors_share(source: &dyn AccelerationSource) -> bool {
 /// instance's `.spice/data/.instance/` directory for a caching population
 /// ([`caches_locally`]), and the shared state location
 /// ([`effective_state_location`]) for any other acceleration.
+/// Refuses a file-mode acceleration the object-native metastore cannot hold
+/// under `runtime.params.cayenne_vnext`: a setting it does not support, or a
+/// state location it cannot keep data files in.
+async fn ensure_object_native_supported(source: &dyn AccelerationSource) -> Result<()> {
+    let table_name = source.name().to_string();
+    ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
+    ensure_state_location_is_shared(source).await?;
+    let location_supported =
+        url::Url::parse(&object_native_location(source)?.location).is_ok_and(|location| {
+            location_datasets_url(&location, &object_store::path::Path::default()).is_some()
+        });
+    ensure!(
+        location_supported,
+        InvalidConfigurationSnafu {
+            detail: Arc::from(cayenne::metastore_layout::object_native_data_path_refusal(
+                &table_name
+            )),
+        }
+    );
+    Ok(())
+}
+
 /// Refuses a `runtime.state.location` that is this instance's own state directory
 /// (`.spice/data/.instance/`), where the shared catalog and the instance's caching
 /// catalog would be the same catalog, opened by two writers with different access.

@@ -1,4 +1,5 @@
 name: cluster-cross-executor-snapshot
+duration: 71s
 description: >
   On a cluster of two executors whose CDC Cayenne dataset is in the
   object-native metastore and partitioned by a non-key column, the source

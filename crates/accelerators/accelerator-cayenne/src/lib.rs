@@ -5432,6 +5432,19 @@ impl DataAccelerator for CayenneAccelerator {
         self.cluster_role.is_some() && metastore::executors_share(source)
     }
 
+    async fn location_state(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Vec<runtime_state_location::StateFeature> {
+        match self.keeps_state_in_location(source).await {
+            Ok(true) => vec![
+                runtime_state_location::StateFeature::CayenneMetastore,
+                runtime_state_location::StateFeature::CayenneData,
+            ],
+            Ok(false) | Err(_) => Vec::new(),
+        }
+    }
+
     async fn release_writer_leases(&self) {
         let catalogs: Vec<_> = self
             .native_catalogs

@@ -46,6 +46,19 @@ steps:
     expect: { rows: [['1000', '1000']] }
     eventually: 90s
 
+  # Each executor's state-location line says Cayenne keeps state there; the
+  # scheduler's, which opens no dataset, says no accelerated dataset does.
+  - assert-log:
+      executor: 0
+      count: { 'Cayenne keeps the state of accelerated datasets in it\.': 1 }
+  - assert-log:
+      executor: 1
+      count: { 'Cayenne keeps the state of accelerated datasets in it\.': 1 }
+  - assert-log:
+      count:
+        'Cayenne keeps the state of accelerated datasets in it': 0
+        'enforces conditional writes(\. No enabled feature| and holds state for .*\. No accelerated dataset) keeps state in it\.': 1
+
   # Freeze the writer while the source changes; the other executor takes over.
   - background: { id: inserts, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
   - background: { id: updates, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }

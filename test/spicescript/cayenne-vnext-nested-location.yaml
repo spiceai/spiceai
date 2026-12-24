@@ -33,6 +33,9 @@ steps:
   - query: SELECT * FROM b
     oracle-sql: SELECT * FROM items
   - assert-files: { contains: ['^\.spice/data/orders/state/cayenne/v1/catalog/head$'] }
+  # The state location's startup line says Cayenne keeps state there.
+  - assert-log:
+      count: { 'Shared state location ''.*'' enforces conditional writes\. Cayenne keeps the state of accelerated datasets in it\.': 1 }
   - restart:
       ready: false
       patch:

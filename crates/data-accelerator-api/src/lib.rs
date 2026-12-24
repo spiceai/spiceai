@@ -1182,6 +1182,18 @@ pub trait DataAccelerator: Send + Sync {
     /// engine states which it is; a wrapper forwards it.
     fn executors_share(&self, source: &dyn AccelerationSource) -> bool;
 
+    /// The state `source`'s acceleration keeps in `runtime.state.location`,
+    /// decided before it opens: the runtime declares it to the location's
+    /// startup check, whose log line names it, before any dataset opens the
+    /// location. Empty when it keeps nothing there, including when the answer
+    /// cannot be decided; the dataset's load reports that error.
+    ///
+    /// No default, so every engine states what it keeps; a wrapper forwards it.
+    async fn location_state(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Vec<runtime_state_location::StateFeature>;
+
     /// The identity of the location through which `source`'s acceleration is
     /// shared with other instances, when it is: the same for every instance on
     /// that location however it reaches it, and different for any other

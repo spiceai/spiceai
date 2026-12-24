@@ -362,6 +362,7 @@ impl Runtime {
             let _startup_snapshot = self.apply_app_lock.lock().await;
             let Some(app) = self.read_app().await else {
                 self.dataset_loads.take_before_startup();
+                self.declare_location_state(&[]).await;
                 return;
             };
             app
@@ -390,10 +391,21 @@ impl Runtime {
         let startup_apply = self.apply_app_lock.lock().await;
         let Some(app) = self.read_app().await else {
             self.dataset_loads.take_before_startup();
+            self.declare_location_state(&[]).await;
             return;
         };
 
         let valid_datasets = Arc::clone(&self).get_valid_datasets(&app, LogErrors(true));
+        let accelerated: Vec<&dyn AccelerationSource> = valid_datasets
+            .iter()
+            .map(|ds| ds.as_ref() as &dyn AccelerationSource)
+            .chain(
+                valid_views
+                    .iter()
+                    .map(|validated| validated.view.as_ref() as &dyn AccelerationSource),
+            )
+            .collect();
+        self.declare_location_state(&accelerated).await;
         self.refuse_invalid_datasets(&app, &valid_datasets).await;
         // An apply can finish before startup reaches this lock. Only skip
         // registered or queued datasets that such an apply took over: an
@@ -681,6 +693,30 @@ impl Runtime {
 
         let _ = join_all(spawned_tasks).await;
         let _ = join_all(view_tasks).await;
+    }
+
+    /// Declares to the startup check of `runtime.state.location` what `sources`'
+    /// accelerations keep in the location, before any of them opens it, so the
+    /// check's log line names it. Each records its state itself only once it
+    /// opens the location, after the check has passed.
+    async fn declare_location_state(&self, sources: &[&dyn AccelerationSource]) {
+        let Some(check) = self.state_location_check() else {
+            return;
+        };
+        let mut features = Vec::new();
+        for source in sources {
+            let Some(acceleration) = source.acceleration().filter(|acc| acc.enabled) else {
+                continue;
+            };
+            if let Some(accelerator) = self
+                .accelerator_engine_registry
+                .get_accelerator_engine(acceleration.engine)
+                .await
+            {
+                features.extend(accelerator.location_state(*source).await);
+            }
+        }
+        check.declare(features);
     }
 
     /// Returns a list of valid datasets from the given App, skipping any that fail to parse and logging an error for them.
@@ -7897,6 +7933,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
         fn executors_share(&self, _source: &dyn AccelerationSource) -> bool {
             false
+        }
+
+        async fn location_state(
+            &self,
+            _source: &dyn AccelerationSource,
+        ) -> Vec<runtime_state_location::StateFeature> {
+            Vec::new()
         }
 
         async fn shared_location_id(
