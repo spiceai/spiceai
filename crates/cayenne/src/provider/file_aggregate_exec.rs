@@ -1400,7 +1400,7 @@ fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) ->
         return 0;
     };
     let rows = usize::try_from(DEFAULT_MAX_SPLIT_ROWS).unwrap_or(usize::MAX);
-    // A split of a whole file range ends where a data block of any column it reads ends.
+    // No split of a whole file range crosses a data block of a column it reads.
     let filtered = collect_columns(&filter)
         .iter()
         .filter_map(|column| table.index_of(column.name()).ok())
