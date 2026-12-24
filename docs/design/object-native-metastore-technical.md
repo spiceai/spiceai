@@ -1586,10 +1586,13 @@ input, and the pass has no delete to check or retire:
   row as one, under a tombstone for the version it replaces. The pass changes only
   the files it names, and the guard on an input that a protected snapshot names
   still applies.
-- *It holds the listing fence through the commit, not the writers.* The pass does not
-  wait for a write in flight to finish, and commits beside an append that finished
-  during its encode. A write or a scan that reaches the fence while the pass commits
-  waits for that commit, and the pass waits for one already holding the fence.
+- *It holds neither the writers nor the listing fence through the commit.* The pass
+  does not wait for a write in flight to finish, commits beside an append that finished
+  during its encode, and takes the fence only to publish, so no scan or write waits on
+  its storage requests. The record's guards refuse it if the snapshot was replaced or an
+  input is gone. A scan that lists the snapshot between the commit and the publish reads
+  the inputs or the outputs, which show the same rows. An overwrite that lands in between
+  has replaced the snapshot by then, and the publish only expires its listing.
 
 A table with a primary key that holds position deletes does not compact in place:
 its key tombstones and position deletes cannot be retired apart.

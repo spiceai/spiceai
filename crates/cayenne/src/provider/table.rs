@@ -4121,14 +4121,14 @@ pub struct CayenneTableProvider {
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a compaction committed in place has its
     /// commit's outcome and before it publishes the change under the listing
-    /// fence, with writers held, so a test can scan in between. Consumed on
-    /// first fire.
+    /// fence, with writers held on a table with no primary key, so a test can
+    /// scan in between. Consumed on first fire.
     #[cfg(test)]
     test_in_place_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a compaction committed in place passed its
-    /// own checks, with writers held, and before it buffers its record, so a
-    /// test can commit another writer's change the checks never saw. Consumed
-    /// on first fire.
+    /// own checks, with writers held on a table with no primary key, and before
+    /// it buffers its record, so a test can commit another writer's change the
+    /// checks never saw. Consumed on first fire.
     #[cfg(test)]
     test_in_place_before_buffer_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
@@ -32996,9 +32996,11 @@ impl CayenneTableProvider {
     /// commit was in flight would be refused as lost, and the delete path does not
     /// plan again on that error.
     ///
-    /// On a key-delete table it holds the listing fence through the commit
-    /// instead, as that table's snapshot commit does, and so waits for no write in
-    /// flight. Its deletes name keys, not files: a scan applies every key
+    /// On a key-delete table it holds nothing through the commit, so neither scans
+    /// nor writers wait on its storage requests: the record's own guards refuse it
+    /// once the snapshot is replaced or an input is gone. A scan that lists the
+    /// snapshot between the commit and the publish reads the inputs or the outputs,
+    /// which show the same rows. Its deletes name keys, not files: a scan applies every key
     /// tombstone to every file of the current snapshot, so a delete that landed
     /// during the encode hides its rows in the outputs as it did in the inputs.
     /// The tombstones stay, and a row inserted again after its delete is in a
@@ -33161,18 +33163,19 @@ impl CayenneTableProvider {
 
         // With no primary key, writers held: `write_lock`, which a write holds for
         // its whole change, then `visibility_lock`, in the order writers take them.
-        // With key deletes, the listing fence, which every publish takes.
+        // With key deletes, nothing: the checks below spare a commit the record's
+        // guards would refuse, and what lands after them those guards refuse.
         let append_only = self.pk_deletion_strategy.is_position_based();
-        let (writers, commit_fence) = if append_only {
+        let writers = if append_only {
             let write = self.write_lock_arc().lock_owned().await;
             let visibility = self.visibility_lock_arc().lock_owned().await;
             let guards = PositionRewriteGuards {
                 _write: write,
                 _visibility: visibility,
             };
-            (Some(guards), None)
+            Some(guards)
         } else {
-            (None, Some(self.listing_fence.write().await))
+            None
         };
         let lost = |reason: &str| {
             tracing::debug!(
@@ -33184,7 +33187,7 @@ impl CayenneTableProvider {
         };
         if self.get_current_snapshot_id() != source_snapshot_id {
             lost("a replacement of the snapshot landed during the encode");
-            drop((commit_fence, writers));
+            drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33199,7 +33202,7 @@ impl CayenneTableProvider {
         // record's own guard refuses an input a protected snapshot names.
         if append_only && !self.protected_snapshots.load().is_empty() {
             lost("a protected snapshot was published during the encode");
-            drop((commit_fence, writers));
+            drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33210,7 +33213,7 @@ impl CayenneTableProvider {
             || self.refuses_work_until_reload()
         {
             lost("an earlier commit's outcome is unknown");
-            drop((commit_fence, writers));
+            drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33225,7 +33228,7 @@ impl CayenneTableProvider {
                 .map(|(name, _)| name.to_owned())
                 .collect();
             lost("a delete of a file it picked landed during the encode");
-            drop((commit_fence, writers));
+            drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -33343,7 +33346,7 @@ impl CayenneTableProvider {
             };
             if !landed {
                 outcome.disarm();
-                drop((commit_fence, writers));
+                drop(writers);
                 if let CatalogError::ChangeOvertaken { guard, .. } = &error {
                     tracing::debug!(
                         target: "cayenne::compaction",
@@ -33364,10 +33367,7 @@ impl CayenneTableProvider {
 
         // Accepted: from here scans list the outputs in place of the inputs.
         {
-            let _fence = match commit_fence {
-                Some(fence) => fence,
-                None => self.listing_fence.write().await,
-            };
+            let _fence = self.listing_fence.write().await;
             self.uncommitted_files.forget(new_snapshot_id);
             // A pass that built merged states dropped no row, so when it wrote one
             // file it holds exactly the picked files' rows, and their merged
@@ -33414,7 +33414,8 @@ impl CayenneTableProvider {
             // remaining backlog still triggers a pass; the files it wrote owe none.
             // The counter is updated in one step, so a credit a key-delete table's
             // writer adds meanwhile is kept. A file another change removed during the encode
-            // stays counted, which costs a listing, never a missed pass.
+            // stays counted, which costs a listing, never a missed pass, and so do those
+            // of a snapshot an overwrite of a key-delete table replaced since the commit.
             let tiers = self.context.compaction_picker_config().tiers;
             let eligible = |size: u64| super::compaction::Tier::classify(size, &tiers).is_some();
             let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();

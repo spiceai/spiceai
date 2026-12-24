@@ -1752,6 +1752,105 @@ async fn key_deletes_over_the_ceiling_are_reclaimed_at_the_whole_table_pace() {
     reads_the_same_until_folded(&placed, &expected).await;
 }
 
+/// Neither scans nor writers wait while a keyed table's pass commits its record:
+/// an upsert commits, and a scan reads it once, both before the record is sent
+/// and between its commit and the pass's publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_commit_blocks_no_scan", shape).await;
+    let provider = &placed.provider;
+    upsert_row(provider, 5, -5).await;
+    let expected = |superseded: &[i64]| {
+        let mut rows = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+        for (id, v) in &mut rows {
+            if superseded.contains(id) {
+                *v = -*id;
+            }
+        }
+        rows
+    };
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let upsert_and_scan = |id: i64| -> TestPostCaptureHook {
+        let racer = provider.clone_for_write();
+        let seen = seen_tx.clone();
+        Box::new(move || {
+            Box::pin(async move {
+                let read = tokio::time::timeout(Duration::from_secs(20), async {
+                    upsert_row(&racer, id, -id).await;
+                    sorted_rows(&racer).await
+                })
+                .await;
+                let _ = seen.send(read.ok());
+            })
+        })
+    };
+    *provider.test_in_place_before_buffer_hook.lock() = Some(upsert_and_scan(6));
+    *provider.test_in_place_committed_hook.lock() = Some(upsert_and_scan(106));
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+    assert_eq!(
+        seen_rx.try_recv().expect("a scan before the commit"),
+        Some(expected(&[5, 6])),
+        "before the record is sent"
+    );
+    assert_eq!(
+        seen_rx.try_recv().expect("a scan after the commit"),
+        Some(expected(&[5, 6, 106])),
+        "between the commit and the publish"
+    );
+    reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
+}
+
+/// An overwrite that replaces the snapshot while a keyed table's pass commits in
+/// place keeps the table: the pass's record is refused when the overwrite landed
+/// first, and changes nothing the overwrite serves when it landed second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_during_a_keyed_commit_in_place_serves_only_its_rows() {
+    for before_the_record in [true, false] {
+        let shape = Shape {
+            picks_two: true,
+            ..Shape::default()
+        };
+        let name = if before_the_record {
+            "keyed_overwrite_before_record"
+        } else {
+            "keyed_overwrite_after_record"
+        };
+        let placed = Placed::seeded_with(name, shape).await;
+        let provider = &placed.provider;
+        let racer = provider.clone_for_write();
+        let hook: TestPostCaptureHook = Box::new(move || {
+            Box::pin(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    try_write(&racer, InsertOp::Overwrite, rows(1_000, 50)),
+                )
+                .await
+                .expect("the overwrite does not wait for the pass")
+                .expect("the overwrite commits");
+            })
+        });
+        if before_the_record {
+            *provider.test_in_place_before_buffer_hook.lock() = Some(hook);
+        } else {
+            *provider.test_in_place_committed_hook.lock() = Some(hook);
+        }
+        let source = provider.get_current_snapshot_id();
+        assert_eq!(
+            small_file_pass(provider, |_| Box::pin(async {})).await,
+            !before_the_record,
+            "whether the pass committed"
+        );
+        assert_ne!(provider.get_current_snapshot_id(), source, "overwritten");
+        reads_the_same_until_folded(&placed, &rows_in(1_000..1_050)).await;
+    }
+}
+
 /// A pass committed in place drops no key tombstone. Where they hold more than
 /// their share of the query memory pool, a table with protected snapshots takes
 /// the full rewrite, which drops those it applies.
