@@ -210,6 +210,9 @@ impl MetadataCatalog for Domain {
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
         Ok(self.read().await?.unsketched_files(table_id))
     }
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.read().await?.row_count_misses_rows(table_id)
+    }
     async fn get_snapshot_file_statistics(
         &self,
         table_id: &str,

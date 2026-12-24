@@ -857,11 +857,11 @@ jobs:
       - build_macos
       - check_changes
     if: ${{ needs.check_changes.outputs.merge_queue_passed != 'true' }}
-    # A backstop above the steps' own bounds (46 minutes: six 5-minute model step bounds,
-    # the 60 s and 300 s readiness waits, and 10 minutes for the spicescript scripts),
+    # A backstop above the steps' own bounds (61 minutes: six 5-minute model step bounds,
+    # the 60 s and 300 s readiness waits, 10 minutes for macOS smoke and 15 for Gemma),
     # leaving room for the checkout, the artifact downloads and the CLI install, so that
     # a wedged step is cut by its own bound and named.
-    timeout-minutes: 55
+    timeout-minutes: 70
     permissions:
       contents: read
       actions: read
@@ -1131,6 +1131,26 @@ jobs:
             --results "$RUNNER_TEMP/spicescript-macos-results.json" \
             --log-capture "$RUNNER_TEMP/spicescript-logs" \
             test/spicescript
+
+      # The default script discovery skips live/. Run this pair separately
+      # so it never shares the Apple GPU with the other model tests. The
+      # first run downloads about 8.5 GB into the runner's Hugging Face cache.
+      - name: 'Gemma 4 chat and EmbeddingGemma 2 retrieval'
+        id: gemma
+        if: ${{ !cancelled() && steps.spicescript.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          chmod +x "$RUNNER_TEMP/spicescript-bin/testoperator"
+          "$RUNNER_TEMP/spicescript-bin/testoperator" script --jobs 1 --require-all-env \
+            --spiced "$(command -v spiced)" \
+            --work-dir "$RUNNER_TEMP/spicescript-gemma" \
+            --log-capture "$RUNNER_TEMP/spicescript-logs/gemma" \
+            --results "$RUNNER_TEMP/gemma-results.json" \
+            test/spicescript/live/gemma.yaml
+          # A missing or filtered scenario must fail this step too.
+          jq -e '.complete and (.scripts | length == 1) and
+            (.scripts[0] | .name == "gemma" and .outcome == "passed" and
+             .expected_failures == 0 and .checks_passed >= 4)' "$RUNNER_TEMP/gemma-results.json"
 
       # Not `spicescript-results-*`: update_durations.py reads those for the Linux
       # shards' durations.

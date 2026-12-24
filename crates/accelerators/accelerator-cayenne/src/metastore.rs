@@ -728,7 +728,6 @@ impl CayenneAccelerator {
                     } else {
                         Access::Leased(LeaseSettings::default())
                     },
-                    checkpoint_page_uploads: checkpoint_page_uploads(&location.location),
                     ..NativeCatalogConfig::default()
                 };
                 let (opened, data_store) = if let Some((check, copy_of)) = replica {
@@ -1343,18 +1342,6 @@ pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<
     })
 }
 
-/// How many of a checkpoint's pages the catalog at `location` uploads at once:
-/// fewer to a local directory, whose durable writes the device takes one at a
-/// time, than to an object store.
-fn checkpoint_page_uploads(location: &str) -> usize {
-    let local = url::Url::parse(location).is_ok_and(|location| location.scheme() == "file");
-    if local {
-        cayenne::metastore::object_native::LOCAL_CHECKPOINT_PAGE_UPLOADS
-    } else {
-        cayenne::metastore::object_native::NativeCatalogConfig::default().checkpoint_page_uploads
-    }
-}
-
 /// Reuse the failed request so a dataset does not spend another client retry
 /// interval trying to diagnose the same outage.
 pub(super) fn check_failure(location: &str, error: &CheckError) -> Error {
@@ -1743,28 +1730,6 @@ fn ignored_obsolete_param_message(dataset: &str, param: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A catalog in a local directory uploads few checkpoint pages at once, on
-    /// either form of a `file` location; one in an object store keeps the
-    /// catalog's default.
-    #[test]
-    fn a_local_location_uploads_few_checkpoint_pages_at_once() {
-        let object_store = cayenne::metastore::object_native::NativeCatalogConfig::default()
-            .checkpoint_page_uploads;
-        assert_eq!(object_store, 32);
-        for (location, expected) in [
-            ("file:///var/lib/spice/state/", 2),
-            ("file://localhost/var/lib/spice/state", 2),
-            ("s3://bucket/state/", object_store),
-            (
-                "abfss://container@account.dfs.core.windows.net/state/",
-                object_store,
-            ),
-            ("gs://bucket/state/", object_store),
-        ] {
-            assert_eq!(checkpoint_page_uploads(location), expected, "{location}");
-        }
-    }
 
     /// The load retries an open whose probe lost the store, and reports one whose probe
     /// found the store unsuitable, or was refused, at once.
