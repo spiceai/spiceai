@@ -2491,11 +2491,7 @@ async fn headlog_checkpoint_refuses_a_floor_replaced_while_it_landed() {
     changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
     fault.checkpoint.store(6, Ordering::SeqCst);
     changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
-    assert_eq!(
-        fault.checkpoint.load(Ordering::SeqCst),
-        0,
-        "the object was replaced"
-    );
+    assert_eq!(fault.checkpoint.load(Ordering::SeqCst), 0, "the object was replaced");
     for _ in 0..7 {
         append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
     }
@@ -2531,17 +2527,14 @@ async fn headlog_writer_reads_a_floor_whose_create_response_was_lost() {
     });
     let backend = Backend {
         store: Arc::clone(&fault) as Arc<dyn ObjectStore>,
-        ..local
+        _directory: local._directory,
+        prefix: local.prefix,
     };
     let (mut writer, ..) = spilling_log(&backend).await;
     changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
     fault.checkpoint.store(8, Ordering::SeqCst);
     let (second, _) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
-    assert_eq!(
-        fault.checkpoint.load(Ordering::SeqCst),
-        0,
-        "the response was lost"
-    );
+    assert_eq!(fault.checkpoint.load(Ordering::SeqCst), 0, "the response was lost");
     let (_, upload) = changed_floor(&mut writer, &[1, 2, 3, 4, 5], &[5]).await;
     assert_eq!(
         upload.floor_object_bytes,
@@ -2571,11 +2564,7 @@ async fn headlog_writer_reads_a_floor_whose_version_differs() {
     changed_floor(&mut writer, &[1, 2, 3], &[1, 2, 3]).await;
     fault.checkpoint.store(7, Ordering::SeqCst);
     let (second, _) = changed_floor(&mut writer, &[1, 2, 3, 4], &[4]).await;
-    assert_eq!(
-        fault.checkpoint.load(Ordering::SeqCst),
-        0,
-        "the version differed"
-    );
+    assert_eq!(fault.checkpoint.load(Ordering::SeqCst), 0, "the version differed");
     let (third, upload) = changed_floor(&mut writer, &[1, 2, 3, 4, 5], &[5]).await;
     assert_eq!(
         upload.floor_object_bytes,
