@@ -1356,6 +1356,15 @@ impl Default for CommitReceipts {
 }
 
 impl CommitReceipts {
+    /// Receipts of their own, which join no enclosing scope's. For a change let
+    /// to join another commit ([`MetadataCatalog::commit_pending_for_joining`]):
+    /// a flush may leave such a change out of what it waits for, which must
+    /// never happen to a change the enclosing scope buffered.
+    #[must_use]
+    pub fn separate() -> Self {
+        Self(Arc::new(ScopeChanges::default()))
+    }
+
     /// Run `work` within these receipts.
     pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
         SCOPE_CHANGES.scope(Arc::clone(&self.0), work).await

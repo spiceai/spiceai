@@ -1806,6 +1806,17 @@ async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
     reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
 }
 
+/// How many commits the log of `provider`'s dataset has made.
+async fn last_commit(provider: &CayenneTableProvider) -> u64 {
+    provider
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog")
+        .test_last_commit(provider.table_id())
+        .await
+}
+
 /// A keyed table's pass leaves its record for the next write's commit to carry,
 /// so a write that lands beside it does not wait for a commit of the pass's own:
 /// one commit carries both.
@@ -1821,18 +1832,6 @@ async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
         .flush_pending_maintenance()
         .await
         .expect("finish the seed's maintenance");
-    let last_commit = |provider: &CayenneTableProvider| {
-        let provider = provider.clone_for_write();
-        async move {
-            provider
-                .catalog
-                .as_any()
-                .downcast_ref::<ObjectNativeCatalog>()
-                .expect("an object-native catalog")
-                .test_last_commit(provider.table_id())
-                .await
-        }
-    };
     let committed = Arc::new(AtomicBool::new(false));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let racer = provider.clone_for_write();
@@ -1849,11 +1848,11 @@ async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
         })
     }));
     let before = last_commit(provider).await;
-    let at_commit = last_commit(provider);
+    let at_commit = provider.clone_for_write();
     *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             committed.store(true, Ordering::SeqCst);
-            let _ = tx.send(("commits", at_commit.await - before));
+            let _ = tx.send(("commits", last_commit(&at_commit).await - before));
         })
     }));
     assert!(before > 0, "premise: the log's commits are counted");
@@ -1869,6 +1868,11 @@ async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
     assert_eq!(
         seen,
         vec![("commits", 1), ("the pass committed before the upsert", 0)]
+    );
+    assert_eq!(
+        last_commit(provider).await - before,
+        1,
+        "the upsert made no commit beside the one that carried the pass's record"
     );
     let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     expected[5].1 = -5;
@@ -1895,6 +1899,7 @@ async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join
     let committed = Arc::new(AtomicBool::new(false));
     let acknowledged = Arc::new(AtomicU64::new(0));
     let buffered_at = Arc::new(parking_lot::Mutex::new(None));
+    let before = last_commit(provider).await;
     let acknowledger = provider.clone_for_write();
     let (stop, count, began) = (
         Arc::clone(&committed),
@@ -1913,7 +1918,10 @@ async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join
                         .commit_pending_for(acknowledger.table_id())
                         .await
                         .expect("acknowledge");
-                    count.fetch_add(1, Ordering::SeqCst);
+                    // Counted only while the pass's record is still uncommitted.
+                    if last_commit(&acknowledger).await == before {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             });
@@ -4087,5 +4095,58 @@ async fn cancelled_delete_commit_then_writes(
         rows_after_reopen,
         Some(expected),
         "the rows after a reopen, without the deleted ones"
+    );
+}
+
+/// A keyed table's pass run inside a caller's deferred scope lets only its own
+/// record join a commit. The caller's change, buffered before the pass's record, is
+/// still what an acknowledgement outside the scope waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_commit_nested", shape).await;
+    let provider = &placed.provider;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let writer = provider.clone_for_write();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // Run by the pass, so inside the caller's scope.
+            writer
+                .catalog
+                .increment_sequence_number(writer.table_id())
+                .await
+                .expect("buffer the scope's change");
+            let _ = tx.send(last_commit(&writer).await);
+        })
+    }));
+    let acknowledger = provider.clone_for_write();
+    // Spawned, so it acknowledges outside the caller's scope.
+    let acknowledged = tokio::spawn(async move {
+        let before = rx.await.expect("the pass reached its commit");
+        // Past the instant between the buffering and the wait to join.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let buffered = last_commit(&acknowledger).await - before;
+        acknowledger
+            .catalog
+            .commit_pending_for(acknowledger.table_id())
+            .await
+            .expect("acknowledge");
+        (buffered, last_commit(&acknowledger).await - before)
+    });
+    assert!(
+        crate::catalog::with_deferred_commits(small_file_pass(provider, |_| Box::pin(async {})))
+            .await
+    );
+    assert_eq!(
+        acknowledged.await.expect("the acknowledgement finishes"),
+        (0, 1),
+        "(commits before the acknowledgement, commits once it returned)"
     );
 }

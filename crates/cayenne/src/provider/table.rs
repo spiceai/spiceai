@@ -33479,7 +33479,7 @@ impl CayenneTableProvider {
         // Compaction passes, which alone set the claim, run one at a time.
         self.current_sorted_snapshot.store(Arc::new(None));
         let outcome = CommitOutcomeGuard::arm(self);
-        let receipts = crate::catalog::CommitReceipts::default();
+        let receipts = crate::catalog::CommitReceipts::separate();
         // The commit runs in the scope that buffered the record, so the catalog
         // can tell the record from the changes of the writes beside it.
         let committed = receipts
