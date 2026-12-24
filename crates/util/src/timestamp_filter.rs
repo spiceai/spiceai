@@ -1085,7 +1085,7 @@ mod tests {
     fn extended_spellings(values: &[Option<&str>]) -> Vec<Option<String>> {
         values
             .iter()
-            .map(|v| v.map(|v| iso8601_extended_spelling_str(v)))
+            .map(|v| v.map(iso8601_extended_spelling_str))
             .collect()
     }
 
