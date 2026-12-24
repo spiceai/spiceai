@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `e1114525c8af1ada42fbd2c9595f0197b53b75cd` | `spiceai-55` |
+| [datafusion](#datafusion) | `23fb8e4b7423d6c1ef0f4f944f50178f2ed6c824` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -328,13 +328,16 @@ grouping sets, and keeps a constant that differs between partitions in the key o
 reads; #355 turns off limit pruning for a filter with a `TRY_CAST`; #356 backports
 apache/datafusion#26452, which stops pruning through a cast from a timestamp to a time of day; #358
 backports apache/datafusion#24433 and the hash table part of apache/datafusion#26445 and makes a TopK
-aggregation admit floats by the total order, for `min`, `max` and `DISTINCT` over `NaN` and `Infinity`; and
+aggregation admit floats by the total order, for `min`, `max` and `DISTINCT` over `NaN` and `Infinity`;
 #361, which contains #360, keeps the statistics of a Parquet file that stores a column as another type only
 where a cast keeps the order, backports apache/datafusion#26280, apache/datafusion#25228,
 apache/datafusion#25242 and apache/datafusion#27546 for files with NULL or without bounds or null counts, and
-counts the offset of a time zone in a comparison. Of these only #361 changes a manifest: it adds
+counts the offset of a time zone in a comparison; and #363 backports apache/datafusion#27163, which keeps the
+declared order of a Parquet file only where its row groups prove it, and apache/datafusion#24525, which does
+not use the deprecated bounds of strings and binary values, and extends the latter to unsigned integers. Of
+these only #361 changes a manifest: it adds
 `datafusion-expr-common` to `datafusion-datasource-parquet`. The pin is the merge commit of the last of them
-(`e1114525c8af1ada42fbd2c9595f0197b53b75cd`).
+(`23fb8e4b7423d6c1ef0f4f944f50178f2ed6c824`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -535,6 +538,8 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Files are ordered by bounds that include NULL, and files that are grouped by partition are not regrouped by their statistics (`statistics.rs` in `datasource`, `table.rs` in `catalog-listing`; backport of apache/datafusion#26280 and a fix of our own, spiceai/datafusion#361) | `ORDER BY` over sorted Parquet files with NULL returns rows out of order, and with a `LIMIT` the wrong rows (#17935); with `preserve_file_partitions` and `split_file_groups_by_statistics`, `GROUP BY` a partition column returns a partition twice | silent (wrong data) | `test/spicescript/parquet-file-statistics.yaml`, steps on `nulls`; `crates/runtime-datafusion/src/fork_backport_guards.rs::sorted_parquet_files_with_null_stay_in_order` and `::files_grouped_by_partition_are_not_regrouped_by_statistics`; in the fork, `listing_table_partitions.slt` |
 | A row group without a minimum or maximum makes that bound of the file unknown, unless it is empty or its null count shows that it holds only NULL (`summarize_bound` in `datasource-parquet/src/metadata.rs`; backport of apache/datafusion#25228, spiceai/datafusion#361) | `min`, `max`, filters and `ORDER BY` leave out the values of that row group (#17936) | silent (wrong data) | `test/spicescript/parquet-file-statistics.yaml`, steps on `no_bounds`; `crates/runtime-datafusion/src/fork_backport_guards.rs::a_row_group_without_bounds_leaves_the_bounds_of_the_file_unknown` |
 | A missing null count is unknown, except in files of parquet-rs before 53.1.0 and DataFusion before 42.1.0, where it is 0 (`missing_null_counts_are_zero` in `datasource-parquet/src/metadata.rs`; backport of apache/datafusion#25242 and apache/datafusion#27546, spiceai/datafusion#361) | `count(b)` counts NULL as a value, and `b IS NULL` returns no rows (#17937) | silent (wrong data) | `test/spicescript/parquet-file-statistics.yaml`, steps on `no_null_count`; in the fork, `missing_null_count_preserves_null_filter_and_count` and `parquet_legacy_null_counts.slt` |
+| A Parquet file keeps the sort order that its first row group declares only if all row groups declare it, and only for the leading columns that the bounds and null counts of the row groups prove; a float column of several row groups counts as not sorted (`num_columns_ordered_across_row_groups` in `datasource-parquet/src/metadata.rs`; backport of apache/datafusion#27163, and a fix of our own for floats, spiceai/datafusion#363) | `ORDER BY` over a file whose sorted row groups do not follow each other returns rows out of order, and with a `LIMIT` the wrong rows (#17940) | silent (wrong data) | `test/spicescript/parquet-file-statistics.yaml`, steps on `row_groups`; in the fork, `core/tests/parquet/ordering.rs` |
+| The deprecated Parquet bounds of strings, binary values and unsigned integers, which are in signed order, and string and binary bounds whose order the footer does not name are used neither to prune nor as statistics (`has_untrusted_unsigned_stats` in `datasource-parquet/src/metadata.rs`, `row_group_filter.rs` and `page_filter.rs`; backport of apache/datafusion#24525, and a fix of our own for unsigned integers, spiceai/datafusion#363) | A filter on such a column skips row groups that have matching rows, and so does `ORDER BY ... LIMIT` | silent (wrong data) | `test/spicescript/parquet-file-statistics.yaml`, step on `signed_bounds`; in the fork, `statistics_order_tests.rs` |
 | A comparison keeps the cast of a timestamp without a zone to a zone other than UTC on the column (`cast_adds_utc_offset` in `expr-common/src/casts.rs`; a fix of our own that apache/datafusion#25099 would replace, spiceai/datafusion#361) | `ts AT TIME ZONE '+02:00' > <literal>` compares without the offset and returns the wrong rows (#17939) | silent (wrong data) | `test/spicescript/parquet-file-statistics.yaml`, steps on `zones`; `crates/runtime-datafusion/src/fork_backport_guards.rs::a_filter_on_a_cast_to_a_time_zone_counts_the_offset`; in the fork, `timestamps.slt` |
 
 ## arrow-rs

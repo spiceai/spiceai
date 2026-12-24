@@ -22,6 +22,7 @@ lacks a minimum, a maximum or a null count, all of which the format allows.
 """
 
 import datetime as dt
+import json
 import struct
 from pathlib import Path
 
@@ -83,6 +84,63 @@ path = write("no-null-count.parquet", {"b": int64(10, 20, None)})
 replace_in_footer(
     path, bound(20) + bound(10) + b"\x16\x02\x28", bound(20) + bound(10) + b"\x38"
 )
+
+# Each row group is sorted and says so, but the second does not follow the first.
+write(
+    "row-groups.parquet",
+    {"b": int64(1, 4, 2, 3)},
+    row_group_size=2,
+    sorting_columns=[pq.SortingColumn(0)],
+)
+
+def sign_bounds(path: Path, low: bytes, high: bytes) -> None:
+    """Move the bounds to the deprecated fields, which compare as signed."""
+    low, high = (b"\x18" + bytes([len(value)]) + value for value in (low, high))
+    replace_in_footer(
+        path,
+        b"\x36\x00\x28" + high[1:] + low + b"\x11\x11\x00",
+        low + high + b"\x16\x00\x00",
+    )
+
+
+# As signed, "\u00e9" is less than "a", and 4294967295 is -1.
+strings = pa.array(["a", "\u00e9"])
+path = write(
+    "signed-bounds.parquet",
+    {"s": strings, "u": pa.array([1, 4294967295], pa.uint32())},
+)
+sign_bounds(path, "a".encode(), "\u00e9".encode())
+sign_bounds(path, struct.pack("<I", 1), struct.pack("<I", 4294967295))
+
+# The same strings in a Delta Lake table, whose log has no statistics.
+path = write("signed-delta/0.parquet", {"s": strings})
+sign_bounds(path, "a".encode(), "\u00e9".encode())
+field = {"name": "s", "type": "string", "nullable": True, "metadata": {}}
+schema = json.dumps({"type": "struct", "fields": [field]})
+log = path.parent / "_delta_log" / "00000000000000000000.json"
+log.parent.mkdir(exist_ok=True)
+actions = [
+    {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+    {
+        "metaData": {
+            "id": "signed-delta",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema,
+            "partitionColumns": [],
+            "configuration": {},
+        }
+    },
+    {
+        "add": {
+            "path": path.name,
+            "partitionValues": {},
+            "size": path.stat().st_size,
+            "modificationTime": 0,
+            "dataChange": True,
+        }
+    },
+]
+log.write_text("".join(json.dumps(action) + "\n" for action in actions))
 
 # Timestamps without a time zone.
 hours = [dt.datetime(2025, 1, 1, hour) for hour in (10, 12)]
