@@ -252,3 +252,24 @@ async fn local_bert_bounds_the_text_that_token_ids_stand_for() {
          500 bytes of text"
     );
 }
+
+/// The limit is 500 characters, however many bytes they take. The em spaces take 3 each.
+#[tokio::test]
+async fn local_bert_cuts_a_very_long_text_by_characters() {
+    let spaces = "\u{2003}".repeat(400);
+    let blanks = " ".repeat(101);
+    for (direction, text) in [
+        (
+            TruncationDirection::Right,
+            format!("worlds{spaces}world{blanks}"),
+        ),
+        (
+            TruncationDirection::Left,
+            format!("{blanks}worlds{spaces}world"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("model directory");
+        let model = load(dir.path(), Some(2), Some(direction)).await;
+        assert_embeds(&embed(&model, EmbeddingInput::String(text)).await, &[2, 1]);
+    }
+}

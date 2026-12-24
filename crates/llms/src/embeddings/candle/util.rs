@@ -281,10 +281,14 @@ pub(crate) fn check_input(
                     // TEI rejects it without tokenizing it.
                     None => return Ok(EncodingInput::Single(text)),
                     Some(TruncationDirection::Right) => {
-                        text.truncate(text.floor_char_boundary(limit));
+                        if let Some((end, _)) = text.char_indices().nth(limit) {
+                            text.truncate(end);
+                        }
                     }
                     Some(TruncationDirection::Left) => {
-                        text.drain(..text.ceil_char_boundary(text.len() - limit));
+                        if let Some((last, c)) = text.char_indices().rev().nth(limit) {
+                            text.drain(..last + c.len_utf8());
+                        }
                     }
                 }
                 if text.trim().is_empty() {
