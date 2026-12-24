@@ -7279,6 +7279,225 @@ mod tests {
         );
     }
 
+    /// Four row groups of ten rows and pages of two. `id` counts the rows, `f` is
+    /// `id` but `NaN` at 35, and `tag` has a bloom filter and no odd number.
+    fn write_mixed_parquet(path: &std::path::Path) {
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, true),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..40)),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..40_i32).map(|id| if id == 35 { f64::NAN } else { f64::from(id) }),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..40).map(|id| format!("{:03}", id * 2)),
+                )),
+            ],
+        )
+        .expect("valid batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .set_column_bloom_filter_enabled("tag".into(), true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).expect("create parquet"),
+            schema,
+            Some(properties),
+        )
+        .expect("parquet writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// The rows of `plan` and the scan metric `name` after the run.
+    async fn rows_and_scan_metric(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ctx: &SessionContext,
+        name: &str,
+    ) -> (String, String) {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+        let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("collect rows");
+        let mut metric = None;
+        plan.apply(|node| {
+            if node
+                .as_ref()
+                .is::<datafusion::datasource::source::DataSourceExec>()
+            {
+                metric = node.metrics().and_then(|metrics| {
+                    metrics
+                        .aggregate_by_name()
+                        .iter()
+                        .find(|metric| metric.value().name() == name)
+                        .map(|metric| metric.value().to_string())
+                });
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walk plan");
+        (
+            arrow::util::pretty::pretty_format_batches(&batches)
+                .expect("format rows")
+                .to_string(),
+            metric.unwrap_or_else(|| panic!("the scan must report {name}")),
+        )
+    }
+
+    async fn plan_of(
+        ctx: &SessionContext,
+        sql: &str,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        ctx.sql(sql)
+            .await
+            .expect("plan sql")
+            .create_physical_plan()
+            .await
+            .expect("physical plan")
+    }
+
+    /// A float column must not cost the other columns their row group, page and
+    /// bloom filter pruning, and a filter on it must still find `NaN`.
+    #[tokio::test]
+    async fn listing_parquet_prunes_by_the_columns_that_are_not_float() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mixed_parquet(&dir.path().join("mixed.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+        for (sql, row, metric, value) in [
+            (
+                "SELECT f FROM t WHERE id = 35",
+                Some("NaN"),
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched",
+            ),
+            (
+                "SELECT f FROM t WHERE id = 35",
+                Some("NaN"),
+                "page_index_rows_pruned",
+                "10 total → 2 matched",
+            ),
+            (
+                "SELECT f FROM t WHERE tag = '033'",
+                None,
+                "row_groups_pruned_bloom_filter",
+                "1 total → 0 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE)",
+                Some("35"),
+                "row_groups_pruned_statistics",
+                "4 total → 4 matched",
+            ),
+            (
+                // The scan's own filter is `id >= 30`, which the row group matches
+                // fully. The limit must stay above the filter on `f`.
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE) AND id >= 30 LIMIT 1",
+                Some("35"),
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched -> 1 fully matched",
+            ),
+        ] {
+            let (rows, got) = rows_and_scan_metric(plan_of(&ctx, sql).await, &ctx, metric).await;
+            let cells: Vec<&str> = rows
+                .lines()
+                .skip(3)
+                .filter_map(|line| line.strip_prefix('|'))
+                .map(|line| line.trim_end_matches('|').trim())
+                .collect();
+            assert_eq!(cells, row.into_iter().collect::<Vec<_>>(), "{sql}");
+            assert_eq!(got, value, "{metric} of {sql}");
+        }
+    }
+
+    /// The table schema comes from one file. A file that stores the same column
+    /// as `DOUBLE` has bounds without `NaN`, which reads as `true`, also when the
+    /// scan is decoded on a cluster executor.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_nan_of_a_file_with_another_column_type() {
+        use crate::listing::NanSafeListingPhysicalCodec;
+        use arrow::array::{BooleanArray, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion_proto::physical_plan::AsExecutionPlan;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let write = |path: std::path::PathBuf, ids: Vec<i64>, column: arrow::array::ArrayRef| {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int64Array::from(ids)) as arrow::array::ArrayRef,
+                ),
+                ("b", column),
+            ])
+            .expect("valid batch");
+            let file = std::fs::File::create(path).expect("create parquet");
+            let mut writer =
+                ArrowWriter::try_new(file, batch.schema(), None).expect("parquet writer");
+            writer.write(&batch).expect("write parquet");
+            writer.close().expect("close parquet");
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path().join("bool.parquet"),
+            vec![1, 2],
+            Arc::new(BooleanArray::from(vec![true, false])),
+        );
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        write(
+            dir.path().join("double.parquet"),
+            vec![3, 4],
+            Arc::new(Float64Array::from(vec![0.0, f64::NAN])),
+        );
+
+        let plan = plan_of(&ctx, "SELECT id FROM t WHERE b > false ORDER BY id").await;
+        let codec = NanSafeListingPhysicalCodec;
+        let decoded = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
+            .expect("encode")
+            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+            .expect("decode");
+        for plan in [plan, decoded] {
+            let (rows, _) = rows_and_scan_metric(plan, &ctx, "row_groups_pruned_statistics").await;
+            assert_eq!(
+                rows,
+                ["+----+", "| id |", "+----+", "| 1  |", "| 4  |", "+----+"].join("\n")
+            );
+        }
+    }
+
+    /// A cluster executor must prune like the scheduler's plan does.
+    #[tokio::test]
+    async fn listing_parquet_scan_still_prunes_after_decode() {
+        use crate::listing::NanSafeListingPhysicalCodec;
+        use datafusion_proto::physical_plan::AsExecutionPlan;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mixed_parquet(&dir.path().join("mixed.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        let codec = NanSafeListingPhysicalCodec;
+        let plan = plan_of(&ctx, "SELECT f FROM t WHERE id = 35").await;
+        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+            .expect("encode")
+            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+            .expect("decode");
+        let (rows, metric) =
+            rows_and_scan_metric(decoded, &ctx, "row_groups_pruned_statistics").await;
+        assert!(rows.contains("NaN"), "{rows}");
+        assert_eq!(metric, "4 total → 1 matched");
+    }
+
     /// Cluster executors must serialize listing parquet and restore the
     /// NaN-safe `FileSource` on decode. Emitting a bare `ParquetScan` would
     /// encode, then lose float-filter refusal when `DataFusion` rebuilds
