@@ -3970,3 +3970,75 @@ async fn headlog_copy_waits_for_a_payload_object_that_has_not_arrived() {
         );
     }
 }
+
+/// A head that holds its newest record's payload, above a packed floor: a
+/// cold reader takes the root from the floor's pack and the payload from the
+/// head, and a writer that takes the log over stages its next checkpoint on
+/// that floor.
+#[tokio::test]
+async fn headlog_newest_payload_rides_above_a_packed_floor() {
+    for backend in backends() {
+        let (mut writer, mut payloads, _, floor) = spilling_log_with(&backend, 4096).await;
+        assert_eq!(floor, 8, "batches of four end at 4 and 8");
+        let spilled = Bytes::from(vec![14_u8; 80]);
+        append(&mut writer, spilled.clone()).await;
+        payloads.push(spilled.clone());
+        assert_eq!(writer.state().head.newest_payload, Some(spilled.clone()));
+        assert_eq!(writer.state().head.features, vec!["newest-payload"]);
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("cold open");
+        assert_eq!(opened.floor, 8);
+        assert_eq!(opened.checkpoint_root, Some(Bytes::from_static(b"root")));
+        assert_eq!(opened.state.head.newest_payload, Some(spilled.clone()));
+        assert_eq!(
+            opened
+                .records
+                .iter()
+                .map(|entry| (entry.commit, entry.record.payload.clone()))
+                .collect::<Vec<_>>(),
+            (9..=14_u64)
+                .zip(payloads[8..].iter().cloned())
+                .collect::<Vec<_>>(),
+            "records above the floor, the newest from the head"
+        );
+
+        let mut next = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            spilling_config_with(4096),
+            2,
+        )
+        .await
+        .expect("take over");
+        drop(writer);
+        for commit in 15..=17_u8 {
+            append(&mut next, Bytes::from(vec![commit; 10])).await;
+        }
+        next.wait_for_sealing().await;
+        let at = *next
+            .state()
+            .head
+            .batches
+            .last()
+            .expect("batch above the floor");
+        next.publish_checkpoint(at, Bytes::from_static(b"second root"))
+            .await
+            .expect("checkpoint on the packed floor");
+        append(&mut next, Bytes::from(vec![18_u8; 80])).await;
+        assert_eq!(next.state().head.floor, at);
+        let (_, reopened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("cold open on the new floor");
+        assert_eq!(reopened.floor, at);
+        assert_eq!(
+            reopened.checkpoint_root,
+            Some(Bytes::from_static(b"second root"))
+        );
+        assert_eq!(
+            reopened.state.head.newest_payload,
+            Some(Bytes::from(vec![18_u8; 80]))
+        );
+    }
+}
