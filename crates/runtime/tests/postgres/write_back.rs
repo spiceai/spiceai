@@ -163,7 +163,7 @@ async fn bigint_primary_key_write_back_reaches_the_source() -> Result<(), anyhow
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Changes),
                 write_mode: WriteMode::WriteBack,
                 primary_key: Some("id".to_string()),

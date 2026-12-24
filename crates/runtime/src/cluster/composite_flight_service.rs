@@ -51,7 +51,8 @@ type BoxedFlightStream<T> =
 ///
 /// Request routing logic:
 /// - `do_get`: If ticket decodes as Ballista protobuf → Ballista, otherwise → Spice
-/// - `do_action`: If action type is "`IO_BLOCK_TRANSPORT`" → Ballista, otherwise → Spice
+/// - `do_action`: If action type is "`IO_BLOCK_TRANSPORT`" → Ballista, a forwarded model request
+///   (`ClusterModelChat`) → this executor's model, otherwise → Spice
 /// - `list_actions`: Combined from both services
 /// - All other methods → Spice (Ballista returns unimplemented)
 pub struct CompositeFlightService {
@@ -64,6 +65,10 @@ pub struct CompositeFlightService {
     /// current directory cannot be read to resolve it; every explicit path is
     /// then refused.
     work_dir: Option<Arc<ShuffleWorkDir>>,
+    /// The models the scheduler placed on this executor, which serve the requests the
+    /// scheduler forwards; `None` until they are set.
+    #[cfg(feature = "models")]
+    models: Option<Arc<super::model_placement::ModelPlacements>>,
 }
 
 /// A shuffle work directory and the directory relative paths resolve against,
@@ -251,7 +256,17 @@ impl CompositeFlightService {
             ballista: BallistaFlightService::new(),
             spice,
             work_dir: work_dir.and_then(|dir| ShuffleWorkDir::new(&dir).ok().map(Arc::new)),
+            #[cfg(feature = "models")]
+            models: None,
         }
+    }
+
+    /// Serves the requests the scheduler forwards to the models placed on this executor.
+    #[cfg(feature = "models")]
+    #[must_use]
+    pub fn with_models(mut self, models: Arc<super::model_placement::ModelPlacements>) -> Self {
+        self.models = Some(models);
+        self
     }
 
     /// Refuses a Ballista fetch whose explicit file path escapes this executor's
@@ -487,6 +502,13 @@ impl FlightService for CompositeFlightService {
                 None => request,
             };
             return self.ballista.do_action(request).await;
+        }
+        #[cfg(feature = "models")]
+        if request.get_ref().r#type == super::model_forward::CHAT_ACTION {
+            let Some(models) = &self.models else {
+                return Err(Status::unavailable("This executor serves no model yet."));
+            };
+            return super::model_forward::serve(models, request).await;
         }
         // All other actions go to Spice
         self.spice.do_action(request).await

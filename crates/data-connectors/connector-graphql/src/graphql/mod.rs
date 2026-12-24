@@ -90,12 +90,18 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "GraphQL JSON pointer could not be inferred. Specify a 'json_pointer' parameter in the dataset configuration."
+        "The `json_pointer` parameter is missing, and Spice infers it only for a query that selects `pageInfo`. Set it to the path of the rows in the response, for example `/data/items`. See: https://spiceai.org/docs/components/data-connectors/graphql"
     ))]
     NoJsonPointerFound {},
 
-    #[snafu(display("Invalid GraphQL 'json_pointer': '{pointer}'"))]
+    #[snafu(display(
+        "The GraphQL response has no data at '{pointer}'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`. See: https://spiceai.org/docs/components/data-connectors/graphql"
+    ))]
     InvalidJsonPointer { pointer: String },
+
+    /// The response has an `errors` entry and no data where the rows should be.
+    #[snafu(display("The GraphQL API returned errors and no data: {errors}"))]
+    ErrorsWithoutData { errors: String },
 
     #[snafu(display("Failed to process GraphQL response: {source}"))]
     ArrowInternal { source: ArrowError },
