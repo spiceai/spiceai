@@ -1111,16 +1111,21 @@ impl Writer {
             drop(own);
             upload.checkpoint_bytes = object.len() as u64 - upload.uploaded_bytes;
             let digest = blake3::hash(&object).as_bytes().to_vec();
-            // The version the store reported for these bytes, which the next
-            // checkpoint compares before trusting this one; without one, it
-            // reads the object.
-            let e_tag = immutable_versioned(
+            immutable(
                 store.as_ref(),
                 &numbered(&prefix, CHECKPOINTS, at),
                 object.clone(),
             )
             .await?;
             upload.cached_index_pages = indexes.keep(&checkpoint.packs, at, &object)?;
+            // The version the store reports for the object, which the next
+            // checkpoint compares before trusting this one; without one, it
+            // reads the object.
+            let e_tag = store
+                .head(&numbered(&prefix, CHECKPOINTS, at))
+                .await
+                .ok()
+                .and_then(|meta| meta.e_tag);
             landed_checkpoint.set(at, digest.clone(), checkpoint, e_tag);
             // `immutable` succeeds only when the object holds these bytes.
             let _ = landed.set(digest);
@@ -1340,24 +1345,8 @@ async fn decode_head(result: object_store::GetResult) -> Result<HeadState> {
     Ok(HeadState { head, version })
 }
 async fn immutable(store: &dyn ObjectStore, path: &Path, bytes: Bytes) -> Result<()> {
-    immutable_versioned(store, path, bytes).await.map(|_| ())
-}
-
-/// [`immutable`], returning the version the store reported for these bytes.
-async fn immutable_versioned(
-    store: &dyn ObjectStore,
-    path: &Path,
-    bytes: Bytes,
-) -> Result<Option<String>> {
-    match crate::immutable::put_immutable_versioned(
-        store,
-        path,
-        bytes,
-        object_store::PutOptions::default(),
-    )
-    .await
-    {
-        Ok(e_tag) => Ok(e_tag),
+    match crate::put_immutable(store, path, bytes).await {
+        Ok(()) => Ok(()),
         Err(object_store::Error::AlreadyExists { .. }) => {
             invalid("immutable object already exists with different bytes")
         }
@@ -1601,7 +1590,7 @@ type PackKey = (u64, Vec<u8>);
 struct LandedCheckpoint(Arc<parking_lot::Mutex<Option<Landed>>>);
 
 /// A landed checkpoint's commit, object digest, checkpoint, and the version
-/// (`e_tag`) the store reported when this writer created the object.
+/// (`e_tag`) the store reported for its object.
 type Landed = (u64, Vec<u8>, Arc<Checkpoint>, String);
 
 impl LandedCheckpoint {
@@ -1610,9 +1599,10 @@ impl LandedCheckpoint {
     }
 
     /// The checkpoint the head names as its floor's, when it is the one this
-    /// writer landed, and the version the store reported for the bytes this
-    /// writer wrote: the head names the object by the digest of those bytes,
-    /// so while the store reports that version they decode to this checkpoint.
+    /// writer landed, and the version the store reported for its object: the
+    /// head names the object by the digest of its bytes, which this writer
+    /// wrote, so while the store reports that version they decode to this
+    /// checkpoint.
     fn of_floor(&self, head: &Head) -> Option<(Checkpoint, String)> {
         let landed = self.0.lock();
         let (at, digest, checkpoint, e_tag) = landed.as_ref()?;

@@ -788,15 +788,11 @@ local directory syncs each file) never queues one write per page.
   reads the index of each object the floor lists, checked against its digest,
   to match pages. It keeps the indexes of the objects its last checkpoint
   lists, and the checkpoint it last landed with the version (`e_tag`) the
-  store returned when it created the object, so in the steady state it reads
-  only the pages it writes again, after one `HEAD` of the floor's object that
-  finds the same version. A version read after the create could belong to
-  bytes that replaced the writer's, so it is never used: a create whose
-  response was lost, resolved by reading the object back, keeps no
-  checkpoint. Nor does a create the store returns no version for, as the local
-  store does for immutable objects, whose versions name a file, not its bytes. A writer that takes a log over, keeps none, or finds
-  another version, reads the floor's object whole, to check it against the
-  head's digest, and each other index once, with one ranged read.
+  store reports for its object, so in the steady state it reads only the
+  pages it writes again, after one `HEAD` of the floor's object that finds
+  the same version. A writer that takes a log over, or finds another
+  version, reads the floor's object whole, to check it against the head's
+  digest, and each other index once, with one ranged read.
 - **Sparse objects are written again.** A checkpoint that would use fewer than
   half of an older object's pages (the bitmap's cardinality against the
   index's length) or pages holding fewer than half its page bytes, so a reader
