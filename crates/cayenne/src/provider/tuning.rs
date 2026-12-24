@@ -362,7 +362,7 @@ static CGROUP_V1_CPUACCT_USAGE_PATH: OnceLock<Option<String>> = OnceLock::new();
 /// Previous CPU sample `(cumulative usage µs, wall instant)`. The per-table
 /// background ticks all race to sample one process-global source; the short
 /// critical section computes the busy-fraction delta and swaps in the new sample.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static CPU_PREV_SAMPLE: LazyLock<Mutex<Option<(u64, Instant)>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -930,12 +930,13 @@ pub(crate) fn sample_mem_pressure(stats: &IngestStats) {
 /// entitlement misread as 18 cores a fully saturated process reports ~0.22, and the
 /// controller then makes CPU-stealing moves believing CPU is idle. Needs the previous
 /// sample; a too-close interval (< 0.5 s) is skipped so a double-call can't divide by
-/// ~0. Called on the background tick. Linux-only; elsewhere a no-op (pressure stays
-/// unknown → the CPU rule is inert). Process-global because CPU is shared across all
+/// ~0. Called on the background tick. On macOS, which has no cgroups, the process's
+/// own CPU time stands in for the cgroup's. Elsewhere a no-op (pressure stays unknown
+/// → the CPU rule is inert). Process-global because CPU is shared across all
 /// per-table loops.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn sample_cpu_pressure() {
-    let Some(now_usage) = cgroup_cpu_usage_usec() else {
+    let Some(now_usage) = cpu_usage_usec() else {
         return;
     };
     let now = Instant::now();
@@ -958,21 +959,76 @@ pub(crate) fn sample_cpu_pressure() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn sample_cpu_pressure() {}
 
 /// Current process CPU busy-fraction (of available cores), or `None` when
-/// unavailable. Read on the background tick into the snapshot.
+/// unavailable. Read on the background tick into the snapshot. On macOS the
+/// tuner's CPU rule stays inert, as it is with no sample: the process's own CPU
+/// time there gates only [`cpu_has_headroom`].
 #[must_use]
 pub(crate) fn cpu_pressure() -> Option<f64> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    sampled_cpu_pressure()
+}
+
+/// The last CPU busy-fraction [`sample_cpu_pressure`] stored, or `None` before
+/// one is.
+fn sampled_cpu_pressure() -> Option<f64> {
     milli_to_pressure(CPU_PRESSURE_MILLI.load(Ordering::Relaxed))
 }
 
-#[cfg(target_os = "linux")]
+/// Whether the process has CPU to spare for optional background work, such as a
+/// compaction pass's merge groups past its first: its busy fraction is under the
+/// gate the tuner grows CPU-taking actuators below ([`CPU_PRESSURE_OK`], or
+/// [`CPU_PRESSURE_OK_BURSTABLE`] on a burstable instance). Unknown pressure ⇒
+/// `true`, as for the tuner's CPU rule.
+#[must_use]
+pub(crate) fn cpu_has_headroom() -> bool {
+    let gate = if cpu_burstable() {
+        CPU_PRESSURE_OK_BURSTABLE
+    } else {
+        CPU_PRESSURE_OK
+    };
+    sampled_cpu_pressure().is_none_or(|pressure| pressure < gate)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn store_cpu_pressure(frac: f64) {
     if let Some(milli) = pressure_to_milli(frac) {
         CPU_PRESSURE_MILLI.store(milli, Ordering::Relaxed);
     }
+}
+
+/// Cumulative CPU usage of the process's cgroup in microseconds.
+#[cfg(target_os = "linux")]
+fn cpu_usage_usec() -> Option<u64> {
+    cgroup_cpu_usage_usec()
+}
+
+/// Cumulative CPU time (user + system) of this process in microseconds, from
+/// `getrusage(RUSAGE_SELF)`. `None` when the call fails.
+#[cfg(target_os = "macos")]
+fn cpu_usage_usec() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `getrusage` writes a whole `rusage` into the pointer it is given,
+    // which points at storage for exactly one, and reports failure by its return
+    // value; the storage is read only after it returns 0.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    let micros = |time: libc::timeval| {
+        u64::try_from(time.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000)?
+            .checked_add(u64::try_from(time.tv_usec).ok()?)
+    };
+    micros(usage.ru_utime)?.checked_add(micros(usage.ru_stime)?)
 }
 
 /// Cumulative CPU usage in microseconds — cgroup v2 `cpu.stat` `usage_usec`, then

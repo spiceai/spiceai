@@ -14,6 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#![expect(
+    clippy::expect_used,
+    reason = "fixture helpers report the operation that failed"
+)]
+
 use cayenne_text_search::{
     FullTextColumn, Header, IndexedFile, IndexedRow, Token, encode_run, object_path,
 };
@@ -97,3 +102,6 @@ async fn analyzed_run_can_be_read_by_object_store_range() {
         .expect("read row lengths");
     assert_eq!(lengths.as_ref(), &11_u64.to_le_bytes());
 }
+
+#[path = "integration/query.rs"]
+mod query;

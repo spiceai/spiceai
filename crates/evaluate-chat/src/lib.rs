@@ -400,6 +400,10 @@ fn chat_error(model: &str, error: OpenAIError) -> Error {
                 model,
                 message: api.message,
             },
+            Some(ApiErrorKind::Unavailable) => Error::ServiceUnavailable {
+                model,
+                message: api.message,
+            },
             Some(ApiErrorKind::InsufficientQuota) | None => Error::ModelCallFailed {
                 model,
                 source: Box::new(OpenAIError::ApiError(api)),
@@ -998,6 +1002,7 @@ mod tests {
             (type_only("permission_error"), "PermissionDenied"),
             (type_only("rate_limit_error"), "RateLimited"),
             (type_only("not_found_error"), "ModelNotFound"),
+            (type_only("service_unavailable"), "ServiceUnavailable"),
             // Bedrock puts the AWS error name in `code` and the kind in `type`.
             (
                 openai("invalid_request_error", "ValidationException"),

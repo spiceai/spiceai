@@ -14,7 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 use model_capabilities::CapabilityStore;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::RwLock;
 
 mod chat;
@@ -39,6 +42,10 @@ mod tool_use_responses;
 mod util;
 mod wrapper;
 
+#[cfg(all(test, feature = "models"))]
+pub(crate) use chat::sized_gguf_header;
+#[cfg(feature = "models")]
+pub(crate) use chat::{GgufFootprint, local_gguf_footprint, placed_on_executors};
 pub use chat::{LLMChatCompletionsModelStore, LoadedChatModel, try_to_chat_model};
 pub use embed::{EmbeddingModelStore, try_to_embedding};
 pub use evaluate::{EvaluateModelStore, try_to_evaluate_model};
@@ -61,6 +68,7 @@ pub struct LlmRuntimeStores {
     rate_controllers: Arc<RwLock<HashMap<String, Arc<runtime_rate_control::RateController>>>>,
     capabilities: Arc<RwLock<CapabilityStore>>,
     node_ranks: Arc<RwLock<HashMap<String, usize>>>,
+    forwarded: Arc<parking_lot::RwLock<HashSet<String>>>,
 }
 
 impl Default for LlmRuntimeStores {
@@ -73,6 +81,7 @@ impl Default for LlmRuntimeStores {
             rate_controllers: Arc::new(RwLock::new(HashMap::new())),
             capabilities: Arc::new(RwLock::new(HashMap::new())),
             node_ranks: Arc::new(RwLock::new(HashMap::new())),
+            forwarded: Arc::default(),
         }
     }
 }
@@ -117,6 +126,13 @@ impl LlmRuntimeStores {
     #[must_use]
     pub fn node_ranks(&self) -> Arc<RwLock<HashMap<String, usize>>> {
         Arc::clone(&self.node_ranks)
+    }
+
+    /// The models a cluster scheduler forwards to the executor that holds them as rank 0, in
+    /// place of loading their weights, by model name.
+    #[must_use]
+    pub fn forwarded(&self) -> Arc<parking_lot::RwLock<HashSet<String>>> {
+        Arc::clone(&self.forwarded)
     }
 }
 

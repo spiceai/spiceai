@@ -1036,7 +1036,7 @@ impl CayenneTableProvider {
             .build_arc()
             .map_err(|source| super::Error::DataFusion { source })?;
         let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context().session_config().clone(),
             Arc::clone(&runtime_env),
         );
         let state = ctx.state();
@@ -1133,7 +1133,7 @@ impl CayenneTableProvider {
         let mut partitions = state.config().target_partitions().max(1);
         let superseded = loop {
             let query_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-                util::session_state::session_config().with_target_partitions(partitions),
+                state.config().clone().with_target_partitions(partitions),
                 Arc::clone(&runtime_env),
             );
             // Splitting a cluster into key ranges checks that the ranges read every

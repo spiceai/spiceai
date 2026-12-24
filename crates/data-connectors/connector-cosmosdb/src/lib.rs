@@ -179,7 +179,7 @@ const PARAMETERS: &[ParameterSpec] = &[
         .description("Maximum number of retries for transient errors.")
         .default("3"),
     ParameterSpec::runtime("backoff_method")
-        .description("Backoff strategy between schema-inference sampling retries.")
+        .description("Backoff strategy between retries of a request.")
         .one_of(&["exponential", "fibonacci"])
         .default("exponential"),
     ParameterSpec::runtime("disable_on_permanent_error")

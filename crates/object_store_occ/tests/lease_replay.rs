@@ -455,13 +455,13 @@ impl Replay {
                     .take()
                     .ok_or_else(|| format!("Commit({i}) with nothing prepared"))?;
                 let (real, rebased) = if let Some(mut writer) = owner {
-                    (writer.commit(&attempt).await, false)
+                    (with_clock_held(writer.commit(&attempt)).await, false)
                 } else {
                     let writer = process
                         .writer
                         .as_mut()
                         .ok_or_else(|| format!("Commit({i}) with no writer"))?;
-                    (writer.commit(&attempt).await, true)
+                    (with_clock_held(writer.commit(&attempt)).await, true)
                 };
                 let real = real.map_err(|e| format!("Commit({i}): {e}"))?;
                 match (outcome, &real) {
@@ -574,6 +574,20 @@ impl Replay {
         )?;
         Ok(())
     }
+}
+
+/// Run `work`, which must finish without a timer, while the paused clock
+/// stands still. The local store writes on threads the runtime does not see,
+/// so the clock would otherwise jump past the commit's wait for its answer.
+async fn with_clock_held<T>(work: impl Future<Output = T>) -> T {
+    let (running, finished) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || {
+        let _ = finished.recv();
+    });
+    let result = work.await;
+    drop(running);
+    hold.await.expect("the clock hold ends");
+    result
 }
 
 fn backends(directory: &std::path::Path) -> Vec<(&'static str, Arc<dyn ObjectStore>)> {

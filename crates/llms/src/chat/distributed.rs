@@ -11,6 +11,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::sync::Arc;
+
 use snafu::ResultExt;
 
 use crate::chat::{Error as ChatError, FailedToLoadModelSnafu};
@@ -45,6 +47,28 @@ pub enum DistributedBackend {
     Ring,
 }
 
+/// What the node that serves a model split across nodes calls, once, when the model loses one
+/// of its nodes after it loaded: with the error each of the model's requests gets from then on.
+#[derive(Clone)]
+pub struct OnLostRank(Arc<dyn Fn(String) + Send + Sync>);
+
+impl OnLostRank {
+    #[must_use]
+    pub fn new(notify: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(notify))
+    }
+
+    pub fn notify(&self, message: String) {
+        (self.0)(message);
+    }
+}
+
+impl std::fmt::Debug for OnLostRank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnLostRank")
+    }
+}
+
 /// Topology for running one local model across multiple nodes (tensor-parallel).
 ///
 /// The same `nodes` list is given to every node; only `node_rank` differs.
@@ -65,6 +89,8 @@ pub struct DistributedConfig {
     /// the nodes reach each other at, which a client may not reach, so a node other than the head
     /// names this one when it refuses a request.
     pub head_url: Option<String>,
+    /// Told when the model loses a node after it loaded, by an engine that can tell.
+    pub on_lost_rank: Option<OnLostRank>,
 }
 
 impl DistributedConfig {
@@ -117,6 +143,20 @@ pub(crate) fn ensure_distributed_build() -> Result<(), ChatError> {
     Ok(())
 }
 
+/// Refuses to split the model `name` across nodes unless spiced runs with
+/// `--allow-insecure-connections`: the connections between the nodes, llama.cpp's RPC or the
+/// mistral.rs ring, are neither authenticated nor encrypted, so any host that reaches a node
+/// can read and change what the nodes send each other.
+pub fn ensure_insecure_allowed(cfg: &DistributedConfig, name: &str) -> Result<(), ChatError> {
+    if cfg.allow_insecure_connections {
+        Ok(())
+    } else {
+        Err(ChatError::InsecureConnectionsNotAllowed {
+            model: name.to_string(),
+        })
+    }
+}
+
 /// Translate a [`DistributedConfig`] into a per-node mistral.rs ring topology,
 /// write it to a temp `RING_CONFIG` file, and point the `RING_CONFIG` env var at
 /// it. mistral.rs reads that env var while building the pipeline (there is no
@@ -124,6 +164,7 @@ pub(crate) fn ensure_distributed_build() -> Result<(), ChatError> {
 /// Returns the temp-file guard, which must outlive the model.
 pub(crate) fn configure_ring_distributed(
     cfg: &DistributedConfig,
+    model: &str,
 ) -> Result<tempfile::TempPath, ChatError> {
     match cfg.backend {
         DistributedBackend::Ring => {}
@@ -137,6 +178,7 @@ pub(crate) fn configure_ring_distributed(
             message,
         });
     }
+    ensure_insecure_allowed(cfg, model)?;
 
     let world_size = cfg.world_size();
     let rank = cfg.node_rank;
@@ -221,6 +263,7 @@ mod tests {
             nodes: (0..n).map(|i| format!("10.0.0.{i}")).collect(),
             allow_insecure_connections: false,
             head_url: None,
+            on_lost_rank: None,
         }
     }
 
@@ -261,5 +304,18 @@ mod tests {
             // The error must be attributed to `node_rank`, not `nodes`.
             assert_eq!(err.0, "node_rank", "world size {world_size}");
         }
+    }
+
+    /// A ring sends activations and partial sums between the nodes over plain TCP, so it needs
+    /// `--allow-insecure-connections`, as a llama.cpp split does.
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn a_ring_split_without_insecure_connections_is_refused() {
+        let err = configure_ring_distributed(&ring_cfg(0, 2), "qwen")
+            .expect_err("a ring over plain TCP needs --allow-insecure-connections");
+        assert!(
+            matches!(&err, ChatError::InsecureConnectionsNotAllowed { model } if model == "qwen"),
+            "{err}"
+        );
     }
 }

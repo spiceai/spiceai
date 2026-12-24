@@ -28,6 +28,8 @@ limitations under the License.
 //!   of the id, like the `spiced` freshness bench's `'svc-' || md5(id)`.
 //! - `tenant_service`: `(id % 997 i64, SV{id:032x} utf8)`.
 //! - `id`: the id as one `Int64`, an exact word.
+//! - `tenant`: `id % 64` as one `Int64`: 64 keys, each with a sixty-fourth of
+//!   the rows, so a run is almost all posting lists.
 //! - `bytes`: 16 bytes of a hash of the id as one `Binary`, like a UUID
 //!   stored as `bytea`; about one value in eight holds a byte that needs
 //!   escaping.
@@ -44,6 +46,10 @@ limitations under the License.
 //! - `merge`: one run per file, merged to one run by repeated `merge_step`.
 //! - `restore`: one write's run over all the files, read back from its
 //!   persisted bytes (`IndexRun::from_bytes`), as a reopened table does.
+//! - `weigh`: the same run read back and published, then the first
+//!   background step after one of its files retires. A run read back does
+//!   not know the rows of each of its files, so that step counts them by
+//!   reading the run once; the step after it has nothing to count.
 //! - `encode`: the cost per row of encoding each key and of hashing the
 //!   encoded key to its word, measured apart.
 
@@ -52,11 +58,14 @@ use std::time::{Duration, Instant};
 
 use arrow_array::{ArrayRef, BinaryArray, Int64Array, StringArray};
 use arrow_schema::DataType;
-use key_index::tiered::{IndexRun, RunBuilder, TieredIndex};
+use key_index::tiered::{IndexRun, MergeBudget, RunBuilder, TieredIndex};
 use key_index::{KeyEncoder, KeyField};
 
 mod common;
-use common::{env, mix};
+use common::{Counting, env, mix, peak, reset_peak};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// Present keys each finish rep probes.
 const PROBES: usize = 200_000;
@@ -70,6 +79,11 @@ fn id_key() -> bool {
     std::env::var("RUN_FINISH_KEY").is_ok_and(|key| key == "id")
 }
 
+/// A single `Int64` key of 64 values, the id modulo 64.
+fn tenant_key() -> bool {
+    std::env::var("RUN_FINISH_KEY").is_ok_and(|key| key == "tenant")
+}
+
 /// A single `Binary` key of 16 hashed bytes.
 fn bytes_key() -> bool {
     std::env::var("RUN_FINISH_KEY").is_ok_and(|key| key == "bytes")
@@ -78,7 +92,7 @@ fn bytes_key() -> bool {
 fn encoder() -> KeyEncoder {
     let fields = if bytes_key() {
         vec![KeyField::new(DataType::Binary, false)]
-    } else if id_key() {
+    } else if id_key() || tenant_key() {
         vec![KeyField::new(DataType::Int64, false)]
     } else if tenant_service() {
         vec![
@@ -120,6 +134,11 @@ fn columns(chunk: &[i64]) -> Vec<ArrayRef> {
     }
     if id_key() {
         return vec![Arc::new(Int64Array::from(chunk.to_vec()))];
+    }
+    if tenant_key() {
+        return vec![Arc::new(Int64Array::from(
+            chunk.iter().map(|id| id % 64).collect::<Vec<_>>(),
+        ))];
     }
     if tenant_service() {
         return vec![
@@ -304,6 +323,41 @@ fn merge(ids: &[i64], file_rows: usize, reps: usize) {
         "  merge_all (one pass)          {}",
         per_row(&mut merge_all, rows)
     );
+    // What one merge holds beside the runs it starts from, which stay until
+    // the merged run replaces them.
+    let index = TieredIndex::new(encoder());
+    index.publish(
+        ids.chunks(file_rows)
+            .enumerate()
+            .map(|(file_no, file)| {
+                let mut builder = RunBuilder::new(encoder());
+                add(&mut builder, &format!("f{file_no}.vortex"), file);
+                builder.finish().expect("finish")
+            })
+            .collect(),
+        &[],
+    );
+    let heap = |index: &TieredIndex| -> usize {
+        index
+            .view()
+            .run_list()
+            .iter()
+            .map(|run| run.heap_bytes())
+            .sum()
+    };
+    let sources = heap(&index);
+    let start = reset_peak();
+    index.merge_all().expect("merge all");
+    let above = (peak() - start).max(0) as f64;
+    let merged = heap(&index);
+    let mib = |bytes: f64| bytes / f64::from(1_u32 << 20);
+    println!(
+        "  merge_all memory              sources {:.1} MiB, merged run {:.1} MiB, peak beside the sources {:.1} MiB ({:.2} x the merged run)",
+        mib(sources as f64),
+        mib(merged as f64),
+        mib(above),
+        above / merged as f64
+    );
 }
 
 /// Replays the initial load's publishes: five 1.19M-row appends, then a
@@ -446,6 +500,69 @@ fn restore(ids: &[i64], file_rows: usize, reps: usize) {
     );
 }
 
+/// A budget that reserves whatever it is asked for.
+struct Room;
+
+impl MergeBudget for Room {
+    fn largest(&self) -> usize {
+        usize::MAX
+    }
+
+    fn reserve(&mut self, _bytes: usize) -> bool {
+        true
+    }
+}
+
+/// Reads one write's run back and publishes it, retires its first file, and
+/// times the background step that follows, then the step after that. At
+/// least five files, so the one retired is under the quarter of the run's
+/// rows a rewrite takes and the steps rewrite nothing.
+fn weigh(ids: &[i64], file_rows: usize, reps: usize) {
+    let mut builder = RunBuilder::new(encoder());
+    for (file, chunk) in ids.chunks(file_rows).enumerate() {
+        add(&mut builder, &format!("f{file}.vortex"), chunk);
+    }
+    let files = ids.len().div_ceil(file_rows);
+    assert!(
+        files >= 5,
+        "{files} files: the retired one must be under a quarter"
+    );
+    let bytes = builder.finish().expect("finish").to_bytes();
+    let (mut first, mut second) = (Vec::with_capacity(reps), Vec::with_capacity(reps));
+    for _ in 0..reps {
+        let index = TieredIndex::new(encoder());
+        index.publish(vec![IndexRun::from_bytes(&bytes).expect("restore")], &[]);
+        index.publish(vec![], &["f0.vortex"]);
+        // Kept out of the timed steps: a filter rebuild reads every run too.
+        while index.rebuild_overfull_filter() {}
+        for samples in [&mut first, &mut second] {
+            let started = Instant::now();
+            let rewrote = index.rewrite_step_within(&mut Room).expect("step");
+            samples.push(started.elapsed());
+            assert!(
+                !rewrote,
+                "one file of {files} is under a quarter of the rows"
+            );
+        }
+        assert!(!index.rewrite_due());
+    }
+    let line = |samples: &mut [Duration]| {
+        let (p50, p99, max) = quantiles(samples);
+        format!(
+            "p50 {:>7.2} ms, p99 {:>7.2} ms, max {:>7.2} ms",
+            ms(p50),
+            ms(p99),
+            ms(max)
+        )
+    };
+    println!(
+        "weigh   {:>9} rows, {files} files, one retired (over {reps} reps):",
+        ids.len()
+    );
+    println!("  first step after the retire   {}", line(&mut first));
+    println!("  the step after it             {}", line(&mut second));
+}
+
 fn main() {
     let sizes: Vec<usize> = std::env::var("RUN_FINISH_ROWS")
         .unwrap_or_else(|_| "1192000,5960000,17880000".to_string())
@@ -484,6 +601,7 @@ fn main() {
             }
             "merge" => merge(&ids, file_rows, reps),
             "restore" => restore(&ids, file_rows, reps),
+            "weigh" => weigh(&ids, file_rows, reps),
             "encode" => encode(&ids, reps),
             _ => finish(&ids, file_rows, reps),
         }

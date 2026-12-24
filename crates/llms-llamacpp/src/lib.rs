@@ -110,8 +110,25 @@ llms::register_local_chat_engine!(
         distributed: Some(llama_cpp::rpc::splits_by_tensor),
         load: load_weights,
         free_memory,
+        gpus,
     }
 );
+
+/// This node's GPUs, as llama.cpp's backend registry lists them: another node's GPU this node
+/// has reached over RPC is not one of them.
+fn gpus() -> Vec<llms::chat::engine::Gpu> {
+    llama_cpp::rpc::Device::local_gpus(Backend::get())
+        .iter()
+        .map(|device| {
+            let (free, total) = device.memory();
+            llms::chat::engine::Gpu {
+                description: device.description(),
+                total_bytes: u64::try_from(total).unwrap_or(u64::MAX),
+                free_bytes: u64::try_from(free).unwrap_or(u64::MAX),
+            }
+        })
+        .collect()
+}
 
 /// The memory free for a model, for choosing a quantization: on llama.cpp's GPUs, or on a
 /// machine without one, the memory this process can still use.
@@ -135,7 +152,7 @@ fn load_weights<'a>(
 ) -> futures::future::BoxFuture<'a, Result<std::sync::Arc<dyn Chat>>> {
     Box::pin(async move {
         if let Some(cfg) = options.distributed {
-            distributed::ensure_insecure_allowed(cfg, options.reasoning.model_name)?;
+            llms::chat::ensure_insecure_allowed(cfg, options.reasoning.model_name)?;
             // A rank other than 0 lends its GPU and never reads the weights: the head sends each
             // rank its share.
             if cfg.node_rank > 0 {
@@ -172,9 +189,6 @@ const MIN_FREE_AFTER_CONTEXT: u64 = 2 << 30;
 /// keep within half the memory the process can still use when each is saved: on a machine whose
 /// GPU shares its memory, what the cache takes the model's own buffers no longer have.
 const HOST_CACHE_BYTES: u64 = 8 << 30;
-
-/// The context size when the model sets no `context_length`.
-const DEFAULT_CONTEXT: u32 = 8192;
 
 /// How many tokens before a prompt's end a model with a recurrent state saves a checkpoint of
 /// it, as llama.cpp's server does. A chat's next prompt usually differs from this one only from
@@ -273,6 +287,9 @@ pub struct LlamaCpp {
     /// How many requests read their prompt's end in a step beside other requests, which the
     /// decode thread counts.
     prompt_ends_in_steps: Arc<AtomicUsize>,
+    /// The ranks of a model split across nodes, which fails every request once it loses one.
+    /// `None` for a model on this node only.
+    ranks: Option<distributed::Ranks>,
 }
 
 /// A model's chat template: one, or named ones from a `tokenizer_config.json`, which a request
@@ -403,7 +420,7 @@ impl LlamaCpp {
             .context_length
             .and_then(|length| u32::try_from(length).ok())
             .and_then(NonZeroU32::new)
-            .or(NonZeroU32::new(DEFAULT_CONTEXT));
+            .or(NonZeroU32::new(llms::chat::DEFAULT_CONTEXT_LENGTH));
 
         if options.paged_attention == PagedAttentionMode::Disabled {
             tracing::info!("{}", paged_attention_note(options.reasoning.model_name));
@@ -416,9 +433,13 @@ impl LlamaCpp {
         };
         // A distributed model: the head reaches every rank's GPU and splits the model across
         // them.
-        let devices = match options.distributed {
-            None => Vec::new(),
-            Some(cfg) => distributed::reach_ranks(cfg, options.reasoning.model_name).await?,
+        let (devices, ranks) = match options.distributed {
+            None => (Vec::new(), None),
+            Some(cfg) => {
+                let (devices, ranks) =
+                    distributed::reach_ranks(cfg, options.reasoning.model_name).await?;
+                (devices, Some(ranks))
+            }
         };
         let (ready_tx, ready_rx) = oneshot::channel();
         let name = options.reasoning.model_name.to_string();
@@ -548,7 +569,14 @@ impl LlamaCpp {
             context_window: loaded.context_window,
             reused_prompt_tokens: loaded.reused_prompt_tokens,
             prompt_ends_in_steps: loaded.prompt_ends_in_steps,
+            ranks,
         })
+    }
+
+    /// The error of every request while the model, split across nodes, has lost one of them.
+    fn lost_rank(&self) -> Option<String> {
+        let (rank, endpoint) = self.ranks.as_ref()?.lost()?;
+        Some(distributed::lost(&self.model_name, rank, endpoint))
     }
 
     /// How many prompt tokens the last request read from the KV cache the request before it
@@ -653,6 +681,9 @@ impl LlamaCpp {
         req: &CreateChatCompletionRequest,
         namespace: &CacheNamespace,
     ) -> std::result::Result<Vec<mpsc::Receiver<Event>>, OpenAIError> {
+        if let Some(message) = self.lost_rank() {
+            return Err(api_error(&message));
+        }
         let choices = choice_count(req)?;
         let reasoning = reasoning_controls(
             req.reasoning_effort.as_ref(),
@@ -757,12 +788,12 @@ impl LlamaCpp {
             Some(StopConfiguration::StringArray(s)) => s.clone(),
             None => Vec::new(),
         };
-        let stopped = || api_error("the llama.cpp decode thread has stopped");
+        let mut jobs = Vec::with_capacity(choices);
         let mut receivers = Vec::with_capacity(choices);
         for tools in matchers {
             let (events, rx) = mpsc::channel(STREAM_BUFFER);
             let reply = reader.clone();
-            let job = Job {
+            jobs.push(Job {
                 // A reply read by a format's markers carries its own reasoning and calls.
                 reasoning: reasoning_parser(template, prompt.markup()).filter(|_| reply.is_none()),
                 prompt: prompt.clone(),
@@ -786,11 +817,11 @@ impl LlamaCpp {
                 require_tool_call,
                 stopping: self.decoder.stopping(),
                 events,
-            };
-            if !self.decoder.decode(job) {
-                return Err(stopped());
-            }
+            });
             receivers.push(rx);
+        }
+        if !self.decoder.decode(jobs) {
+            return Err(api_error("the llama.cpp decode thread has stopped"));
         }
         Ok(receivers)
     }
@@ -817,8 +848,14 @@ impl Chat for LlamaCpp {
     }
 
     async fn health(&self) -> Result<()> {
-        // A model that loaded is healthy; the decode thread lives as long as `self`.
-        Ok(())
+        // A model that loaded is healthy until it loses a node it is split across; the decode
+        // thread lives as long as `self`.
+        match self.lost_rank() {
+            Some(message) => Err(ChatError::HealthCheckError {
+                source: message.into(),
+            }),
+            None => Ok(()),
+        }
     }
 
     async fn chat_stream(
@@ -4619,12 +4656,19 @@ mod tests {
         );
     }
 
-    /// The job that `work` asks the decode thread for.
-    fn decoding(work: Work) -> Job {
+    /// The jobs that `work` asks the decode thread for.
+    fn decoding_all(work: Work) -> Vec<Job> {
         match work {
-            Work::Decode(job) => *job,
+            Work::Decode(jobs) => jobs,
             Work::Stop => panic!("the engine queues a job"),
         }
+    }
+
+    /// The one job that `work` asks the decode thread for.
+    fn decoding(work: Work) -> Job {
+        let mut jobs = decoding_all(work);
+        assert_eq!(jobs.len(), 1, "a request for one choice queues one job");
+        jobs.remove(0)
     }
 
     /// A gpt-oss-style template whose generation prompt goes on from `<|start|>assistant` with
@@ -4691,6 +4735,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         };
         (llama, queued)
     }
@@ -4714,6 +4759,24 @@ mod tests {
         let rx = receivers.into_iter().next().expect("one choice");
         let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
         (llama, prompt.into_text(), sampling, out, rx)
+    }
+
+    /// A request's choices reach the decode thread as one piece of work, so it never starts the
+    /// first before the others are queued.
+    #[test]
+    fn a_request_s_choices_are_queued_together() {
+        let (llama, queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let req = serde_json::json!({
+            "model": "gpt-oss",
+            "messages": [{ "role": "user", "content": "What is the capital of France?" }],
+            "n": 3,
+        });
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let receivers = submitted(&llama, &req).expect("the request is queued");
+        assert_eq!(receivers.len(), 3);
+        let work = queued.try_recv().expect("the request's work");
+        assert_eq!(decoding_all(work).len(), 3);
+        assert!(queued.try_recv().is_err(), "nothing else is queued");
     }
 
     /// A long conversation takes a while to render, in which the thread a request came in on
@@ -6048,6 +6111,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         };
         let mut req = serde_json::json!({
             "model": "inkling",
@@ -6287,6 +6351,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         }
     }
 
@@ -6579,9 +6644,8 @@ mod tests {
         }))
         .expect("a request");
         let decoder = std::thread::spawn(move || {
-            for _ in 0..n {
-                let (_, _, mut out) =
-                    Output::new(decoding(queued.recv().expect("a job per choice")));
+            for job in decoding_all(queued.recv().expect("the request's work")) {
+                let (_, _, mut out) = Output::new(job);
                 out.begin(true);
                 let finish = generate_harmony(&mut out, reply)
                     .0

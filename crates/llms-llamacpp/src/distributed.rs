@@ -34,7 +34,9 @@ use async_trait::async_trait;
 use llama_cpp::Backend;
 use llama_cpp::rpc::{self, Device};
 use llms::chat::nsql::SqlGeneration;
-use llms::chat::{Chat, DistributedConfig, Error as ChatError, Result};
+use llms::chat::{
+    Chat, DistributedConfig, Error as ChatError, OnLostRank, Result, ensure_insecure_allowed,
+};
 
 /// Rank `r` serves its GPU on this port plus `r`; llama.cpp's pairwise connections between the
 /// ranks use the ports 1000 above.
@@ -226,19 +228,6 @@ fn serve_gpus(name: &str, endpoint: &str) -> Result<Arc<AtomicBool>> {
     Ok(running)
 }
 
-/// Refuses to split the model `name` across nodes unless spiced runs with
-/// `--allow-insecure-connections`: llama.cpp's RPC connections between the nodes are neither
-/// authenticated nor encrypted, so a node's GPU server would serve any host that reaches it.
-pub(crate) fn ensure_insecure_allowed(cfg: &DistributedConfig, name: &str) -> Result<()> {
-    if cfg.allow_insecure_connections {
-        Ok(())
-    } else {
-        Err(ChatError::InsecureConnectionsNotAllowed {
-            model: name.to_string(),
-        })
-    }
-}
-
 /// A rank other than 0 lends its GPU to the head and holds its share of the model there. Its
 /// load completes once it serves the GPU, which it does for the life of the process, so the
 /// models listed after it load too; it serves no requests itself and refuses them, naming
@@ -351,9 +340,111 @@ fn head_gpu_address(cfg: &DistributedConfig) -> Result<String> {
     ipv4(&cfg.nodes[0])
 }
 
+/// How often the head of a split checks its ranks' connections, to tell of one it lost.
+const LOST_RANK_CHECK: Duration = Duration::from_secs(1);
+
+/// The endpoints of a split's ranks, in rank order, which the head reaches their GPUs at.
+#[derive(Debug)]
+pub(crate) struct Ranks {
+    endpoints: Vec<String>,
+    /// Cleared when the model is dropped, which ends the watch of [`Ranks::new`].
+    watching: Option<Arc<AtomicBool>>,
+}
+
+impl Ranks {
+    /// The ranks of model `name` at `endpoints`. With `on_lost`, a thread checks their
+    /// connections every [`LOST_RANK_CHECK`] while the model lives, and tells `on_lost` of the
+    /// first rank lost.
+    pub(crate) fn new(name: &str, endpoints: Vec<String>, on_lost: Option<OnLostRank>) -> Self {
+        let watching = on_lost.map(|on_lost| {
+            let watching = Arc::new(AtomicBool::new(true));
+            // The watch ends on its own, once `watching` is cleared or it tells of a lost rank.
+            let _watch = watch(
+                name.to_string(),
+                endpoints.clone(),
+                Arc::clone(&watching),
+                on_lost,
+                rpc::connection_failed,
+                LOST_RANK_CHECK,
+            );
+            watching
+        });
+        Self {
+            endpoints,
+            watching,
+        }
+    }
+
+    /// A rank whose connection failed, and its endpoint.
+    pub(crate) fn lost(&self) -> Option<(usize, &str)> {
+        lost_rank(&self.endpoints, rpc::connection_failed)
+            .map(|rank| (rank, self.endpoints[rank].as_str()))
+    }
+}
+
+impl Drop for Ranks {
+    fn drop(&mut self) {
+        if let Some(watching) = &self.watching {
+            watching.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Checks the connections to `endpoints` every `every`, on a thread of its own, while
+/// `watching` is set: once one has `failed`, tells `on_lost` with the error each request of
+/// model `name` gets, and stops. `None` when no thread can start.
+fn watch(
+    name: String,
+    endpoints: Vec<String>,
+    watching: Arc<AtomicBool>,
+    on_lost: OnLostRank,
+    failed: impl Fn(&str) -> bool + Send + 'static,
+    every: Duration,
+) -> Option<thread::JoinHandle<()>> {
+    let model = name.clone();
+    let spawned = thread::Builder::new()
+        .name("llama-cpp-ranks".to_string())
+        .spawn(move || {
+            while watching.load(Ordering::Acquire) {
+                if let Some(rank) = lost_rank(&endpoints, &failed) {
+                    on_lost.notify(lost(&name, rank, &endpoints[rank]));
+                    return;
+                }
+                thread::sleep(every);
+            }
+        });
+    spawned
+        .inspect_err(|e| {
+            tracing::warn!(
+                "Model '{model}' cannot watch the nodes it is split across: {e}. A lost node fails its requests, and nothing places the model again until one of those nodes restarts."
+            );
+        })
+        .ok()
+}
+
+/// The first rank after the head's own GPU (rank 0) whose connection `failed`, else rank 0 if
+/// its connection failed. A rank lost during an all-reduce also makes the head's own GPU server
+/// drop the head, so rank 0's connection fails too, and the rank that stopped is the one to name.
+fn lost_rank(endpoints: &[String], failed: impl Fn(&str) -> bool) -> Option<usize> {
+    (1..endpoints.len())
+        .chain(0..endpoints.len().min(1))
+        .find(|&rank| failed(&endpoints[rank]))
+}
+
+/// The error of each request to a split that lost `rank`, and of its health check.
+pub(crate) fn lost(name: &str, rank: usize, endpoint: &str) -> String {
+    format!(
+        "Model '{name}' lost rank {rank} at {endpoint}, a node it is split across: that node stopped, or the connection to it broke. The model fails every request until it loads again with every rank serving."
+    )
+}
+
 /// The head serves its own GPU at its own `nodes` address, waits for every other rank
-/// to serve theirs, and returns all of them in rank order, for the model to be split across.
-pub(crate) async fn reach_ranks(cfg: &DistributedConfig, name: &str) -> Result<Vec<Device>> {
+/// to serve theirs, and returns all of them in rank order, for the model to be split across,
+/// with the ranks' endpoints.
+pub(crate) async fn reach_ranks(
+    cfg: &DistributedConfig,
+    name: &str,
+) -> Result<(Vec<Device>, Ranks)> {
     ensure_insecure_allowed(cfg, name)?;
     let world = cfg.world_size();
     let head_gpu = {
@@ -445,7 +536,10 @@ pub(crate) async fn reach_ranks(cfg: &DistributedConfig, name: &str) -> Result<V
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(devices)
+    Ok((
+        devices,
+        Ranks::new(name, endpoints, cfg.on_lost_rank.clone()),
+    ))
 }
 
 /// Where the ranks reach each other for the all-reduce: the split's device `i` first reaches device
@@ -481,8 +575,72 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{PROBE_TIMEOUT, head_gpu_address, host, listening, served_by_head, took_probe};
-    use llms::chat::{DistributedBackend, DistributedConfig};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use super::{
+        PROBE_TIMEOUT, head_gpu_address, host, listening, lost, lost_rank, served_by_head,
+        took_probe, watch,
+    };
+    use llms::chat::{DistributedBackend, DistributedConfig, OnLostRank};
+
+    #[test]
+    fn a_watch_tells_of_the_first_rank_lost_once_and_ends_with_the_model() {
+        let endpoints = || vec!["10.0.0.1:50052".to_string(), "10.0.0.2:50053".to_string()];
+        let every = Duration::from_millis(5);
+        let (told, notices) = mpsc::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let fails = Arc::clone(&failed);
+        let watched = watch(
+            "glm".to_string(),
+            endpoints(),
+            Arc::new(AtomicBool::new(true)),
+            OnLostRank::new(move |message| told.send(message).expect("the test listens")),
+            move |at| at == "10.0.0.2:50053" && fails.load(Ordering::Acquire),
+            every,
+        )
+        .expect("the watch starts");
+        assert!(
+            notices.recv_timeout(Duration::from_millis(100)).is_err(),
+            "no rank is lost yet"
+        );
+        failed.store(true, Ordering::Release);
+        assert_eq!(
+            notices
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the lost rank is told"),
+            "Model 'glm' lost rank 1 at 10.0.0.2:50053, a node it is split across: that node stopped, or the connection to it broke. The model fails every request until it loads again with every rank serving."
+        );
+        watched
+            .join()
+            .expect("the watch ends once it tells of a lost rank");
+        assert!(notices.try_recv().is_err(), "a rank lost is told once");
+
+        // A model dropped before it loses a rank tells nothing.
+        let (told, notices) = mpsc::channel();
+        let watching = Arc::new(AtomicBool::new(true));
+        let failed = Arc::new(AtomicBool::new(false));
+        let fails = Arc::clone(&failed);
+        let watched = watch(
+            "glm".to_string(),
+            endpoints(),
+            Arc::clone(&watching),
+            OnLostRank::new(move |message| {
+                let _ = told.send(message);
+            }),
+            move |_| fails.load(Ordering::Acquire),
+            every,
+        )
+        .expect("the watch starts");
+        watching.store(false, Ordering::Release);
+        watched.join().expect("the watch ends with the model");
+        failed.store(true, Ordering::Release);
+        assert!(
+            notices.try_recv().is_err(),
+            "a dropped model's watch tells nothing"
+        );
+    }
 
     #[test]
     fn the_head_serves_its_gpu_only_at_its_own_nodes_address() {
@@ -493,6 +651,7 @@ mod tests {
             nodes: vec!["127.0.0.1".to_string(), "192.0.2.1".to_string()],
             allow_insecure_connections: true,
             head_url: None,
+            on_lost_rank: None,
         };
         assert_eq!(
             head_gpu_address(&cfg).expect("127.0.0.1 is an IPv4 address"),
@@ -513,6 +672,22 @@ mod tests {
         assert_eq!(
             served_by_head("glm", "10.42.9.100", Some("http://192.168.1.100:8090")),
             "Model 'glm' is served by the head at http://192.168.1.100:8090; this machine holds part of it, so send requests there."
+        );
+    }
+
+    #[test]
+    fn a_lost_rank_is_named_before_the_heads_own_gpu() {
+        let endpoints: Vec<String> = ["10.0.0.1:50052", "10.0.0.2:50053", "10.0.0.3:50054"]
+            .map(String::from)
+            .into();
+        assert_eq!(lost_rank(&endpoints, |_| false), None);
+        assert_eq!(lost_rank(&endpoints, |at| at == "10.0.0.1:50052"), Some(0));
+        assert_eq!(lost_rank(&endpoints, |at| at != "10.0.0.2:50053"), Some(2));
+        assert_eq!(lost_rank(&endpoints, |_| true), Some(1));
+        assert_eq!(lost_rank(&[], |_| true), None);
+        assert_eq!(
+            lost("glm", 2, "10.0.0.3:50054"),
+            "Model 'glm' lost rank 2 at 10.0.0.3:50054, a node it is split across: that node stopped, or the connection to it broke. The model fails every request until it loads again with every rank serving."
         );
     }
 

@@ -19,6 +19,12 @@ run against the macOS build, in E2E Test CI's `spicescript: macOS smoke` job;
 their sources must be `files`, `mock-http` or `duckdb`, since those runners
 have no Docker.
 
+The macOS job separately runs [Gemma](live/gemma.yaml) on its Metal build.
+The scheduled live suite runs the same chat, embeddings and SQL checks on
+Linux. Both model revisions are public and pinned. The first run downloads
+about 8.5 GB. To run just this scenario with a models-enabled binary, use
+`target/debug/testoperator script --spiced target/release/spiced test/spicescript/live/gemma.yaml`.
+
 The [connector coverage audit](connector-coverage.md) maps the embedded
 connector migration and the remaining file, HTTP and DuckLake integration cases.
 

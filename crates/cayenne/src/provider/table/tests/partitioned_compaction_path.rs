@@ -330,14 +330,30 @@ impl Table {
     }
 }
 
+/// The merge groups a test asks a pass for.
+#[derive(Clone, Copy)]
+enum MergeGroups {
+    /// The process's own choice.
+    Default,
+    /// `asked` groups, of which the pass merged in `merged_in`.
+    Asked { asked: usize, merged_in: usize },
+}
+
 /// A keyed table with an order merges the files of the keys that hold two, and
 /// writes the rows it merges in that order.
 async fn merges_only_the_keys_that_hold_two_files_in_order(
     name: &str,
     layout: Layout,
     keyed_rows: Rows,
+    merge_groups: MergeGroups,
 ) {
     let table = keyed_table(name, layout, keyed_rows).await;
+    if let MergeGroups::Asked { asked, .. } = merge_groups {
+        table
+            .provider
+            .test_merge_groups
+            .store(asked, Ordering::Release);
+    }
     let first = every_key();
     table.insert_and_settle(&first).await;
     let before = table.files().await;
@@ -383,6 +399,16 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
         ),
         "the pass merged the gaining keys' files and left the other keys' files where they were: before {before:?}, after {after:?}"
     );
+    if let MergeGroups::Asked { asked, merged_in } = merge_groups {
+        assert_eq!(
+            table
+                .provider
+                .test_last_merge_group_count
+                .load(Ordering::Acquire),
+            merged_in,
+            "asked for {asked} merge groups; the file counts above show no key's files were split between groups"
+        );
+    }
     for name in merged {
         let values = table.values_in_file_order(name).await;
         assert!(
@@ -416,6 +442,7 @@ async fn a_sorted_keyed_table_merges_only_the_keys_that_hold_two_files_and_keeps
         "sorted_keyed_subset",
         Layout::SortedByV,
         Rows::AppendOnly,
+        MergeGroups::Default,
     )
     .await;
 }
@@ -429,6 +456,7 @@ async fn a_sorted_keyed_table_with_a_primary_key_keeps_its_merged_files_sorted()
         "sorted_keyed_primary_key_subset",
         Layout::SortedByV,
         Rows::PrimaryKey,
+        MergeGroups::Default,
     )
     .await;
 }
@@ -442,6 +470,7 @@ async fn a_clustered_keyed_table_with_a_primary_key_keeps_its_merged_files_clust
         "clustered_keyed_primary_key_subset",
         Layout::ClusteredByV,
         Rows::PrimaryKey,
+        MergeGroups::Default,
     )
     .await;
 }
@@ -453,6 +482,57 @@ async fn a_clustered_keyed_table_merges_only_the_keys_that_hold_two_files_and_ke
         "clustered_keyed_subset",
         Layout::ClusteredByV,
         Rows::AppendOnly,
+        MergeGroups::Default,
+    )
+    .await;
+}
+
+/// A partitioned table's pass is split into merge groups by key: each gaining
+/// key's two files go to one group, so every key still ends with one file, in
+/// order.
+#[tokio::test]
+async fn a_sorted_keyed_table_asked_for_merge_groups_splits_its_pass_by_key() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "sorted_keyed_subset_grouped",
+        Layout::SortedByV,
+        Rows::AppendOnly,
+        MergeGroups::Asked {
+            asked: 3,
+            merged_in: 3,
+        },
+    )
+    .await;
+}
+
+/// A sorted keyed table with a primary key splits its pass by key too: each key
+/// ends with one file, in order, and every row once.
+#[tokio::test]
+async fn a_sorted_keyed_table_with_a_primary_key_asked_for_merge_groups_splits_its_pass_by_key() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "sorted_keyed_primary_key_subset_grouped",
+        Layout::SortedByV,
+        Rows::PrimaryKey,
+        MergeGroups::Asked {
+            asked: 3,
+            merged_in: 3,
+        },
+    )
+    .await;
+}
+
+/// A clustered table's merge sorts each key's rows, so asked to split its pass
+/// into merge groups, whose sorts would each size themselves to the same free
+/// memory, it merges as one group: each key still ends with one file in order.
+#[tokio::test]
+async fn a_clustered_keyed_table_asked_for_merge_groups_merges_as_one_group() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "clustered_keyed_subset_grouped",
+        Layout::ClusteredByV,
+        Rows::AppendOnly,
+        MergeGroups::Asked {
+            asked: 3,
+            merged_in: 1,
+        },
     )
     .await;
 }
@@ -995,6 +1075,77 @@ async fn a_clustered_tables_protected_rewrites_write_each_file_in_order(
         );
     }
     // Expected rows come from the generated ids, never from the table.
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
+    );
+}
+
+/// How many files each partition key holds in `provider`'s current snapshot,
+/// in key order.
+async fn files_per_key(provider: &CayenneTableProvider) -> Vec<usize> {
+    let mut by_key: std::collections::BTreeMap<Vec<String>, usize> =
+        std::collections::BTreeMap::new();
+    for (_, key) in provider
+        .snapshot_file_partition_tags(&provider.get_current_snapshot_id())
+        .await
+        .expect("the snapshot's partition keys")
+    {
+        *by_key.entry(key).or_default() += 1;
+    }
+    by_key.into_values().collect()
+}
+
+/// A key that holds more than one merge group's share of a pass is cut into
+/// parts, each merged on its own writer, side by side with the others, into the
+/// same key: the key ends with one file per part, and every row once.
+#[tokio::test]
+async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
+    let table = keyed_table_of(
+        "keyed_subset_key_cut_into_parts",
+        Layout::Unordered,
+        Rows::AppendOnly,
+        DeletionMode::Key,
+        schema(),
+        2,
+    )
+    .await;
+    table.provider.test_merge_groups.store(3, Ordering::Release);
+    // Key 0 (even ids) gains one small file per write; key 1 holds one file.
+    let other: Vec<i64> = (0..ROWS_PER_KEY).map(|i| 2 * i + 1).collect();
+    table.insert_and_settle(&other).await;
+    // Six files or more allow three groups of two.
+    let writes = i64::try_from(files_that_qualify(&table.provider).max(6)).expect("write count");
+    let mut expected = other.clone();
+    for write in 0..writes {
+        let ids: Vec<i64> = (0..ROWS_PER_KEY)
+            .map(|i| 2 * (1_000_000 + write * ROWS_PER_KEY + i))
+            .collect();
+        insert_batch(&table.provider, rows(&ids)).await;
+        expected.extend(ids);
+    }
+    let before = files_per_key(&table.provider).await;
+    assert_eq!(
+        before,
+        vec![usize::try_from(writes).expect("writes"), 1],
+        "premise: key 0 holds one file per write and key 1 one file: {before:?}"
+    );
+
+    table.settle().await;
+
+    assert_eq!(
+        (
+            table
+                .provider
+                .test_last_merge_group_count
+                .load(Ordering::Acquire),
+            files_per_key(&table.provider).await,
+        ),
+        (3, vec![3, 1]),
+        "the pass cut key 0 into three parts, one file each, and left key 1's file"
+    );
+    expected.sort_unstable();
     assert_eq!(
         scan_sorted_ids(&table.provider).await,
         expected,

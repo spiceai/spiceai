@@ -170,6 +170,7 @@ impl Replay {
                 max_listed_batches: 64,
                 // The model has no spill: keep every record inline.
                 spill_above_bytes: 20_000,
+                newest_payload_max_bytes: 0,
             }
         } else {
             HeadLogConfig {
@@ -179,6 +180,7 @@ impl Replay {
                 batch_max_records: 2,
                 max_listed_batches: 64,
                 spill_above_bytes: 100,
+                newest_payload_max_bytes: 0,
             }
         };
         HeadLog::create(Arc::clone(&object), Path::from("replay"), config)
@@ -359,7 +361,7 @@ impl Replay {
             .ok_or("no volatile receipt")?;
         let mut writer = self.writer(self.attempts[index].generation).await?;
         let last = self.store.held_ids().last().copied();
-        self.store.arm(Op::Cas, head_path, Fault::Hold);
+        self.store.arm(Op::Cas, head_path, Fault::Stall);
         let mut call = tokio::spawn(async move {
             let outcome = if resolve {
                 writer.resolve(&receipt).await

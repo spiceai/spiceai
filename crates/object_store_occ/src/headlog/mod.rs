@@ -19,16 +19,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use object_store::{ObjectStore, ObjectStoreExt, UpdateVersion, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, PutResult, UpdateVersion, path::Path};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
 use crate::{Expected, conditional_put, probe_conditional_writes};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
-use format::{Batch, Checkpoint, decode_record};
+use format::{Batch, Checkpoint, decode_record, verified_payload};
 pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
 
 /// A protocol, transport, or encoding error. An error never implies rejection.
@@ -55,6 +55,8 @@ pub enum Error {
         "Identical CAS retry budget exhausted; retain the prepared attempt and resolve again"
     ))]
     RetryExhausted,
+    #[snafu(display("The store did not return the head within {} s", wait.as_secs()))]
+    HeadUnanswered { wait: std::time::Duration },
 }
 
 impl From<object_store::Error> for Error {
@@ -139,7 +141,7 @@ impl HeadLog {
             ..Head::default()
         };
         let bytes = head.encode_to_vec();
-        check_budget(&bytes, config)?;
+        check_budget(bytes.len(), config)?;
         conditional_put(
             store.as_ref(),
             &prefix.clone().join("head"),
@@ -178,9 +180,29 @@ pub struct Writer {
     sealed: Option<u64>,
     /// At most one batch copy runs beside the writer, off the acknowledgement.
     sealing: Option<(u64, tokio::task::JoinHandle<Result<()>>)>,
+    /// The write of the object of the payload the head this writer last
+    /// prepared holds ([`Head::newest_payload`]).
+    payload_write: Option<PayloadWrite>,
     /// How long checkpoints keep an accepted attempt id, on the store time of
     /// the batch each checkpoint ends at.
     attempt_horizon: std::time::Duration,
+}
+
+/// The write of a spilled payload's object beside the head that holds the
+/// payload, named by the commit and the attempt of the payload's record.
+struct PayloadWrite {
+    commit: u64,
+    attempt_id: Vec<u8>,
+    write: tokio::task::JoinHandle<Result<()>>,
+}
+
+/// Dropping the handle stops a write nothing will wait for: that of an attempt
+/// no head committed, or of a writer that is gone, whose successor writes the
+/// object from the head's copy.
+impl Drop for PayloadWrite {
+    fn drop(&mut self) {
+        self.write.abort();
+    }
 }
 
 /// The attempt-evidence horizon a writer starts with. It must outlast every
@@ -188,12 +210,41 @@ pub struct Writer {
 /// resolves as `Unresolved`.
 pub const DEFAULT_ATTEMPT_HORIZON: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// How many times a takeover reads the head again after the writer it replaces
+/// changed it first, before its caller gets the conflict.
+pub const TAKEOVER_REREADS: usize = 4;
+
+/// How long [`Writer::commit`] waits for the store to answer a head write
+/// before it reads the head back and sends the same write again beside it.
+/// [`Writer::resolve`] waits for as long as the store's client does.
+const HEAD_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long [`Writer::commit`] waits for one read of the head.
+const HEAD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times one call sends an attempt.
+const HEAD_WRITES: usize = 3;
+
 /// How many pages of a paged checkpoint upload at once on a store that takes
 /// writes in parallel, as an object store does.
 pub const DEFAULT_PAGE_UPLOADS: usize = 32;
 
+/// The first of `writes` to succeed, or `None` once every one has failed.
+async fn first_success<E>(
+    writes: &mut FuturesUnordered<impl Future<Output = std::result::Result<PutResult, E>>>,
+) -> Option<PutResult> {
+    while let Some(answer) = writes.next().await {
+        if let Ok(result) = answer {
+            return Some(result);
+        }
+    }
+    None
+}
+
 impl Writer {
-    /// Acquire the head with a strictly larger generation.
+    /// Acquire the head with a strictly larger generation. A head the writer
+    /// this one replaces changed after it was read is read again, up to
+    /// [`TAKEOVER_REREADS`] times, and taken over from there.
     /// # Errors
     /// Returns an error on a concurrent takeover, invalid generation, or storage failure.
     pub async fn take_over(
@@ -208,19 +259,42 @@ impl Writer {
         if state.head.lease >= new_generation {
             return invalid("takeover generation must exceed head lease");
         }
-        state.head.lease = new_generation;
-        let bytes = state.head.encode_to_vec();
-        check_budget(&bytes, config)?;
-        let result = conditional_put(
-            store.as_ref(),
-            &prefix.clone().join("head"),
-            bytes.into(),
-            &Expected::Version(state.version),
-        )
-        .await;
-        // A lost takeover response is not guessed from the generation: another
-        // candidate might have used it. The caller must arbitrate and resume.
-        let version = UpdateVersion::from(result?);
+        let mut overtaken = 0;
+        let version = loop {
+            // The head this one replaces may be the only place its newest
+            // record's payload is stored: the writer that committed it may have
+            // stopped before the payload's own object was written.
+            store_newest_payload(store.as_ref(), &prefix, &state.head).await?;
+            state.head.newest_payload = None;
+            state.head.lease = new_generation;
+            let bytes = state.head.encode_to_vec();
+            check_budget(bytes.len(), config)?;
+            let refused = match conditional_put(
+                store.as_ref(),
+                &prefix.clone().join("head"),
+                bytes.into(),
+                &Expected::Version(state.version),
+            )
+            .await
+            {
+                Ok(result) => break UpdateVersion::from(result),
+                Err(refused) if refused.is_conflict() && overtaken < TAKEOVER_REREADS => refused,
+                Err(error) => return Err(error.into()),
+            };
+            // The writer this one replaces may have committed after the head
+            // was read: storing a payload's object leaves it the time. Its head
+            // has a smaller lease, which this takeover cannot have written, so
+            // the takeover is made again from that head. A head at or past
+            // this generation is not guessed at: this write may have landed
+            // behind a lost response, or another candidate may have used the
+            // generation. The caller must arbitrate and resume.
+            let newer = read_head(store.as_ref(), &prefix).await?;
+            if newer.head.lease >= new_generation {
+                return Err(refused.into());
+            }
+            state = newer;
+            overtaken += 1;
+        };
         ensure_version(&version)?;
         Ok(Self {
             store,
@@ -239,6 +313,7 @@ impl Writer {
             sealing_error: None,
             sealed: None,
             sealing: None,
+            payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
         })
     }
@@ -274,6 +349,7 @@ impl Writer {
             sealing_error: None,
             sealed: None,
             sealing: None,
+            payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
         })
     }
@@ -392,6 +468,9 @@ impl Writer {
         if self.pending.is_some() {
             return invalid("resolve the pending attempt before preparing another");
         }
+        // The head this attempt replaces drops the payload it holds, so that
+        // payload's own object has to exist first.
+        self.settle_newest_payload().await?;
         let attempt_id = uuid::Uuid::new_v4().as_bytes().to_vec();
         let mut record = Record {
             attempt_id: attempt_id.clone(),
@@ -401,8 +480,11 @@ impl Writer {
         };
         let mut encoded = record.encode_to_vec();
         // A large record would let a few records fill a batch; its payload
-        // goes to an immutable object before the CAS, and the window keeps
-        // only the reference.
+        // goes to an immutable object, and the window keeps only the
+        // reference. A payload within `newest_payload_max_bytes` also rides
+        // in this head, and its object is written beside the CAS; a larger
+        // one is written before the CAS.
+        let mut newest_payload = None;
         if encoded.len() > self.config.spill_above_bytes
             && self.config.spill_above_bytes < self.config.max_record_bytes
         {
@@ -411,13 +493,19 @@ impl Writer {
                 digest: digest.as_bytes().to_vec(),
                 len: record.payload.len() as u64,
             };
-            let commit = self.state.head.commit + 1;
-            immutable(
-                self.store.as_ref(),
-                &spilled_path(&self.prefix, commit, &attempt_id),
-                std::mem::take(&mut record.payload),
-            )
-            .await?;
+            let payload = std::mem::take(&mut record.payload);
+            let bound = self.config.newest_payload_max_bytes;
+            if bound != 0 && payload.len() <= bound {
+                newest_payload = Some(payload);
+            } else {
+                let commit = self.state.head.commit + 1;
+                immutable(
+                    self.store.as_ref(),
+                    &spilled_path(&self.prefix, commit, &attempt_id),
+                    payload,
+                )
+                .await?;
+            }
             record.spilled = Some(spilled);
             encoded = record.encode_to_vec();
         }
@@ -426,6 +514,10 @@ impl Writer {
         }
         let observed_start = self.state.head.window_start();
         let mut head = self.state.head.clone();
+        head.newest_payload = None;
+        if newest_payload.is_some() && !head.features.iter().any(|f| f == NEWEST_PAYLOAD) {
+            head.features.push(NEWEST_PAYLOAD.into());
+        }
         if let Some(floor) = self.checkpoint {
             head.floor = floor;
             head.batches.retain(|end| *end > floor);
@@ -453,9 +545,12 @@ impl Writer {
                 return invalid("batch index is full; publish a checkpoint before committing");
             }
         }
+        // The budget bounds the head without the payload it holds for this
+        // one commit.
+        check_budget(head.encoded_len(), self.config)?;
+        head.newest_payload.clone_from(&newest_payload);
         head.validate()?;
         let head_bytes = Bytes::from(head.encode_to_vec());
-        check_budget(&head_bytes, self.config)?;
         let observed = &self.state.head;
         let attempt = PreparedAttempt {
             prefix: self.prefix.to_string(),
@@ -467,6 +562,17 @@ impl Writer {
             version: self.state.version.version.clone(),
             head_bytes,
         };
+        // Nothing after this point fails, so the object is written only for
+        // an attempt that is returned.
+        if let Some(payload) = newest_payload {
+            let store = Arc::clone(&self.store);
+            let path = spilled_path(&self.prefix, head.commit, &attempt.attempt_id);
+            self.payload_write = Some(PayloadWrite {
+                commit: head.commit,
+                attempt_id: attempt.attempt_id.clone(),
+                write: tokio::spawn(async move { immutable(store.as_ref(), &path, payload).await }),
+            });
+        }
         self.pending = Some(attempt.attempt_id.clone());
         Ok(attempt)
     }
@@ -496,6 +602,11 @@ impl Writer {
 
     /// Send the original bytes and condition. All failures, including 412, are
     /// resolved before retrying. Success advances memory without re-reading the head.
+    ///
+    /// A write the store does not answer within [`HEAD_WRITE_WAIT`] stays in
+    /// flight while the head is read back and the same write is sent again.
+    /// Every copy carries the same bytes under the same condition, so at most
+    /// one lands, and one that arrives after the head moved is refused.
     /// # Errors
     /// On error retain the receipt: acceptance may be unknown.
     pub async fn commit(&mut self, attempt: &PreparedAttempt) -> Result<Outcome> {
@@ -503,35 +614,80 @@ impl Writer {
         // Recovered receipts are pending before any I/O, including a head read
         // that may fail. An undecided logical write cannot be replaced.
         self.pending = Some(attempt.attempt_id.clone());
-        for _ in 0..3 {
-            if let Ok(result) = conditional_put(
-                self.store.as_ref(),
-                &self.prefix.clone().join("head"),
-                attempt.head_bytes.clone().into(),
-                &attempt.expected(),
-            )
+        self.send(attempt, Some(HEAD_WRITE_WAIT), Some(HEAD_READ_WAIT))
             .await
-            {
-                let head = Head::decode(attempt.head_bytes.clone())?;
-                let version = UpdateVersion::from(result);
-                ensure_version(&version)?;
-                self.state = HeadState { head, version };
-                self.pending = None;
-                self.checkpoint = None;
-                // Acceptance cannot be undone by a maintenance failure. The
-                // copy runs beside the writer; the head drops records only
-                // after their batch exists.
-                self.start_sealing();
-                return Ok(Outcome::Accepted {
-                    commit: attempt.base_commit + 1,
-                });
+    }
+
+    /// Send `attempt` until its outcome is known, up to [`HEAD_WRITES`] times.
+    /// Each write and each read of the head has the given time to be answered,
+    /// or as long as the store's client waits.
+    async fn send(
+        &mut self,
+        attempt: &PreparedAttempt,
+        write_wait: Option<std::time::Duration>,
+        read_wait: Option<std::time::Duration>,
+    ) -> Result<Outcome> {
+        let store = Arc::clone(&self.store);
+        let path = self.prefix.clone().join("head");
+        let expected = attempt.expected();
+        let mut in_flight = FuturesUnordered::new();
+        for _ in 0..HEAD_WRITES {
+            in_flight.push(conditional_put(
+                store.as_ref(),
+                &path,
+                attempt.head_bytes.clone().into(),
+                &expected,
+            ));
+            let landed = first_success(&mut in_flight);
+            let landed = match write_wait {
+                Some(wait) => tokio::time::timeout(wait, landed).await.unwrap_or(None),
+                None => landed.await,
+            };
+            if let Some(result) = landed {
+                return self.accept(attempt, result);
             }
-            let state = read_head(self.store.as_ref(), &self.prefix).await?;
+            // A write still in flight can succeed while the head is read. That
+            // settles the commit even when the read fails at the same time.
+            let state = tokio::select! {
+                biased;
+                Some(result) = first_success(&mut in_flight) => {
+                    return self.accept(attempt, result);
+                }
+                state = self.read_head_back(read_wait) => state?,
+            };
             if let Some(outcome) = self.classify(attempt, state).await? {
                 return Ok(outcome);
             }
         }
         Err(Error::RetryExhausted)
+    }
+
+    /// Advance to the head `attempt` wrote, which the store accepted.
+    fn accept(&mut self, attempt: &PreparedAttempt, result: PutResult) -> Result<Outcome> {
+        let head = Head::decode(attempt.head_bytes.clone())?;
+        let version = UpdateVersion::from(result);
+        ensure_version(&version)?;
+        self.state = HeadState { head, version };
+        self.pending = None;
+        self.checkpoint = None;
+        // Acceptance cannot be undone by a maintenance failure. The copy runs
+        // beside the writer; the head drops records only after their batch
+        // exists.
+        self.start_sealing();
+        Ok(Outcome::Accepted {
+            commit: attempt.base_commit + 1,
+        })
+    }
+
+    /// Read the head to learn an attempt's outcome, for at most `wait`.
+    async fn read_head_back(&self, wait: Option<std::time::Duration>) -> Result<HeadState> {
+        let read = read_head(self.store.as_ref(), &self.prefix);
+        match wait {
+            Some(wait) => tokio::time::timeout(wait, read)
+                .await
+                .unwrap_or(Err(Error::HeadUnanswered { wait })),
+            None => read.await,
+        }
     }
 
     /// Learn `attempt`'s outcome from the head without sending it again: `Some`
@@ -545,12 +701,14 @@ impl Writer {
     pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
         self.validate_attempt(attempt)?;
         self.pending = Some(attempt.attempt_id.clone());
-        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        let state = self.read_head_back(None).await?;
         self.classify(attempt, state).await
     }
 
     /// Resolve from retained history; if the base version still exists, retry
-    /// ONLY the saved bytes with the saved condition.
+    /// ONLY the saved bytes with the saved condition. Each request waits for as
+    /// long as the store's client does, so a caller that counts its retries
+    /// does not use them up while the store answers nothing.
     /// # Errors
     /// An unreadable head or missing referenced object returns an error; no CAS is sent.
     pub async fn resolve(&mut self, attempt: &PreparedAttempt) -> Result<Outcome> {
@@ -558,10 +716,10 @@ impl Writer {
         // Recovered receipts are pending before any I/O, including a head read
         // that may fail. An undecided logical write cannot be replaced.
         self.pending = Some(attempt.attempt_id.clone());
-        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        let state = self.read_head_back(None).await?;
         match self.classify(attempt, state).await? {
             Some(outcome) => Ok(outcome),
-            None => self.commit(attempt).await,
+            None => self.send(attempt, None, None).await,
         }
     }
 
@@ -661,6 +819,32 @@ impl Writer {
             self.checkpoint = None;
         }
         Ok(outcome)
+    }
+
+    /// Make sure the payload the observed head holds for its newest record
+    /// is in that record's own object, where every later head refers to it:
+    /// wait for the write this writer started beside that head, or, when it
+    /// failed or another writer committed that head, write the object from
+    /// the head's copy.
+    async fn settle_newest_payload(&mut self) -> Result<()> {
+        let started = self.payload_write.take();
+        let head = &self.state.head;
+        if head.newest_payload.is_none() {
+            return Ok(());
+        }
+        if let Some(mut started) = started
+            && started.commit == head.commit
+            && head
+                .window
+                .last()
+                .map(|newest| decode_record(&newest.encoded))
+                .transpose()?
+                .is_some_and(|newest| newest.attempt_id == started.attempt_id)
+            && matches!((&mut started.write).await, Ok(Ok(())))
+        {
+            return Ok(());
+        }
+        store_newest_payload(self.store.as_ref(), &self.prefix, &self.state.head).await
     }
 
     /// Make sure the deterministic FINAL prefix of the observed head exists as
@@ -851,7 +1035,11 @@ impl Writer {
     ) -> impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let prefix = self.prefix.clone();
-        let head = self.state.head.clone();
+        // The upload reads the head's index, never its newest record's payload.
+        let head = Head {
+            newest_payload: None,
+            ..self.state.head.clone()
+        };
         let attempt_horizon = self.attempt_horizon;
         async move {
             let head = &head;
@@ -1058,11 +1246,36 @@ fn invalid<T>(reason: &str) -> Result<T> {
         reason: reason.into(),
     })
 }
-fn check_budget(bytes: &[u8], config: HeadLogConfig) -> Result<()> {
-    if bytes.len() > config.head_budget_bytes {
+/// `encoded_len` is the encoded length of a head without the payload of its
+/// newest record ([`Head::newest_payload`]).
+fn check_budget(encoded_len: usize, config: HeadLogConfig) -> Result<()> {
+    if encoded_len > config.head_budget_bytes {
         return invalid("encoded head exceeds head_budget_bytes; checkpoint required");
     }
     Ok(())
+}
+/// Write the payload `head` holds for its newest record to that record's own
+/// object, once the payload is shown to be the one the record refers to. The
+/// object is created only if absent, and one already there must hold the same
+/// bytes.
+async fn store_newest_payload(store: &dyn ObjectStore, prefix: &Path, head: &Head) -> Result<()> {
+    let Some(payload) = &head.newest_payload else {
+        return Ok(());
+    };
+    let newest = head.window.last().ok_or_else(|| Error::Invalid {
+        reason: "head holds a payload without a record".into(),
+    })?;
+    let newest = decode_record(&newest.encoded)?;
+    let spilled = newest.spilled.as_ref().ok_or_else(|| Error::Invalid {
+        reason: "head holds a payload its newest record does not refer to".into(),
+    })?;
+    let payload = verified_payload(spilled, payload.clone())?;
+    immutable(
+        store,
+        &spilled_path(prefix, head.commit, &newest.attempt_id),
+        payload,
+    )
+    .await
 }
 fn ensure_version(version: &UpdateVersion) -> Result<()> {
     if version.e_tag.is_none() {
@@ -1095,6 +1308,10 @@ const PAGES: &str = "pages";
 /// The head feature of a log whose floor checkpoint may list its root as
 /// pages rather than carry it.
 pub const PAGED_CHECKPOINTS: &str = "paged-checkpoints";
+
+/// The head feature of a log whose heads may hold the payload of their
+/// newest record ([`Head::newest_payload`]).
+pub const NEWEST_PAYLOAD: &str = "newest-payload";
 
 /// The object of a checkpoint page the checkpoint at `at` wrote.
 fn page_path(prefix: &Path, at: u64, digest: &[u8]) -> Path {

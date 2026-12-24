@@ -34,7 +34,7 @@ use futures::StreamExt;
 use runtime_proto::cluster_service_client::ClusterServiceClient;
 use runtime_proto::scheduler_control_message::Message as SchedulerMessage;
 use runtime_proto::{
-    Ack, ExecutorControlMessage, ExecutorHeartbeat, ExecutorShutdown, MetricsResponse,
+    Ack, ExecutorControlMessage, ExecutorHeartbeat, ExecutorShutdown, MetricsResponse, PlaceModel,
     executor_control_message::Message as ExecutorMessage,
 };
 use tokio::sync::{Notify, RwLock, mpsc};
@@ -73,6 +73,25 @@ pub type PartitionUpdateHandler = Arc<
 /// 2. `overrides_json`: Optional JSON-serialized `RefreshOverrides`.
 pub type RefreshDatasetHandler =
     Arc<dyn Fn(String, Option<String>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Callback type for when the scheduler places a model that runs on GPUs on this executor.
+pub type PlaceModelHandler =
+    Arc<dyn Fn(PlaceModel) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Callback type for when the scheduler asks this executor to list its GPUs again, with the
+/// request's number.
+pub type ListGpusHandler =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// What an executor does with the scheduler's commands. A process without one of them (a
+/// scheduler, or a test) ignores that command.
+#[derive(Clone, Default)]
+pub struct SchedulerCommandHandlers {
+    pub partition_update: Option<PartitionUpdateHandler>,
+    pub refresh_dataset: Option<RefreshDatasetHandler>,
+    pub place_model: Option<PlaceModelHandler>,
+    pub list_gpus: Option<ListGpusHandler>,
+}
 
 /// Handle for a single control stream connection to a scheduler.
 struct ControlStreamHandle {
@@ -116,15 +135,12 @@ fn spawn_control_stream(
     executor: Option<Arc<Executor>>,
     poll_now_notify: Arc<Notify>,
     outbound_tx_state: Arc<RwLock<Option<mpsc::Sender<ExecutorControlMessage>>>>,
-    partition_update_handler: Option<&PartitionUpdateHandler>,
-    refresh_dataset_handler: Option<&RefreshDatasetHandler>,
+    handlers: SchedulerCommandHandlers,
     broadcaster: Option<ExecutorOutboundBroadcaster>,
 ) -> ControlStreamHandle {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let outbound_tx_state_for_task = Arc::clone(&outbound_tx_state);
-    let partition_update_handler = partition_update_handler.cloned();
-    let refresh_dataset_handler = refresh_dataset_handler.cloned();
 
     let task = tokio::spawn(async move {
         let tls_enabled = client_tls_config.is_some();
@@ -285,7 +301,7 @@ fn spawn_control_stream(
             tracing::debug!("Control stream established to scheduler {scheduler_address}");
             backoff.reset();
 
-            // Replay the Flight endpoint and cached PartitionsLoaded acks now
+            // Replay the Flight endpoint, the GPUs and cached PartitionsLoaded acks now
             // that the stream is established and draining the outbound channel.
             // The scheduler drops the executor's endpoint when a stream ends, and
             // a scheduler this executor did not start against never received it,
@@ -301,6 +317,8 @@ fn spawn_control_stream(
                 let replay_tx = outbound_tx.clone();
                 tokio::spawn(async move {
                     b.replay_flight_endpoint(&address, &replay_tx).await;
+                    b.replay_gpu_inventory(&address, &replay_tx).await;
+                    b.replay_held_models(&address, &replay_tx).await;
                     b.replay_partitions_loaded(&address, &replay_tx).await;
                 });
             }
@@ -344,8 +362,7 @@ fn spawn_control_stream(
                                         metrics_reader.as_deref(),
                                         executor.as_deref(),
                                         &poll_now_notify,
-                                        partition_update_handler.as_ref(),
-                                        refresh_dataset_handler.as_ref(),
+                                        &handlers,
                                     )
                                     .await;
                                 }
@@ -412,8 +429,7 @@ async fn handle_scheduler_message(
     metrics_reader: Option<&MetricsReader>,
     executor: Option<&Executor>,
     poll_now_notify: &Notify,
-    partition_update_handler: Option<&PartitionUpdateHandler>,
-    refresh_dataset_handler: Option<&RefreshDatasetHandler>,
+    handlers: &SchedulerCommandHandlers,
 ) {
     match message {
         SchedulerMessage::RequestMetrics(request) => {
@@ -470,7 +486,7 @@ async fn handle_scheduler_message(
                 .map(|(k, v)| (k, v.items))
                 .collect();
 
-            let result = if let Some(handler) = partition_update_handler {
+            let result = if let Some(handler) = handlers.partition_update.as_ref() {
                 handler(new_partitions, removed_partitions).await
             } else {
                 // No handler configured (e.g. scheduler-role process). Nothing
@@ -547,10 +563,35 @@ async fn handle_scheduler_message(
                 "Received RefreshDataset from scheduler {scheduler_address}"
             );
 
-            if let Some(handler) = refresh_dataset_handler {
+            if let Some(handler) = handlers.refresh_dataset.as_ref() {
                 handler(cmd.dataset_name, cmd.overrides_json).await;
             } else {
                 tracing::warn!("Received RefreshDataset command but no handler is registered");
+            }
+        }
+        SchedulerMessage::PlaceModel(placement) => {
+            tracing::debug!(
+                model = %placement.model,
+                rank = placement.rank,
+                world = placement.ranks.len(),
+                "Received PlaceModel from scheduler {scheduler_address}"
+            );
+            if let Some(handler) = handlers.place_model.as_ref() {
+                handler(placement).await;
+            } else {
+                tracing::warn!(
+                    "Scheduler {scheduler_address} placed model '{}' on this process, which loads no model for a scheduler",
+                    placement.model
+                );
+            }
+        }
+        SchedulerMessage::ListGpus(list) => {
+            tracing::debug!(
+                request = list.request,
+                "Received ListGpus from scheduler {scheduler_address}"
+            );
+            if let Some(handler) = handlers.list_gpus.as_ref() {
+                handler(list.request).await;
             }
         }
     }
@@ -584,10 +625,8 @@ pub struct ControlStreamManager {
     known_schedulers: HashSet<String>,
     /// Shared notify handle signaled when any scheduler sends `PollNow`.
     poll_now_notify: Arc<Notify>,
-    /// Callback handler for partition updates.
-    partition_update_handler: Option<PartitionUpdateHandler>,
-    /// Callback handler for dataset refresh commands.
-    refresh_dataset_handler: Option<RefreshDatasetHandler>,
+    /// What this executor does with the scheduler's commands.
+    handlers: SchedulerCommandHandlers,
     /// Shared per-scheduler sender map used by the runtime to broadcast
     /// unsolicited messages (e.g. `PartitionsLoaded`).
     broadcaster: Option<ExecutorOutboundBroadcaster>,
@@ -603,9 +642,8 @@ impl ControlStreamManager {
         ballista_executor_id: String,
         client_tls_config: Option<ClientTlsConfig>,
         metrics_reader: Option<MetricsReader>,
-        partition_update_handler: Option<PartitionUpdateHandler>,
         executor: Option<Arc<Executor>>,
-        refresh_dataset_handler: Option<RefreshDatasetHandler>,
+        handlers: SchedulerCommandHandlers,
         broadcaster: Option<ExecutorOutboundBroadcaster>,
     ) -> Self {
         Self {
@@ -618,8 +656,7 @@ impl ControlStreamManager {
             streams: HashMap::new(),
             known_schedulers: HashSet::new(),
             poll_now_notify: Arc::new(Notify::new()),
-            partition_update_handler,
-            refresh_dataset_handler,
+            handlers,
             broadcaster,
         }
     }
@@ -704,8 +741,7 @@ impl ControlStreamManager {
                 self.executor.clone(),
                 Arc::clone(&self.poll_now_notify),
                 Arc::clone(&outbound_tx_state),
-                self.partition_update_handler.as_ref(),
-                self.refresh_dataset_handler.as_ref(),
+                self.handlers.clone(),
                 self.broadcaster.clone(),
             );
             self.streams.insert(address, handle);
@@ -789,8 +825,7 @@ mod tests {
             None, // no TLS
             None, // no metrics reader
             None,
-            None,
-            None,
+            SchedulerCommandHandlers::default(),
             None,
         );
         assert!(manager.known_schedulers.is_empty());
@@ -807,8 +842,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
+            SchedulerCommandHandlers::default(),
             None,
         );
         manager.update_schedulers(vec![]);
@@ -825,8 +859,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
+            SchedulerCommandHandlers::default(),
             None,
         );
         // Should not panic on empty manager

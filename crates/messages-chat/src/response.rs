@@ -220,6 +220,7 @@ pub fn messages_error(error: OpenAIError) -> MessagesError {
                 Some(ApiErrorKind::NotFound) => ErrorType::NotFound,
                 Some(ApiErrorKind::RateLimited) => ErrorType::RateLimit,
                 Some(ApiErrorKind::InsufficientQuota) => ErrorType::Billing,
+                Some(ApiErrorKind::Unavailable) => ErrorType::Overloaded,
                 None => ErrorType::Api,
             };
             MessagesError::new(error_type, api_error.message)

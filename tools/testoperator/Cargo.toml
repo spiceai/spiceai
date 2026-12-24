@@ -26,6 +26,7 @@ datafusion.workspace = true
 duckdb-oracle = { path = "../../crates/duckdb-oracle" }
 flight_client = { path = "../../crates/flight_client" }
 futures.workspace = true
+object_store.workspace = true
 itertools.workspace = true
 insta.workspace = true
 parking_lot.workspace = true
@@ -34,13 +35,15 @@ serde.workspace = true
 serde_json.workspace = true
 yaml = { path = "../../crates/yaml" }
 spiceai.workspace = true
+runtime-secrets = { path = "../../crates/runtime-secrets", default-features = false }
+runtime-state-location = { path = "../../crates/runtime-state-location" }
 spicepod = { path = "../../crates/spicepod", default-features = false }
 system-adapter-protocol.workspace = true
 test-framework = { path = "../../crates/test-framework" }
 rand.workspace = true
-# `net`: the TcpListener the liveness endpoints bind (the workspace default set
+# `net`: the TcpListener the liveness endpoints bind; `sync`: the secrets lock (the workspace default set
 # has no networking).
-tokio = { workspace = true, features = ["fs", "net"] }
+tokio = { workspace = true, features = ["fs", "net", "sync"] }
 tokio-postgres = { workspace = true }
 tokio-util.workspace = true
 url.workspace = true

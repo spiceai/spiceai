@@ -66,10 +66,13 @@ macro_rules! set_default_w_warning {
                 Ok(val) => Some(val),
                 Err(_) => {
                     tracing::warn!(
-                        "Failed to parse Responses API `{}` override for model='{}'. Ensure {:?} is of the correct format.",
-                        stringify!($field),
-                        $model,
-                        $value
+                        "{}",
+                        super::defaults::invalid_default(
+                            stringify!($field),
+                            $value,
+                            &$model,
+                            "Responses API requests"
+                        )
                     );
                     None
                 }

@@ -1636,8 +1636,12 @@ impl LeasedBucket {
     /// into the current slot via [`LeasedBucketInner::roll_to`] without
     /// blocking on a fresh OCC round-trip.
     pub async fn refresh_lease(self: &Arc<Self>) -> Result<()> {
+        self.refresh_lease_at(SystemTime::now()).await
+    }
+
+    /// [`Self::refresh_lease`] with the wall clock at `now`.
+    async fn refresh_lease_at(self: &Arc<Self>, now: SystemTime) -> Result<()> {
         let started = std::time::Instant::now();
-        let now = SystemTime::now();
         let window = self.config.window_duration;
         let now_window = window_id_for(now, window);
 
@@ -3643,8 +3647,13 @@ mod tests {
         // (floored at min_lease). Convergence takes a couple of windows
         // because the current-window grant is locked at its pre-leased
         // value.
+        //
+        // Each refresh is given its time. On the real clock a window can end
+        // between the two refreshes, and a replica that then misses a window
+        // counts as idle in it.
+        let window = Duration::from_millis(150);
         let store = Arc::new(InMemory::new());
-        let mut cfg_a = config_for(5, "a", Duration::from_millis(150));
+        let mut cfg_a = config_for(5, "a", window);
         let mut cfg_b = cfg_a.clone();
         cfg_a.store = Arc::clone(&store) as Arc<dyn ObjectStore>;
         cfg_b.store = Arc::clone(&store) as Arc<dyn ObjectStore>;
@@ -3653,10 +3662,11 @@ mod tests {
         let a = LeasedBucket::new(cfg_a);
         let b = LeasedBucket::new(cfg_b);
 
-        a.refresh_lease()
+        let mut now = SystemTime::now();
+        a.refresh_lease_at(now)
             .await
             .expect("lease refresh should succeed");
-        b.refresh_lease()
+        b.refresh_lease_at(now)
             .await
             .expect("lease refresh should succeed");
 
@@ -3669,38 +3679,30 @@ mod tests {
                 let mut inner = b.inner.lock().await;
                 inner.attempted_this_window = 5;
             }
-            a.refresh_lease()
+            a.refresh_lease_at(now)
                 .await
                 .expect("lease refresh should succeed");
-            b.refresh_lease()
+            b.refresh_lease_at(now)
                 .await
                 .expect("lease refresh should succeed");
-            tokio::time::sleep(Duration::from_millis(170)).await;
+            now += window;
         }
-        a.refresh_lease()
+        a.refresh_lease_at(now)
             .await
             .expect("lease refresh should succeed");
-        b.refresh_lease()
+        b.refresh_lease_at(now)
             .await
             .expect("lease refresh should succeed");
 
         let granted_a = a.metrics.lease_granted();
         let granted_b = b.metrics.lease_granted();
 
-        // A had 2x B's demand, so should get a strictly larger lease.
-        assert!(
-            granted_a > granted_b,
-            "A demand=10 should outrank B demand=5; got A={granted_a} B={granted_b}"
-        );
-        // Total never exceeds cluster cap.
-        assert!(
-            granted_a + granted_b <= 5,
-            "sum {granted_a}+{granted_b} > cap 5"
-        );
-        // A should claim the lion's share — expect at least 3 of the 5.
-        assert!(
-            granted_a >= 3,
-            "A should get >= 3 of 5 with 2:1 demand ratio, got A={granted_a} B={granted_b}"
+        // A's 10 of the 15 requests earn 3 of the 5 tokens and B's 5 earn 1,
+        // both rounded down.
+        assert_eq!(
+            (granted_a, granted_b),
+            (3, 1),
+            "leases should follow the 2:1 demand"
         );
     }
 

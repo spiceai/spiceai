@@ -93,13 +93,26 @@ impl SplitBlockBloomFilter {
     /// rejects misses) even when sized for zero items.
     #[must_use]
     pub fn new(expected_items: usize) -> Self {
-        let num_blocks = expected_items
+        Self {
+            blocks: (0..Self::blocks_for(expected_items))
+                .map(|_| Block::default())
+                .collect(),
+        }
+    }
+
+    /// Blocks of a filter sized for `expected_items`.
+    fn blocks_for(expected_items: usize) -> usize {
+        expected_items
             .saturating_mul(BITS_PER_ITEM)
             .div_ceil(256)
-            .max(1);
-        Self {
-            blocks: (0..num_blocks).map(|_| Block::default()).collect(),
-        }
+            .max(1)
+    }
+
+    /// [`Self::memory_usage_bytes`] of a filter sized for `expected_items`,
+    /// without building it.
+    #[must_use]
+    pub fn memory_usage_bytes_for(expected_items: usize) -> usize {
+        Self::blocks_for(expected_items) * size_of::<Block>()
     }
 
     /// Number of items this filter was sized for at the design FPR.

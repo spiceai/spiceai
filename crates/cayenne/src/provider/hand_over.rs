@@ -33,7 +33,13 @@ limitations under the License.
 //! failed: a publication that runs on in a task of its own, so that a
 //! cancelled caller cannot stop it halfway, holds a permit of its own until
 //! it ends, and the commit of changes a deferred scope buffered runs under
-//! the permit of the write that buffered them. Before it reads any of the
+//! the permit of the write that buffered them. A staged batch is admitted
+//! when it is sent for its commit, before it is checked or queued, and the
+//! round that commits it holds its permit until the batch is answered
+//! ([`super::table::CayenneTableProvider::commit_staged_files`]): its
+//! commit reaches the shared catalog itself, past this instance's
+//! [`FencedCatalog`], so the permit is what makes a replacement wait for it
+//! or refuse it. Before it reads any of the
 //! table's state, a replacement closes the admission of every instance opened
 //! over the same pins before it and waits until each has no admitted write
 //! left ([`HandOver::take_over`]), then waits for the catalog to finish any

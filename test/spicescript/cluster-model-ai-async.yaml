@@ -1,0 +1,142 @@
+name: cluster-model-ai-async
+duration: 300s
+tags: [long]
+description: >
+  In a cluster whose two executors have no GPU, the scheduler places a local
+  GGUF chat model on one executor. Async queries that call the SQL ai()
+  function run as distributed jobs, whose stages run on either executor. The
+  executor without the model sends each ai() request to the scheduler, which
+  forwards it to the executor that holds the model, so every job succeeds
+  wherever its stages run.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-model-ai-async
+  models:
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3
+      params:
+        openai_reasoning_effort: none
+        openai_temperature: 0
+  datasets:
+    - from: 'file://${sources.lake.path}/nums/'
+      name: nums
+      params: { file_format: parquet }
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - generate:
+      lake:
+        table: nums
+        rows: 8
+        files: 8
+        seed: 21
+        primary-key: id
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+  # The scheduler is ready once the executor it places the model on reports it loaded.
+  - start: { ready-timeout: 600s }
+  - assert-log:
+      contains:
+        - "INFO .*Placed model 'qwen3' on executor '[^']+', to run on its CPU: the cluster's executors have no GPU\\."
+  # Each executor either holds the model or sends its requests to the scheduler.
+  - assert-log:
+      executor: 0
+      contains:
+        - "INFO .*Model \\[qwen3\\] (deployed, ready for inferencing|sends its requests to the scheduler, which forwards them to the executor it places the model on\\.)"
+  - assert-log:
+      executor: 1
+      contains:
+        - "INFO .*Model \\[qwen3\\] (deployed, ready for inferencing|sends its requests to the scheduler, which forwards them to the executor it places the model on\\.)"
+  # Eight jobs, so that stages run on both executors.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q1: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q2: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q3: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q4: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q5: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q6: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q7: /query_id }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT id, ai(concat(''What is '', CAST(id AS VARCHAR), '' times 12? Reply with only the number.''), ''qwen3'') AS a FROM nums ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { q8: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.q1}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q2}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q3}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q4}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q5}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q6}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q7}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - http: { method: GET, path: '/v1/queries/${captured.q8}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 240s
+  - assert-log:
+      executor: 0
+      contains:
+        - "INFO .*Finished task"
+      lacks:
+        - "cannot find model"
+  - assert-log:
+      executor: 1
+      contains:
+        - "INFO .*Finished task"
+      lacks:
+        - "cannot find model"

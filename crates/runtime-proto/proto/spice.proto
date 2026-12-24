@@ -43,6 +43,12 @@ service ClusterService {
     // to close the TOCTOU window: any DDL committed on the scheduler between the
     // GetAppDefinition snapshot and now is returned so the executor can replay it.
     rpc GetDdlCatchup(GetDdlCatchupRequest) returns (GetDdlCatchupResponse);
+
+    // Run a chat request on a model the scheduler places on the executors, at the
+    // executor that serves it as rank 0, and stream the answer back.
+    // Called by an executor that does not serve the model, such as one that runs
+    // the ai() function in a stage of a distributed query.
+    rpc ModelChat(ModelChatRequest) returns (stream ModelChatReply);
 }
 
 // Internal service of the instance that publishes (writes) a dataset whose
@@ -102,6 +108,20 @@ message ExpandSecretResponse {
     string value = 2;
 }
 
+// Request message for ModelChat RPC.
+message ModelChatRequest {
+    string executor_id = 1;
+    // The request as JSON: the model, whether to stream the answer, and the chat
+    // completion request.
+    bytes body = 2;
+}
+
+// One message of the answer to a ModelChat request, as JSON: the whole
+// response, one chunk of a streamed one, or the error the model gave.
+message ModelChatReply {
+    bytes body = 1;
+}
+
 // Request message for GetSchedulers RPC.
 message GetSchedulersRequest {}
 
@@ -150,6 +170,8 @@ message ExecutorControlMessage {
         PartitionsLoaded partitions_loaded = 6;
         ExecutorStatistics executor_statistics = 7;
         FlightEndpoint flight_endpoint = 9;
+        GpuInventory gpu_inventory = 10;
+        HeldModels held_models = 11;
     }
     // Per-process id of the executor, set on the first message of a stream. A
     // new value under the same executor_id means the executor restarted.
@@ -203,7 +225,34 @@ message SchedulerControlMessage {
         UpdatePartitions update_partitions = 3;
         CancelTasksCommand cancel_tasks = 4;
         RefreshDatasetCommand refresh_dataset = 5;
+        PlaceModel place_model = 6;
+        ListGpus list_gpus = 7;
     }
+}
+
+// The scheduler asks this executor to list its GPUs again, once every rank of a placement on it
+// loaded: only then does the free memory it reports hold the placement's share. A rank other
+// than 0 of a split gets its share from rank 0 after its own load ends.
+message ListGpus {
+    // Grows with each request. The `GpuInventory` listed after this executor got it carries it
+    // in `listed_for`.
+    uint64 request = 1;
+}
+
+// The scheduler places a model that runs on GPUs on this executor: alone, as rank 0 of 1, or as
+// one rank of a model split across several executors. Rank 0 loads the weights and serves the
+// model's requests; every other rank serves its GPUs to rank 0. A message with no ranks takes the
+// model off this executor.
+message PlaceModel {
+    // The model's name in the app.
+    string model = 1;
+    // This executor's rank.
+    uint32 rank = 2;
+    // Where each rank serves its GPUs, in rank order: the address its executor advertises.
+    repeated string ranks = 3;
+    // Grows with each placement the scheduler makes. An executor ignores a placement of a model
+    // older than the last one it took.
+    uint64 sequence = 4;
 }
 
 message UpdatePartitions {
@@ -280,6 +329,68 @@ message ExecutorHeartbeat {
 message FlightEndpoint {
     // Executor's advertise URL, used to reach it.
     string executor_url = 1;
+}
+
+// The executor's GPUs, sent on every control stream once the executor has listed them, and again
+// after it loads or unloads a placement, and when a scheduler asks (`ListGpus`). The scheduler
+// places models that run on GPUs by them. An executor without a GPU sends none.
+message GpuInventory {
+    repeated Gpu gpus = 1;
+    // The highest `ListGpus.request` this executor got before it listed `gpus`, so their free
+    // memory holds the placements that request was sent for. 0 before the first.
+    uint64 listed_for = 2;
+}
+
+// One GPU of an executor, as the inference engine reports it.
+message Gpu {
+    // What the device is, such as "NVIDIA H100 80GB HBM3".
+    string description = 1;
+    uint64 total_bytes = 2;
+    // Free when the executor listed it.
+    uint64 free_bytes = 3;
+}
+
+// The models the scheduler placed on this executor, each with its load state. Sent on every
+// control stream, and again each time a placement or a model's load state changes. Each report
+// lists every placed model, so it replaces the one before. A scheduler that starts again adopts
+// these placements, and every scheduler forwards a model's requests to its rank 0.
+message HeldModels {
+    // Grows with each report of this executor process: a scheduler ignores a report older than
+    // the last it took, as reports can arrive out of order.
+    uint64 version = 1;
+    repeated HeldModel models = 2;
+}
+
+// One model the scheduler placed on this executor.
+message HeldModel {
+    // The model's name in the app.
+    string model = 1;
+    // The `PlaceModel.sequence` of the placement.
+    uint64 sequence = 2;
+    // This executor's rank.
+    uint32 rank = 3;
+    // Where each rank serves its GPUs, in rank order.
+    repeated string ranks = 4;
+    HeldModelState state = 5;
+    // Why the model failed to load, when `state` is `HELD_MODEL_STATE_ERROR`.
+    string error = 6;
+    // The model's token limits, once it is ready, where the engine reports them.
+    optional uint64 context_window = 7;
+    optional uint64 max_output_tokens = 8;
+    // This executor serves the model as rank 0 of a split, and lost the connection to another
+    // rank after the model loaded: the model fails every request until a placement loads it
+    // again.
+    bool lost_rank = 9;
+}
+
+enum HeldModelState {
+    HELD_MODEL_STATE_UNSPECIFIED = 0;
+    // Placed, and loading or waiting to load.
+    HELD_MODEL_STATE_LOADING = 1;
+    // Loaded: rank 0 serves the model's requests.
+    HELD_MODEL_STATE_READY = 2;
+    // The last attempt to load it failed. It is retried.
+    HELD_MODEL_STATE_ERROR = 3;
 }
 
 // Executor shutdown notification sent by executor to scheduler.

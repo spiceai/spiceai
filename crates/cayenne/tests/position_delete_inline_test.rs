@@ -868,13 +868,16 @@ async fn one_segment_limit_checkpoints_the_second_inline_write(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let mut expected = first.to_vec();
+    expected.extend(second);
+    // The checkpoint's commit removes the inline entries before its file is moved
+    // into the table's directory, and it holds the lock a scan takes across both:
+    // the query returns once the file is in place, so the store is listed after it.
+    assert_eq!(rows(&ctx, "one_segment").await?, expected);
     assert_eq!(
         stored_files(&fixture, &table).await?.0.len(),
         1,
         "the checkpoint wrote one data file"
     );
-    let mut expected = first.to_vec();
-    expected.extend(second);
-    assert_eq!(rows(&ctx, "one_segment").await?, expected);
     Ok(())
 }

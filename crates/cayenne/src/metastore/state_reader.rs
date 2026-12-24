@@ -32,7 +32,7 @@ use crate::{
         VortexConfig,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto};
+use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto, state::Inlined};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
@@ -570,16 +570,7 @@ impl DatasetStateReader {
             .rows(table_id)
             .inlined_data
             .iter()
-            .map(|(id, r)| InlinedData {
-                inlined_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_key: r.partition_key.clone(),
-                data_ipc: r.raw_payload.to_vec(),
-                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
-                record_count: r.count,
-                sequence_number: r.seq,
-                created_at: r.created_at.clone(),
-            })
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
         rows
@@ -606,16 +597,7 @@ impl DatasetStateReader {
         );
         page.into_iter()
             .filter(|(_, r)| end.is_some_and(|end| r.seq <= end))
-            .map(|(id, r)| InlinedData {
-                inlined_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_key: r.partition_key.clone(),
-                data_ipc: r.raw_payload.to_vec(),
-                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
-                record_count: r.count,
-                sequence_number: r.seq,
-                created_at: r.created_at.clone(),
-            })
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect()
     }
     pub(crate) fn get_inlined_data_for_partition(
@@ -724,14 +706,22 @@ impl DatasetStateReader {
         s.reachable_manifest_rows = add(s.current_files, s.protected_files)?;
         Ok(s)
     }
+    /// [`crate::catalog::MetadataCatalog::get_inlined_data_above_sequence`]:
+    /// copies the payloads of the entries above `after_sequence` only.
     pub(crate) fn get_inlined_data_above_sequence(
         &self,
         table_id: &str,
         after_sequence: i64,
     ) -> Vec<InlinedData> {
-        self.get_inlined_data(table_id)
-            .into_iter()
-            .filter(|r| r.sequence_number > after_sequence)
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(_, r)| r.seq > after_sequence)
+            .collect();
+        rows.sort_by_key(|(_, r)| r.seq);
+        rows.into_iter()
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect()
     }
 }
@@ -745,6 +735,20 @@ fn add(a: i64, b: i64) -> CatalogResult<i64> {
 }
 fn sum(values: impl IntoIterator<Item = i64>) -> CatalogResult<i64> {
     values.into_iter().try_fold(0, add)
+}
+
+/// One inline entry as the catalog trait returns it, with a copy of its payload.
+fn inlined_entry(table_id: &str, id: &str, r: &Inlined) -> InlinedData {
+    InlinedData {
+        inlined_id: id.to_string(),
+        table_id: table_id.to_string(),
+        partition_key: r.partition_key.clone(),
+        data_ipc: r.raw_payload.to_vec(),
+        encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
+        record_count: r.count,
+        sequence_number: r.seq,
+        created_at: r.created_at.clone(),
+    }
 }
 
 /// One manifest row as the catalog trait returns it.

@@ -52,6 +52,18 @@ pub struct LocalChatEngine {
     /// The memory, in bytes, free on this node for a model on the devices the engine places
     /// it on, for choosing a quantization that fits; `None` when the engine cannot tell.
     pub free_memory: fn() -> Option<u64>,
+    /// This node's GPUs that the engine places models on; empty when it has none or the
+    /// engine cannot list them.
+    pub gpus: fn() -> Vec<Gpu>,
+}
+
+/// A GPU of this node, as an engine reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gpu {
+    /// What the device is, such as `NVIDIA H100 80GB HBM3`.
+    pub description: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
 }
 
 impl LocalChatEngine {
@@ -100,6 +112,16 @@ pub fn free_memory() -> Option<u64> {
     LOCAL_CHAT_ENGINES
         .iter()
         .find_map(|engine| (engine.free_memory)())
+}
+
+/// This node's GPUs, as the first registered engine that lists any reports them.
+#[must_use]
+pub fn gpus() -> Vec<Gpu> {
+    LOCAL_CHAT_ENGINES
+        .iter()
+        .map(|engine| (engine.gpus)())
+        .find(|gpus| !gpus.is_empty())
+        .unwrap_or_default()
 }
 
 /// The engine for a rank other than 0 of a distributed model whose weights it does not hold

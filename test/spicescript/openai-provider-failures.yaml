@@ -10,7 +10,7 @@ description: >
   and the next request, streamed or not, gets the provider's answer without a
   restart. A mock server stands in for the provider; each failure answers one
   request, then the healthy answer returns. A stream the provider ends early
-  is in known-failing/api-and-errors/openai-stream-cut-short.yaml.
+  is in model-stream-cut-short.yaml.
 sources:
   api: { kind: mock-http }
 

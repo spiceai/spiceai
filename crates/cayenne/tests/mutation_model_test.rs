@@ -706,7 +706,7 @@ async fn test_publication_tombstone_replay_impl(fixture: TestFixture) -> TestRes
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
-        full_text_run: None,
+        full_text_runs: &[],
         lookup_runs: &[],
     };
     fixture
@@ -819,7 +819,7 @@ async fn test_publication_without_reinsert_sequence_impl(fixture: TestFixture) -
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
-        full_text_run: None,
+        full_text_runs: &[],
         lookup_runs: &[],
     };
     fixture.catalog.commit_publications(&[publication]).await?;

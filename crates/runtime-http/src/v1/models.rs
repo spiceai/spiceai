@@ -187,6 +187,11 @@ pub(crate) async fn get(
 
     let limits = chat_token_limits(&rt).await;
     let node_ranks = rt.model_node_ranks().read().await.clone();
+    let mut placements = if params.status {
+        rt.forwarded_model_placements()
+    } else {
+        HashMap::default()
+    };
     let mut models = match app.read().await.as_ref() {
         Some(a) => a
             .models
@@ -229,6 +234,7 @@ pub(crate) async fn get(
                     node_rank: node_ranks
                         .get(&m.name)
                         .and_then(|&rank| u64::try_from(rank).ok()),
+                    placement: placements.remove(&m.name),
                 }
             })
             .collect::<Vec<OpenAIModel>>(),
@@ -281,6 +287,7 @@ pub(crate) async fn get(
             context_window: limits.context_window,
             max_output_tokens: limits.max_output_tokens,
             node_rank: None,
+            placement: None,
         }
     }));
 

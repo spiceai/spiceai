@@ -128,6 +128,7 @@ pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
 pub(crate) mod scan_cache_store;
 pub(crate) mod scan_file_statistics;
+pub(crate) mod selective_branch;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
@@ -188,7 +189,7 @@ pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_files::{
-    StagedBatch, StagedBatchId, StagedCommit, StagedFile,
+    StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
     check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
@@ -361,6 +362,11 @@ pub enum Error {
         "Failed to stage an append for dataset '{table}': {reason}, so its appends commit where they are written"
     ))]
     StagedAppendUnsupported { table: String, reason: &'static str },
+
+    /// A batch that cannot be staged carrying its rows, which its caller
+    /// asked for; nothing was staged.
+    #[snafu(display("Failed to stage a batch of dataset '{table}' carrying its rows: {reason}"))]
+    StagedRowsUnsupported { table: String, reason: &'static str },
 
     /// A staged batch that is incomplete or does not match its declaration;
     /// none of its rows were added.

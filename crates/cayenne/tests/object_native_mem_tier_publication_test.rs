@@ -880,7 +880,7 @@ async fn checkpoint_then_retry_and_reopen(fault: CheckpointFault) -> AfterCheckp
     ) {
         let head_path = native.dataset_log(TABLE).expect("dataset log").join("head");
         let is_head = move |path: &Path| path == &head_path;
-        faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        faults.arm(Op::Cas, is_head.clone(), Fault::Stall);
         let checkpoint = tokio::spawn({
             let table = Arc::clone(&table);
             async move { table.checkpoint_mem_tier().await }
@@ -1116,7 +1116,7 @@ async fn a_table_reopened_after_a_cancelled_checkpoint_stores_replayed_rows_once
     run_step(&table, Step::Upsert(&[(1, 10), (2, 20)])).await;
 
     let head_path = native.dataset_log(TABLE).expect("dataset log").join("head");
-    faults.arm(Op::Cas, move |path: &Path| path == &head_path, Fault::Hold);
+    faults.arm(Op::Cas, move |path: &Path| path == &head_path, Fault::Stall);
     let checkpoint = tokio::spawn({
         let table = Arc::clone(&table);
         async move { table.checkpoint_mem_tier().await }
@@ -1242,7 +1242,7 @@ async fn a_table_reopened_after_a_checkpoint_cancelled_while_buffered_stores_rep
 
     // Another change on the table's log commits first, and its head write is held.
     let head_path = native.dataset_log(TABLE).expect("dataset log").join("head");
-    faults.arm(Op::Cas, move |path: &Path| path == &head_path, Fault::Hold);
+    faults.arm(Op::Cas, move |path: &Path| path == &head_path, Fault::Stall);
     let earlier = tokio::spawn({
         let native = Arc::clone(&native);
         async move {

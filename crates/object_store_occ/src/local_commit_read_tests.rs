@@ -140,6 +140,7 @@ async fn headlog_cannot_accept_a_visible_head_while_its_sync_keeps_failing() {
         max_record_bytes: 100,
         max_listed_batches: 256,
         spill_above_bytes: 100,
+        newest_payload_max_bytes: 0,
     };
     let prefix = Path::from("log");
     HeadLog::create(Arc::clone(&store), prefix.clone(), config)

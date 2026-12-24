@@ -1,0 +1,22 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q32"
+---
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                                                                                     |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                                                         |
+|               |     Projection:                                                                                                                                                             |
+|               |       Filter: otel_logs.Timestamp >= TimestampNanosecond(1758585600000000000, Some("UTC")) AND otel_logs.Timestamp <= TimestampNanosecond(1758607200000000000, Some("UTC")) |
+|               |         TableScan: otel_logs projection=[Timestamp]                                                                                                                         |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                                                                        |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]                                                                                                                 |
+|               |     CoalescePartitionsExec                                                                                                                                                  |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]                                                                                                           |
+|               |         ProjectionExec: expr=[]                                                                                                                                             |
+|               |           FilterExec: Timestamp@0 >= 1758585600000000000 AND Timestamp@0 <= 1758607200000000000                                                                             |
+|               |             BytesProcessedExec                                                                                                                                              |
+|               |               DataSourceExec: partitions=32, partition_sizes=[<redacted>]                                                                                                   |
+|               |                                                                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

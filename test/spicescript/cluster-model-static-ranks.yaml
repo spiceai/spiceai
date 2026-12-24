@@ -1,0 +1,41 @@
+name: cluster-model-static-ranks
+duration: 60s
+description: >
+  In cluster mode the scheduler places a local model on its executors and
+  assigns each one its rank. A model that sets the static multi-node params
+  (distributed_backend, node_rank, nodes, head_url) fails to load, with a
+  message that names the param and says to remove them, before it downloads
+  anything, and is not retried. A model that fails to load keeps spiced from
+  being ready.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-model-static-ranks
+  models:
+    - name: glm
+      from: huggingface:huggingface.co/example-org/example-model-GGUF
+      params:
+        distributed_backend: ring
+        node_rank: "1"
+        nodes: 10.0.0.1,10.0.0.2
+    - name: ring_only
+      from: huggingface:huggingface.co/example-org/example-model-GGUF
+      params:
+        distributed_backend: ring
+
+defaults:
+  cluster: { executors: 1 }
+
+steps:
+  - start: { ready: false }
+  - assert-log:
+      contains:
+        - "Model 'glm' sets params.node_rank, but spiced is running in cluster mode, where the scheduler assigns ranks. Remove distributed_backend, node_rank, nodes, and head_url from 'glm'."
+        - "Model 'ring_only' sets params.distributed_backend, but spiced is running in cluster mode, where the scheduler assigns ranks. Remove distributed_backend, node_rank, nodes, and head_url from 'ring_only'."
+    eventually: 30s
+  # A Spicepod mistake is not retried: the refusal is logged once.
+  - sleep: 10s
+  - assert-log:
+      count:
+        "Failed to load LLM: glm\\. .*sets params\\.node_rank": 1

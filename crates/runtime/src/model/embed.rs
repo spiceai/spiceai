@@ -21,8 +21,8 @@ use crate::token_providers::databricks::{
     model_error,
 };
 use bytes::Bytes;
-use cache::CacheProvider;
 use cache::result::embeddings::CachedEmbeddingResult;
+use cache::{CacheProvider, ScopedCache};
 #[cfg(feature = "models")]
 use itertools::Itertools;
 use llms::HealthCheck;
@@ -102,6 +102,12 @@ pub async fn try_to_embedding(
     let params = get_params_with_secrets(Arc::clone(&secrets), &string_params).await;
     let secret_sources = secret_sources_from_templates(&string_params);
     let component_name = format!("embedding {}", component.name);
+    // The models key their entries by the provider's model ID and the input, which two embeddings
+    // with different `params` can share, so each gets a share of the cache of its own.
+    let embeddings_cache = embeddings_cache.map(|cache| {
+        Arc::new(ScopedCache::new(cache))
+            as Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>
+    });
 
     match prefix {
         EmbeddingPrefix::Azure => {

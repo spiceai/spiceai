@@ -1089,8 +1089,11 @@ mod tests {
     async fn head_before_log_record_grows_lag_and_warns_once() {
         use futures::TryStreamExt;
 
+        // The record's payload stays out of the head, as one above the head's
+        // bound does, so the copy reads the record only once its object arrives.
         let (writer_store, prefix, mut writer) = new_log_with_config(HeadLogConfig {
             spill_above_bytes: 1,
+            newest_payload_max_bytes: 0,
             ..HeadLogConfig::default()
         })
         .await;

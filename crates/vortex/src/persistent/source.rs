@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cmp::Ordering;
 use std::fmt::Formatter;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
 
 use datafusion_common::Result as DFResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -108,6 +110,63 @@ pub struct VortexSource {
     runtime_access_plan_provider: Option<Arc<dyn VortexRuntimeAccessPlanProvider>>,
     /// Column whose equality predicates are answered from per-file key blocks.
     key_column: Option<Arc<str>>,
+    /// The order in which a scan whose partitions share their files opens them.
+    file_read_order: Option<FileReadOrder>,
+}
+
+/// Files ordered by the best value a sort on `column` could take from each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileReadOrder {
+    /// The column's index in the table schema.
+    column: usize,
+    descending: bool,
+}
+
+impl FileReadOrder {
+    /// `file`'s best value: its maximum for a descending sort, its minimum for an
+    /// ascending one. `None` when its statistics report none.
+    fn best(self, file: &PartitionedFile) -> Option<ScalarValue> {
+        let column = file
+            .statistics
+            .as_ref()?
+            .column_statistics
+            .get(self.column)?;
+        let bound = if self.descending {
+            &column.max_value
+        } else {
+            &column.min_value
+        };
+        bound.get_value().filter(|value| !value.is_null()).cloned()
+    }
+
+    /// `files`, best first. A file with no bound could hold any value and no
+    /// filter skips it, so it comes before the others. Equal files keep their
+    /// order, and so do all of them when their bounds' types differ.
+    fn apply(self, files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        let mut keyed: Vec<_> = files
+            .into_iter()
+            .map(|file| (self.best(&file), file))
+            .collect();
+        let mut types = keyed
+            .iter()
+            .filter_map(|(best, _)| best.as_ref())
+            .map(ScalarValue::data_type);
+        let first = types.next();
+        if types.all(|data_type| Some(data_type) == first) {
+            keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+                (Some(a), Some(b)) => {
+                    let ascending = a.partial_cmp(b).unwrap_or(Ordering::Equal);
+                    if self.descending {
+                        ascending.reverse()
+                    } else {
+                        ascending
+                    }
+                }
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            });
+        }
+        keyed.into_iter().map(|(_, file)| file).collect()
+    }
 }
 
 impl VortexSource {
@@ -142,6 +201,7 @@ impl VortexSource {
             allow_repartitioning: true,
             runtime_access_plan_provider: None,
             key_column: None,
+            file_read_order: None,
         }
     }
 
@@ -249,6 +309,20 @@ impl VortexSource {
     #[must_use]
     pub fn with_key_column(mut self, column: impl Into<Arc<str>>) -> Self {
         self.key_column = Some(column.into());
+        self
+    }
+
+    /// Opens the files that can hold the first rows of a sort on `column`, an index
+    /// into the table schema, before the others.
+    ///
+    /// A top-K keeps only the best rows, and its dynamic filter skips every file
+    /// whose statistics cannot beat them, so the sooner it reads the best rows the
+    /// more files it skips. This applies when the scan's partitions take their
+    /// files from one queue; a scan that keeps each partition's files in order
+    /// ignores it. It changes neither the rows nor the ordering the scan declares.
+    #[must_use]
+    pub fn with_file_read_order(mut self, column: usize, descending: bool) -> Self {
+        self.file_read_order = Some(FileReadOrder { column, descending });
         self
     }
 
@@ -525,6 +599,13 @@ impl FileSource for VortexSource {
         self.allow_repartitioning
     }
 
+    fn reorder_files(&self, files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        match self.file_read_order {
+            Some(order) => order.apply(files),
+            None => files,
+        }
+    }
+
     fn repartitioned(
         &self,
         target_partitions: usize,
@@ -674,10 +755,71 @@ fn resolve_scan_concurrency(
 
 #[cfg(test)]
 mod tests {
+    use datafusion_common::ColumnStatistics;
+    use datafusion_common::Statistics;
+    use datafusion_common::stats::Precision;
+
     use super::*;
 
     /// A ceiling high enough not to bind, for the cases under test.
     const UNCAPPED: usize = usize::MAX;
+
+    /// Best first in either direction, by exact and inexact bounds alike, after the
+    /// files without a bound; equal files keep their order.
+    #[test]
+    fn files_are_read_best_first_after_those_without_bounds() {
+        let file =
+            |name: &str, bounds: Option<(Precision<ScalarValue>, Precision<ScalarValue>)>| {
+                let file = PartitionedFile::new(name.to_string(), 1);
+                let Some((min_value, max_value)) = bounds else {
+                    return file;
+                };
+                file.with_statistics(Arc::new(Statistics {
+                    num_rows: Precision::Absent,
+                    total_byte_size: Precision::Absent,
+                    column_statistics: vec![
+                        ColumnStatistics::new_unknown(),
+                        ColumnStatistics {
+                            min_value,
+                            max_value,
+                            ..ColumnStatistics::new_unknown()
+                        },
+                    ],
+                }))
+            };
+        let exact = |v: i64| Precision::Exact(ScalarValue::Int64(Some(v)));
+        let inexact = |v: i64| Precision::Inexact(ScalarValue::Int64(Some(v)));
+        let null = || Precision::Exact(ScalarValue::Int64(None));
+        let files = vec![
+            file("a", Some((exact(3), exact(5)))),
+            file("b", Some((exact(1), inexact(9)))),
+            file("c", None),
+            file("d", Some((exact(2), exact(9)))),
+            file("e", Some((null(), null()))),
+            file("f", Some((inexact(0), exact(4)))),
+        ];
+        let names = |files: Vec<PartitionedFile>| -> String {
+            files
+                .iter()
+                .map(|file| file.object_meta.location.as_ref())
+                .collect()
+        };
+        let read = |column, descending| FileReadOrder { column, descending }.apply(files.clone());
+        assert_eq!(names(read(1, true)), "cebdaf");
+        assert_eq!(names(read(1, false)), "cefbda");
+        // No bound for the column, or none at all: the files stay as they are.
+        assert_eq!(names(read(0, true)), "abcdef");
+        assert_eq!(names(read(7, true)), "abcdef");
+
+        let text = Precision::Exact(ScalarValue::Utf8(Some("z".to_string())));
+        let mut mixed = files.clone();
+        mixed.push(file("g", Some((text.clone(), text))));
+        let order = FileReadOrder {
+            column: 1,
+            descending: true,
+        };
+        assert_eq!(names(order.apply(mixed)), "abcdefg", "bounds of two types");
+    }
 
     #[test]
     fn auto_scan_concurrency_uses_file_count() {

@@ -1,5 +1,5 @@
 name: config-errors
-duration: 6s
+duration: 5s
 description: >
   A dataset with a configuration or connection mistake is reported in Error
   with a message that names it and what is wrong — an unknown connector
@@ -17,10 +17,15 @@ description: >
   naming the fix, and are never switched to Cayenne, while the Cayenne
   datasets beside them answer. A dataset that still selects the removed
   duckdb vector engine fails to load with one error naming the Cayenne fix,
-  while a Cayenne dataset beside it answers vector_search.
+  while a Cayenne dataset beside it answers vector_search. A Bedrock embedding
+  with `max_concurrent_invocations: 0` or `requests_per_min_limit: 0` fails at
+  once, without a retry, with one error that names the parameter, and does not
+  stop the embeddings and models listed after it from loading.
 
 sources:
   src: { kind: postgres }
+  # Stands in for the chat model listed after the failed Bedrock embeddings.
+  api: { kind: mock-http }
 # The spicepod as written, and the same with the prototype object-native
 # Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite. With
 # the flag on, a dataset's data is in the state location, so the Cayenne
@@ -38,7 +43,30 @@ spicepod:
   kind: Spicepod
   name: probe-config
   embeddings:
+    # AWS's documented example keys: these embeddings must fail before any call to AWS.
+    - from: bedrock:amazon.titan-embed-text-v2:0
+      name: br_conc
+      params:
+        aws_region: us-east-1
+        aws_access_key_id: AKIAIOSFODNN7EXAMPLE
+        aws_secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        max_concurrent_invocations: 0
+    - from: bedrock:amazon.titan-embed-text-v2:0
+      name: br_rate
+      params:
+        aws_region: us-east-1
+        aws_access_key_id: AKIAIOSFODNN7EXAMPLE
+        aws_secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        requests_per_min_limit: 0
+    # Loads after the Bedrock embeddings: it must not wait on them.
     - { from: 'model2vec:minishlab/potion-base-2M', name: potion }
+  # Loads after the embeddings: it must not wait on the failed ones.
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params:
+        endpoint: ${sources.api.url}/v1
+        openai_api_key: test
   datasets:
     - { from: 'postgres:public.t', name: healthy, params: '${sources.src.params}' }
     - { from: 'nosuchconnector:whatever', name: bad_connector }
@@ -72,6 +100,13 @@ spicepod:
     - { name: arrow_view, sql: 'SELECT * FROM healthy', acceleration: { enabled: true, engine: arrow } }
 steps:
   - source-exec: { src: "CREATE TABLE t (id int PRIMARY KEY, v text); INSERT INTO t VALUES (1, 'a')" }
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"done","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
   - start: { ready: false }
   - query: SELECT * FROM healthy
     expect: { rows: [['1', a]] }
@@ -206,3 +241,26 @@ steps:
       count:
         "ERROR .*Failed to load dataset 'duckdb_vectors': the vector engine `duckdb` is no longer supported as of v2\\.5 and cannot be used\\. Remove the `vectors` block and use `acceleration\\.engine: cayenne`, which indexes embedding columns for `vector_search` itself\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne/migration#migrating-the-duckdb-vector-engine": 1
         "ERROR .*duckdb_vectors": 1
+  # Each zero limit fails its Bedrock embedding once, naming the parameter, and is not
+  # retried; the chat model listed after them loads and answers.
+  - assert-log:
+      count:
+        "Invalid value for parameter 'max_concurrent_invocations': number would be zero for non-zero type": 1
+        "Invalid value for parameter 'requests_per_min_limit': number would be zero for non-zero type": 1
+    eventually: 60s
+  - http: { path: /v1/models }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/*/id, equals: m, count: 1 }
+    eventually: 60s
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: done }
+    eventually: 60s

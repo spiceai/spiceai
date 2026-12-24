@@ -413,6 +413,16 @@ impl DatasetState {
     /// [`Self::carry_files`], returning the state `actions`, as they are left,
     /// make applied as one record, when restating built it.
     fn carry_files_applied(&self, actions: &mut [Action]) -> Option<Self> {
+        // Only an `AddFiles` is restated. A record without one is applied
+        // once, by the caller, instead of copied and applied here to find
+        // nothing to restate: a record that adds inline rows carries their
+        // payload, which each apply hashes and copies.
+        if !actions
+            .iter()
+            .any(|action| matches!(action.kind, Some(Kind::AddFiles(_))))
+        {
+            return None;
+        }
         let mut restated = actions.to_vec();
         let mut working = self.clone();
         let mut tables = BTreeSet::new();

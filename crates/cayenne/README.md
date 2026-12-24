@@ -557,6 +557,8 @@ SELECT * FROM users WHERE id > 100
 
 Deletion vectors, protected snapshots, inlined data union, and time-retention filters are all applied transparently.
 
+For keyless tables with data in object storage partitioned by the time column, queries hide expired rows as soon as they fall outside `retention_period`. Scheduled cleanup can leave them stored for up to one extra partition interval. Increasing `retention_period` before cleanup can make those rows visible again.
+
 ## Configuration parameters
 
 The Cayenne accelerator (`crates/accelerators/accelerator-cayenne/src/lib.rs`) recognizes the following core `cayenne_*` spicepod parameters that configure dataset-level behavior. S3 Express One Zone storage parameters are listed in a separate table below. Defaults marked "small-write profile" apply when `refresh_mode` is `caching`, `changes`, or `append` with `refresh_check_interval <= 5m`; otherwise the larger defaults apply.

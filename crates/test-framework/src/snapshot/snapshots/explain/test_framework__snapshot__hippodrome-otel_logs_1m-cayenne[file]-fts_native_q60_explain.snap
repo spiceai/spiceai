@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q60"
+---
++---------------+------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                           |
++---------------+------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: otel_logs.ScopeName, count(Int64(1)) AS cnt                                        |
+|               |   Aggregate: groupBy=[[otel_logs.ScopeName]], aggr=[[count(Int64(1))]]                         |
+|               |     TableScan: otel_logs projection=[ScopeName]                                                |
+| physical_plan | ProjectionExec: expr=[ScopeName@0 as ScopeName, count(Int64(1))@1 as cnt]                      |
+|               |   AggregateExec: mode=FinalPartitioned, gby=[ScopeName@0 as ScopeName], aggr=[count(Int64(1))] |
+|               |     RepartitionExec: partitioning=Hash([ScopeName@0], 32), input_partitions=32                 |
+|               |       AggregateExec: mode=Partial, gby=[ScopeName@0 as ScopeName], aggr=[count(Int64(1))]      |
+|               |         BytesProcessedExec                                                                     |
+|               |           DataSourceExec: partitions=32, partition_sizes=[<redacted>]                          |
+|               |                                                                                                |
++---------------+------------------------------------------------------------------------------------------------+

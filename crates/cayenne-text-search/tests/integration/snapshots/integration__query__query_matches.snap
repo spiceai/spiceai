@@ -1,0 +1,19 @@
+---
+source: crates/cayenne-text-search/tests/integration/query.rs
+description: Expected addresses from an independent in-memory Tantivy index of the live fixture rows
+expression: matches_by_query
+---
+"connection AND timeout" => [("a", 0), ("a", 1), ("a", 2), ("b", 0)]
+"connection timeout" => [("a", 0), ("a", 1), ("a", 2), ("a", 5), ("b", 0), ("b", 1)]
+"body:\"connection timeout\"" => [("a", 0)]
+"\"timeout timeout\"" => [("a", 5)]
+"connection AND NOT retry" => [("a", 0), ("a", 1), ("b", 1)]
+"(connection AND retry) OR \"timeout timeout\"" => [("a", 2), ("a", 5), ("b", 0)]
+"NOT timeout" => [("a", 4), ("b", 1), ("b", 2)]
+"*" => [("a", 0), ("a", 1), ("a", 2), ("a", 4), ("a", 5), ("b", 0), ("b", 1), ("b", 2)]
+"missing" => []
+"\"connection timeout\"~1" => [("a", 0), ("a", 2)]
+"\"connection timeout\"~2" => [("a", 0), ("a", 1), ("a", 2)]
+"\"timeout connection\"~1" => [("a", 1), ("b", 0)]
+"timeout^2" => [("a", 0), ("a", 1), ("a", 2), ("a", 5), ("b", 0)]
+"\"connection retry\"^3 OR timeout" => [("a", 0), ("a", 1), ("a", 2), ("a", 5), ("b", 0)]

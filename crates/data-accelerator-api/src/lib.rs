@@ -73,7 +73,8 @@ pub use planning::{
     LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
 pub use store::{
-    AcceleratedStore, EngineTransaction, PublishOutcome, StagedAppend, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch,
+    StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 
 pub mod keep_first;
@@ -104,14 +105,14 @@ pub use runtime_acceleration::BootstrapStatus;
 pub use types::{AccelerationSource, AcceleratorEngineRegistry};
 
 /// The Cayenne engine's runtime-level settings.
-///
-/// Fields are named for the `runtime.params` key they come from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CayenneRuntimeConfig {
     /// `runtime.params.cayenne_footer_cache_mb`: how much the engine may spend on its
     /// Vortex footer-metadata cache. `None` when the operator set none, which is distinct
     /// from `Some(0)` — no footer cache at all.
     pub footer_cache_mb: Option<usize>,
+    /// Compression for disk spills in Cayenne maintenance sessions.
+    pub spill_compression: datafusion::config::SpillCompression,
     /// The cluster membership of the `spiced` process, from `--role`: `None` for a
     /// server or sidecar.
     pub cluster_role: Option<runtime_component::ClusterRole>,
@@ -1117,6 +1118,30 @@ pub trait DataAccelerator: Send + Sync {
         Err(Box::new(SnapshotReloadUnsupported {
             engine: self.name(),
         }))
+    }
+
+    /// Make the next table this engine creates for `source` take the table
+    /// over from `previous`, which keeps serving the dataset until the runtime
+    /// registers the new table in its place: writes still running through
+    /// `previous` end before the new table reads the stored state, and
+    /// `previous` refuses the writes sent to it afterwards, before they change
+    /// anything, for their senders to send again. Hold the returned guard
+    /// until the new table is created; dropped before, the next table created
+    /// takes nothing over.
+    ///
+    /// Without it, a write that commits through `previous` after the new
+    /// table read the stored state is stored and acknowledged, but not in what
+    /// the new table serves.
+    ///
+    /// The default takes nothing over, which suits an engine whose tables keep
+    /// nothing of the stored state in memory. A wrapper around an engine must
+    /// forward this to it.
+    fn hand_over_to_next_table(
+        &self,
+        _source: &dyn AccelerationSource,
+        _previous: &Arc<dyn TableProvider>,
+    ) -> Box<dyn Any + Send + Sync> {
+        Box::new(())
     }
 
     /// Perform the engine's maintenance after a snapshot was restored and

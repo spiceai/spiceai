@@ -1,0 +1,67 @@
+name: cayenne-idle-retention
+duration: 139s
+tags: [long]
+description: >
+  The time cutoff moves past both extreme ids with no writes or cleanup.
+  COUNT(*), MIN and MAX must follow the visible rows on the writer and on a
+  scheduler using statistics from an executor. A NULL timestamp stays visible.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+variants:
+  writer: object-native-s3
+  coordinator:
+    cluster: { executors: 1 }
+    # Assign the full data set to one executor, including both expired bounds.
+    datasets: { events: { acceleration: { partition_by: [part] } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-idle-retention
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        partition_by: ["date_trunc('hour', ts)"]
+        params: { cayenne_inline_max_rows: '0' }
+        retention_period: 60s
+        retention_check_enabled: true
+        retention_check_interval: 1h
+
+defaults:
+  compare-variants: false
+
+steps:
+  # Start the clock on the first load. Nothing refreshes the acceleration.
+  - source-exec:
+      src: |
+        CREATE VIEW events AS SELECT 1 AS part, id, ts FROM (VALUES
+          (1, now()), (2, now() + interval '1 day'), (3, NULL), (4, now())
+        ) AS rows(id, ts);
+  - start: {}
+  - query: SELECT count(*), min(id), max(id) FROM events
+    expect: { rows: [['4', '1', '4']] }
+    eventually: 30s
+  - explain: SELECT id FROM events
+    contains: [FlightSqlExec]
+    only: coordinator
+  # Wait on the scan, independently of any aggregate folded from statistics.
+  - query: SELECT id FROM events ORDER BY id
+    expect: { rows: [['2'], ['3']] }
+    eventually: 90s
+  - query: SELECT count(*) FROM events
+    expect: { rows: [['2']] }
+  - query: SELECT min(id), max(id) FROM events
+    expect: { rows: [['2', '3']] }

@@ -4558,6 +4558,709 @@
         "x": 0,
         "y": 86
       },
+      "id": 1100,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 80,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 87
+          },
+          "id": 1101,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (dataset_http_inflight_operations{instance=~\"($instances)\"})",
+              "legendFormat": "http {{origin}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (dataset_graphql_inflight_operations{instance=~\"($instances)\"})",
+              "legendFormat": "graphql {{origin}}",
+              "range": true,
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (name) (dataset_databricks_inflight_operations{instance=~\"($instances)\"})",
+              "legendFormat": "databricks {{name}}",
+              "range": true,
+              "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (name) (dataset_cosmosdb_inflight_operations{instance=~\"($instances)\"})",
+              "legendFormat": "cosmosdb {{name}}",
+              "range": true,
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (name) (dataset_git_inflight_operations{instance=~\"($instances)\"})",
+              "legendFormat": "git {{name}}",
+              "range": true,
+              "refId": "E"
+            }
+          ],
+          "title": "In-Flight Source Operations by Connector",
+          "type": "timeseries",
+          "description": "Operations holding a rate-control permit now. HTTP and GraphQL are per upstream origin, the other connectors per dataset."
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 80,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 87
+          },
+          "id": 1102,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_http_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "legendFormat": "http {{origin}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_graphql_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "legendFormat": "graphql {{origin}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Source Requests per Second by Origin",
+          "type": "timeseries",
+          "description": "HTTP and GraphQL requests that rate control let through, per second."
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 87
+          },
+          "id": 1103,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_http_rate_control_wait_duration_ms{instance=~\"($instances)\"}[$__rate_interval])) / (sum by (origin) (rate(dataset_http_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval])) + sum by (origin) (rate(dataset_http_rate_control_acquire_errors_total{instance=~\"($instances)\"}[$__rate_interval])))",
+              "legendFormat": "http {{origin}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_graphql_rate_control_wait_duration_ms{instance=~\"($instances)\"}[$__rate_interval])) / (sum by (origin) (rate(dataset_graphql_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval])) + sum by (origin) (rate(dataset_graphql_rate_control_acquire_errors_total{instance=~\"($instances)\"}[$__rate_interval])))",
+              "legendFormat": "graphql {{origin}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Average Rate-Control Wait by Origin",
+          "type": "timeseries",
+          "description": "Average time a request waits for a permit, a quota, and jitter, including requests that timed out waiting. Raise the limits when this grows and the upstream has capacity."
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 95
+          },
+          "id": 1104,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "min by (origin) (dataset_http_rate_control_adaptive_admission_ratio{instance=~\"($instances)\"})",
+              "legendFormat": "http {{origin}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "min by (origin) (dataset_graphql_rate_control_adaptive_admission_ratio{instance=~\"($instances)\"})",
+              "legendFormat": "graphql {{origin}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Adaptive Admission Ratio by Origin",
+          "type": "timeseries",
+          "description": "Share of the configured rate limits admitted now. 100% means the upstream is healthy. No data when no limit is configured."
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 80,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 95
+          },
+          "id": 1105,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_http_rate_control_adaptive_throttled_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "legendFormat": "http {{origin}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_graphql_rate_control_adaptive_throttled_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "legendFormat": "graphql {{origin}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Adaptively Throttled Requests per Second by Origin",
+          "type": "timeseries",
+          "description": "Requests slowed because the upstream was failing. No data when no limit is configured."
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 80,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 95
+          },
+          "id": 1106,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_http_rate_limit_retry_after_waits_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "legendFormat": "http {{origin}}",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (origin) (rate(dataset_graphql_rate_limit_retry_after_waits_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "legendFormat": "graphql {{origin}}",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Upstream Cooldown Waits per Second by Origin",
+          "type": "timeseries",
+          "description": "Requests held back because the upstream sent Retry-After or a rate-limit reset."
+        }
+      ],
+      "title": "\ud83d\udd0c Connector Rate Control",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 87
+      },
       "id": 915,
       "panels": [
         {
@@ -4625,7 +5328,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 129
+            "y": 130
           },
           "id": 916,
           "options": {
@@ -4722,7 +5425,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 129
+            "y": 130
           },
           "id": 917,
           "options": {
@@ -4819,7 +5522,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 129
+            "y": 130
           },
           "id": 918,
           "options": {
@@ -4861,7 +5564,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 87
+        "y": 88
       },
       "id": 920,
       "panels": [
@@ -4926,7 +5629,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 137
+            "y": 138
           },
           "id": 921,
           "options": {
@@ -5023,7 +5726,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 137
+            "y": 138
           },
           "id": 922,
           "options": {
@@ -5142,7 +5845,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 145
+            "y": 146
           },
           "id": 923,
           "options": {
@@ -5239,7 +5942,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 145
+            "y": 146
           },
           "id": 924,
           "options": {
@@ -5336,7 +6039,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 145
+            "y": 146
           },
           "id": 925,
           "options": {
@@ -5433,7 +6136,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 153
+            "y": 154
           },
           "id": 926,
           "options": {
@@ -5530,7 +6233,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 153
+            "y": 154
           },
           "id": 927,
           "options": {
@@ -5627,7 +6330,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 153
+            "y": 154
           },
           "id": 928,
           "options": {
@@ -5684,7 +6387,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 88
+        "y": 89
       },
       "id": 914,
       "panels": [
@@ -5752,7 +6455,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 161
+            "y": 162
           },
           "id": 910,
           "options": {
@@ -5850,7 +6553,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 161
+            "y": 162
           },
           "id": 911,
           "options": {
@@ -5948,7 +6651,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 169
+            "y": 170
           },
           "id": 912,
           "options": {
@@ -6046,7 +6749,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 169
+            "y": 170
           },
           "id": 913,
           "options": {
@@ -6089,7 +6792,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 89
+        "y": 90
       },
       "id": 900,
       "panels": [
@@ -6153,7 +6856,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 360
+            "y": 361
           },
           "id": 901,
           "options": {
@@ -6248,7 +6951,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 360
+            "y": 361
           },
           "id": 902,
           "options": {
@@ -6343,7 +7046,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 360
+            "y": 361
           },
           "id": 903,
           "options": {
@@ -6438,7 +7141,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 367
+            "y": 368
           },
           "id": 904,
           "options": {
@@ -6565,7 +7268,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 367
+            "y": 368
           },
           "id": 905,
           "options": {

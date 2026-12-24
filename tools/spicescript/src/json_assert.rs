@@ -169,9 +169,10 @@ impl JsonAssertion {
         })
     }
 
-    /// The assertion with the `${…}` placeholders in the strings its `equals`
-    /// names expanded by `expand`, so a script can expect a value it learns
-    /// only at run time, such as `${instances.b.id}`.
+    /// The assertion with the `${…}` placeholders in the strings and mapping
+    /// keys its `equals` names expanded by `expand`, so a script can expect a
+    /// value it learns only at run time, such as `${instances.b.id}`, or a
+    /// key that follows the run, such as `${matrix.form}`.
     pub fn substituted(&self, expand: &impl Fn(&str) -> Result<String>) -> Result<Self> {
         let predicates = self
             .predicates
@@ -438,7 +439,7 @@ fn substitute_value(value: &Value, expand: &impl Fn(&str) -> Result<String>) -> 
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| Ok((k.clone(), substitute_value(v, expand)?)))
+                .map(|(k, v)| Ok((expand(k)?, substitute_value(v, expand)?)))
                 .collect::<Result<_>>()?,
         ),
         other => other.clone(),
@@ -694,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn equals_expands_placeholders_in_strings_only() {
+    fn equals_expands_placeholders_in_strings_and_keys_only() {
         let expand = |s: &str| Ok(s.replace("${id}", "spiced-1"));
         let a = assertion("{ pointer: /0, equals: { w: '${id}', n: 3, l: ['${id}'] } }")
             .substituted(&expand)
@@ -703,6 +704,21 @@ mod tests {
         assert_eq!(a.check(&body), None);
         let unexpanded = json!([{ "w": "${id}", "n": 3, "l": ["${id}"] }]);
         assert!(a.check(&unexpanded).is_some());
+
+        // A mapping key is expanded as a string is: the expected mapping is
+        // the one the run produces, and a body under the key as written in
+        // the script is not it.
+        let keyed = assertion("{ pointer: /forms, equals: { '${id}': 10 } }")
+            .substituted(&expand)
+            .expect("substitute");
+        assert_eq!(keyed.check(&json!({ "forms": { "spiced-1": 10 } })), None);
+        assert_eq!(
+            keyed.check(&json!({ "forms": { "${id}": 10 } })),
+            Some(
+                "json '/forms': expected {\"spiced-1\":10}, got {\"${id}\":10} (1 of 1 values fail)"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
