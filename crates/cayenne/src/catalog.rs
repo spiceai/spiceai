@@ -1820,6 +1820,19 @@ pub trait MetadataCatalog: Send + Sync {
     /// stay pending. No default, as for [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
 
+    /// As [`Self::commit_pending_for`], for a change nobody waits on, such as a
+    /// compaction's: for up to `join_for`, a commit another change begins may
+    /// carry it, and only then does it begin a commit of its own. A catalog that
+    /// commits one record at a time would otherwise make a write that arrives
+    /// meanwhile wait for that commit before its own. Call it holding nothing a
+    /// write needs, or no such commit can begin. No default, as for
+    /// [`Self::commit_pending`].
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()>;
+
     /// Wait until every change this catalog has begun has finished or been
     /// abandoned, a change whose caller stopped waiting for it included, so a
     /// read that starts after this returns sees each such change's outcome. A

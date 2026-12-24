@@ -2907,6 +2907,15 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
+    async fn commit_pending_for_joining(
+        &self,
+        _table_id: &str,
+        _join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        // As for `commit_pending_for`: nothing is left to commit.
+        Ok(())
+    }
+
     async fn settle_changes(&self) -> CatalogResult<()> {
         // A write or transaction whose caller went away still runs on the
         // file's writer thread to its end (its `COMMIT` included, once

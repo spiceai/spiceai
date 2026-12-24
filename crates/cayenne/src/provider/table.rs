@@ -7735,6 +7735,13 @@ static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// backlog larger than one batch still drains without a further signal.
 const ORPHAN_DV_SWEEP_MAX_BATCH: usize = 4096;
 
+/// How long a key-delete table's compaction in place leaves its record for a
+/// write's commit to carry before it commits the record itself. The dataset
+/// commits one record at a time, so a commit of its own makes a write that
+/// arrives meanwhile wait for one more round trip to the store. The pass holds
+/// nothing a write or scan needs while it waits.
+const IN_PLACE_COMMIT_JOINS_FOR: Duration = Duration::from_secs(1);
+
 /// State of a coalesced background task — the orphaned-DV sweep
 /// (`orphan_dv_sweep_state`), the post-write compaction pass
 /// (`post_write_compaction_state`) and the inline checkpoint pass
@@ -33489,12 +33496,21 @@ impl CayenneTableProvider {
             ))
             .await;
         let committed = match buffered {
-            Ok(()) => {
+            // A held writer cannot commit, so there is no commit to join.
+            Ok(()) if append_only => {
                 receipts
                     .within(
                         self.catalog
                             .commit_pending_for(&self.table_metadata.table_id),
                     )
+                    .await
+            }
+            Ok(()) => {
+                receipts
+                    .within(self.catalog.commit_pending_for_joining(
+                        &self.table_metadata.table_id,
+                        IN_PLACE_COMMIT_JOINS_FOR,
+                    ))
                     .await
             }
             Err(error) => Err(error),

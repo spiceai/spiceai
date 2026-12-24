@@ -1806,6 +1806,75 @@ async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
     reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
 }
 
+/// A keyed table's pass leaves its record for the next write's commit to carry,
+/// so a write that lands beside it does not wait for a commit of the pass's own:
+/// one commit carries both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_commit_joined", shape).await;
+    let provider = &placed.provider;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    let last_commit = |provider: &CayenneTableProvider| {
+        let provider = provider.clone_for_write();
+        async move {
+            provider
+                .catalog
+                .as_any()
+                .downcast_ref::<ObjectNativeCatalog>()
+                .expect("an object-native catalog")
+                .test_last_commit(provider.table_id())
+                .await
+        }
+    };
+    let committed = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let racer = provider.clone_for_write();
+    let pass_committed = Arc::clone(&committed);
+    let upsert_tx = tx.clone();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let first = pass_committed.load(Ordering::SeqCst);
+                upsert_row(&racer, 5, -5).await;
+                let _ = upsert_tx.send(("the pass committed before the upsert", u64::from(first)));
+            });
+        })
+    }));
+    let before = last_commit(provider).await;
+    let at_commit = last_commit(provider);
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            committed.store(true, Ordering::SeqCst);
+            let _ = tx.send(("commits", at_commit.await - before));
+        })
+    }));
+    assert!(before > 0, "premise: the log's commits are counted");
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    let mut seen = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+        .await
+        .expect("the pass and the upsert finish")
+    {
+        seen.push(event);
+    }
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        vec![("commits", 1), ("the pass committed before the upsert", 0)]
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    expected[5].1 = -5;
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
 /// A query that arrives while a change batch is partly visible reads the table as
 /// it was captured before the batch. A keyed table's pass that commits in place
 /// meanwhile leaves that capture readable: it names the files the pass merged,

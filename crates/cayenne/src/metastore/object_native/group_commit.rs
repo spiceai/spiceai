@@ -330,7 +330,14 @@ impl Domain {
     /// Commit the changes due for `table` (every change when `None`), joining
     /// the commit in flight or the next one instead of committing alone.
     /// Returns once every change that was due when it was called committed.
-    pub(super) async fn group_flush(&self, table: Option<&str>) -> CatalogResult<()> {
+    ///
+    /// Until `begin_at`, it begins no commit itself: one another caller begins
+    /// carries the changes, or it begins its own then.
+    pub(super) async fn group_flush(
+        &self,
+        table: Option<&str>,
+        begin_at: Option<tokio::time::Instant>,
+    ) -> CatalogResult<()> {
         let mut watched: Option<BTreeSet<u64>> = None;
         loop {
             let mut inner = self.inner.take_for_flush().await;
@@ -359,6 +366,14 @@ impl Domain {
             if inner.in_flight.is_some() || !due {
                 drop(inner);
                 notified.await;
+                continue;
+            }
+            if let Some(begin_at) = begin_at
+                && tokio::time::Instant::now() < begin_at
+            {
+                drop(inner);
+                // Woken by an outcome or the time; either way the loop looks again.
+                let _ = tokio::time::timeout_at(begin_at, notified).await;
                 continue;
             }
             let flight = match inner.begin_flight(table) {

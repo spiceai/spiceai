@@ -52,11 +52,20 @@ impl MetadataCatalog for Domain {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.group_flush(None).await
+        self.group_flush(None, None).await
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.group_flush(Some(table_id)).await
+        self.group_flush(Some(table_id), None).await
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        let begin_at = tokio::time::Instant::now() + join_for;
+        self.group_flush(Some(table_id), Some(begin_at)).await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
