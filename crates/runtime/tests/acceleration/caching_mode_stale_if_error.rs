@@ -261,7 +261,7 @@ fn caching_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: engine.map(str::to_string),
-        mode,
+        mode: Some(mode),
         refresh_mode: Some(RefreshMode::Caching),
         params: Some(Params::from_string_map(params.into_iter().collect())),
         ..Acceleration::default()
