@@ -62,10 +62,13 @@ def int64(*values: int | None) -> pa.Array:
 write("mixed/0.parquet", {"id": int64(1, 2), "b": int64(10, 20)})
 write("mixed/1.parquet", {"id": int64(3, 4), "b": pa.array([5, 200], pa.int32())})
 
-# Each file is sorted, NULL last, and says so.
+# Each file is sorted, NULL last, and says so. The files under `sorted/` store
+# `b` as another type than the table, and the last one has the smallest values.
+order = [pq.SortingColumn(0, nulls_first=False)]
 for i in range(8):
-    order = [pq.SortingColumn(0, nulls_first=False)]
     write(f"nulls/{i}.parquet", {"b": int64(i, None)}, sorting_columns=order)
+    values = pa.array([14 - 2 * i, 15 - 2 * i], pa.int32())
+    write(f"sorted/{i}.parquet", {"b": values}, sorting_columns=order)
 
 # The second row group has a null count but no minimum and maximum.
 path = write("no-bounds.parquet", {"b": int64(10, 20, 5, 200)}, row_group_size=2)

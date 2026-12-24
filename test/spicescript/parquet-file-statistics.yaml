@@ -23,6 +23,11 @@ spicepod:
       params:
         file_format: parquet
         schema_source_path: 'file:${script.dir}/seed/parquet-footers/mixed/0.parquet'
+    - from: 'file:${script.dir}/seed/parquet-footers/sorted/'
+      name: sorted
+      params:
+        file_format: parquet
+        schema_source_path: 'file:${script.dir}/seed/parquet-footers/mixed/0.parquet'
     - from: 'file:${script.dir}/seed/parquet-footers/nulls/'
       name: nulls
       params: { file_format: parquet }
@@ -39,8 +44,15 @@ steps:
   # The table is BIGINT. The smallest and largest values are in the INT file.
   - query: SELECT arrow_typeof(b) AS t FROM mixed LIMIT 1
     expect: { rows: [['Int64']] }
-  - query: SELECT min(b) AS lo, max(b) AS hi, count(b) AS n FROM mixed
-    expect: { rows: [['5', '200', '4']] }
+  # Each aggregate is alone, because one that needs a scan hides a wrong bound of another.
+  - query: SELECT max(b) AS hi FROM mixed
+    expect: { rows: [['200']] }
+  - query: SELECT min(b) AS lo FROM mixed
+    expect: { rows: [['5']] }
+
+  # Eight sorted INT files in a BIGINT table, the smallest values in the last file.
+  - query: SELECT b FROM sorted ORDER BY b LIMIT 5
+    expect: { rows: [['0'], ['1'], ['2'], ['3'], ['4']] }
 
   # Eight files with a value and NULL each, sorted with NULL last.
   - query: SELECT b FROM nulls ORDER BY b LIMIT 5
