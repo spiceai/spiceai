@@ -1064,6 +1064,10 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         self.assertEqual(len(found), 1, found)
         self.assertIn("its `file:` (`./README.md`) is not a file that step `Download` names", found[0])
         self.assertEqual(len(self.problems(verify=self.verify().replace("          file: ./x.tar.zst\n", ""))), 1)
+        # A name that is only part of a word of the script is another file: of the local name, or of the key.
+        for part in ("./x", "./x.tar", "x.tar.zst", "tar.zst"):
+            with self.subTest(file=part):
+                self.assertEqual(len(self.problems(verify=self.verify().replace("file: ./x.tar.zst", f"file: {part}"))), 1)
         # Two downloads and one verification: the first file would run unverified.
         second = (
             "      - name: Download another\n"
@@ -1082,16 +1086,62 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         self.assertEqual(self.problems(verify=self.verify().replace("        with:\n", "        continue-on-error: false\n        with:\n")), [])
         run = "      - name: Run\n        run: cargo nextest run --archive-file ./x.tar.zst\n"
         self.assertIn(run, self.DOC)
+        prepare = "      - name: Prepare\n        run: mkdir -p out\n"
         for condition in ("always()", "${{ !cancelled() }}", "failure() || success()", "inputs.mode == 'caller' && !cancelled()"):
+            # Right after the verification, and with a step between them.
+            for before in ("", prepare):
+                with self.subTest(run_if=condition, before=before):
+                    regardless = self.DOC.replace(run, before + run.replace("        run:", f"        if: {condition}\n        run:"))
+                    found = self.problems(text=regardless, verify=self.verify())
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn("step `Run` runs `if:", found[0])
+                    self.assertIn("also when that verification failed", found[0])
+        # A step that has to go on after another step's failure requires the verification's own success.
+        identified = self.verify().replace("      - name: Verify\n", "      - name: Verify\n        id: verify\n")
+        for condition, expected in (
+            ("${{ !cancelled() && steps.verify.outcome == 'success' }}", 0),
+            ("${{ !cancelled() && steps.other.outcome == 'success' }}", 1),
+            ("${{ !cancelled() || steps.verify.outcome == 'success' }}", 1),
+            ("${{ !cancelled() && steps.verify.outcome != 'failure' }}", 1),
+            ("${{ !cancelled() && (steps.verify.outcome == 'success' || inputs.force) }}", 1),
+        ):
             with self.subTest(run_if=condition):
-                regardless = self.DOC.replace(run, run.replace("        run:", f"        if: {condition}\n        run:"))
-                found = self.problems(text=regardless, verify=self.verify())
-                self.assertEqual(len(found), 1, found)
-                self.assertIn("also when that verification failed", found[0])
+                gated = self.DOC.replace(run, run.replace("        run:", f"        if: {condition}\n        run:"))
+                self.assertEqual(len(self.problems(text=gated, verify=identified)), expected)
+        self.assertEqual(
+            len(self.problems(text=self.DOC.replace(run, run.replace("        run:", "        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}\n        run:")), verify=self.verify())),
+            1,
+        )
+        self.assertEqual(
+            len(self.problems(text=self.DOC.replace(run, run.replace("        run:", "        if: ${{ !cancelled() && steps.None.outcome == 'success' }}\n        run:")), verify=self.verify())),
+            1,
+        )
+
         # A later step that runs nothing of the job's own may report regardless, and a `run:` step may hold another condition.
         report = "      - name: Report\n        if: always()\n        uses: actions/upload-artifact@v7\n"
         self.assertEqual(self.problems(text=self.DOC + report, verify=self.verify()), [])
         self.assertEqual(self.problems(text=self.DOC.replace(run, run.replace("        run:", "        if: inputs.mode == 'caller'\n        run:")), verify=self.verify()), [])
+
+    def test_a_scheduled_jobs_second_suite_can_satisfy_this_rule_and_suite_visibility(self):
+        """A scheduled job's later suite has to survive an earlier suite's failure, and not the verification's."""
+        scheduled = self.DOC.replace("on: push\n", "on:\n  schedule:\n    - cron: '0 0 * * *'\n")
+        self.assertNotEqual(scheduled, self.DOC)
+        identified = self.verify().replace("      - name: Verify\n", "      - name: Verify\n        id: verify\n")
+
+        def found(condition):
+            gate = "" if condition is None else f"        if: {condition}\n"
+            second = f"      - name: Second suite\n{gate}        run: cargo nextest run --archive-file ./x.tar.zst -E 'test(second)'\n"
+            text = (scheduled + second).replace("{workflow}", "").replace("{permissions}", self.WRITE)
+            text = text.replace("{download_if}", "").replace("{between}", "").replace("{verify}", identified)
+            problems = check_workflow_yaml.check_workflow(text)
+            return (
+                len([p for p in problems if "also when that verification failed" in p]),
+                len([p for p in problems if "lets an earlier suite's failure skip `Second suite`" in p]),
+            )
+
+        self.assertEqual(found(None), (0, 1))
+        self.assertEqual(found("${{ !cancelled() }}"), (1, 0))
+        self.assertEqual(found("${{ !cancelled() && steps.verify.outcome == 'success' }}"), (0, 0))
 
     TOOL = (
         "on: push\n{workflow}jobs:\n  bench:\n    runs-on: ubuntu-24.04\n{permissions}    steps:\n"
@@ -1176,7 +1226,7 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         with_images = CHOOSE + "          images: |\n            channel=${{ inputs.channel || 'nightly' }}\n"
 
         def found(choose, permissions):
-            document = REUSABLE_CI_ROLE.replace("    steps:\n", permissions + "    steps:\n", 1)
+            document = REUSABLE_CI_ROLE.replace("    permissions:\n      id-token: write\n", permissions, 1)
             self.assertNotEqual(document, REUSABLE_CI_ROLE)
             steps = choose + ASSUME.format(role=CHOSEN) + tool
             return [p for p in check_workflow_yaml.check_workflow(document.replace("{steps}", steps)) if "took from the CI object store" in p]
@@ -1204,8 +1254,9 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
             "      - name: Download\n"
             "        run: bash .github/scripts/mc_cp.sh \"spice-minio/build/${CI_STORE_PREFIX?}x.tar.zst\" ./x.tar.zst\n"
         )
-        document = REUSABLE_CI_ROLE.replace("    steps:\n", "    permissions:\n      contents: write\n      id-token: write\n    steps:\n", 1)
+        document = REUSABLE_CI_ROLE.replace("      id-token: write\n", "      contents: write\n      id-token: write\n", 1)
         self.assertNotEqual(document, REUSABLE_CI_ROLE)
+        self.assertEqual(document.count("    permissions:\n"), 1)
         found = [
             p for p in check_workflow_yaml.check_workflow(document.replace("{steps}", CHOOSE + ASSUME.format(role=CHOSEN) + download))
             if "downloads from the CI object store" in p

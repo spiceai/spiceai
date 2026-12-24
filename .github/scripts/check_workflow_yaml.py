@@ -550,8 +550,9 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
     when it only puts a file there or prints the name: the two are not told apart for certain,
     and a step that writes the store belongs in a job whose token cannot write the repository.
     The verification names a file the download's script names, fails the job when it fails,
-    and no later `run:` step runs regardless of failure. An action that takes its tool from
-    the store (`STORE_TOOL_ACTIONS`) stays off trunk.
+    and no later `run:` step runs regardless of failure unless it requires that the
+    verification succeeded. An action that takes its tool from the store
+    (`STORE_TOOL_ACTIONS`) stays off trunk.
 
     This holds a workflow written in good faith. Not followed: a download that a script file
     or another action makes, one written so that `STORE_DOWNLOAD` does not match it, and a
@@ -601,7 +602,7 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "earlier step can change"
                 )
             file = str((verify.get("with") or {}).get("file") or "").strip()
-            if not file or file not in script:
+            if not file or not re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", script):
                 problems.append(
                     f"{verifies}, but its `file:` (`{file}`) is not a file that step `{label}` names, so what the "
                     "store download wrote would run unverified"
@@ -609,11 +610,14 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
             if verify.get("continue-on-error") not in (None, False):
                 problems.append(f"{verifies} with `continue-on-error`, so the job goes on when the verification fails")
             after = next(index for index, other in enumerate(steps) if other is verify) + 1
+            verified = f"steps.{verify.get('id')}.outcome == 'success'"
             for later in steps[after:]:
-                if "run" in later and STATUS_FUNCTION.search(str(later.get("if", ""))):
+                regardless = "run" in later and STATUS_FUNCTION.search(str(later.get("if", "")))
+                if regardless and not (verify.get("id") and _requires(later.get("if", ""), verified)):
                     problems.append(
                         f"{verifies}, and step `{later.get('name') or 'a later step'}` runs `if: {later.get('if')}`, "
-                        "also when that verification failed; a `run:` step after it runs only on success"
+                        "also when that verification failed; a `run:` step after it runs only on success, or "
+                        "requires the verification step's own (`steps.<its id>.outcome == 'success'`)"
                     )
     return problems
 
