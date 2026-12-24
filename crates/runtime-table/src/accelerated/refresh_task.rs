@@ -1492,16 +1492,22 @@ impl RefreshTask {
             let result = sink_lock
                 .insert_into(record_batch_stream, overwrite, &write)
                 .await;
+            // The rows are stored even when a synchronized copy or an index then failed.
+            let stored = match &result {
+                Ok(()) => true,
+                Err(error) => matches!(
+                    inner_err_from_retry_ref(error),
+                    super::Error::RefreshFailedAfterCommit { .. }
+                ),
+            };
             let refresh_stat = on_written_data_stat_available.try_recv().ok();
             let has_rows = refresh_stat.as_ref().is_some_and(|stat| stat.num_rows > 0);
             // A snapshot must see the change even if the refresh was dropped during commit.
-            if result.is_ok() && (!append || has_rows) {
+            if stored && (!append || has_rows) {
                 super::AcceleratedTable::set_timestamp_to_now(&last_updated_at);
             }
             // Keep the fence even without retained rows, until the write has finished.
-            if result.is_ok()
-                && let Some((publisher, guard, Some(rows))) = forward
-            {
+            if stored && let Some((publisher, guard, Some(rows))) = forward {
                 published_append::publish_committed_append(
                     &publisher,
                     guard,
@@ -1539,8 +1545,7 @@ impl RefreshTask {
             return Err(e);
         }
 
-        // Rows the table did not keep, counted only once the write succeeded:
-        // a failed refresh changes nothing.
+        // Count superseded rows only after the entire refresh succeeds, including its copies.
         super::superseded::record(&self.dataset_metric_labels, &superseded);
 
         if let (Some(start_time), Some(stat)) = (start_time, &refresh_stat) {
@@ -2030,8 +2035,7 @@ impl RefreshTask {
         };
         let accelerator_schema = self.accelerator.schema();
         let dedup = refresh.versions_by_time.unwrap_or_default();
-        // A synchronized child writes the same rows but cannot read their versions, so
-        // a dataset with one resolves them here, before the rows reach either table.
+        // Synchronized copies read the rows the accelerator kept.
         // The accelerator orders a key's copies by version only against the copies one
         // write holds: a write that replaces the table, or an append it takes as a first
         // load into an empty table. Only the accelerator can say whether it would take
@@ -2040,7 +2044,6 @@ impl RefreshTask {
         // acceleration it is such a load.
         if dedup.versions_resolved_after_write
             && stored_from == StoredRowsFrom::None
-            && self.sink.read().await.synchronized_tables().is_empty()
             && match update.update_type {
                 UpdateType::Overwrite => true,
                 UpdateType::Append => self.accelerator_takes_versioned_append().await,
@@ -4637,7 +4640,7 @@ fn error_chain_matches(error: &dyn std::error::Error, predicate: fn(&str) -> boo
     false
 }
 
-fn inner_err_from_retry_ref(error: &RetryError<super::Error>) -> &super::Error {
+pub(crate) fn inner_err_from_retry_ref(error: &RetryError<super::Error>) -> &super::Error {
     match error {
         RetryError::Permanent(inner_err) | RetryError::Transient { err: inner_err, .. } => {
             inner_err

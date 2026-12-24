@@ -113,7 +113,7 @@ async fn test_cayenne_memory_mode_full_refresh_and_query() -> Result<(), anyhow:
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Full),
                 ..Acceleration::default()
             });
@@ -267,7 +267,7 @@ mod dml {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode,
+            mode: Some(mode),
             refresh_mode: Some(RefreshMode::Full),
             params,
             primary_key: Some("id".to_string()),

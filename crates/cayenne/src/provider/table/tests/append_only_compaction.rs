@@ -1821,12 +1821,11 @@ async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
         .await;
     }
     // The writes' post-write maintenance rebuilds the snapshot manifests under
-    // `compaction_lock`, and a pass that reaches the lock inside that window
-    // declines as `DeclinedLockBusy` before it lists (as in #16128): wait it out.
-    provider
-        .flush_pending_maintenance()
-        .await
-        .expect("the writes' post-write maintenance");
+    // `compaction_lock`, and a rebuild that found the lock held runs again on its
+    // own task once the flush has returned. A pass that reaches the lock inside
+    // either window declines as `DeclinedLockBusy` before it lists (as in
+    // #16128): wait both out.
+    wait_out_maintenance(&provider).await;
     let snapshot_before = provider.get_current_snapshot_id();
     let cfg = provider.context.compaction_picker_config();
     provider
