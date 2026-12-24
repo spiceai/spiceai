@@ -104,7 +104,14 @@ impl Git {
     }
 
     fn parse_git_url(path: &str) -> Result<(String, Option<String>), String> {
-        let path = path.strip_prefix("git:").unwrap_or(path).trim();
+        // The dataset's path has already lost its `git:` connector prefix, so a leading `git://`
+        // is the Git protocol's own scheme.
+        let path = if path.starts_with("git://") {
+            path
+        } else {
+            path.strip_prefix("git:").unwrap_or(path)
+        };
+        let path = path.trim();
         if path.is_empty() {
             return Err("Git path is empty".to_string());
         }

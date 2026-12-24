@@ -1502,16 +1502,22 @@ impl AfterCommit {
             .await
     }
 
-    /// Publish the writes' rows, in the order the writes left them, then send
+    /// Publish the writes' rows, in the order the writes left them. Call only
+    /// once the record holding the writes' changes has committed.
+    pub async fn publish(&self) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        for publish in publishes {
+            publish.run.await;
+        }
+    }
+
+    /// [`Self::publish`] what is not published yet, then send
     /// the deletes in the order they were left, stopping at the first that
     /// fails: a later delete may depend on an earlier one (a staging WAL goes
     /// only after the staged files it describes). Call only once the record
     /// holding the writes' changes has committed.
     pub async fn run(self) {
-        let publishes = std::mem::take(&mut *self.publishes.lock());
-        for publish in publishes {
-            publish.run.await;
-        }
+        self.publish().await;
         let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
         while let Some(delete) = pending.next() {
             if let Err(error) = delete.run.await {
@@ -2413,6 +2419,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`TableStatistics::sketched_files`]). Empty for a metastore that does
     /// not track them.
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
+
+    /// Whether the table's statistics record claims an exact row count that the
+    /// rows of its files, cold files and inlined entries contradict. A table
+    /// without a record claims 0 rows, since its first record counts on from
+    /// there. `false` when the two cannot be compared: while deletions hide
+    /// rows the entries still list, when a file's unknown row count may be the
+    /// difference, and for a metastore that does not compare them.
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let _ = table_id;
+        Ok(false)
+    }
 
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(

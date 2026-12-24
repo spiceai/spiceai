@@ -2775,6 +2775,7 @@ impl CayenneTableProvider {
                 "its batch number {number} is out of range"
             )));
         };
+        self.count_inline_append(rows, ipc_len);
         Ok(AcceptedBatch {
             id,
             committed_position,
