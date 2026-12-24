@@ -280,8 +280,8 @@ pub(crate) fn optimize_lean(
     });
     session.config_mut().options_mut().optimizer.max_passes = max_passes;
     let optimized = optimized?;
-    if has_constant_predicate(&optimized) {
-        return session.optimize(&optimized).map(Optimized::Full);
+    if folds_to_a_constant(&optimized) {
+        return session.optimize(plan).map(Optimized::Full);
     }
     if limit_can_reach_scan(&optimized) {
         return session.optimize(&optimized).map(Optimized::Lookup);
@@ -350,11 +350,12 @@ fn limit_can_reach_scan(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Whether a filter in `plan` still holds a boolean or null constant. The next pass's expression
-/// simplification folds it — `id = 5 AND false` to `false` — and `eliminate_filter` then removes
-/// the filter or turns it into an empty relation. A filter on a boolean column compared with a
+/// Whether a filter in `plan` still holds a boolean or null constant, or has already become an
+/// empty relation. The next pass's expression simplification folds the constant — `id = 5 AND
+/// false` to `false` — `eliminate_filter` then removes the filter or turns it into an empty
+/// relation, and an empty relation takes the nodes above it with it. A filter on a boolean column compared with a
 /// literal also counts; it pays for a pass it did not need rather than risk skipping one.
-fn has_constant_predicate(plan: &LogicalPlan) -> bool {
+fn folds_to_a_constant(plan: &LogicalPlan) -> bool {
     fn holds_constant(predicate: &Expr) -> bool {
         predicate
             .exists(|expr| {
@@ -367,6 +368,7 @@ fn has_constant_predicate(plan: &LogicalPlan) -> bool {
         Ok(match node {
             LogicalPlan::Filter(filter) => holds_constant(&filter.predicate),
             LogicalPlan::TableScan(scan) => scan.filters.iter().any(holds_constant),
+            LogicalPlan::EmptyRelation(_) => true,
             _ => false,
         })
     })
