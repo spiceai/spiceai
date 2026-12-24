@@ -1365,6 +1365,7 @@ impl ExecutorRegistry {
         table: &TableReference,
         schema: &SchemaRef,
         discovered: bool,
+        shared: bool,
     ) -> DataFusionResult<PartitionProviders> {
         let (Ok(connections), Ok(flight_sql_clients)) = (
             self.connections.try_read(),
@@ -1394,6 +1395,7 @@ impl ExecutorRegistry {
                 coverage: coverage.get(&key),
                 current: &current,
                 discovered,
+                shared,
             };
             get_partitions_from_store(
                 &self.accelerations_partition_store,
@@ -1421,6 +1423,11 @@ struct LoadGate<'a> {
     /// Whether the table's partitions come from discovery, so a table without
     /// partition metadata has not been discovered yet.
     discovered: bool,
+    /// Whether the executors share the table's acceleration through one
+    /// location, so an executor whose current process reported the table
+    /// loaded serves any of its partitions, filtered to it, and holds no rows
+    /// only some executors may return.
+    shared: bool,
 }
 
 impl LoadGate<'_> {
@@ -1666,6 +1673,9 @@ fn get_partitions_from_store(
                 return Some((executor_id.as_str(), None));
             };
             let loaded = gate.loaded(executor_id)?;
+            if gate.shared {
+                return Some((executor_id.as_str(), None));
+            }
             let holds_others = loaded.iter().any(|key| {
                 owners
                     .get(key)
@@ -1703,6 +1713,18 @@ fn get_partitions_from_store(
                 .entry(executor_id.clone())
                 .or_default()
                 .push(partition_meta.partition_value.clone());
+        }
+        // On a shared copy, a partition no assigned executor serves yet (its
+        // executor left, or has not reported) is read from every ready one.
+        if !served && gate.is_some_and(|gate| gate.shared) {
+            for executor_id in usable.keys() {
+                served = true;
+                holders.entry(key.clone()).or_default().push(*executor_id);
+                executor_partition_map
+                    .entry((*executor_id).to_string())
+                    .or_default()
+                    .push(partition_meta.partition_value.clone());
+            }
         }
         if served {
             covered.push(partition_meta.partition_value.clone());
@@ -1841,9 +1863,10 @@ impl TablePartitionProvider for FederatedPartitionProvider {
 
     fn get_partitions(
         &self,
-        table: &TableReference,
+        scan: &TableScan,
         schema: &SchemaRef,
     ) -> DataFusionResult<PartitionProviders> {
+        let table = &scan.table_name;
         let (Ok(connections), Ok(flight_sql_clients)) = (
             self.connections.try_read(),
             self.flight_sql_clients.try_read(),
@@ -3043,7 +3066,7 @@ mod tests {
         let table = TableReference::bare("t");
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the table has no partition metadata");
         assert!(
             runtime_datafusion::error::is_partitions_unavailable(&error),
@@ -3057,13 +3080,31 @@ mod tests {
         // An accelerated table whose partitions are not discovered, such as one
         // created by DDL, is read from one executor.
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), false)
+            .resolve_accelerated_partitions(&table, &id_schema(), false, false)
             .expect("a table that is not discovered resolves");
         assert_eq!(partitions.len(), 1);
     }
 
     /// Each executor of a federated table is read for the partitions it serves,
     /// so a scan filtered to them returns none of the rows it holds for others.
+    /// A scan of `table` from a source with no rows.
+    fn scan_of(table: &TableReference) -> TableScan {
+        let source: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(datafusion::datasource::empty::EmptyTable::new(id_schema()));
+        let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
+            table.clone(),
+            datafusion::datasource::provider_as_source(source),
+            None,
+        )
+        .expect("scan")
+        .build()
+        .expect("plan");
+        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = plan else {
+            panic!("a table scan");
+        };
+        scan
+    }
+
     #[tokio::test]
     async fn federated_scans_carry_the_partitions_their_executor_serves() {
         let registry = make_registry().await;
@@ -3090,7 +3131,7 @@ mod tests {
             .expect("assign");
 
         let mut served: Vec<Vec<String>> = FederatedPartitionProvider::from_registry(&registry)
-            .get_partitions(&table, &id_schema())
+            .get_partitions(&scan_of(&table), &id_schema())
             .expect("resolve")
             .into_iter()
             .map(|(_, values)| {
@@ -3216,7 +3257,7 @@ mod tests {
         let table = seed_assigned(&registry, &["executor-1", "executor-1"]).await;
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("no partition is loaded");
         assert!(
             error
@@ -3231,7 +3272,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[0, 1]))]),
         );
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("every partition is loaded");
         assert_eq!(partitions.len(), 1);
     }
@@ -3249,7 +3290,7 @@ mod tests {
         );
 
         registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the loaded partition belongs to an earlier process");
     }
 
@@ -3266,7 +3307,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[0]))]),
         );
         registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("the whole table is loaded");
 
         let store = registry.accelerations_partition_store();
@@ -3279,7 +3320,7 @@ mod tests {
             .await
             .expect("assign partition");
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("the new partition is skipped until it loads");
         assert_eq!(partitions.len(), 1);
 
@@ -3288,7 +3329,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[1]))]),
         );
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("a partition of the complete set is no longer loaded");
         assert!(
             error
@@ -3310,7 +3351,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[0]))]),
         );
         registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("the whole table is loaded");
 
         let store = registry.accelerations_partition_store();
@@ -3328,7 +3369,7 @@ mod tests {
             .await
             .expect("assign partition");
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the replacement has not loaded");
         assert!(
             error
@@ -3355,7 +3396,7 @@ mod tests {
         );
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("executor-1 also holds executor-2's partition");
         assert!(
             error
@@ -3392,7 +3433,7 @@ mod tests {
             .await;
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("no partition has a ready executor");
         assert!(
             error
@@ -3413,7 +3454,7 @@ mod tests {
             .expect("seed partitions");
 
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("a table with no partitions resolves");
         assert!(partitions.is_empty());
     }

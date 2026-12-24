@@ -904,7 +904,7 @@ async fn create_accelerated_iceberg_table(
         dataset_name.clone(),
         runtime_accel.clone(),
         dataset_options.time_column.clone(),
-        df.state_location_check.clone(),
+        df.state_location_check.get().cloned(),
     );
 
     // Create the accelerator engine table (Arrow/DuckDB/SQLite in-memory or file)

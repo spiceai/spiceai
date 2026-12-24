@@ -1,0 +1,74 @@
+name: cluster-object-native-paused-writer
+duration: 103s
+description: >
+  On a cluster of two executors whose CDC Cayenne dataset is in the
+  object-native metastore, the executor holding the dataset's writer lease is
+  frozen (SIGSTOP) while the source keeps changing, as a long pause in the
+  process would leave it: its connections and its lease stay open but it does
+  nothing. The other executor takes the writer lease over once it lapses and
+  keeps the copy current. When the old writer resumes, it is fenced: the lease
+  stays with the new writer, the cluster answers exactly as the source does,
+  with no change lost or applied twice, and a single replication slot remains.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-object-native-paused-writer
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          # Commit each change burst at once, so the replica sees it soon.
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+
+defaults:
+  cluster: { executors: 2 }
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id serial PRIMARY KEY, bal int NOT NULL); INSERT INTO acct (bal) SELECT 1000 FROM generate_series(1, 1000)" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['1000', '1000']] }
+    eventually: 90s
+
+  # Freeze the writer while the source changes; the other executor takes over.
+  - background: { id: inserts, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - background: { id: updates, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }
+  - sleep: 3s
+  - pause-executor: { writer: acct, as: frozen }
+  - wait-writer: { dataset: acct, not: { named: frozen }, timeout: 3m }
+  - sleep: 5s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 120s
+
+  # The old writer resumes while the source still changes, and is fenced.
+  - resume-executors: {}
+  - sleep: 10s
+  - stop-background: { id: inserts }
+  - stop-background: { id: updates }
+  - wait-writer: { dataset: acct, not: { named: frozen }, timeout: 5s }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 120s
+  - query: SELECT id, bal FROM acct
+    eventually: 30s
+  - wait-writer: { dataset: acct, not: { named: frozen }, timeout: 5s }
+
+  - source-query: { src: "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+  # The first writer attached to the slot, and the writer that took over.
+  - assert-log: { executors: sum, count: { 'Created new replication slot|Resuming from existing replication slot': 2 } }

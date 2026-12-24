@@ -93,7 +93,7 @@ pub fn partition_predicate(
 
 /// Define how to get partitions for a given table, and how they are partitioned.
 pub trait TablePartitionProvider: Send + Sync + Debug {
-    /// Get partitions for a given [`TableReference`].
+    /// Get partitions for the table `scan` reads.
     ///
     /// `schema`: The schema of the table locally. Expect all returned [`TableProvider`] to conform to this schema.
     /// Returns pairs of [`TableProvider`] and the partition values (as string key-value maps) that
@@ -104,11 +104,7 @@ pub trait TablePartitionProvider: Send + Sync + Debug {
     ///
     /// Returns an error when the partitions cannot be resolved, for example when no source
     /// is available for one of them.
-    fn get_partitions(
-        &self,
-        table: &TableReference,
-        schema: &SchemaRef,
-    ) -> Result<PartitionProviders>;
+    fn get_partitions(&self, scan: &TableScan, schema: &SchemaRef) -> Result<PartitionProviders>;
 
     /// Whether partitioning should be applied to the given table.
     fn should_partition(&self, tbl: &TableScan) -> bool;
@@ -198,9 +194,7 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
             }
 
             let schema = scan.source.schema();
-            let providers = self
-                .partition_provider
-                .get_partitions(&scan.table_name, &schema)?;
+            let providers = self.partition_provider.get_partitions(scan, &schema)?;
 
             tracing::debug!(
                 "PartitionedTableScanRewrite: {} partitions for '{}' table.",
@@ -463,7 +457,7 @@ mod tests {
     impl TablePartitionProvider for TwoPartitionProvider {
         fn get_partitions(
             &self,
-            _table: &TableReference,
+            _scan: &TableScan,
             _schema: &SchemaRef,
         ) -> Result<PartitionProviders> {
             let p1: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::clone(&self.schema)));
@@ -498,11 +492,12 @@ mod tests {
     impl TablePartitionProvider for UnavailablePartitionProvider {
         fn get_partitions(
             &self,
-            table: &TableReference,
+            scan: &TableScan,
             _schema: &SchemaRef,
         ) -> Result<PartitionProviders> {
             Err(DataFusionError::Plan(format!(
-                "no source is available for {table}"
+                "no source is available for {}",
+                scan.table_name
             )))
         }
 
@@ -913,7 +908,7 @@ mod tests {
     impl TablePartitionProvider for WholeTableSources {
         fn get_partitions(
             &self,
-            _table: &TableReference,
+            _scan: &TableScan,
             _schema: &SchemaRef,
         ) -> Result<PartitionProviders> {
             let serving = |region: Option<&str>| {

@@ -1215,6 +1215,10 @@ pub(super) mod tests {
             self.inner.recreate_awaits_writer(source)
         }
 
+        fn executors_share(&self, source: &dyn AccelerationSource) -> bool {
+            self.inner.executors_share(source)
+        }
+
         async fn shared_location_id(
             &self,
             source: &dyn AccelerationSource,

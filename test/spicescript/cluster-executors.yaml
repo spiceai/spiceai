@@ -6,8 +6,10 @@ description: >
   and accelerated into Cayenne, as PostgreSQL does; while one executor is
   killed a concurrent reader gets either the right answer or an error, never
   a wrong one; the survivor alone then answers every query right, and so do
-  both once the killed executor is back. (Losing an executor of a Cayenne
-  acceleration answers empty: known-failing/cluster-operations/cluster-executor-loss-cayenne.yaml.)
+  both once the killed executor is back, also for a Cayenne acceleration the
+  executors share in the object-native metastore. (Losing an executor of a
+  Cayenne acceleration in the SQLite metastore answers empty:
+  known-failing/cluster-operations/cluster-executor-loss-cayenne.yaml.)
   User SQL cannot call `executor_table()`, which only the scheduler may send
   to an executor. A scheduler with its state in an object store starts with
   an unpartitioned Cayenne acceleration and a disabled one, is ready, and
@@ -27,7 +29,7 @@ variants:
       t: { acceleration: { enabled: true, engine: cayenne, mode: file } }
     spicepod:
       runtime:
-        state:
+        state: &lake-state
           location: s3://${sources.lake.bucket}/state/
           params:
             s3_endpoint: ${sources.lake.endpoint}
@@ -36,6 +38,15 @@ variants:
             s3_key: ${sources.lake.key}
             s3_secret: ${sources.lake.secret}
             allow_http: 'true'
+  # The partitioned acceleration in the object-native Cayenne metastore, which
+  # the executors share through the state location (#16205): it also runs the
+  # executor kill, which the survivor serves from the shared copy.
+  object-native:
+    datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id } } }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: *lake-state
 
 spicepod:
   version: v1
@@ -110,27 +121,30 @@ steps:
       concurrency: 2
       query: SELECT count(*) AS n, sum(d) AS total FROM t
       expect: { n: '5000' }
-    only: federated
+    only: [federated, object-native]
   - query: SELECT count(*) AS n FROM t
     consistently: 5s
-    only: federated
+    only: [federated, object-native]
   - kill-executor: 1
-    only: federated
+    only: [federated, object-native]
   - query: SELECT count(*) AS n FROM t
     eventually: 60s
-    only: federated
+    only: [federated, object-native]
   - query: SELECT count(*) AS n FROM t
     consistently: 10s
   # Errors while the scheduler notices the loss are allowed; wrong answers are not.
-    only: federated
+    only: [federated, object-native]
   - stop-background: { id: reader, allow: ['^[45][0-9][0-9] '] }
-    only: federated
+    only: [federated, object-native]
   - corpus: corpus/cluster.sql
-    only: federated
+    only: [federated, object-native]
   - start-executors: {}
-    only: federated
+    only: [federated, object-native]
   - query: SELECT count(*) AS n FROM t
     eventually: 60s
-    only: federated
+    only: [federated, object-native]
   - corpus: corpus/cluster.sql
-    only: federated
+    only: [federated, object-native]
+  # The executors share each acceleration rather than falling back to SQLite.
+  - assert-log: { lacks: 'SQLite Cayenne metastore|does not support cluster mode', executors: true }
+    only: object-native

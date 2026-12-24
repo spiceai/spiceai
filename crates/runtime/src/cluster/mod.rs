@@ -2669,6 +2669,14 @@ async fn executor_bind_app(
             .map(|state| state.location.clone()),
     );
     let secret_store_names: Vec<String> = app_def.secrets.iter().map(|s| s.name.clone()).collect();
+    let state = app_def.runtime.state.clone();
+    rt.set_cayenne_vnext(
+        app_def
+            .runtime
+            .params
+            .get(crate::builder::CAYENNE_VNEXT_PARAM)
+            .is_some_and(|value| value == "enabled"),
+    );
     *rt.app.write().await = Some(app_def);
     rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
 
@@ -2681,6 +2689,12 @@ async fn executor_bind_app(
     let expander = Box::new(ClusterSecretExpanderImpl::new(secrets_cluster_client));
     *rt.secrets.write().await =
         Secrets::new_for_cluster_executor(expander, executor_id, secret_store_names);
+
+    // Datasets that keep state in `runtime.state.location` wait for its check,
+    // which reads the location through the secrets bound above.
+    if let Some(state) = &state {
+        crate::state_location::install_executor_check(rt, state);
+    }
 
     // Published once the scheduler's secrets are bound, which the log exporter
     // resolves its header templates through, and before the components below

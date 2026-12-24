@@ -42,6 +42,22 @@ use crate::status::{ComponentStatus, RuntimeStatus};
 /// The status key readiness waits on until the check passes.
 pub(crate) const STATUS_KEY: &str = "state_location:runtime.state";
 
+/// The startup check the runtime and its `DataFusion` share. It is set when the
+/// runtime is built from a Spicepod with `runtime.state`, or, on a cluster
+/// executor, when the scheduler's Spicepod arrives with one.
+pub(crate) type SharedCheck = Arc<std::sync::OnceLock<Arc<StateLocationCheck>>>;
+
+/// Installs and starts the check of `state` on a cluster executor, which is built
+/// without a Spicepod and learns `runtime.state` from the scheduler. Datasets
+/// that keep state in the location wait for the check before opening it. Does
+/// nothing when this runtime already has a check.
+pub(crate) fn install_executor_check(rt: &Runtime, state: &RuntimeState) {
+    let check = StateLocationCheck::new(&state.location);
+    if rt.state_location_check.set(Arc::clone(&check)).is_ok() {
+        spawn_check(rt, state.clone(), check);
+    }
+}
+
 /// Spawns the startup check of `state` on `rt`.
 pub(crate) fn spawn_check(rt: &Runtime, state: RuntimeState, check: Arc<StateLocationCheck>) {
     let status = rt.status();

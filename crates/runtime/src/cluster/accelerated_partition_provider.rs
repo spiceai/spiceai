@@ -25,7 +25,7 @@ use app::App;
 use tokio::sync::RwLock;
 
 use arrow::datatypes::SchemaRef;
-use datafusion::{catalog::TableProvider, common::TableReference, datasource::DefaultTableSource};
+use datafusion::{common::TableReference, datasource::DefaultTableSource};
 use datafusion_expr::TableScan;
 use runtime_cluster::ExecutorRegistry;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
@@ -65,8 +65,8 @@ impl AcceleratedPartitionProvider {
     }
 }
 
-/// Whether `table_provider` is (or wraps) an [`AcceleratedTable`] whose rows the executors
-/// hold. A node-local table, such as `runtime.local_task_history`, holds this node's own rows
+/// The [`AcceleratedTable`] `table_provider` is or wraps, when the executors hold its rows.
+/// A node-local table, such as `runtime.local_task_history`, holds this node's own rows
 /// and is read where it is.
 ///
 /// The registered provider for an accelerated dataset is decorated depending on its
@@ -77,34 +77,111 @@ impl AcceleratedPartitionProvider {
 /// them — otherwise the coordinator skips partition distribution and silently
 /// federates the read to the source. [`find_concrete_table_provider`] already knows
 /// how to unwrap every such decorator.
-fn is_accelerated_table_provider(table_provider: &Arc<dyn TableProvider>) -> bool {
+fn executor_held_table(scan: &TableScan) -> Option<&AcceleratedTable> {
+    let default = scan.source.downcast_ref::<DefaultTableSource>()?;
     spice_table::find_layer::<AcceleratedTable>(
-        table_provider.as_ref(),
+        default.table_provider.as_ref(),
         spice_table::LayerWalk::Read,
     )
-    .is_some_and(|table| !table.is_node_local())
+    .filter(|table| !table.is_node_local())
 }
 
 impl TablePartitionProvider for AcceleratedPartitionProvider {
     fn should_partition(&self, tbl: &TableScan) -> bool {
-        let Some(default) = tbl.source.downcast_ref::<DefaultTableSource>() else {
-            return false;
-        };
-        is_accelerated_table_provider(&default.table_provider)
+        executor_held_table(tbl).is_some()
     }
 
     fn get_partitions(
         &self,
-        table: &TableReference,
+        scan: &TableScan,
         schema: &SchemaRef,
     ) -> datafusion::error::Result<PartitionProviders> {
-        Ok(self
+        let table = &scan.table_name;
+        // On a copy the executors share, every executor holds every partition's
+        // rows, so each scan keeps the filter for the partitions it reads.
+        // Otherwise an executor holds only its assigned partitions, and the
+        // filters are redundant and expensive to evaluate per row.
+        let shared = executor_held_table(scan).is_some_and(AcceleratedTable::executors_share);
+        let discovered = self.is_discovered(table);
+        let providers = self
             .registry
-            .resolve_accelerated_partitions(table, schema, self.is_discovered(table))?
+            .resolve_accelerated_partitions(table, schema, discovered, shared)?;
+        if shared {
+            if !discovered {
+                return Ok(providers);
+            }
+            return Ok(providers
+                .into_iter()
+                .map(|(provider, values)| {
+                    (
+                        provider,
+                        values.into_iter().map(discovered_value_as_sql).collect(),
+                    )
+                })
+                .collect());
+        }
+        Ok(providers
             .into_iter()
-            // Executors only materialize data for their assigned partitions; bucket filters are
-            // redundant and expensive to evaluate per-row.
             .map(|(provider, _)| (provider, vec![]))
             .collect())
+    }
+}
+
+/// A discovered partition value as the SQL the partition filter reads. Discovery
+/// records each value as the text it displays as (`us-east`, `42`), and an executor
+/// loads a partition by comparing its expression with that text as a string
+/// literal; a quoted literal, which the filter casts to the expression's type,
+/// selects the same rows on the scheduler.
+fn discovered_value_as_sql(
+    value: runtime_cluster::PartitionValue,
+) -> runtime_cluster::PartitionValue {
+    value
+        .into_iter()
+        .map(|(expression, text)| {
+            let sql = text.map(|text| format!("'{}'", text.replace('\'', "''")));
+            (expression, sql)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::DFSchema;
+    use datafusion::prelude::SessionContext;
+    use runtime_datafusion::analyzer_rule::partition_predicate;
+
+    use super::discovered_value_as_sql;
+
+    /// The filter built from a discovered value selects the rows the executor's
+    /// load filter (`expression = '<text>'`) selects: text, with a quote in it,
+    /// and an integer partition key read back from its text. A NULL stays NULL.
+    #[test]
+    fn a_discovered_value_filters_as_its_text() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, true),
+        ]));
+        let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
+        let ctx = SessionContext::new();
+        let parse = |sql: &str| ctx.parse_sql_expr(sql, &df_schema);
+        let filter = |expression: &str, text: Option<&str>| {
+            let value = discovered_value_as_sql(
+                [(expression.to_string(), text.map(str::to_string))].into(),
+            );
+            partition_predicate(&value, &df_schema, parse)
+                .expect("predicate")
+                .expect("one predicate")
+                .to_string()
+        };
+        assert_eq!(filter("region", Some("a")), "region = Utf8(\"a\")");
+        assert_eq!(
+            filter("region", Some("o'brien")),
+            "region = Utf8(\"o'brien\")"
+        );
+        assert_eq!(filter("id", Some("42")), "id = CAST(Utf8(\"42\") AS Int64)");
+        assert_eq!(filter("region", None), "region IS NULL");
     }
 }

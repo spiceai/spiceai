@@ -61,7 +61,7 @@ type DatafusionConfigurationCallback = fn(&mut DataFusion);
 const CAYENNE_FOOTER_CACHE_MB_PARAM: &str = "cayenne_footer_cache_mb";
 /// Puts new file-mode Cayenne datasets on the object-native metastore; read by
 /// the Cayenne accelerator.
-const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
+pub(crate) const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
 const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
 /// The size in MiB of the Cayenne warm tier for data in an `s3://`
 /// `runtime.state.location`; read by the Cayenne accelerator.
@@ -792,7 +792,11 @@ impl RuntimeBuilder {
         }
 
         let mut df = df_builder.build_async().await?;
-        df.state_location_check.clone_from(&state_location_check);
+        let shared_state_location_check = crate::state_location::SharedCheck::default();
+        if let Some(check) = &state_location_check {
+            let _ = shared_state_location_check.set(Arc::clone(check));
+        }
+        df.state_location_check = Arc::clone(&shared_state_location_check);
 
         if let Some(callback) = self.datafusion_configuration_fn {
             callback(&mut df);
@@ -861,11 +865,13 @@ impl RuntimeBuilder {
             telemetry_config: self.telemetry_config,
             http_api: self.http_api,
             snapshot_sources: Arc::default(),
-            state_location_check: state_location_check.clone(),
-            cayenne_vnext: spicepod_rt
-                .params
-                .get(CAYENNE_VNEXT_PARAM)
-                .is_some_and(|value| value == "enabled"),
+            state_location_check: shared_state_location_check,
+            cayenne_vnext: Arc::new(std::sync::atomic::AtomicBool::new(
+                spicepod_rt
+                    .params
+                    .get(CAYENNE_VNEXT_PARAM)
+                    .is_some_and(|value| value == "enabled"),
+            )),
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {

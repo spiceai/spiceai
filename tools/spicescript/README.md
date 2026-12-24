@@ -391,18 +391,20 @@ the connection fail, as it would posting to `spiced` directly.
 | `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. `times: n` refreshes n times in a row and prints the [latency](#latency) of each, from the trigger until it is seen finished (polled every 10 ms); `drive: { <source>: <sql> }` beside it runs a statement on the source before each, untimed, `${i}` in it the refresh's number, so each refresh has new rows to load. |
 | `explain: <sql>` | `EXPLAIN` (`analyze: true`), requiring `contains:` fragments or the absence of `omits:` ones. |
 | `assert-status: { dataset, status, message-contains, ready, has, lacks, fields }` | Check a dataset's status from `/v1/datasets`; `fields: { writer: '${instances.a.id}' }` requires fields to equal these strings. |
-| `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
+| `assert-log: { contains, lacks, count, clean, allow, executors, executor }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. `executors: true` also checks each cluster executor's log, every one of which must pass the same checks (on a cluster the instance's own log is the scheduler's). `executors: sum` checks the executors' logs taken together instead, so a `count` counts the matching lines of all of them. `executor: <executor>` checks one executor's log instead (see [Executors](#executors)). |
 | `assert-files: { contains, lacks, lacks-dirs, unchanged-since }` | Check files under the instance's directory, by path relative to it (files only, not empty directories); `lacks-dirs` checks directories, empty ones included, as `<path>/`; `unchanged-since: <id>` requires every file a `mark-files: <id>` recorded to still be there with the same contents (files added since are allowed). |
 | `wipe-instance-dir: { keep }` | Delete everything `spiced` wrote in the instance's directory (`.spice/`, data and metastore files), as if the instance had lost its disk, keeping the spicepod, `spiced.log` and the `keep` paths (relative to the directory, such as a local state location). Refused while `spiced` or an executor runs; put `stop` or `kill-spiced` before it. |
 | `assert-objects: { source, prefix, contains, min, max, last-max-bytes }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). `last-max-bytes` also requires the last matching key in key order to be at most that many bytes: the newest of objects named by a zero-padded number, such as a Cayenne log's `checkpoints/<commit>`. |
 | `sample-objects: { source, prefix, contains, every, for, max-objects, max-bytes }` | Sample the count and total bytes of the objects under a prefix every `every` for `for` (at least six samples), as a series printed with the step. Fails when a sample is over `max-objects` or `max-bytes`, or when the series trends upward: the peak of its last third is more than a quarter (and at least one) above the peak of its middle third. Pair it with a `background` writer for a fixed-rate run. |
 | `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. `spiced` allows 1,200 scrapes a minute, and `wait-metric` scrapes every 50 ms. A scrape `spiced` refuses (`429`) waits out `Retry-After` and scrapes again, for up to 90 s, even past a shorter `timeout:`; any other failure status fails the step rather than reading as a scrape with no series. |
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
-| `wait-metric: { name, labels, above \| below \| increases \| increased-by \| increased-at-most \| absent, since, timeout, drive }` | Wait for a series to meet a condition. `increases: true` waits for the series to rise above its value at `mark-metrics: since`, an absent series there counting as 0 (or above its value when the step started); `increased-by: n` waits for a rise of exactly `n` since `mark-metrics: since` (or since the step started); `increased-at-most: n` checks once that the series rose by at most `n` since its required `since` mark, an absent series counting as 0 at either end; `absent: true` waits until no matching series is published. Rise conditions print the rise beside the value (`reads = 14 (+4 since \`mark-metrics: before\`)`). `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time; `increased-at-most` takes none. |
+| `wait-metric: { name, labels, executor, above \| below \| increases \| increased-by \| increased-at-most \| absent, since, timeout, drive }` | Wait for a series to meet a condition. `increases: true` waits for the series to rise above its value at `mark-metrics: since`, an absent series there counting as 0 (or above its value when the step started); `increased-by: n` waits for a rise of exactly `n` since `mark-metrics: since` (or since the step started); `increased-at-most: n` checks once that the series rose by at most `n` since its required `since` mark, an absent series counting as 0 at either end; `absent: true` waits until no matching series is published. Rise conditions print the rise beside the value (`reads = 14 (+4 since \`mark-metrics: before\`)`). `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time; `increased-at-most` takes none. `executor: <executor>` reads only that cluster executor's series from the scheduler's `/metrics?scope=cluster`, which labels them with the executor's `SPICE_INSTANCE_ID` as `node_id` and with `node_role: executor` (see [Executors](#executors)); its `since` mark must be taken on that instance after its executors started (`mark-metrics` then also records the cluster scrape). |
 | `background: { id, query \| source-exec \| lag \| otlp-logs \| otlp-metrics, concurrency, every, expect, measure }` | Loop a query or a source write until `stop-background: <id>`. `otlp-logs: { exports, records }` instead sends `exports` OTLP/HTTP log exports (JSON, to `/v1/logs`) of `records` records each, shared out among the `concurrency` loops; each record's body is `<variant>/<id>/<export>/<record>`, unique in the script. Its `stop-background` waits for all of them (up to 10 min) instead of stopping them, and fails on any export not accepted unless `allow` or `known` matches its error (a `known` match still fails the step, with the known-failure message), so without them a passing one means the instance acknowledged exactly `exports` x `records` records. It then sets `${captured.<id>_acked_records}` (records acknowledged) and `${captured.<id>_acked_exports}` (the acknowledged exports' numbers, comma-separated, `-1` for none) for later checks. `otlp-metrics: { exports, points }` sends OTLP/HTTP metric exports (JSON, to `/v1/metrics`) the same way, each one gauge named `<variant>/<id>/<export>` with `points` data points numbered by their `point` attribute, and sets `${captured.<id>_acked_points}` instead of `_acked_records`. `expect: { column: value }` is an invariant every answer must keep. `measure: <column>` (or `{ column, below }`) samples a numeric column of every answer of a `query`; `stop-background` prints the samples' count, P99, P99.9 (each `n/a` below 1,000 and 10,000 samples, as for latencies) and maximum, and fails when one reached `below`. `${round}` counts iterations, and `${now_us}` is the host's time in microseconds as each starts, for a writer to stamp rows with. `lag: <sql>` polls Spice every `every` for [change lag](#change-lag). |
 | `stop-background: { id, allow, known, expect-samples, writer }` | For an `http` step's `background`, wait for its response and check it. Otherwise stop it; fails on any error not matching `allow`. `known` patterns name a known defect, for a known-failing script: an error matching one is set aside like an allowed one, so any other error still fails the step first, and when there is no other, the step fails once with `<n> of <m> iterations failed with the known failure; first: …`, which its ledger entry records. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled, and `writer: <id>` a background stopped before it whose iteration latencies it prints. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
-| `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
+| `kill-executor: <executor>`, `start-executors: {}`, `add-executor: {}` | Cluster: kill an executor, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
+| `pause-executor: <executor>`, `resume-executors: {}` | Cluster: freeze an executor where it is (SIGSTOP, or `docker pause` for a container), as a long pause in the process would: it keeps its connections and leases and does nothing until `resume-executors` lets every paused executor run again. A `kill-executor`, `stop` or the run's end lets a paused executor go first. |
+| `wait-writer: { dataset, not, timeout }` | Cluster, object-native metastore: wait (2 minutes by default) until a running executor that is not paused holds the dataset's writer lease and, with `not: <executor>`, is not that one. |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
 | `slt-setup` / `slt: { file, source }` | Run a sqllogictest file: statements on the source, then its queries through Spice against the recorded answers. |
 | `tlp: { table, seed, queries, depth, aggregate, oracle, avoid }` | Ternary logic partitioning over random predicates. |
@@ -576,8 +578,9 @@ and counts as one more process toward `--jobs`.
 
 Steps reach the sidecar, as the application would, except the ones that
 start, stop or wait on processes (`start`, `stop`, `kill-spiced`, `restart`,
-`upgrade`, `wait-ready`, `kill-executor`, `start-executors`,
-`add-executor`, `edit-spicepod`), which reach the upstream and keep their
+`upgrade`, `wait-ready`, `kill-executor`, `pause-executor`,
+`resume-executors`, `wait-writer`, `start-executors`, `add-executor`,
+`edit-spicepod`), which reach the upstream and keep their
 meaning there:
 
 | Step | With a sidecar |
@@ -586,7 +589,7 @@ meaning there:
 | `stop` | Stops the sidecar, then the upstream. |
 | `kill-spiced` | Kills the upstream; the sidecar keeps running, as an application's would. |
 | `restart`, `upgrade` | Restart the upstream under the running sidecar, then start the sidecar if a `stop` stopped it. |
-| `kill-executor`, `start-executors`, `add-executor` | Act on the upstream's executors. |
+| `kill-executor`, `pause-executor`, `resume-executors`, `wait-writer`, `start-executors`, `add-executor` | Act on the upstream's executors. |
 
 A query's `sends`, `keeps` and `plan-*` checks read the plan of the
 `spiced` the query reaches: through a sidecar, the sidecar's, which sends its
@@ -652,7 +655,8 @@ instance (`on:` chooses).
   before its next query, as a retrying application would, and keeps its
   connection, which reconnects by itself.
 - **Faults** are steps (`start`, `stop`, `kill-spiced`, `restart`,
-  `upgrade`, `wait-ready`, `kill-executor`, `start-executors`,
+  `upgrade`, `wait-ready`, `kill-executor`, `pause-executor`,
+  `resume-executors`, `start-executors`,
   `add-executor`, `start-source`, `stop-source`, `pause-source`,
   `unpause-source`) with an `at:` offset, run in order of `at` (or once the
   one before finishes), on the instance as the steps around the load see it;
@@ -1029,6 +1033,30 @@ For a `files` source a spec also takes `format: parquet|csv`, `files: N` and
 from the table's seed and the column's name. So every instance and machine
 gets the same rows, and adding a column leaves the others unchanged. The
 runner loads them in bulk (`COPY` on PostgreSQL, multi-row `INSERT` elsewhere).
+
+### Executors
+
+A step that acts on one cluster executor names it as:
+
+- `<n>` or `{ index: <n> }`: its position, from 0;
+- `{ writer: <dataset> }`: the executor holding the dataset's writer lease in
+  the object-native metastore, read from the lease in a `file://`
+  `runtime.state.location`, where the runner names each executor's identity
+  `<instance>-executor-<n>`;
+- `{ replica: <dataset> }`: the first running executor, not paused, that does
+  not hold that lease;
+- `{ named: <name> }`: the executor an earlier `kill-executor` or
+  `pause-executor` named with `as: <name>`, such as the writer before its lease
+  moved.
+
+A role is read when the step runs. For example, a paused writer's fencing:
+
+```yaml
+- pause-executor: { writer: acct, as: frozen }
+- wait-writer: { dataset: acct, not: { named: frozen }, timeout: 3m }
+- resume-executors: {}
+- assert-log: { executor: { named: frozen }, lacks: 'panicked' }
+```
 
 ## Writing a script
 

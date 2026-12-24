@@ -1168,6 +1168,20 @@ pub trait DataAccelerator: Send + Sync {
     /// a wrapper forwards it.
     fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool;
 
+    /// Whether the executors of a cluster share `source`'s acceleration through
+    /// one location, each able to serve any of its partitions: one executor
+    /// writes all of it ([`Self::writer_role`]) and the others serve it as
+    /// replicas. A scheduler then reads each partition from a ready executor
+    /// with a filter for that partition, and an executor keeps the dataset's
+    /// `partition_by` instead of loading its assigned partitions into a table
+    /// of its own. `false` when each executor keeps the partitions assigned to
+    /// it in an acceleration only it reads.
+    ///
+    /// Decided from the configuration alone, so a scheduler, which opens no
+    /// acceleration, decides it as its executors do. No default, so every
+    /// engine states which it is; a wrapper forwards it.
+    fn executors_share(&self, source: &dyn AccelerationSource) -> bool;
+
     /// The identity of the location through which `source`'s acceleration is
     /// shared with other instances, when it is: the same for every instance on
     /// that location however it reaches it, and different for any other

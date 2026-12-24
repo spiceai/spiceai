@@ -1321,11 +1321,12 @@ mod tests {
     impl runtime_datafusion::analyzer_rule::TablePartitionProvider for Partitions {
         fn get_partitions(
             &self,
-            table: &datafusion::common::TableReference,
+            scan: &datafusion::logical_expr::TableScan,
             _schema: &datafusion::arrow::datatypes::SchemaRef,
         ) -> datafusion::error::Result<runtime_datafusion::analyzer_rule::PartitionProviders>
         {
-            let provider = futures::executor::block_on(self.ctx.table_provider(table.clone()))?;
+            let provider =
+                futures::executor::block_on(self.ctx.table_provider(scan.table_name.clone()))?;
             Ok(self
                 .regions
                 .iter()
