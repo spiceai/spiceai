@@ -12,7 +12,8 @@ version.workspace = true
 autotests = false
 
 [dependencies]
-llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "75f065a6a4942bef1b1bf5bdef459102c98204e1" } # branch: spiceai-v1.1.0 (tag v1.1.0-spiceai.1, the merge of spiceai/llama.cpp#49: upstream v1.1.0)
+aho-corasick = "1.1.4"
+llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "1d1d48874943d128ee77dc72fb9cef256822eef8" } # branch: spiceai-v1.2.0 (spiceai/llama.cpp#56)
 snafu.workspace = true
 tracing.workspace = true
 

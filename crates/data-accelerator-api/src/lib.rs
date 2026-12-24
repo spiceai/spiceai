@@ -72,7 +72,10 @@ pub use planning::{
     AccelerationRead, AccelerationReadLookup, CayenneOptimizerRules, EnginePhysicalCodec,
     LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
-pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
+pub use store::{
+    AcceleratedStore, EngineTransaction, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch,
+    StagedBatchForm, StagedRowsBound, TransactionCommitError,
+};
 
 pub mod keep_first;
 pub mod pk_write_guard;
@@ -102,14 +105,14 @@ pub use runtime_acceleration::BootstrapStatus;
 pub use types::{AccelerationSource, AcceleratorEngineRegistry};
 
 /// The Cayenne engine's runtime-level settings.
-///
-/// Fields are named for the `runtime.params` key they come from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CayenneRuntimeConfig {
     /// `runtime.params.cayenne_footer_cache_mb`: how much the engine may spend on its
     /// Vortex footer-metadata cache. `None` when the operator set none, which is distinct
     /// from `Some(0)` — no footer cache at all.
     pub footer_cache_mb: Option<usize>,
+    /// Compression for disk spills in Cayenne maintenance sessions.
+    pub spill_compression: datafusion::config::SpillCompression,
     /// The cluster membership of the `spiced` process, from `--role`: `None` for a
     /// server or sidecar.
     pub cluster_role: Option<runtime_component::ClusterRole>,
@@ -566,10 +569,45 @@ impl AcceleratorEngineRegistry {
     }
 }
 
+/// Availability of a dataset's stored schema and key on a replicated state location.
+#[derive(Debug)]
+pub enum StoredReplicaTable {
+    /// The dataset's acceleration is not on a replicated copy.
+    NotReplicated,
+    /// The catalog or table has not arrived. Carries the writer and copy addresses.
+    NotArrived {
+        recorded_address: Arc<str>,
+        configured_address: String,
+    },
+    /// The table's Arrow schema and primary key column names, with the writer's address.
+    Present {
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+        recorded_address: Arc<str>,
+    },
+}
+
+#[derive(Debug, Snafu)]
+pub enum StoredReplicaTableError {
+    #[snafu(display("This accelerator does not support reading a replicated table definition"))]
+    Unsupported,
+    /// The state location is still being checked. Retry bootstrap once its role is known.
+    #[snafu(display("{source}"))]
+    StateLocationCheck {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[snafu(display("Failed to read the replicated table definition: {source}"))]
+    Storage {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
 /// Which instance writes an acceleration shared with other instances, and
 /// when it must be reopened; see [`DataAccelerator::writer_role`].
 #[derive(Clone, Debug)]
 pub struct WriterRole {
+    /// Where the writer keeps its state when this instance serves a replicated copy.
+    pub read_replica_of: Option<Arc<str>>,
     /// `true` while this instance writes the acceleration.
     pub writes: tokio::sync::watch::Receiver<bool>,
     /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
@@ -607,11 +645,23 @@ pub struct EngineConfig<'a> {
     pub runtime_params: &'a HashMap<String, String>,
     pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
     pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+    /// Bytes the engine's process-wide scan caches may hold together. The
+    /// runtime counts them in the memory it reserves for the engine.
+    pub scan_cache_budget_bytes: u64,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Read the schema and primary key recorded with a dataset on a copy, without
+    /// consulting the source or attempting to create the table. `declared_from`
+    /// is the literal `from` in the Spicepod.
+    async fn stored_replica_table(
+        &self,
+        source: &dyn AccelerationSource,
+        declared_from: &str,
+    ) -> Result<StoredReplicaTable, StoredReplicaTableError>;
+
     /// Whether this exact provider is native storage whose read-only physical
     /// scan preparation can be repeated before execution. The caller must also
     /// establish that the whole plan consists of one such scan and pure operations.
@@ -1070,6 +1120,30 @@ pub trait DataAccelerator: Send + Sync {
         }))
     }
 
+    /// Make the next table this engine creates for `source` take the table
+    /// over from `previous`, which keeps serving the dataset until the runtime
+    /// registers the new table in its place: writes still running through
+    /// `previous` end before the new table reads the stored state, and
+    /// `previous` refuses the writes sent to it afterwards, before they change
+    /// anything, for their senders to send again. Hold the returned guard
+    /// until the new table is created; dropped before, the next table created
+    /// takes nothing over.
+    ///
+    /// Without it, a write that commits through `previous` after the new
+    /// table read the stored state is stored and acknowledged, but not in what
+    /// the new table serves.
+    ///
+    /// The default takes nothing over, which suits an engine whose tables keep
+    /// nothing of the stored state in memory. A wrapper around an engine must
+    /// forward this to it.
+    fn hand_over_to_next_table(
+        &self,
+        _source: &dyn AccelerationSource,
+        _previous: &Arc<dyn TableProvider>,
+    ) -> Box<dyn Any + Send + Sync> {
+        Box::new(())
+    }
+
     /// Perform the engine's maintenance after a snapshot was restored and
     /// `provider` serves it: after the initial provider is installed, and after
     /// each reload's replacement is swapped in — never before a swap, since the
@@ -1287,15 +1361,12 @@ impl AcceleratorExternalTableBuilder {
     /// Returns an error if the accumulated acceleration settings are invalid for the
     /// selected engine.
     pub fn build(self) -> Result<CreateExternalTable> {
-        let mut options: HashMap<String, String> = self
-            .options
-            .map(|x| x.to_secret_map())
-            .map(|x| {
+        let mut options: HashMap<String, String> =
+            self.options.map(|x| x.to_secret_map()).map_or_default(|x| {
                 x.into_iter()
                     .map(|(k, v)| (k, v.expose_secret().to_string()))
                     .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+            });
 
         options.insert("data_directory".to_string(), spice_data_base_path());
 

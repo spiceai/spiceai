@@ -43,6 +43,7 @@ use cayenne::metadata::{
 use cayenne::metastore::object_native::{
     NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneContext, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::common::TableReference;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -94,6 +95,39 @@ struct InstanceState {
     writes_only: AtomicBool,
     /// Every request sent, as `<op> <path>`.
     steps: parking_lot::Mutex<Vec<String>>,
+    /// A put that waits before it is sent, as a slow request does.
+    held: parking_lot::Mutex<Option<HeldPut>>,
+}
+
+/// The next put whose path contains `pattern` waits until `release` is notified.
+#[derive(Debug)]
+struct HeldPut {
+    pattern: &'static str,
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+/// The test's side of a [`HeldPut`].
+struct PutGate {
+    reached: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl PutGate {
+    /// Whether the held put arrived within 30 s.
+    async fn reached(&mut self) -> bool {
+        let Some(reached) = self.reached.take() else {
+            return false;
+        };
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .is_ok_and(|reached| reached.is_ok())
+    }
+
+    /// Let the held put go on: it is sent, or refused if the instance died.
+    fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// Whether a request only reads.
@@ -102,6 +136,20 @@ fn is_read(op: &str) -> bool {
 }
 
 impl InstanceState {
+    /// What a put of `path` waits for first, if it is the held one.
+    fn hold(&self, path: &str) -> Option<Arc<tokio::sync::Notify>> {
+        let mut held = self.held.lock();
+        if !held
+            .as_ref()
+            .is_some_and(|held| path.contains(held.pattern))
+        {
+            return None;
+        }
+        let held = held.take()?;
+        let _ = held.reached.send(());
+        Some(held.release)
+    }
+
     fn admit(&self, op: &str, path: &str) -> object_store::Result<()> {
         let counted = !(is_read(op) && self.writes_only.load(Ordering::SeqCst));
         if self.dead.load(Ordering::SeqCst)
@@ -133,7 +181,24 @@ impl Instance {
                 dead: AtomicBool::new(false),
                 writes_only: AtomicBool::new(false),
                 steps: parking_lot::Mutex::new(Vec::new()),
+                held: parking_lot::Mutex::new(None),
             }),
+        }
+    }
+
+    /// Hold the next put whose path contains `pattern` until the returned gate
+    /// releases it.
+    fn hold_next_put(&self, pattern: &'static str) -> PutGate {
+        let (reached, reached_receiver) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.state.held.lock() = Some(HeldPut {
+            pattern,
+            reached,
+            release: Arc::clone(&release),
+        });
+        PutGate {
+            reached: Some(reached_receiver),
+            release,
         }
     }
 
@@ -208,6 +273,9 @@ impl ObjectStore for Instance {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if let Some(release) = self.state.hold(location.as_ref()) {
+            release.notified().await;
+        }
         self.state.admit("put", location.as_ref())?;
         self.inner.put_opts(location, payload, opts).await
     }
@@ -618,6 +686,18 @@ impl Location {
         config: &VortexConfig,
         retention: Vec<datafusion::logical_expr::Expr>,
     ) -> Process {
+        self.open_with_options(config, retention, InlineDeletionVectors::default())
+            .await
+    }
+
+    /// [`Self::open_with_retention`], with `deletion_vectors` choosing whether a
+    /// small deletion vector rides in the record or is its own object.
+    async fn open_with_options(
+        &self,
+        config: &VortexConfig,
+        retention: Vec<datafusion::logical_expr::Expr>,
+        deletion_vectors: InlineDeletionVectors,
+    ) -> Process {
         let (instance, store) = stack(&self.bottom);
         let catalog = Arc::new(
             ObjectNativeCatalog::open_or_create_at_with_config(
@@ -634,6 +714,7 @@ impl Location {
         let table = Arc::new(
             self.builder(store, &catalog, &ctx, config)
                 .with_retention_filters(retention)
+                .with_inline_deletion_vectors(deletion_vectors)
                 .open(NAME)
                 .await
                 .expect("open the table"),
@@ -712,10 +793,10 @@ impl Process {
     }
 
     /// Every file the committed state names: the data files not retired, and
-    /// every deletion vector. The table is placed in the location, so its data
-    /// files are flat: a file of a snapshot lies in the table's directory and
-    /// is keyed by its name, and only a file of a staging write keeps its
-    /// folder (`<folder>/<name>`).
+    /// every deletion vector stored as an object. The table is placed in the
+    /// location, so its data files are flat: a file of a snapshot lies in the
+    /// table's directory and is keyed by its name, and only a file of a staging
+    /// write keeps its folder (`<folder>/<name>`).
     async fn named_files(&self, location: &Location) -> BTreeSet<String> {
         let table_id = self.table.table_id().to_string();
         let retired: BTreeSet<String> = self
@@ -748,6 +829,11 @@ impl Process {
             .await
             .expect("read the deletion vectors")
         {
+            // An inline vector's deletes ride in the record; its path names no
+            // object.
+            if dv.is_inline() {
+                continue;
+            }
             named.insert(dv.path.trim_start_matches("s3://bucket/").to_string());
         }
         named
@@ -1019,13 +1105,15 @@ async fn a_kill_at_any_storage_request_of_two_pipelined_cdc_bursts_is_all_or_not
             "a later record changes more than statistics: {records:?}"
         );
     }
-    // Each burst writes one key deletion vector and one inline tombstone, and
-    // its record holds them with its files and its sequence: nothing burst 2
-    // prepares rides in burst 1's record. The tombstone commits active.
+    // Each burst writes one key deletion vector (small enough to ride in the
+    // record inline) and one inline tombstone, and its record holds them with
+    // its files and its sequence: nothing burst 2 prepares rides in burst 1's
+    // record. The tombstone commits active.
     for (burst, record) in [(1, first_record), (2, second_record)] {
         assert_eq!(
             (
-                count(&records[record], "AddDeleteFiles"),
+                count(&records[record], "AddDeleteFiles")
+                    + count(&records[record], "AddInlineDeleteFiles"),
                 count(&records[record], "AddInlinedDelete"),
                 count(&records[record], "AddInlinedDelete(inactive)"),
                 count(&records[record], "AddFiles"),
@@ -1210,6 +1298,88 @@ async fn a_kill_at_any_storage_request_of_two_pipelined_cdc_bursts_is_all_or_not
         steps.len(),
         failures.join("\n")
     );
+}
+
+/// The file keys at round 0, with each `(id, round)` of `replaced` at that round.
+fn file_rows(replaced: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut rows: BTreeMap<i64, i64> = FILE_KEYS.map(|id| (id, value(id, 0))).collect();
+    for &(id, round) in replaced {
+        rows.insert(id, value(id, round));
+    }
+    rows.into_iter().collect()
+}
+
+/// A burst small enough to commit its rows inline that replaces a key a data
+/// file holds also writes the deletion vector hiding the file's copy. A commit
+/// of the table made while that vector uploads (another burst's record, or the
+/// background statistics record) must not carry the new row without it: a
+/// process killed before the burst's own record would then serve the key
+/// twice, and the source's replay of the burst finds the key inline and leaves
+/// the file's copy where it is. The vector is written as an object, since a
+/// vector small enough to ride in the burst's record has no upload to race.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_while_an_inline_burst_uploads_its_deletion_vector_leaves_no_key_twice() {
+    let (location, seeded) = Location::seeded_with(&[]).await;
+    seeded.table.quiesce().await;
+    drop(seeded);
+    let process = location
+        .open_with_options(&inline_config(), Vec::new(), InlineDeletionVectors::Never)
+        .await;
+    let table_id = process.table.table_id().to_string();
+    let bottom = Arc::clone(&location.bottom) as Arc<dyn ObjectStore>;
+    let before = head_commit(&bottom).await;
+
+    let mut gate = process.instance.hold_next_put("/deletions/");
+    let (sink, options) = durable_sink(&process.table);
+    let catalog = Arc::clone(&process.catalog);
+    let burst = tokio::spawn(async move {
+        apply_burst(&sink, options, changes(&[0], 1), save_position(&catalog, 1)).await
+    });
+    assert!(
+        gate.reached().await,
+        "the burst uploads a deletion vector for the file's copy of key 0"
+    );
+    process
+        .catalog
+        .commit_pending_for(&table_id)
+        .await
+        .expect("commit the table's accepted changes while the vector uploads");
+    let records = records_after(&bottom, before).await;
+    process.instance.kill();
+    gate.release();
+    let outcome = burst.await.expect("the burst does not panic");
+    assert!(
+        outcome.is_err(),
+        "a killed process acknowledges nothing: {outcome:?}"
+    );
+    process.table.quiesce().await;
+    drop(process);
+
+    let next = location
+        .open_with_options(&inline_config(), Vec::new(), InlineDeletionVectors::Never)
+        .await;
+    let rows = next.rows().await;
+    assert!(
+        rows == file_rows(&[]) || rows == file_rows(&[(0, 1)]),
+        "after the kill the table holds the rows from before or after the burst; key 0: {:?}; records committed while the vector uploaded: {records:?}",
+        rows.iter().filter(|(id, _)| *id == 0).collect::<Vec<_>>()
+    );
+    // The source replays the burst it never acknowledged.
+    let (sink, options) = durable_sink(&next.table);
+    apply_burst(
+        &sink,
+        options,
+        changes(&[0], 1),
+        save_position(&next.catalog, 1),
+    )
+    .await
+    .expect("replay the burst");
+    assert_eq!(
+        next.rows().await,
+        file_rows(&[(0, 1)]),
+        "the replayed burst leaves key 0 once, at its new value"
+    );
+    next.table.quiesce().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1696,6 +1866,118 @@ async fn an_inline_burst_read_while_its_record_is_buffered_is_visible_once_ackno
         ),
         (vec![(NEW_KEY, value(NEW_KEY, 1))], true, true),
         "once acknowledged, the inline burst's row is visible"
+    );
+    process.table.quiesce().await;
+}
+
+/// A CDC burst appended to a table with no primary key, read while its record
+/// is buffered (before its head write): a reader sees none of its rows then,
+/// and every one of them once the burst is acknowledged. A file listing that a
+/// scan caches while the record is held must not outlive the record's commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_appended_burst_read_while_its_record_is_buffered_is_visible_once_acknowledged() {
+    let bottom = Arc::new(InMemory::new());
+    let (instance, store) = stack(&bottom);
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&store),
+            Path::from(CATALOG),
+            LOCATION,
+            crash_catalog_config(),
+        )
+        .await
+        .expect("create the object-native catalog"),
+    );
+    catalog.init().await.expect("init");
+    let data_prefix = format!(
+        "{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(NAME)
+    );
+    let location = Location {
+        bottom,
+        data_url: format!("s3://bucket/{data_prefix}"),
+        data_prefix,
+    };
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        location
+            .builder(store, &catalog, &ctx, &cdc_config())
+            .create(CreateTableOptions {
+                table_name: NAME.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: location.data_url.clone(),
+                partition_column: None,
+                vortex_config: cdc_config(),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table(NAME, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    insert(&table, &ctx, rows_batch(&FILE_KEYS.collect::<Vec<_>>(), 0)).await;
+    let process = Process {
+        instance,
+        catalog,
+        table,
+        ctx,
+    };
+    let rows_before = process.rows().await;
+    let bottom = Arc::clone(&location.bottom) as Arc<dyn ObjectStore>;
+    let head_before = head_commit(&bottom).await;
+
+    let appended: Vec<i64> = (1_000..1_100).collect();
+    let (sink, options) = durable_sink(&process.table);
+    let (held, mut holding) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let save = save_position(&process.catalog, 1);
+    // Polled once the burst's record is in the catalog's buffer: held there.
+    let position: PositionWrite = Box::pin(async move {
+        let _ = held.send(());
+        released
+            .await
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+        save.await
+    });
+    let batch = changes(&appended, 1);
+    let burst = tokio::spawn(async move {
+        let outcome = apply_burst(&sink, options, batch, position).await;
+        drop(sink);
+        outcome
+    });
+    tokio::time::timeout(Duration::from_secs(60), &mut holding)
+        .await
+        .expect("the burst reaches its position write within 60 s")
+        .expect("the burst reaches its position write");
+    let head_held = head_commit(&bottom).await;
+    let rows_held = process.rows().await;
+    release.send(()).expect("release the burst");
+    burst
+        .await
+        .expect("the burst does not panic")
+        .expect("the burst commits");
+    let head_after = head_commit(&bottom).await;
+    let rows_after = process.rows().await;
+    eprintln!(
+        "appended burst: head {head_before} -> held {head_held} -> acknowledged {head_after}; rows {} -> held {} -> acknowledged {}",
+        rows_before.len(),
+        rows_held.len(),
+        rows_after.len()
+    );
+
+    let mut expected: BTreeMap<i64, i64> = rows_before.iter().copied().collect();
+    expected.extend(appended.iter().map(|&id| (id, value(id, 1))));
+    assert_eq!(head_held, head_before, "the held record is not committed");
+    assert_eq!(
+        rows_held, rows_before,
+        "before its record commits, a reader sees none of the burst's rows"
+    );
+    assert_eq!(
+        rows_after,
+        expected.into_iter().collect::<Vec<_>>(),
+        "once acknowledged, every row of the burst is visible"
     );
     process.table.quiesce().await;
 }

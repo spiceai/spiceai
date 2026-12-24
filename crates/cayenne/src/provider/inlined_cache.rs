@@ -19,9 +19,12 @@ limitations under the License.
 //! scan path. The cache-maintenance logic that builds and invalidates them lives
 //! on `CayenneTableProvider`.
 
+use crate::json_shred::KeptJsonKeys;
 use crate::metadata::InlinedData;
+use arrow::array::BooleanArray;
 use arrow::record_batch::RecordBatch;
 use arrow_tools::batch_bytes::RetainedBytes;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_common::Statistics;
 use std::sync::Arc;
 
@@ -54,8 +57,60 @@ pub(crate) struct InlinedViewEntry {
     /// Batches already decoded from IPC and filtered through the deletion map.
     /// Empty when all rows in this entry were removed by the deletion filter.
     pub(crate) batches: Vec<RecordBatch>,
+    /// The JSON key columns scans have read from each of `batches`, in the same
+    /// order. Shared by every copy of this entry and dropped with the last one.
+    pub(crate) json_keys: Vec<Arc<KeptJsonKeys>>,
     /// Conservative min/max over the decoded IPC batches (pre-tombstone filter).
     pub(crate) statistics: Arc<Statistics>,
+    /// The entry's charge in the query memory pool: its decoded `batches` and
+    /// the stored payload `envelope` keeps ([`DecodedInlinedEntry::bytes`]).
+    /// It lives as long as the entry does, so every view, extension, flush
+    /// capture and scan that shares the entry keeps its bytes counted, and
+    /// the last one to drop it returns them.
+    pub(crate) _memory: Arc<MemoryReservation>,
+}
+
+/// An inline entry decoded and filtered, before the query memory pool counts
+/// it: [`Self::charged`] makes it an [`InlinedViewEntry`] once its
+/// [`Self::bytes`] are reserved.
+pub(crate) struct DecodedInlinedEntry {
+    /// See [`InlinedViewEntry::envelope`].
+    pub(crate) envelope: Arc<InlinedData>,
+    /// See [`InlinedViewEntry::batches`].
+    pub(crate) batches: Vec<RecordBatch>,
+    /// See [`InlinedViewEntry::json_keys`].
+    pub(crate) json_keys: Vec<Arc<KeptJsonKeys>>,
+    /// See [`InlinedViewEntry::statistics`].
+    pub(crate) statistics: Arc<Statistics>,
+}
+
+impl DecodedInlinedEntry {
+    /// The memory the entry holds ([`inline_entry_bytes`]).
+    pub(crate) fn bytes(&self) -> usize {
+        inline_entry_bytes(&self.batches, &self.envelope, &self.statistics)
+    }
+
+    /// The view entry, holding `memory` as its charge.
+    pub(crate) fn charged(self, memory: MemoryReservation) -> InlinedViewEntry {
+        InlinedViewEntry {
+            envelope: self.envelope,
+            batches: self.batches,
+            json_keys: self.json_keys,
+            statistics: self.statistics,
+            _memory: Arc::new(memory),
+        }
+    }
+}
+
+/// Rows of one inline entry that a scan may return: all of one of the entry's
+/// batches, or the rows of it that the scan's tombstones leave.
+pub(crate) struct VisibleInlineRows {
+    /// The visible rows.
+    pub(crate) rows: RecordBatch,
+    /// The whole batch, and which of its rows are visible, when not all are.
+    pub(crate) selected_from: Option<(RecordBatch, BooleanArray)>,
+    /// The JSON key columns kept for the whole batch.
+    pub(crate) json_keys: Arc<KeptJsonKeys>,
 }
 
 /// Cached result of [`CayenneTableProvider::read_inlined_batches`] and
@@ -132,10 +187,37 @@ pub(crate) struct InlinedCache {
     pub(crate) view: Arc<Vec<Arc<InlinedViewEntry>>>,
 }
 
+/// The memory an inline view entry holds: its decoded `batches`, the stored
+/// payload its `envelope` keeps, and the values its `statistics` copy (a
+/// string column's bounds are copies of its smallest and largest strings).
+pub(crate) fn inline_entry_bytes(
+    batches: &[RecordBatch],
+    envelope: &InlinedData,
+    statistics: &Statistics,
+) -> usize {
+    let bounds = statistics
+        .column_statistics
+        .iter()
+        .flat_map(|column| [&column.min_value, &column.max_value, &column.sum_value])
+        .filter_map(|value| value.get_value())
+        .map(datafusion_common::ScalarValue::size)
+        .fold(0_usize, usize::saturating_add);
+    resident_bytes(batches, [])
+        .saturating_add(envelope.data_ipc.len())
+        .saturating_add(bounds)
+}
+
 impl InlinedCache {
     /// Every cached batch, entry by entry, in sequence order.
     pub(crate) fn batches(&self) -> impl Iterator<Item = &RecordBatch> {
         self.view.iter().flat_map(|entry| entry.batches.iter())
+    }
+
+    /// The JSON key columns kept for each cached batch.
+    pub(crate) fn json_keys(&self) -> impl Iterator<Item = &KeptJsonKeys> {
+        self.view
+            .iter()
+            .flat_map(|entry| entry.json_keys.iter().map(Arc::as_ref))
     }
 }
 
@@ -154,7 +236,8 @@ pub(crate) struct InlinedDurableCommit {
     pub(crate) published_seq: Option<i64>,
 }
 
-/// Resident Arrow bytes of `batches`, counting each physical allocation once.
+/// Resident Arrow bytes of `batches` and of the columns kept for them
+/// (`json_keys`), counting each physical allocation once.
 ///
 /// [`RecordBatch::get_array_memory_size`] cannot be used for this: the batches
 /// in this cache come out of the IPC reader, which points every buffer of an
@@ -169,10 +252,16 @@ pub(crate) struct InlinedDurableCommit {
 /// to carry one. `cayenne_inline_cache_batches` beside it is what that cost
 /// tracks: bytes far below what the batch count implies is a cache paying per
 /// batch rather than per row.
-pub(crate) fn resident_bytes<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> usize {
+pub(crate) fn resident_bytes<'a>(
+    batches: impl IntoIterator<Item = &'a RecordBatch>,
+    json_keys: impl IntoIterator<Item = &'a KeptJsonKeys>,
+) -> usize {
     let mut bytes = RetainedBytes::new();
     for batch in batches {
         bytes.add(batch);
+    }
+    for kept in json_keys {
+        kept.add_bytes_to(&mut bytes);
     }
     bytes.buffer_bytes()
 }
@@ -182,6 +271,50 @@ mod tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    #[test]
+    fn an_entrys_bytes_count_the_large_values_its_statistics_copy() {
+        const VALUE_BYTES: usize = 1024 * 1024;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec![
+                "a".repeat(VALUE_BYTES),
+                "b".repeat(VALUE_BYTES),
+            ]))],
+        )
+        .expect("batch");
+        let statistics = crate::provider::file_pruning::statistics_from_record_batches(
+            &schema,
+            std::slice::from_ref(&batch),
+        );
+        let envelope = InlinedData {
+            inlined_id: "entry".to_string(),
+            table_id: "table".to_string(),
+            partition_key: None,
+            data_ipc: vec![0; 100],
+            encoding: crate::inline_payload::Encoding::ArrowIpc,
+            record_count: 2,
+            sequence_number: 1,
+            created_at: String::new(),
+        };
+        let rows_and_payload = resident_bytes(std::slice::from_ref(&batch), []) + 100;
+        // The minimum and the maximum are each a copy of one of the two
+        // values, a megabyte apiece.
+        let bytes = inline_entry_bytes(&[batch], &envelope, &statistics);
+        assert!(
+            bytes >= rows_and_payload + 2 * VALUE_BYTES,
+            "the bounds' copies are counted: {bytes} bytes, rows and payload {rows_and_payload}"
+        );
+        assert!(
+            bytes < rows_and_payload + 3 * VALUE_BYTES,
+            "each value is counted once per copy: {bytes} bytes"
+        );
+    }
 
     /// Two columns and eight rows: enough buffers that a per-reference sum and a
     /// per-allocation sum are far apart, small enough to reason about by hand.
@@ -234,7 +367,7 @@ mod tests {
                 .collect::<Result<_, _>>()
                 .expect("the stream should decode");
 
-        let reported = resident_bytes(&decoded);
+        let reported = resident_bytes(&decoded, []);
         assert!(
             reported <= ipc.len(),
             "the decoded batch is reported at {reported} B, more than the {} B of IPC it was \
@@ -258,8 +391,8 @@ mod tests {
             .map(|row| parent.slice(row, 1))
             .collect();
 
-        let parent_bytes = resident_bytes(std::slice::from_ref(&parent));
-        let slice_bytes = resident_bytes(&slices);
+        let parent_bytes = resident_bytes(std::slice::from_ref(&parent), []);
+        let slice_bytes = resident_bytes(&slices, []);
         assert_eq!(
             slice_bytes,
             parent_bytes,
@@ -280,7 +413,7 @@ mod tests {
     #[test]
     fn independently_allocated_columns_are_all_counted() {
         let batch = fixture();
-        let reported = resident_bytes(std::slice::from_ref(&batch));
+        let reported = resident_bytes(std::slice::from_ref(&batch), []);
 
         // 8 i64 values, plus 9 i32 offsets, plus the "name-N" bytes.
         let payload = 8 * 8 + 9 * 4 + 8 * "name-0".len();
@@ -297,6 +430,6 @@ mod tests {
 
     #[test]
     fn an_empty_cache_is_zero() {
-        assert_eq!(resident_bytes(&[]), 0);
+        assert_eq!(resident_bytes(&[], []), 0);
     }
 }

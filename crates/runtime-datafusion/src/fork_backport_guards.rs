@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Guards for upstream `DataFusion` wrong-results fixes that the `spiceai-54` fork
-//! carries as backports (see `docs/dev/fork_patches.md`). Each test runs the
-//! fix's upstream regression query in a session built from the configuration
-//! every Spice session starts from, and fails if the backport is lost when the
+//! Guards for `DataFusion` wrong-results fixes that the `spiceai-55` fork
+//! carries, as backports or as its own patches (see `docs/dev/fork_patches.md`).
+//! Each test runs the fix's regression query in a session built from the
+//! configuration every Spice session starts from, and fails if the fix is lost when the
 //! fork is re-cut.
 //!
 //! It also guards fork patches whose loss changes no answer, only what a query
@@ -207,22 +207,24 @@ async fn nested_projections_keep_every_layer() {
 }
 
 /// apache/datafusion#24958. A sort pushed below a `GlobalLimitExec` ignored its
-/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. The inner limit has no order,
-/// so which four rows it keeps is not fixed; how many it keeps is.
+/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. A sort is pushed there only
+/// when it refines the sort directly below the limit, as `b, a` refines `b`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sort_over_limit_offset_keeps_every_row() {
     let ctx = spice_session(|_| {});
     run_statements(
         &ctx,
-        &["CREATE TABLE t1(a INT) AS VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)"],
+        &["CREATE TABLE t1(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3), (7, 3), (8, 4)"],
     )
     .await;
-    let rows = answer(
-        &ctx,
-        "SELECT * FROM (SELECT a FROM t1 LIMIT 4 OFFSET 3) ORDER BY a",
-    )
-    .await;
-    assert_eq!(rows.map(|rows| rows.len()), Ok(4));
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT * FROM (SELECT a, b FROM t1 ORDER BY b LIMIT 4 OFFSET 3) ORDER BY b, a"
+        )
+        .await,
+        Ok(owned(&["4,2", "5,2", "6,3", "7,3"]))
+    );
 }
 
 /// apache/datafusion#24997. `COUNT` with `ORDER BY` counted only its first
@@ -404,6 +406,83 @@ async fn a_cast_aggregate_is_not_answered_from_uncast_statistics() {
         )
         .await,
         Ok(owned(&["1,100"]))
+    );
+}
+
+/// spiceai/datafusion#262, for the class apache/datafusion#23095 tracks.
+/// `unwrap_cast` rewrote `CAST(price AS BIGINT) = 173665` over a `DECIMAL(15, 2)`
+/// column into `price = 173665.00`, as if a cast that truncates two fractional
+/// digits kept every value apart; the filter then kept only a row equal to the
+/// literal instead of the four whose truncated value is 173665 (#14969). A cast
+/// to a decimal of smaller scale rounds the same way. The cast to a larger scale
+/// is the control: it is injective, so that filter is still folded onto the
+/// column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_decimal_cast_that_drops_digits_keeps_the_cast() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE decimal_narrow(k INT, price DECIMAL(15, 2)) AS VALUES \
+          (1, 173664.94), (2, 173665.29), (3, 173665.47), (4, 173665.73), \
+          (5, 173665.91), (6, 173666.04), (7, 205623.50), (8, 193846.25)",
+        ],
+    )
+    .await;
+    let cases: [(&str, &[&str]); 8] = [
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) = 173665 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) > 173664 \
+             AND CAST(price AS BIGINT) < 173666 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <= 173665 ORDER BY k",
+            &["1", "2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <> 173665 ORDER BY k",
+            &["1", "6", "7", "8"],
+        ),
+        // Two members, because the simplifier folds a one-member list into `=`
+        // before the IN-list guard is consulted.
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS INT) IN (173665, 173666) ORDER BY k",
+            &["2", "3", "4", "5", "6"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 0)) = 173665 ORDER BY k",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 1)) = CAST(173665.5 AS DECIMAL(15, 1)) ORDER BY k",
+            &["3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4)) ORDER BY k",
+            &["2"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+    let plan = answer(
+        &ctx,
+        "EXPLAIN SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4))",
+    )
+    .await
+    .expect("explain runs")
+    .join("\n");
+    let filter = plan
+        .lines()
+        .find(|line| line.contains("Filter: "))
+        .expect("the logical plan keeps a Filter");
+    assert!(
+        filter.contains("decimal_narrow.price = ") && !filter.contains("CAST("),
+        "the widening cast still folds onto the column:\n{plan}"
     );
 }
 
@@ -1871,6 +1950,62 @@ async fn grouped_count_distinct_through_a_spilling_repartition()
     ))
 }
 
+/// spiceai/datafusion#335, a backport of apache/datafusion#26434. Pushing a
+/// `SortPreservingMergeExec`'s fetch into an ordered Parquet scan cleared the
+/// scan's `preserve_order`, which let limit pruning skip a row group that only
+/// partly matches the filter. Here that row group holds the smallest matching
+/// ids, so the query returned `4, 5, 6`. Spice reads Parquet with
+/// `pushdown_filters` on, which limit pruning needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 2;
+    });
+    // Row group 0 of `a.parquet` (ids 1 to 3) partly matches `passes = 1`, since
+    // id 1 does not; row group 1 (ids 4 to 6) fully matches.
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT value AS id, CASE WHEN value = 1 THEN 0 ELSE 1 END AS passes \
+                 FROM generate_series(1, 6)) TO '{}' STORED AS PARQUET \
+                 OPTIONS ('format.max_row_group_size' '3')",
+                dir.path().join("a.parquet").display()
+            ),
+            &format!(
+                "COPY (SELECT value AS id, 1 AS passes FROM generate_series(101, 103)) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '3')",
+                dir.path().join("b.parquet").display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE ordered_prune STORED AS PARQUET LOCATION '{}/' \
+                 WITH ORDER (id ASC)",
+                dir.path().display()
+            ),
+        ],
+    )
+    .await;
+    let sql = "SELECT id FROM ordered_prune WHERE passes = 1 ORDER BY id LIMIT 3";
+
+    // The plan the bug needs: the merge's fetch pushed into an ordered scan.
+    let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+        .await
+        .expect("the query plans")
+        .join("\n");
+    assert!(
+        plan.contains("SortPreservingMergeExec")
+            && plan.contains("limit=3")
+            && plan.contains("output_ordering=[id@0 ASC NULLS LAST]"),
+        "the merge's fetch is pushed into a scan that advertises `id ASC`:\n{plan}"
+    );
+    assert_eq!(
+        answer(&ctx, sql).await,
+        Ok(owned(&["2", "3", "4"])),
+        "the three smallest ids with `passes = 1`, in order"
+    );
+}
+
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in
@@ -2016,4 +2151,214 @@ fn group_values_column_keeps_every_group_after_emitting_its_first_groups() {
             }
         }
     }
+}
+
+/// spiceai/datafusion#338, a backport of apache/datafusion#26455. A sort key
+/// that is constant within each `UNION ALL` arm but differs between arms was
+/// dropped from the key of the partitioned `TopK` under the merge. All of that
+/// `TopK`'s partitions share one threshold, so the threshold the `c0 = 5` arm
+/// published on `c1` alone discarded rows the `c0 = 1` arm needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm() {
+    for target_partitions in [1, 4] {
+        let ctx = spice_session(|config| {
+            config.options_mut().execution.target_partitions = target_partitions;
+        });
+        run_statements(
+            &ctx,
+            &[
+                "CREATE TABLE t(id BIGINT, g BIGINT) AS VALUES (0, 0), (1, 0), (2, 1), (3, 1), (4, 1)",
+                "CREATE TABLE subjects(subject VARCHAR) AS VALUES ('math'), ('art'), ('bio'), ('math'), ('art'), ('bio'), ('art')",
+            ],
+        )
+        .await;
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await,
+            Ok(owned(&["1,0", "1,1"])),
+            "two arms, target_partitions = {target_partitions}"
+        );
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 3 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await,
+            Ok(owned(&["1,0", "1,1"])),
+            "three arms, target_partitions = {target_partitions}"
+        );
+        // Every distinct value first, then the column's other rows, each arm
+        // tagged with its own priority.
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT subject, priority FROM ( \
+                   SELECT subject, 1 AS priority FROM (SELECT DISTINCT subject FROM subjects) \
+                   UNION ALL SELECT subject, 2 AS priority FROM subjects \
+                 ) combined ORDER BY priority, subject LIMIT 4",
+            )
+            .await,
+            Ok(owned(&["art,1", "bio,1", "math,1", "art,2"])),
+            "distinct values first, target_partitions = {target_partitions}"
+        );
+        if target_partitions > 1 {
+            // The key the bug dropped: the partitioned TopK sorts on the arm's
+            // constant before the column.
+            let plan = answer(
+                &ctx,
+                "EXPLAIN SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await
+            .expect("the query plans")
+            .join("\n");
+            assert!(
+                plan.contains(
+                    "TopK(fetch=2), expr=[c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST], preserve_partitioning=[true]"
+                ),
+                "the partitioned TopK keeps the per-arm constant in its key:\n{plan}"
+            );
+        }
+    }
+}
+
+/// The vendored `futures-util` (see `crates/vendor/futures-util/README.md`). The probe
+/// partitions of a collect-left hash join await one shared build of the hash table.
+/// A partition that starts waiting while another one polls that build, and just
+/// after the build's input was woken, must still be woken when the other one is
+/// dropped.
+#[tokio::test]
+async fn a_dropped_join_partition_does_not_strand_the_build_it_shares() {
+    use arrow::array::{Int32Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::common::{JoinType, NullEquality};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A build input that is woken during its first poll, and has `other` polled
+    /// between that wake-up and the end of the poll.
+    struct BuildInput {
+        batch: RecordBatch,
+        schema: SchemaRef,
+        other: Arc<Mutex<Option<SendableRecordBatchStream>>>,
+        other_waker: Waker,
+    }
+    impl std::fmt::Debug for BuildInput {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BuildInput")
+        }
+    }
+    impl PartitionStream for BuildInput {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let (other, other_waker) = (Arc::clone(&self.other), self.other_waker.clone());
+            let mut batch = Some(self.batch.clone());
+            let mut first_poll = true;
+            let input = futures::stream::poll_fn(move |cx| {
+                if !std::mem::take(&mut first_poll) {
+                    return Poll::Ready(batch.take().map(Ok));
+                }
+                cx.waker().wake_by_ref();
+                let mut other = other.lock().expect("lock is not poisoned");
+                let other = other.as_mut().expect("the other partition is running");
+                assert!(
+                    other
+                        .poll_next_unpin(&mut Context::from_waker(&other_waker))
+                        .is_pending(),
+                    "the other partition waits for the build"
+                );
+                Poll::Pending
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                input,
+            ))
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(0..10))],
+    )
+    .expect("batch matches its schema");
+    let waiting = Arc::new(Mutex::new(None));
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let build = StreamingTableExec::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(BuildInput {
+            batch: batch.clone(),
+            schema: Arc::clone(&schema),
+            other: Arc::clone(&waiting),
+            other_waker: Waker::from(Arc::clone(&woken)),
+        })],
+        None,
+        None,
+        false,
+        None,
+    )
+    .expect("build side builds");
+    let probe = MemorySourceConfig::try_new_exec(&[vec![batch.clone()], vec![batch]], schema, None)
+        .expect("probe side builds");
+    let join = HashJoinExec::try_new(
+        Arc::new(build),
+        probe,
+        vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .expect("join builds");
+
+    let ctx = spice_session(|_| {}).task_ctx();
+    let mut polling = join
+        .execute(0, Arc::clone(&ctx))
+        .expect("first partition runs");
+    let second = join.execute(1, ctx).expect("second partition runs");
+    *waiting.lock().expect("lock is not poisoned") = Some(second);
+    assert!(
+        futures::poll!(polling.next()).is_pending(),
+        "the build is not finished after one poll"
+    );
+    drop(polling);
+
+    assert!(
+        woken.0.load(Ordering::SeqCst),
+        "nothing wakes the second partition, so its query waits forever"
+    );
+    let second = waiting.lock().expect("lock is not poisoned").take();
+    let batches = datafusion::physical_plan::common::collect(second.expect("it is still running"))
+        .await
+        .expect("second partition finishes");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
 }

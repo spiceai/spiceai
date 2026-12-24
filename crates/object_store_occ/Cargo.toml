@@ -11,16 +11,20 @@ autotests = false
 async-trait.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 blake3.workspace = true
+chrono.workspace = true
 futures.workspace = true
+http.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
+percent-encoding.workspace = true
 prost = { workspace = true, features = ["derive"] }
+quick-xml.workspace = true
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 

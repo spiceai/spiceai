@@ -21,7 +21,7 @@ use std::sync::{
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
-use tokio::sync::{Mutex, OwnedRwLockWriteGuard};
+use tokio::sync::OwnedRwLockWriteGuard;
 
 use crate::accelerated::AcceleratedTable;
 use crate::accelerated::caching::{
@@ -37,13 +37,14 @@ pub struct SynchronizedTable {
     parent_dataset_name: TableReference,
     child_dataset_name: TableReference,
     child_accelerator: Arc<dyn TableProvider>,
+    child_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
     refresher: Arc<Refresher>,
     /// Reference to parent's synchronized children list (for caching mode registration)
     parent_synchronized_children: SynchronizedChildren,
     parent_cache_children_closed: Arc<AtomicBool>,
     /// Reference to parent's accelerator (for initializing child from existing data)
     parent_accelerator: Arc<dyn TableProvider>,
-    parent_write_mutex: Arc<Mutex<()>>,
+    parent_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     parent_change_sink: Option<runtime_acceleration::change_sink::ChangeSink>,
 }
 
@@ -84,6 +85,7 @@ impl SynchronizedTable {
             parent_dataset_name: accelerated_table.dataset_name.clone(),
             child_dataset_name,
             child_accelerator,
+            child_type_rewrites: &[],
             refresher: accelerated_table.refresher(),
             parent_synchronized_children: accelerated_table.synchronized_children(),
             parent_cache_children_closed: Arc::clone(&accelerated_table.cache_children_closed),
@@ -91,6 +93,21 @@ impl SynchronizedTable {
             parent_write_mutex: Arc::clone(&accelerated_table.accelerator_write_mutex),
             parent_change_sink: accelerated_table.change_sink().cloned(),
         }
+    }
+
+    /// The type rewrites of the copy's engine, which can differ from its parent's.
+    #[must_use]
+    pub fn with_engine_type_rewrites(
+        mut self,
+        rules: arrow_tools::type_rewrite::TypeRewriteRules,
+    ) -> Self {
+        self.child_type_rewrites = rules;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn child_type_rewrites(&self) -> arrow_tools::type_rewrite::TypeRewriteRules {
+        self.child_type_rewrites
     }
 
     #[must_use]

@@ -68,7 +68,7 @@ fn cdc_orders_dataset() -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("id".to_string()),
         on_conflict,
@@ -378,7 +378,7 @@ fn cdc_orders_dataset_cayenne_memory() -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("id".to_string()),
         on_conflict,

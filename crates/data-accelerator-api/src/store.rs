@@ -23,11 +23,13 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::WideningPlan;
 use async_trait::async_trait;
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use runtime_acceleration::AccelerationSource;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -53,6 +55,90 @@ pub trait StagedAppend: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// What the dataset's publisher did with a staged batch
+/// ([`AcceleratedStore::publish_staged_batch`]). Each is definite: the batch
+/// is committed now, was committed before, or was not committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The batch committed now, adding `rows`.
+    Committed { rows: u64 },
+    /// The dataset already holds the batch: its slice has committed through
+    /// batch `position`. Nothing was added.
+    AlreadyCommitted { position: u64 },
+    /// The batch was not committed, for `reason`; sending it again as it is
+    /// does not commit it.
+    Refused { reason: String },
+    /// The batch was not committed, as its slice has committed only through
+    /// batch `position`, short of the batch before it; sent again once its
+    /// predecessors have committed, it commits.
+    OutOfOrder { position: u64, reason: String },
+    /// This instance does not write the dataset, or the table the batch
+    /// reached has handed the dataset over to the one replacing it, so it
+    /// committed nothing: the batch is for the instance, and the table, that
+    /// does. Sent again as it is, it commits there.
+    NotPublisher,
+    /// The batch was not committed, for `reason`: the dataset changed after
+    /// the batch was staged (its schema, or the files the batch was staged
+    /// against) in a way the batch does not fit. Staged again from its rows
+    /// against the dataset as it is now, it may commit.
+    Conflict { reason: String },
+}
+
+/// The form of a staged batch ([`AcceleratedStore::stage_batch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedBatchForm {
+    /// The batch carries its rows: nothing was written to the dataset's
+    /// location for it, and its publisher commits the rows it carries.
+    Rows,
+    /// The batch's rows are data files in the dataset's location, which the
+    /// batch declares. A batch of no rows is of this form, and declares none.
+    Files,
+}
+
+impl StagedBatchForm {
+    /// The form's name: `rows` or `files`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rows => "rows",
+            Self::Files => "files",
+        }
+    }
+}
+
+/// Which form [`AcceleratedStore::stage_batch`] stages a batch in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageBatchAs {
+    /// The form the engine picks: a small batch carries its rows where the
+    /// table takes such a batch, and any other is written as data files.
+    #[default]
+    EngineChoice,
+    /// [`StagedBatchForm::Rows`]; staging fails for a batch that cannot
+    /// carry its rows.
+    Rows,
+    /// [`StagedBatchForm::Files`].
+    Files,
+}
+
+/// The largest batch a table stages carrying its rows
+/// ([`AcceleratedStore::staged_rows_bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedRowsBound {
+    /// The most rows.
+    pub max_rows: usize,
+    /// The most bytes of rows in memory.
+    pub max_bytes: usize,
+}
+
+/// A batch [`AcceleratedStore::stage_batch`] staged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBatch {
+    /// The batch, encoded for [`AcceleratedStore::publish_staged_batch`].
+    pub bytes: Vec<u8>,
+    /// The form it was staged in.
+    pub form: StagedBatchForm,
+}
+
 /// The engine operations the runtime needs on one accelerated table.
 #[async_trait]
 pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
@@ -70,6 +156,28 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// change committed, so nothing it had not saved can be saved any more.
     fn refuses_work_until_reload(&self) -> bool;
 
+    /// Asks for the table's dataset to be reloaded from what its catalog
+    /// committed, once that can be read, after a change the table could not
+    /// store stopped the dataset's change stream; the reloaded table resumes
+    /// the stream from the last change it committed. The table keeps serving
+    /// what committed until then. Returns whether a reload was asked for:
+    /// `false` where the engine cannot reload a dataset on its own, and for a
+    /// change that failed for a reason a reload would not change (the table
+    /// could still confirm it writes the dataset), which then stays stopped
+    /// until a restart. No default, so every wrapper forwards it.
+    fn reload_after_failed_change(&self) -> bool;
+
+    /// Settles every change of the table that is buffered or still in flight,
+    /// committed or failed, and reads back what its catalog committed, waiting
+    /// a bounded time while it cannot be read: afterwards nothing of this
+    /// table can still land, and a table that replaces it holds every change
+    /// that committed. Returns whether it did: `false` where the engine
+    /// cannot, where the table's failures are not its catalog's being out of
+    /// reach, or once the catalog stays unreadable, so a failure to drain the
+    /// table must keep its dataset fenced. No default, so every wrapper
+    /// forwards it.
+    async fn settle_before_replacement(&self) -> bool;
+
     /// Stages `data` for an atomic append.
     ///
     /// # Errors
@@ -79,6 +187,48 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
         data: SendableRecordBatchStream,
         target_partitions: usize,
     ) -> datafusion::error::Result<Box<dyn StagedAppend>>;
+
+    /// Whether the table takes [`Self::stage_batch`] and
+    /// [`Self::publish_staged_batch`]; a table that does not is written
+    /// directly. No default, so every implementation answers for itself.
+    fn stages_batches(&self) -> bool;
+
+    /// The largest batch [`Self::stage_batch`] stages carrying its rows when
+    /// the engine picks the form; `None` when it stages every batch as data
+    /// files. A batch within the bound may still be written as files. No
+    /// default, so every implementation answers for itself.
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound>;
+
+    /// Stages `data` for the dataset's publisher to commit, as batch `number`
+    /// (from 1) of the stager's `slice`, and returns the batch, encoded for
+    /// [`Self::publish_staged_batch`] on whichever instance publishes the
+    /// dataset. Nothing is visible until it commits. Any instance may stage.
+    ///
+    /// The batch is staged in the form `stage_as` names: its rows written as
+    /// data files in the dataset's location, or, for a small batch, carried
+    /// in the returned bytes. A batch carries its rows only when they are at
+    /// most `max_rows_bytes` as carried, the most its sender can send to the
+    /// publisher in one message.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot stage appends, the write fails,
+    /// or the batch cannot be staged in the form asked for.
+    async fn stage_batch(
+        &self,
+        data: SendableRecordBatchStream,
+        slice: &str,
+        number: u64,
+        stage_as: StageBatchAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch, BoxError>;
+
+    /// Commits the staged batch `batch` ([`Self::stage_batch`]) exactly once:
+    /// a resent batch is [`PublishOutcome::AlreadyCommitted`].
+    ///
+    /// # Errors
+    /// Returns an error when the commit failed in a way that may or may not
+    /// have committed the batch; sending it again is safe.
+    async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError>;
 
     fn is_durable_write_back(&self) -> bool;
 
@@ -126,6 +276,20 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     fn pk_column_names(&self) -> Vec<String>;
 
     fn table_schema(&self) -> SchemaRef;
+
+    /// Widens the table's schema in place to `plan`'s evolved schema while the table
+    /// keeps serving: the rows already stored read with the widened types, and later
+    /// writes carry them. Each new type is stored as the engine stores it when it
+    /// creates the table for `source`. The caller holds the dataset's write lock.
+    ///
+    /// # Errors
+    /// Returns an error if the plan is not a widening of the table's current schema, the
+    /// engine refuses a new type, or the table cannot change its schema in place.
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError>;
 
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
 

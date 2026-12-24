@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use crate::cluster::model_placement::{ModelPlacement, Taken, forwarded_status, held_model};
 use crate::model::try_to_evaluate_model;
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
@@ -60,6 +61,240 @@ pub enum Error {
         param: &'static str,
         source: http_egress::RedirectRefused,
     },
+
+    /// A model of a [`HostedProvider`] that did not load. The message names the model, the reason,
+    /// and what to change.
+    #[snafu(display("{message}"))]
+    HostedLoadFailed {
+        message: String,
+        /// Whether only a Spicepod change clears it, so that no retry can.
+        configuration: bool,
+    },
+}
+
+/// What a load failure tells the user to change, for a provider whose models are served from an
+/// `OpenAI`-compatible endpoint.
+struct HostedProvider {
+    /// The provider's name in `from`.
+    name: &'static str,
+    /// The model a `from` that names none loads, or empty when it must name one.
+    default_model: &'static str,
+    /// How to fix a credential the endpoint did not accept.
+    credential_fix: &'static str,
+    /// The setting of the endpoint, and what it should point to.
+    endpoint_fix: &'static str,
+    docs: &'static str,
+}
+
+const OPENAI: HostedProvider = HostedProvider {
+    name: "openai",
+    default_model: llms::openai::DEFAULT_LLM_MODEL,
+    credential_fix: "Set `openai_api_key` to a key the endpoint accepts",
+    endpoint_fix: "Check that `endpoint` is the URL of an OpenAI-compatible API, such as `https://api.openai.com/v1`, and that Spice can reach it",
+    docs: "https://spiceai.org/docs/components/models/openai",
+};
+
+/// An `OpenAI` model that authenticates with workload identity federation.
+const OPENAI_WORKLOAD_IDENTITY: HostedProvider = HostedProvider {
+    credential_fix: "Check `openai_identity_provider_id`, `openai_service_account_id` and `openai_identity_token_audience` against the workload identity provider",
+    ..OPENAI
+};
+
+const SPICEAI: HostedProvider = HostedProvider {
+    name: "spiceai",
+    default_model: "",
+    credential_fix: "Set `spiceai_api_key` to a key the endpoint accepts",
+    endpoint_fix: "Check that `spiceai_endpoint` is the URL of the Spice.ai Cloud Platform, `https://data.spiceai.io`, or of a Spice runtime, such as `http://localhost:8090`, and that Spice can reach it",
+    docs: "https://spiceai.org/docs/components/models/spiceai",
+};
+
+impl HostedProvider {
+    /// The provider of a model from `source`, or `None` for a source whose failures keep the
+    /// message of the error itself.
+    fn of(
+        source: Option<&ModelSource>,
+        params: &HashMap<String, SecretString>,
+    ) -> Option<&'static Self> {
+        match source? {
+            ModelSource::OpenAi
+                if ["openai_identity_provider_id", "identity_provider_id"]
+                    .iter()
+                    .any(|key| params.contains_key(*key)) =>
+            {
+                Some(&OPENAI_WORKLOAD_IDENTITY)
+            }
+            ModelSource::OpenAi => Some(&OPENAI),
+            ModelSource::SpiceAI => Some(&SPICEAI),
+            _ => None,
+        }
+    }
+
+    /// The message for model `name`, serving `model_id`, that failed to load with `err`. It
+    /// states the reason once, and names the setting to change.
+    fn load_failure_message(&self, name: &str, model_id: &str, err: &llms::chat::Error) -> String {
+        let cause = match err {
+            llms::chat::Error::HealthCheckError { source } => source
+                .downcast_ref()
+                .map(|refusal| self.refusal(model_id, refusal)),
+            _ => None,
+        }
+        .unwrap_or_else(|| redacted(err));
+        let message = format!(
+            "Failed to load model '{name}' ({}): {}",
+            self.name,
+            cause.trim_end_matches('.')
+        );
+        if message.contains("https://spiceai.org/docs/") {
+            message
+        } else {
+            format!("{message}. See: {}", self.docs)
+        }
+    }
+
+    /// Why the endpoint refused, or did not answer, the request a model sends when it loads, and
+    /// what to change. Spice keeps retrying a load that failed this way, so a refusal that clears
+    /// on its own, such as a rate limit or a server error, says so instead of naming a setting.
+    fn refusal(&self, model_id: &str, err: &async_openai::error::OpenAIError) -> String {
+        use async_openai::error::OpenAIError;
+        use llms::chat::ApiErrorKind;
+
+        const RETRIED: &str = "Spice retries the load until the endpoint accepts it";
+
+        // A user can put a URL where the model's name belongs.
+        let model_id = redact::redact_source_credentials(model_id);
+        let persists = format!(
+            "{RETRIED}. If the error persists, check the endpoint and the model's `params`"
+        );
+        let (reason, fix) = match err {
+            OpenAIError::ApiError(api) => {
+                let detail = redacted(&api_error_detail(api));
+                let kind = if api.code.as_deref() == Some("model_not_found") {
+                    Some(ApiErrorKind::NotFound)
+                } else {
+                    ApiErrorKind::of(api)
+                };
+                match kind {
+                    // A path the endpoint does not serve is refused as a missing model is.
+                    Some(ApiErrorKind::NotFound) => (
+                        format!("model '{model_id}' is not available at the endpoint: {detail}"),
+                        format!(
+                            "Set `from` to `{}:<model>`, naming a model the endpoint serves and the account can use. {}",
+                            self.name, self.endpoint_fix
+                        ),
+                    ),
+                    Some(ApiErrorKind::Authentication) => (
+                        format!("the endpoint did not accept the model's credentials: {detail}"),
+                        self.credential_fix.to_string(),
+                    ),
+                    Some(ApiErrorKind::PermissionDenied) => (
+                        format!("the endpoint refused access: {detail}"),
+                        format!(
+                            "Check that the account may use the endpoint and model '{model_id}'. {}",
+                            self.credential_fix
+                        ),
+                    ),
+                    Some(ApiErrorKind::InsufficientQuota) => (
+                        format!("the account has no quota left: {detail}"),
+                        format!("Add credits to the account. {RETRIED}"),
+                    ),
+                    Some(ApiErrorKind::RateLimited) => (
+                        format!("the endpoint is limiting requests: {detail}"),
+                        RETRIED.to_string(),
+                    ),
+                    Some(ApiErrorKind::InvalidRequest | ApiErrorKind::Unavailable) | None => (
+                        format!("the endpoint returned an error: {detail}"),
+                        persists,
+                    ),
+                }
+            }
+            OpenAIError::Reqwest(e) => (
+                format!("Spice could not reach the endpoint: {}", redacted(e)),
+                format!("{}. {RETRIED}", self.endpoint_fix),
+            ),
+            OpenAIError::JSONDeserialize(e, body) => (
+                format!(
+                    "Spice could not read the endpoint's answer ({}): {}",
+                    redacted(e),
+                    excerpt(body)
+                ),
+                format!("{}. {RETRIED}", self.endpoint_fix),
+            ),
+            other => (
+                format!("the endpoint returned an error: {}", redacted(other)),
+                persists,
+            ),
+        };
+        format!("{}. {fix}", reason.trim_end_matches('.'))
+    }
+}
+
+/// `error` without the credentials of the URLs it quotes. It is applied before the text joins a
+/// sentence, because punctuation after a URL would be redacted as a part of it.
+fn redacted(error: &impl std::fmt::Display) -> String {
+    redact::redact_message_credentials(&error.to_string())
+}
+
+/// The start of `body`, on one line. Credentials are removed first: a URL cut short no longer
+/// looks like one that carries them.
+fn excerpt(body: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = redact::redact_message_credentials(body);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
+/// The provider's own words for `api`. A server error reaches Spice as its raw body, so the
+/// message inside an `{"error": {"message": ...}}` body is read out of it. A web page, which a
+/// gateway in front of the endpoint can answer with, is cut to an [`excerpt`].
+fn api_error_detail(api: &async_openai::error::ApiError) -> String {
+    if api.r#type.is_none()
+        && api.code.is_none()
+        && let Ok(wrapped) =
+            serde_json::from_str::<async_openai::error::WrappedError>(api.message.trim())
+    {
+        return wrapped.error.to_string();
+    }
+    if api.message.trim_start().starts_with('<') {
+        return async_openai::error::ApiError {
+            message: excerpt(&api.message),
+            r#type: api.r#type.clone(),
+            param: api.param.clone(),
+            code: api.code.clone(),
+        }
+        .to_string();
+    }
+    api.to_string()
+}
+
+/// `err`, or, when `m` is a model of a [`HostedProvider`], [`Error::HostedLoadFailed`], which
+/// states why it did not load and what to change.
+fn with_hosted_cause(
+    m: &SpicepodModel,
+    params: &HashMap<String, SecretString>,
+    err: Error,
+) -> Error {
+    let Some(provider) = HostedProvider::of(m.get_source().as_ref(), params) else {
+        return err;
+    };
+    let Error::FailedToLoadLLM { source, .. } = &err else {
+        return err;
+    };
+    let Some(cause) = model_error(source.as_ref()) else {
+        return err;
+    };
+    Error::HostedLoadFailed {
+        message: provider.load_failure_message(
+            &m.name,
+            m.get_model_id()
+                .as_deref()
+                .unwrap_or(provider.default_model),
+            cause,
+        ),
+        configuration: cause.is_configuration_error(),
+    }
 }
 
 /// The message for a model or embedding model named `name` that failed to load because its
@@ -121,6 +356,7 @@ impl Runtime {
         }
 
         if let Some(app) = app.as_ref() {
+            self.wake_model_placer();
             for model in &app.models {
                 self.status
                     .update_model(&model.name, status::ComponentStatus::Initializing);
@@ -154,11 +390,13 @@ impl Runtime {
         let shutdown = self.status.shutdown_token();
         let attempts = async {
             let mut retry = needs_retry(&self.try_load_model(&m).await);
+            self.report_held_models().await;
             let _ = first_attempt_done.send(());
             let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
             while retry && let Some(delay) = backoff.next_duration() {
                 tokio::time::sleep(delay).await;
                 retry = needs_retry(&self.try_load_model(&m).await);
+                self.report_held_models().await;
             }
         };
         tokio::select! {
@@ -167,30 +405,15 @@ impl Runtime {
         }
     }
 
-    /// One attempt to load `m`, reported in its status, metrics and logs.
-    async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
-        let source = m.get_source();
-        let source_str = source.clone().map(|s| s.to_string()).unwrap_or_default();
-        let model = m.clone();
-        let _guard = TimeMeasurement::new(
-            &metrics::models::LOAD_DURATION_MS,
-            &[
-                KeyValue::new("model", m.name.clone()),
-                KeyValue::new("source", source_str.clone()),
-            ],
-        );
-
-        tracing::info!(
-            "Loading model [{}] from {}...",
-            m.name,
-            redact::redact_source_credentials(&m.from)
-        );
-
+    /// The params of `m` with their secrets, as its loader reads them.
+    pub(crate) async fn model_params(
+        &self,
+        m: &SpicepodModel,
+    ) -> HashMap<String, secrecy::SecretString> {
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
         // This will require handling secrets with `Value` type.
         let p = m
             .params
-            .clone()
             .iter()
             .map(|(k, v)| {
                 let k = k.clone();
@@ -200,12 +423,54 @@ impl Runtime {
                 }
             })
             .collect::<HashMap<_, _>>();
-        let params = get_params_with_secrets(self.secrets(), &p).await;
+        get_params_with_secrets(self.secrets(), &p).await
+    }
+
+    /// One attempt to load `m`, reported in its status, metrics and logs.
+    async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
+        let source = m.get_source();
+        let source_str = source.clone().map_or_default(|s| s.to_string());
+        let model = m.clone();
+        let _guard = TimeMeasurement::new(
+            &metrics::models::LOAD_DURATION_MS,
+            &[
+                KeyValue::new("model", m.name.clone()),
+                KeyValue::new("source", source_str.clone()),
+            ],
+        );
+
+        let params = self.model_params(m).await;
+        let load = self
+            .cluster_load(m, &params)
+            .await
+            .map_err(|e| Error::FailedToLoadLLM {
+                name: m.name.clone(),
+                source: Box::new(e),
+            });
+        let forwarded = matches!(load, Ok(ClusterLoad::Forwarded));
+        let sends_to_scheduler = forwarded && self.scheduler_executor_registry().is_none();
+        if forwarded {
+            self.llm_runtime_stores
+                .forwarded()
+                .write()
+                .insert(m.name.clone());
+        } else {
+            self.llm_runtime_stores.forwarded().write().remove(&m.name);
+            tracing::info!(
+                "Loading model [{}] from {}...",
+                m.name,
+                redact::redact_source_credentials(&m.from)
+            );
+        }
 
         // A node other than the first of a distributed model never reads the weights: the first
-        // reads them and sends each node its share, so the files need exist only there.
+        // reads them and sends each node its share, so the files need exist only there. Nor does
+        // an executor that sends the model's requests to the scheduler.
         if matches!(source, Some(ModelSource::File))
-            && distributed_node_rank(&params).is_none_or(|rank| rank == 0)
+            && !sends_to_scheduler
+            && self
+                .node_rank(&m.name, &params)
+                .is_none_or(|rank| rank == 0)
         {
             // Verify all referenced local files exist before attempting to load the model and determine its type.
             // Otherwise, we will fail to determine the model type and the error will be confusing.
@@ -220,9 +485,10 @@ impl Runtime {
             }
         }
 
-        let result = match ModelCapabilities::of(m) {
-            Some(capabilities) => self.load_model_handlers(m, &params, capabilities).await,
-            None => Err(Error::FailedToLoadLLM {
+        let result = match (load, ModelCapabilities::of(m)) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Some(capabilities)) => self.load_model_handlers(m, &params, capabilities).await,
+            (Ok(_), None) => Err(Error::FailedToLoadLLM {
                 name: m.name.clone(),
                 source: Box::new(crate::Error::UnableToInitializeLlm {
                     source: Box::new(llms::chat::Error::UnknownModelSource {
@@ -233,7 +499,6 @@ impl Runtime {
         };
         match result {
             Ok(()) => {
-                tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
                 metrics::models::COUNT.add(
                     1,
                     &[
@@ -241,12 +506,30 @@ impl Runtime {
                         KeyValue::new("source", source_str),
                     ],
                 );
-                self.status
-                    .update_model(&model.name, status::ComponentStatus::Ready);
+                if forwarded {
+                    if sends_to_scheduler {
+                        tracing::info!(
+                            "Model [{}] sends its requests to the scheduler, which forwards them to the executor it places the model on.",
+                            m.name
+                        );
+                    } else {
+                        tracing::info!(
+                            "Model [{}] forwards its requests to the executor that the scheduler places it on.",
+                            m.name
+                        );
+                    }
+                    self.status
+                        .update_model(&model.name, self.forwarded_model_status(&m.name));
+                } else {
+                    tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
+                    self.status
+                        .update_model(&model.name, status::ComponentStatus::Ready);
+                }
                 Ok(())
             }
             Err(e) => {
-                let e = with_redirect_cause(&m.name, source.as_ref(), e);
+                let e =
+                    with_hosted_cause(m, &params, with_redirect_cause(&m.name, source.as_ref(), e));
                 metrics::models::LOAD_ERROR.add(1, &[]);
                 self.status.update_model(
                     &model.name,
@@ -317,6 +600,14 @@ impl Runtime {
             None => None,
         };
 
+        if let Some(chat) = &chat
+            && let Some(placements) = self.model_placements()
+            && self
+                .model_placement(&m.name)
+                .is_some_and(|placement| placement.is_placed() && placement.rank == 0)
+        {
+            placements.serve(&m.name, chat.without_tools());
+        }
         if let Some(chat) = chat {
             // Read before the model is ready, so the first `/v1/models` that lists it as
             // ready reports its limits too. A hosted model's come from its provider's model
@@ -353,7 +644,7 @@ impl Runtime {
             .insert(m.name.clone(), rate_controller);
         let node_ranks = self.model_node_ranks();
         let mut node_ranks = node_ranks.write().await;
-        match distributed_node_rank(params) {
+        match self.node_rank(&m.name, params) {
             Some(rank) => node_ranks.insert(m.name.clone(), rank),
             None => node_ranks.remove(&m.name),
         };
@@ -370,7 +661,11 @@ impl Runtime {
     async fn remove_model(&self, m: &SpicepodModel) {
         // First, so a request never finds the capabilities without the handlers.
         let model_capabilities = self.model_capabilities();
-        model_capabilities.write().await.remove(&m.name);
+        let was_loaded = model_capabilities.write().await.remove(&m.name).is_some();
+        if let Some(placements) = self.model_placements() {
+            placements.stop_serving(&m.name);
+        }
+        let was_forwarded = self.llm_runtime_stores.forwarded().write().remove(&m.name);
 
         let completion_llms = self.completion_llms();
         let mut llm_map = completion_llms.write().await;
@@ -399,8 +694,16 @@ impl Runtime {
 
         self.model_node_ranks().write().await.remove(&m.name);
 
-        tracing::info!("Model [{}] has been unloaded", m.name);
-        let source_str = m.get_source().map(|s| s.to_string()).unwrap_or_default();
+        // A model that failed to load was never counted.
+        if !was_loaded {
+            return;
+        }
+        if was_forwarded {
+            tracing::info!("Model [{}] no longer forwards its requests", m.name);
+        } else {
+            tracing::info!("Model [{}] has been unloaded", m.name);
+        }
+        let source_str = m.get_source().map_or_default(|s| s.to_string());
         metrics::models::COUNT.add(
             -1,
             &[
@@ -408,6 +711,227 @@ impl Runtime {
                 KeyValue::new("source", source_str),
             ],
         );
+    }
+
+    /// How this process loads `m`. A cluster executor loads a model that the scheduler places
+    /// (a local GGUF model) only where the scheduler placed it, and elsewhere sends each request
+    /// for it to the scheduler. A cluster scheduler never loads one: it forwards each request to
+    /// the executor that holds it as rank 0. Every other model loads as on a single process.
+    #[cfg(feature = "models")]
+    async fn cluster_load(
+        &self,
+        m: &SpicepodModel,
+        params: &HashMap<String, SecretString>,
+    ) -> Result<ClusterLoad, llms::chat::Error> {
+        let Some(role) = self.df.cluster_config.effective_role() else {
+            return Ok(ClusterLoad::Local);
+        };
+        let placed = crate::model::placed_on_executors(m, params, &self.secrets()).await?;
+        Ok(cluster_load_of(
+            &role,
+            placed,
+            self.model_placement(&m.name).as_ref(),
+        ))
+    }
+
+    #[cfg(not(feature = "models"))]
+    #[expect(clippy::unused_self, reason = "the same signature as with models")]
+    fn cluster_load(
+        &self,
+        _m: &SpicepodModel,
+        _params: &HashMap<String, SecretString>,
+    ) -> impl Future<Output = Result<ClusterLoad, llms::chat::Error>> {
+        std::future::ready(Ok(ClusterLoad::Local))
+    }
+
+    /// The status of model `name` that this node forwards: on a scheduler, what the executors
+    /// of the ranks of its placement report, and ready on an executor.
+    pub(crate) fn forwarded_model_status(&self, name: &str) -> status::ComponentStatus {
+        // An executor sends each request to the scheduler, which answers one that rank 0
+        // cannot serve yet with why.
+        let Some(registry) = self.scheduler_executor_registry() else {
+            return status::ComponentStatus::Ready;
+        };
+        forwarded_status(name, registry.model_group(name).as_ref(), None)
+    }
+
+    /// Fails model `name`, which this executor serves as rank 0 of a split loaded under
+    /// `generation`, with `message` once the split loses a rank, and reports the loss to every
+    /// scheduler, which places the model again. A loss told by an earlier load of the model is
+    /// ignored.
+    #[cfg(feature = "models")]
+    pub(crate) async fn lost_rank(&self, name: &str, generation: u64, message: String) {
+        let Some(placements) = self.model_placements() else {
+            return;
+        };
+        if !placements.lose(name, generation) {
+            return;
+        }
+        tracing::warn!("{message} The scheduler places it again.");
+        self.status
+            .update_model(name, status::ComponentStatus::error_with_message(message));
+        self.report_held_models().await;
+    }
+
+    /// Reports the models placed on this executor, each with its state, to every scheduler: on
+    /// each change of a placement or of a load. A process that is no cluster executor reports
+    /// nothing.
+    pub(crate) async fn report_held_models(&self) {
+        let (Some(placements), Some(broadcaster)) = (
+            self.model_placements(),
+            self.executor_outbound_broadcaster(),
+        ) else {
+            return;
+        };
+        let _reporting = placements.reporting().await;
+        let models = self.held_models(placements).await;
+        broadcaster
+            .announce_held_models(runtime_proto::HeldModels {
+                version: placements.next_held_version(),
+                models,
+            })
+            .await;
+    }
+
+    /// What this executor reports of each model in `placements`, its own placements.
+    pub(crate) async fn held_models(
+        &self,
+        placements: &crate::cluster::model_placement::ModelPlacements,
+    ) -> Vec<runtime_proto::HeldModel> {
+        let mut models = Vec::new();
+        for (name, placement) in placements.placed() {
+            let status = self.placement_status(&name);
+            let limits = placements.served_limits(&name).await;
+            models.push(held_model(
+                &name,
+                &placement,
+                status.as_ref(),
+                limits,
+                placements.is_lost(&name),
+            ));
+        }
+        models
+    }
+
+    /// The status this executor reports for its placement of model `name`: none, which reads
+    /// as loading, while it still sends the model's requests to the scheduler, since it has not
+    /// loaded the placement yet. Otherwise the model's status.
+    fn placement_status(&self, name: &str) -> Option<status::ComponentStatus> {
+        if self.forwards_model(name) {
+            None
+        } else {
+            self.status.get_model_status(name)
+        }
+    }
+
+    /// This node's rank in model `name` when it is split across several nodes, or `None` when it
+    /// runs on one. In cluster mode the scheduler's placement gives the rank, and otherwise the
+    /// model's params do.
+    fn node_rank(&self, name: &str, params: &HashMap<String, SecretString>) -> Option<usize> {
+        if self.df.cluster_config.effective_role().is_some() {
+            return self
+                .model_placement(name)
+                .filter(|placement| placement.world_size() > 1)
+                .map(|placement| placement.rank);
+        }
+        distributed_node_rank(params)
+    }
+
+    /// Takes the scheduler's placement of a model on this executor, and reloads the model when
+    /// the placement moves it. A placement that arrives before the app loads is kept, and the
+    /// model's first load reads it.
+    pub(crate) async fn place_model(self: &Arc<Self>, message: runtime_proto::PlaceModel) {
+        let Some(placements) = self.model_placements() else {
+            tracing::warn!(
+                "A scheduler placed model '{}' on this process, which is not a cluster executor.",
+                message.model
+            );
+            return;
+        };
+        let (name, placement) = match ModelPlacement::from_message(message) {
+            Ok(taken) => taken,
+            Err(message) => {
+                tracing::warn!("{message}");
+                return;
+            }
+        };
+        let (rank, world) = (placement.rank, placement.world_size());
+        let was_alone = placements
+            .get(&name)
+            .is_some_and(|before| before.world_size() == 1);
+        match placements.take(&name, placement) {
+            Taken::Stale => return,
+            // A split that lost a rank loads again, on the same executors too.
+            Taken::Unchanged if !placements.is_lost(&name) => {
+                self.report_held_models().await;
+                return;
+            }
+            Taken::Unchanged | Taken::Changed => placements.reload(&name),
+        }
+        self.report_held_models().await;
+        // A model alone on this executor, before and now, loads the same way: nothing to reload.
+        if was_alone && world == 1 {
+            return;
+        }
+        let model = self
+            .app
+            .read()
+            .await
+            .as_ref()
+            .and_then(|app| app.models.iter().find(|m| m.name == name).cloned());
+        let Some(model) = model else {
+            tracing::debug!("Placed model '{name}' before the app that names it loaded.");
+            return;
+        };
+        if world == 0 {
+            tracing::info!(
+                "Unloading model '{name}', which the scheduler no longer places on this executor."
+            );
+        } else {
+            tracing::info!(
+                "Loading model '{name}' as rank {rank} of {world}, where the scheduler placed it."
+            );
+        }
+        // A load can take minutes: the control stream that brought the placement keeps serving.
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            rt.update_model(&model).await;
+            rt.report_gpus().await;
+        });
+    }
+
+    /// Lists this executor's GPUs again for a scheduler's `ListGpus` `request`, which it sends
+    /// once every rank of a placement here loaded, and reports them to every scheduler.
+    pub(crate) fn list_gpus(self: &Arc<Self>, request: u64) {
+        let Some(placements) = self.model_placements() else {
+            return;
+        };
+        placements.list_requested(request);
+        // Listing the GPUs starts the inference engine's backend, which can block: the control
+        // stream that brought the request keeps serving.
+        let rt = Arc::clone(self);
+        tokio::spawn(async move { rt.report_gpus().await });
+    }
+
+    /// Reports this executor's GPUs to every scheduler, listed now, so the schedulers place by
+    /// the memory its models take: once it starts, after a placement loads or unloads, and for a
+    /// `ListGpus`.
+    pub(crate) async fn report_gpus(&self) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
+        let placements = self.model_placements();
+        let _listing = match placements.as_ref() {
+            Some(placements) => Some(placements.listing().await),
+            None => None,
+        };
+        // Read first: the GPUs listed after it hold what each request up to it was sent for.
+        let listed_for = placements
+            .as_ref()
+            .map_or(0, |placements| placements.listed_for());
+        broadcaster
+            .announce_gpu_inventory(crate::cluster::local_gpu_inventory(listed_for).await)
+            .await;
     }
 
     async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {
@@ -449,6 +973,7 @@ impl Runtime {
                 self.remove_model(model).await;
             }
         }
+        self.wake_model_placer();
         loaded
     }
 
@@ -495,6 +1020,42 @@ impl Runtime {
                 );
                 self.update_model(model).await;
             }
+        }
+    }
+}
+
+/// How a process loads a model (see `Runtime::cluster_load`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "models"),
+    expect(dead_code, reason = "without models, every model loads locally")
+)]
+enum ClusterLoad {
+    /// It loads the model's weights.
+    Local,
+    /// It loads no weights and forwards each request: a cluster scheduler to the executor that
+    /// holds the model as rank 0, and an executor the scheduler has not placed the model on, or
+    /// took it off, to the scheduler.
+    Forwarded,
+}
+
+/// How a cluster node in `role` loads a model, by whether the scheduler `placed` models of its
+/// kind on the executors and, on an executor, by its `placement` there.
+#[cfg(feature = "models")]
+fn cluster_load_of(
+    role: &crate::config::ClusterRole,
+    placed: bool,
+    placement: Option<&ModelPlacement>,
+) -> ClusterLoad {
+    match role {
+        _ if !placed => ClusterLoad::Local,
+        crate::config::ClusterRole::Executor
+            if crate::cluster::model_placement::loads_here(placement) =>
+        {
+            ClusterLoad::Local
+        }
+        crate::config::ClusterRole::Scheduler | crate::config::ClusterRole::Executor => {
+            ClusterLoad::Forwarded
         }
     }
 }
@@ -632,6 +1193,7 @@ fn is_permanent_model_failure(err: &Error) -> bool {
         // Only a new endpoint clears a refused redirect, and a Spicepod change loads the model
         // again.
         Error::ReferencedPathDoesNotExist { .. } | Error::EndpointRedirectRefused { .. } => true,
+        Error::HostedLoadFailed { configuration, .. } => *configuration,
         Error::FailedToLoadLLM { source, .. } => {
             model_error(source.as_ref()).is_some_and(llms::chat::Error::is_configuration_error)
         }
@@ -680,6 +1242,254 @@ fn verify_local_files_exist(m: &SpicepodModel) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod hosted_load_failure_tests {
+    use async_openai::error::{ApiError, OpenAIError};
+    use llms::chat::Error as LlmError;
+    use runtime_api_types::v1::status::{ComponentError, ComponentErrorCategory};
+
+    use super::{HostedProvider, OPENAI, OPENAI_WORKLOAD_IDENTITY, SPICEAI};
+
+    fn refused(message: &str, r#type: Option<&str>, code: Option<&str>) -> LlmError {
+        LlmError::HealthCheckError {
+            source: Box::new(OpenAIError::ApiError(ApiError {
+                message: message.to_string(),
+                r#type: r#type.map(str::to_string),
+                param: None,
+                code: code.map(str::to_string),
+            })),
+        }
+    }
+
+    /// An answer that does not parse. The type it fails to parse as does not matter here.
+    fn unreadable(body: &str) -> LlmError {
+        let err = serde_json::from_str::<ApiError>(body).expect_err("the body must not parse");
+        LlmError::HealthCheckError {
+            source: Box::new(OpenAIError::JSONDeserialize(err, body.to_string())),
+        }
+    }
+
+    /// The `/v1/models` error type is read from the message text, so a reworded message must
+    /// keep the type of the message it replaced.
+    fn error_type(message: &str) -> String {
+        ComponentError::from_status_message(ComponentErrorCategory::Model, Some(message)).code
+    }
+
+    /// Each case: the provider, the error, the message `spiced` logged for it before this
+    /// wording, and the message now.
+    #[test]
+    fn a_failed_load_states_the_reason_once_and_the_setting_to_change() {
+        let cases: Vec<(&HostedProvider, LlmError, &str, &str)> = vec![
+            (
+                &OPENAI,
+                refused(
+                    "Incorrect API key provided: test. You can find your API key at https://platform.openai.com/account/api-keys.",
+                    Some("invalid_request_error"),
+                    Some("invalid_api_key"),
+                ),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: invalid_request_error: Incorrect API key provided: test. You can find your API key at https://platform.openai.com/account/api-keys. (code: invalid_api_key) Verify the model configuration.",
+                "Failed to load model 'm' (openai): the endpoint did not accept the model's credentials: invalid_request_error: Incorrect API key provided: test. You can find your API key at https://platform.openai.com/account/api-keys. (code: invalid_api_key). Set `openai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/openai",
+            ),
+            (
+                &OPENAI,
+                refused(
+                    "The model `nope` does not exist or you do not have access to it.",
+                    Some("invalid_request_error"),
+                    Some("model_not_found"),
+                ),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: invalid_request_error: The model `nope` does not exist or you do not have access to it. (code: model_not_found) Verify the model configuration.",
+                "Failed to load model 'm' (openai): model 'nope' is not available at the endpoint: invalid_request_error: The model `nope` does not exist or you do not have access to it. (code: model_not_found). Set `from` to `openai:<model>`, naming a model the endpoint serves and the account can use. Check that `endpoint` is the URL of an OpenAI-compatible API, such as `https://api.openai.com/v1`, and that Spice can reach it. See: https://spiceai.org/docs/components/models/openai",
+            ),
+            (
+                &OPENAI,
+                refused(
+                    "You exceeded your current quota.",
+                    Some("insufficient_quota"),
+                    Some("insufficient_quota"),
+                ),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: insufficient_quota: You exceeded your current quota. (code: insufficient_quota) Verify the model configuration.",
+                "Failed to load model 'm' (openai): the account has no quota left: insufficient_quota: You exceeded your current quota. (code: insufficient_quota). Add credits to the account. Spice retries the load until the endpoint accepts it. See: https://spiceai.org/docs/components/models/openai",
+            ),
+            (
+                // A server error reaches Spice as its raw body.
+                &SPICEAI,
+                refused(
+                    r#"{"error": {"message": "The server had an error.", "type": "server_error", "param": null, "code": null}}"#,
+                    None,
+                    None,
+                ),
+                r#"Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: {"error": {"message": "The server had an error.", "type": "server_error", "param": null, "code": null}} Verify the model configuration."#,
+                "Failed to load model 'm' (spiceai): the endpoint returned an error: server_error: The server had an error. Spice retries the load until the endpoint accepts it. If the error persists, check the endpoint and the model's `params`. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &SPICEAI,
+                refused("Unauthorized", Some("authentication_error"), None),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: authentication_error: Unauthorized Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): the endpoint did not accept the model's credentials: authentication_error: Unauthorized. Set `spiceai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &SPICEAI,
+                refused(
+                    "Key may not use this model.",
+                    Some("permission_error"),
+                    None,
+                ),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: permission_error: Key may not use this model. Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): the endpoint refused access: permission_error: Key may not use this model. Check that the account may use the endpoint and model 'nope'. Set `spiceai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &SPICEAI,
+                refused("Model is loading", Some("service_unavailable"), None),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: service_unavailable: Model is loading Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): the endpoint returned an error: service_unavailable: Model is loading. Spice retries the load until the endpoint accepts it. If the error persists, check the endpoint and the model's `params`. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &SPICEAI,
+                refused("Rate limit reached", Some("rate_limit_error"), None),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: rate_limit_error: Rate limit reached Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): the endpoint is limiting requests: rate_limit_error: Rate limit reached. Spice retries the load until the endpoint accepts it. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                // A path that no Spice runtime serves, which says nothing about the model.
+                &SPICEAI,
+                refused("Route unavailable", Some("not_found_error"), None),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: not_found_error: Route unavailable Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): model 'nope' is not available at the endpoint: not_found_error: Route unavailable. Set `from` to `spiceai:<model>`, naming a model the endpoint serves and the account can use. Check that `spiceai_endpoint` is the URL of the Spice.ai Cloud Platform, `https://data.spiceai.io`, or of a Spice runtime, such as `http://localhost:8090`, and that Spice can reach it. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &OPENAI,
+                unreadable("{}"),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: failed to deserialize api response: error:missing field `message` at line 1 column 2 content:{} Verify the model configuration.",
+                "Failed to load model 'm' (openai): Spice could not read the endpoint's answer (missing field `message` at line 1 column 2): {}. Check that `endpoint` is the URL of an OpenAI-compatible API, such as `https://api.openai.com/v1`, and that Spice can reach it. Spice retries the load until the endpoint accepts it. See: https://spiceai.org/docs/components/models/openai",
+            ),
+            (
+                &SPICEAI,
+                LlmError::ModelNotProvided {
+                    model_source: "spiceai".to_string(),
+                },
+                "Failed to load LLM: m. Failed to initialize LLM model: A model identifier must be provided for source 'spiceai' via `from: spiceai:<model_id>`",
+                "Failed to load model 'm' (spiceai): A model identifier must be provided for source 'spiceai' via `from: spiceai:<model_id>`. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+        ];
+        for (provider, err, before, after) in cases {
+            let message = provider.load_failure_message("m", "nope", &err);
+            assert_eq!(message, after);
+            assert_eq!(
+                error_type(&message),
+                error_type(before),
+                "the /v1/models error type changed for: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_workload_identity_names_its_settings() {
+        let err = refused(
+            "Invalid token",
+            Some("invalid_request_error"),
+            Some("invalid_api_key"),
+        );
+        assert_eq!(
+            OPENAI_WORKLOAD_IDENTITY.load_failure_message("m", "gpt-4o", &err),
+            "Failed to load model 'm' (openai): the endpoint did not accept the model's credentials: invalid_request_error: Invalid token (code: invalid_api_key). Check `openai_identity_provider_id`, `openai_service_account_id` and `openai_identity_token_audience` against the workload identity provider. See: https://spiceai.org/docs/components/models/openai"
+        );
+    }
+
+    /// A credential in a URL the provider quotes stays out of the message.
+    #[test]
+    fn a_quoted_url_loses_its_credentials() {
+        let err = refused(
+            "bad gateway (http://127.0.0.1:1/v1?api_key=abc123)",
+            None,
+            None,
+        );
+        let message = OPENAI.load_failure_message("m", "gpt-4o", &err);
+        assert_eq!(
+            message,
+            "Failed to load model 'm' (openai): the endpoint returned an error: bad gateway (http://127.0.0.1:1/v1?api_key=***). Spice retries the load until the endpoint accepts it. If the error persists, check the endpoint and the model's `params`. See: https://spiceai.org/docs/components/models/openai"
+        );
+    }
+
+    /// The answer is cut inside the URL's credentials, before the `@` that marks them.
+    #[test]
+    fn a_cut_answer_loses_its_credentials() {
+        let body = format!(
+            "<html>{} https://alice:SECRET{}@gateway.test/</html>",
+            "x".repeat(160),
+            "y".repeat(40)
+        );
+        let message = SPICEAI.load_failure_message("m", "nope", &unreadable(&body));
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(message.contains("https://gateway"), "{message}");
+    }
+
+    /// `from: openai:<url>` makes the URL the model's name.
+    #[test]
+    fn a_url_as_the_model_name_loses_its_credentials() {
+        for (type_, reason) in [
+            ("not_found_error", "is not available at the endpoint"),
+            ("permission_error", "may use the endpoint and model"),
+        ] {
+            let message = OPENAI.load_failure_message(
+                "m",
+                "https://alice:SECRET-1@models.example.invalid/v1?api_key=SECRET-2",
+                &refused("no", Some(type_), None),
+            );
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains("models.example.invalid"), "{message}");
+            assert!(!message.contains("SECRET"), "{message}");
+        }
+    }
+
+    /// The JSON error quotes the value it could not read, which can be a URL with credentials.
+    #[test]
+    fn a_json_error_loses_its_credentials() {
+        let body = r#""https://alice:SECRET@gateway.test/""#;
+        let err = unreadable(body);
+        assert!(err.to_string().contains("gateway"), "{err}");
+        let message = SPICEAI.load_failure_message("m", "nope", &err);
+        assert_eq!(message.matches("gateway.test").count(), 2, "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+    }
+
+    /// A gateway can refuse a request with a web page, which is not the provider's own words.
+    #[test]
+    fn a_refusal_with_a_web_page_is_cut_to_one_short_line() {
+        let page = format!("<html>\r\n<h1>403 Forbidden</h1>{}</html>", "x".repeat(300));
+        assert_eq!(
+            OPENAI.load_failure_message(
+                "m",
+                "gpt-4o",
+                &refused(&page, Some("permission_error"), None)
+            ),
+            format!(
+                "Failed to load model 'm' (openai): the endpoint refused access: permission_error: <html> <h1>403 Forbidden</h1>{}. Check that the account may use the endpoint and model 'gpt-4o'. Set `openai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/openai",
+                "x".repeat(200 - "<html> <h1>403 Forbidden</h1>".len())
+            )
+        );
+        let words = "Your key may not use this model. ".repeat(10);
+        let message = OPENAI.load_failure_message(
+            "m",
+            "gpt-4o",
+            &refused(&words, Some("permission_error"), None),
+        );
+        assert!(
+            message.contains(words.trim_end().trim_end_matches('.')),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_long_answer_is_cut_to_one_short_line() {
+        assert_eq!(super::excerpt("<html>\n  <p>hi</p>\n"), "<html> <p>hi</p>");
+        assert_eq!(
+            super::excerpt(&"é".repeat(201)),
+            format!("{}...", "é".repeat(200))
+        );
+        assert_eq!(super::excerpt(&"é".repeat(200)), "é".repeat(200));
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +1547,63 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+
+    /// An executor placed as rank 0 of a model it sends to the scheduler reports the placement
+    /// as loading until the model loads there, though the model it forwards is ready: the
+    /// scheduler would otherwise send requests to a rank 0 without the weights.
+    #[tokio::test]
+    async fn a_placement_reads_as_loading_while_the_executor_still_forwards_the_model() {
+        let rt = crate::Runtime::builder().build().await;
+        rt.status
+            .update_model("qwen", status::ComponentStatus::Ready);
+        rt.llm_runtime_stores
+            .forwarded()
+            .write()
+            .insert("qwen".to_string());
+        assert!(rt.placement_status("qwen").is_none());
+
+        rt.llm_runtime_stores.forwarded().write().remove("qwen");
+        assert!(matches!(
+            rt.placement_status("qwen"),
+            Some(status::ComponentStatus::Ready)
+        ));
+    }
+
+    #[test]
+    fn a_placed_model_loads_only_on_the_executor_the_scheduler_placed_it_on() {
+        use crate::config::ClusterRole::{Executor, Scheduler};
+        let placement = |ranks: &[&str]| ModelPlacement {
+            rank: 0,
+            ranks: ranks.iter().map(ToString::to_string).collect(),
+            sequence: 1,
+        };
+        assert_eq!(
+            cluster_load_of(&Executor, true, None),
+            ClusterLoad::Forwarded,
+            "an executor does not load a model the scheduler has not placed: it sends its requests to the scheduler"
+        );
+        assert_eq!(
+            cluster_load_of(&Executor, true, Some(&placement(&[]))),
+            ClusterLoad::Forwarded,
+            "nor one the scheduler took off it"
+        );
+        assert_eq!(
+            cluster_load_of(&Executor, true, Some(&placement(&["10.0.0.1"]))),
+            ClusterLoad::Local
+        );
+        assert_eq!(
+            cluster_load_of(&Scheduler, true, Some(&placement(&["10.0.0.1"]))),
+            ClusterLoad::Forwarded,
+            "the scheduler never loads a placed model's weights"
+        );
+        for role in [Executor, Scheduler] {
+            assert_eq!(
+                cluster_load_of(&role, false, None),
+                ClusterLoad::Local,
+                "a hosted model loads on every node, as before"
+            );
+        }
+    }
 
     /// An `OpenAI` provider that refuses every request, as an account without credits
     /// does, until `accepting` is set. A request is answered only once it takes a permit

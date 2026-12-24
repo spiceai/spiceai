@@ -16,7 +16,9 @@ limitations under the License.
 
 use async_trait::async_trait;
 use globset::GlobSet;
-use snafu::{ResultExt, Snafu};
+use sha2::{Digest, Sha256};
+use snafu::{ResultExt, Snafu, ensure};
+use std::fmt::Write as _;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -30,10 +32,20 @@ use arrow::{
 use data_components::{arrow::write::MemTable, rate_limit::RateLimiter};
 use datafusion::{
     catalog::Session,
+    common::{Statistics, stats::Precision, tree_node::TreeNodeRecursion},
     datasource::{TableProvider, TableType},
     error::DataFusionError,
+    execution::TaskContext,
     logical_expr::{Expr, TableProviderFilterPushDown},
-    physical_plan::ExecutionPlan,
+    physical_expr::EquivalenceProperties,
+    physical_plan::{
+        DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
+        SendableRecordBatchStream,
+        execution_plan::{Boundedness, EmissionType},
+        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput},
+        statistics::StatisticsArgs,
+        stream::RecordBatchReceiverStream,
+    },
 };
 use git2::{
     Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository, TreeWalkMode,
@@ -63,6 +75,15 @@ pub enum Error {
 
     #[snafu(display("Invalid Git connector configuration: {message}"))]
     InvalidConfiguration { message: String },
+
+    #[snafu(display(
+        "The `cache_path` directory '{cache_path}' holds a clone of {cached_url}, not of {repo_url}. Set `cache_path` to a directory of its own for this repository, or delete '{cache_path}' to clone again. See https://spiceai.org/docs/components/data-connectors/git"
+    ))]
+    CacheHoldsAnotherRepository {
+        cache_path: String,
+        cached_url: String,
+        repo_url: String,
+    },
 
     #[snafu(display("Failed to spawn blocking task: {source}"))]
     SpawnBlockingError { source: tokio::task::JoinError },
@@ -103,6 +124,11 @@ pub const DEFAULT_MAX_FILES: usize = 5_000;
 const MAX_FILES_HARD_CAP: usize = 50_000;
 pub const DEFAULT_MAX_FILE_BYTES: usize = 512 * 1024; // 512 KiB
 const MAX_FILE_BYTES_HARD_CAP: usize = 5 * 1024 * 1024; // 5 MiB
+/// A batch ends once it holds this much file content, whatever its number of rows, so the memory of
+/// a scan does not grow with the size of the files.
+const MAX_BATCH_CONTENT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+/// Rows per batch where no session sets a batch size.
+const DEFAULT_BATCH_ROWS: usize = 8192;
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 const RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
@@ -167,6 +193,22 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Per-clone locks held while one file's content is loaded, and never while waiting for the reader
+/// of a stream. A small file can be stored as a delta of a far larger one, which loading it reads
+/// into memory, so concurrent scans of a clone load one file at a time.
+static BLOB_LOAD_LOCKS: std::sync::LazyLock<
+    dashmap::DashMap<PathBuf, Arc<parking_lot::Mutex<()>>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn blob_load_lock_for(path: &Path) -> Arc<parking_lot::Mutex<()>> {
+    Arc::clone(
+        BLOB_LOAD_LOCKS
+            .entry(path.to_path_buf())
+            .or_default()
+            .value(),
+    )
 }
 
 fn cache_mutex_for(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -453,20 +495,222 @@ impl TableProvider for GitTableProvider {
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let effective_limit = limit.unwrap_or(self.max_files).min(self.max_files);
 
-        let res: Vec<RecordBatch> = self
+        // LFS content comes from the working tree, which a scan of another reference on the same
+        // clone checks out anew. Those rows are read here, under the lock on the clone.
+        if self.client.enable_lfs {
+            let batches = self
+                .client
+                .fetch_files(
+                    Some(effective_limit),
+                    self.include.clone(),
+                    self.fetch_content,
+                    Arc::clone(&self.schema),
+                )
+                .await
+                .boxed()
+                .map_err(DataFusionError::External)?;
+            let table = MemTable::try_new(Arc::clone(&self.schema), vec![batches])?;
+            return table.scan(state, projection, filters, limit).await;
+        }
+
+        let reads = |column: &str| {
+            projection.is_none_or(|indices| {
+                indices
+                    .iter()
+                    .any(|&index| self.schema.field(index).name() == column)
+            })
+        };
+        let options = ReadOptions {
+            limit: Some(effective_limit),
+            include: self.include.clone(),
+            fetch_content: self.fetch_content && reads("content"),
+            fetch_timestamps: reads("created_at") || reads("updated_at"),
+            max_file_bytes: self.client.max_file_bytes,
+            lfs_content_root: None,
+            batch_rows: state.config().batch_size(),
+            blob_load_lock: blob_load_lock_for(&self.client.cache_path),
+        };
+        let (commit, rows) = self
             .client
-            .fetch_files(
-                Some(effective_limit),
-                self.include.clone(),
-                self.fetch_content,
-                Arc::clone(&self.schema),
-            )
+            .resolve_commit(&options, &self.schema)
             .await
             .boxed()
             .map_err(DataFusionError::External)?;
+        Ok(Arc::new(GitExec::try_new(
+            &self.client,
+            commit,
+            rows,
+            options,
+            Arc::clone(&self.schema),
+            projection.cloned(),
+        )?))
+    }
+}
 
-        let table = MemTable::try_new(Arc::clone(&self.schema), vec![res])?;
-        table.scan(state, projection, filters, limit).await
+/// What a scan reads from each file of a commit, and how it groups the rows.
+#[derive(Debug, Clone)]
+struct ReadOptions {
+    limit: Option<usize>,
+    include: Option<Arc<GlobSet>>,
+    /// Read each file's text. The `content` column is NULL otherwise.
+    fetch_content: bool,
+    /// Walk the history for each file's `created_at` and `updated_at`, which are NULL otherwise.
+    fetch_timestamps: bool,
+    max_file_bytes: usize,
+    /// The working tree to read sizes and content from when Git LFS is enabled, instead of the
+    /// blobs, which hold LFS pointers.
+    lfs_content_root: Option<PathBuf>,
+    batch_rows: usize,
+    /// See [`BLOB_LOAD_LOCKS`].
+    blob_load_lock: Arc<parking_lot::Mutex<()>>,
+}
+
+/// Streams the files of one commit from the local clone.
+///
+/// It reads only Git objects, which never change and which a fetch only adds to, so it does not hold
+/// the lock on the clone. Holding it while waiting for the reader of the stream would deadlock a
+/// query that reads two datasets of one clone in turn.
+#[derive(Debug)]
+struct GitExec {
+    repo_url: String,
+    cache_path: PathBuf,
+    commit: Oid,
+    /// The rows the scan returns. A commit never changes, so the count is exact.
+    ///
+    /// Without it, `DataFusion` spreads the stream over partitions with a `RepartitionExec`, which
+    /// gathers rows until it has a full batch of them however large they are, so it would hold the
+    /// content of every file.
+    rows: usize,
+    options: ReadOptions,
+    schema: SchemaRef,
+    projection: Option<Vec<usize>>,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl GitExec {
+    fn try_new(
+        client: &GitClient,
+        commit: Oid,
+        rows: usize,
+        options: ReadOptions,
+        schema: SchemaRef,
+        projection: Option<Vec<usize>>,
+    ) -> datafusion::error::Result<Self> {
+        let projected_schema = match &projection {
+            Some(indices) => Arc::new(schema.project(indices)?),
+            None => Arc::clone(&schema),
+        };
+        Ok(Self {
+            repo_url: sanitize_repo_url(&client.repo_url),
+            cache_path: client.cache_path.clone(),
+            commit,
+            rows,
+            options,
+            schema,
+            projection,
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(projected_schema),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+}
+
+impl DisplayAs for GitExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GitExec: repository={}, commit={}",
+            self.repo_url, self.commit
+        )?;
+        if let Some(limit) = self.options.limit {
+            write!(f, ", limit={limit}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for GitExec {
+    fn name(&self) -> &'static str {
+        "GitExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> datafusion::error::Result<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        statistics.num_rows = Precision::Exact(self.rows);
+        Ok(Arc::new(statistics))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> datafusion::error::Result<SendableRecordBatchStream> {
+        let mut builder = RecordBatchReceiverStream::builder(self.schema(), 1);
+        let tx = builder.tx();
+        let metrics = BaselineMetrics::new(&self.metrics, partition);
+        let cache_path = self.cache_path.clone();
+        let commit = self.commit;
+        let options = self.options.clone();
+        let schema = Arc::clone(&self.schema);
+        let projection = self.projection.clone();
+
+        builder.spawn_blocking(move || {
+            let repo = Repository::open(&cache_path)
+                .context(GitSnafu)
+                .boxed()
+                .map_err(DataFusionError::External)?;
+            // A blocking task cannot be aborted, so the walk asks whether its reader is gone.
+            let stopped = || tx.is_closed();
+            GitClient::read_commit(&repo, commit, &options, &schema, &stopped, |batch| {
+                let batch = match &projection {
+                    Some(indices) => batch
+                        .project(indices)
+                        .context(UnableToConstructRecordBatchSnafu)?,
+                    None => batch,
+                };
+                // The send fails once the query stops reading, which ends the walk.
+                Ok(tx.blocking_send(Ok(batch.record_output(&metrics))).is_ok())
+            })
+            .boxed()
+            .map_err(DataFusionError::External)
+        });
+
+        Ok(builder.build())
     }
 }
 
@@ -514,12 +758,9 @@ impl GitClient {
         Self::validate_repo_url(repo_url)?;
 
         let cache_path = cache_path.unwrap_or_else(|| {
-            std::env::temp_dir().join("spice_git_cache").join(
-                repo_url
-                    .replace("https://", "")
-                    .replace("git@", "")
-                    .replace([':', '/'], "_"),
-            )
+            std::env::temp_dir()
+                .join("spice_git_cache")
+                .join(default_cache_dir_name(repo_url))
         });
 
         Ok(Self {
@@ -764,7 +1005,10 @@ impl GitClient {
                         return Err(err);
                     }
 
-                    if is_permanent || attempt >= self.resilience.max_retries {
+                    // The directory's contents do not change between attempts.
+                    let retryable =
+                        !is_permanent && !matches!(&err, Error::CacheHoldsAnotherRepository { .. });
+                    if !retryable || attempt >= self.resilience.max_retries {
                         return Err(err);
                     }
 
@@ -784,9 +1028,8 @@ impl GitClient {
     }
 
     async fn try_get_repository(&self) -> Result<Repository> {
-        // The per-cache-path mutex is acquired by `fetch_files` and held
-        // across clone/fetch/checkout/LFS/scan, so every mutation of the
-        // shared on-disk cache is serialized with its corresponding read.
+        // The caller holds the per-cache-path mutex, so mutations of the shared
+        // on-disk cache never interleave.
         let repo_url = self.repo_url.clone();
         let cache_path = self.cache_path.clone();
         let credentials = self.credentials.clone();
@@ -807,10 +1050,11 @@ impl GitClient {
                 callbacks
             };
 
-            let repo = if cache_path.exists() {
+            let repo = if holds_files(&cache_path).context(IoSnafu)? {
                 tracing::debug!("Opening existing repository at {}", cache_path.display());
                 let repo = Repository::open(&cache_path)
                     .map_err(|source| classify_remote_error(source, &repo_url))?;
+                adopt_clone(&repo, &cache_path, &repo_url)?;
 
                 // Fetch latest changes
                 {
@@ -832,7 +1076,7 @@ impl GitClient {
             } else {
                 tracing::info!(
                     "Cloning repository {} to {}",
-                    repo_url,
+                    sanitize_repo_url(&repo_url),
                     cache_path.display()
                 );
                 std::fs::create_dir_all(&cache_path).context(IoSnafu)?;
@@ -880,7 +1124,38 @@ impl GitClient {
         Ok(repo)
     }
 
-    /// Fetch files from the repository
+    /// Fetches from the remote, and returns the commit the dataset's reference names and the number
+    /// of rows a scan of it with `options` returns.
+    async fn resolve_commit(
+        &self,
+        options: &ReadOptions,
+        schema: &SchemaRef,
+    ) -> Result<(Oid, usize)> {
+        self.rate_limiter.check_rate_limit().await.ok();
+        let cache_guard = cache_mutex_for(&self.cache_path).lock_owned().await;
+        let repo = self.get_repository().await?;
+        let reference = self.reference.clone();
+        let count_only = ReadOptions {
+            fetch_content: false,
+            fetch_timestamps: false,
+            ..options.clone()
+        };
+        let schema = Arc::clone(schema);
+        task::spawn_blocking(move || {
+            let _cache_guard = cache_guard;
+            let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
+            let mut rows = 0;
+            Self::read_commit(&repo, commit, &count_only, &schema, &|| false, |batch| {
+                rows += batch.num_rows();
+                Ok(true)
+            })?;
+            Ok((commit, rows))
+        })
+        .await
+        .context(SpawnBlockingSnafu)?
+    }
+
+    /// Fetches from the remote and reads the files into memory.
     pub async fn fetch_files(
         &self,
         limit: Option<usize>,
@@ -898,217 +1173,282 @@ impl GitClient {
 
         let repo = self.get_repository().await?;
         let reference = self.reference.clone();
-        let max_file_bytes = self.max_file_bytes;
-        // When LFS is enabled we must read file contents from the working
-        // tree rather than the blob — `git lfs checkout` materializes the
-        // real object on disk, but the Git object in the tree is still the
-        // pointer file. Reading the blob would surface the pointer's
-        // metadata instead of the actual content.
-        let lfs_content_root = self.enable_lfs.then(|| self.cache_path.clone());
+        let options = ReadOptions {
+            limit,
+            include,
+            fetch_content,
+            fetch_timestamps: true,
+            max_file_bytes: self.max_file_bytes,
+            // When LFS is enabled we must read file contents from the working
+            // tree rather than the blob — `git lfs checkout` materializes the
+            // real object on disk, but the Git object in the tree is still the
+            // pointer file. Reading the blob would surface the pointer's
+            // metadata instead of the actual content.
+            lfs_content_root: self.enable_lfs.then(|| self.cache_path.clone()),
+            batch_rows: DEFAULT_BATCH_ROWS,
+            blob_load_lock: blob_load_lock_for(&self.cache_path),
+        };
 
-        let entries = task::spawn_blocking(move || {
+        task::spawn_blocking(move || {
             // Keep the cache mutex alive until the scan finishes.
             let _cache_guard = cache_guard;
-            let commit_oid = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
-            let commit = repo.find_commit(commit_oid).context(GitSnafu)?;
-            let tree = commit.tree().context(GitSnafu)?;
-            let tree_sha = tree.id().to_string();
-            let commit_sha = commit.id().to_string();
-            let version = commit.id().to_string()[..7].to_string();
+            let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
+            let mut batches = Vec::new();
+            Self::read_commit(&repo, commit, &options, &schema, &|| false, |batch| {
+                batches.push(batch);
+                Ok(true)
+            })?;
+            Ok(batches)
+        })
+        .await
+        .context(SpawnBlockingSnafu)?
+    }
 
-            let mut entries = Vec::new();
-            let mut count = 0;
+    /// Walks the tree of `commit_oid` and passes its files to `emit` in batches, until the limit or
+    /// until `emit` returns `false`. Once `stopped` returns `true` nobody reads the rows, so the walk
+    /// ends without them.
+    fn read_commit(
+        repo: &Repository,
+        commit_oid: Oid,
+        options: &ReadOptions,
+        schema: &SchemaRef,
+        stopped: &dyn Fn() -> bool,
+        mut emit: impl FnMut(RecordBatch) -> Result<bool>,
+    ) -> Result<()> {
+        let commit = repo.find_commit(commit_oid).context(GitSnafu)?;
+        let tree = commit.tree().context(GitSnafu)?;
+        let tree_sha = tree.id().to_string();
+        let commit_sha = commit.id().to_string();
+        let version = commit.id().to_string()[..7].to_string();
 
-            tree.walk(TreeWalkMode::PreOrder, |root, entry| {
-                // Apply limit if specified
-                if let Some(limit) = limit
-                    && count >= limit
-                {
+        let mut entries = Vec::new();
+        let mut content_bytes = 0;
+        let mut count = 0;
+        // What stopped the walk early, other than the limit or `emit`.
+        let mut failure = None;
+        let objects = repo.odb().context(GitSnafu)?;
+
+        tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+            if stopped() {
+                return TreeWalkResult::Abort;
+            }
+
+            // Apply limit if specified
+            if let Some(limit) = options.limit
+                && count >= limit
+            {
+                return TreeWalkResult::Abort;
+            }
+
+            // Only process blob entries (files)
+            if entry.kind() != Some(git2::ObjectType::Blob) {
+                return TreeWalkResult::Ok;
+            }
+
+            let entry_name = entry.name().unwrap_or("");
+            let full_path = if root.is_empty() {
+                entry_name.to_string()
+            } else {
+                format!("{root}{entry_name}")
+            };
+
+            // Apply glob filtering
+            if let Some(glob_set) = &options.include
+                && !glob_set.is_match(&full_path)
+            {
+                return TreeWalkResult::Ok;
+            }
+
+            // The header gives the size without loading the file, which can be far larger than
+            // `max_file_bytes`.
+            let blob_size = match objects.read_header(entry.id()) {
+                Ok((size, _)) => size,
+                // The clone lost the object. Skipping the file would drop its row silently.
+                Err(source) => {
+                    failure = Some(Error::GitError { source });
                     return TreeWalkResult::Abort;
                 }
+            };
 
-                // Only process blob entries (files)
-                if entry.kind() != Some(git2::ObjectType::Blob) {
-                    return TreeWalkResult::Ok;
-                }
-
-                let entry_name = entry.name().unwrap_or("");
-                let full_path = if root.is_empty() {
-                    entry_name.to_string()
-                } else {
-                    format!("{root}{entry_name}")
-                };
-
-                // Apply glob filtering
-                if let Some(ref glob_set) = include
-                    && !glob_set.is_match(&full_path)
-                {
-                    return TreeWalkResult::Ok;
-                }
-
-                let object = match entry.to_object(&repo) {
-                    Ok(obj) => obj,
-                    Err(e) => {
-                        tracing::warn!("Failed to get object for {}: {}", full_path, e);
+            // Determine the authoritative on-disk byte length. For
+            // LFS-tracked files the blob itself only holds the pointer,
+            // so `blob_size` is ~150 bytes regardless of the real
+            // payload. When `enable_lfs` is on we stat the working-tree
+            // entry and use that size both for the row's `size` column
+            // and for the `max_file_bytes` check.
+            //
+            // Security hardening: `symlink_metadata` + `is_symlink`
+            // rejects tracked symlinks so a malicious repository cannot
+            // coerce us into reading host files outside `cache_path`.
+            let lfs_on_disk_size = if let Some(root) = options.lfs_content_root.as_ref() {
+                match std::fs::symlink_metadata(root.join(&full_path)) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        tracing::debug!(
+                            "Skipping LFS-tracked symlink {} to avoid reading files outside the repository cache",
+                            full_path
+                        );
                         return TreeWalkResult::Ok;
                     }
-                };
-
-                let Some(blob) = object.as_blob() else {
-                    return TreeWalkResult::Ok;
-                };
-
-                // Determine the authoritative on-disk byte length. For
-                // LFS-tracked files the blob itself only holds the pointer,
-                // so `blob.size()` is ~150 bytes regardless of the real
-                // payload. When `enable_lfs` is on we stat the working-tree
-                // entry and use that size both for the row's `size` column
-                // and for the `max_file_bytes` check.
-                //
-                // Security hardening: `symlink_metadata` + `is_symlink`
-                // rejects tracked symlinks so a malicious repository cannot
-                // coerce us into reading host files outside `cache_path`.
-                let lfs_on_disk_size = if let Some(root) = lfs_content_root.as_ref() {
-                    match std::fs::symlink_metadata(root.join(&full_path)) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            tracing::debug!(
-                                "Skipping LFS-tracked symlink {} to avoid reading files outside the repository cache",
-                                full_path
-                            );
-                            return TreeWalkResult::Ok;
-                        }
-                        Ok(meta) if !meta.file_type().is_file() => {
-                            tracing::debug!(
-                                "Skipping LFS entry {} because it is not a regular file",
-                                full_path
-                            );
-                            return TreeWalkResult::Ok;
-                        }
-                        Ok(meta) => Some(usize::try_from(meta.len()).unwrap_or(usize::MAX)),
-                        Err(err) => {
-                            tracing::warn!(
-                                "Failed to stat LFS-materialized file {}: {err}. Falling back to blob size.",
-                                full_path
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let effective_size = lfs_on_disk_size.unwrap_or_else(|| blob.size());
-
-                let Ok(size) = i64::try_from(effective_size) else {
-                    tracing::warn!(
-                        "File {} is too large to represent ({} bytes), skipping",
-                        full_path,
-                        effective_size
-                    );
-                    return TreeWalkResult::Ok;
-                };
-                if effective_size > max_file_bytes {
-                    tracing::debug!(
-                        "Skipping {} because it exceeds the configured max file size ({} bytes)",
-                        full_path,
-                        effective_size
-                    );
-                    return TreeWalkResult::Ok;
-                }
-
-                let sha = entry.id().to_string();
-                let mode = format!("{:o}", entry.filemode());
-
-                let decode = |bytes: &[u8]| -> Option<String> {
-                    if let Ok(text) = std::str::from_utf8(bytes) {
-                        Some(text.to_string())
-                    } else {
+                    Ok(meta) if !meta.file_type().is_file() => {
                         tracing::debug!(
-                            "File {} is not valid UTF-8, skipping content",
+                            "Skipping LFS entry {} because it is not a regular file",
+                            full_path
+                        );
+                        return TreeWalkResult::Ok;
+                    }
+                    Ok(meta) => Some(usize::try_from(meta.len()).unwrap_or(usize::MAX)),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to stat LFS-materialized file {}: {err}. Falling back to blob size.",
                             full_path
                         );
                         None
                     }
-                };
+                }
+            } else {
+                None
+            };
+            let effective_size = lfs_on_disk_size.unwrap_or(blob_size);
 
-                let content = if fetch_content {
-                    if let Some(root) = lfs_content_root.as_ref() {
-                        let candidate = root.join(&full_path);
-                        // Re-check symlink-ness immediately before reading to
-                        // narrow the TOCTOU window and ensure we never open a
-                        // symlink that points outside the repository cache.
-                        let follow_safe = matches!(
-                            std::fs::symlink_metadata(&candidate),
-                            Ok(meta) if meta.file_type().is_file()
+            let Ok(size) = i64::try_from(effective_size) else {
+                tracing::warn!(
+                    "File {} is too large to represent ({} bytes), skipping",
+                    full_path,
+                    effective_size
+                );
+                return TreeWalkResult::Ok;
+            };
+            if effective_size > options.max_file_bytes {
+                tracing::debug!(
+                    "Skipping {} because it exceeds the configured max file size ({} bytes)",
+                    full_path,
+                    effective_size
+                );
+                return TreeWalkResult::Ok;
+            }
+
+            let sha = entry.id().to_string();
+            let mode = format!("{:o}", entry.filemode());
+
+            let decode = |bytes: &[u8]| -> Option<String> {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    Some(text.to_string())
+                } else {
+                    tracing::debug!(
+                        "File {} is not valid UTF-8, skipping content",
+                        full_path
+                    );
+                    None
+                }
+            };
+
+            let content = if options.fetch_content {
+                if let Some(root) = options.lfs_content_root.as_ref() {
+                    let candidate = root.join(&full_path);
+                    // Re-check symlink-ness immediately before reading to
+                    // narrow the TOCTOU window and ensure we never open a
+                    // symlink that points outside the repository cache.
+                    let follow_safe = matches!(
+                        std::fs::symlink_metadata(&candidate),
+                        Ok(meta) if meta.file_type().is_file()
+                    );
+                    let inside_root = candidate
+                        .canonicalize()
+                        .ok()
+                        .zip(root.canonicalize().ok())
+                        .is_some_and(|(abs, abs_root)| abs.starts_with(&abs_root));
+                    if !follow_safe || !inside_root {
+                        tracing::debug!(
+                            "Refusing to read {}: symlink or path escapes repository cache",
+                            full_path
                         );
-                        let inside_root = candidate
-                            .canonicalize()
-                            .ok()
-                            .zip(root.canonicalize().ok())
-                            .is_some_and(|(abs, abs_root)| abs.starts_with(&abs_root));
-                        if !follow_safe || !inside_root {
-                            tracing::debug!(
-                                "Refusing to read {}: symlink or path escapes repository cache",
-                                full_path
-                            );
-                            None
-                        } else {
-                            match std::fs::read(&candidate) {
-                                Ok(bytes) => decode(&bytes),
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "Failed to read LFS-materialized content for {}: {err}. Leaving content NULL.",
-                                        full_path
-                                    );
-                                    None
-                                }
+                        None
+                    } else {
+                        match std::fs::read(&candidate) {
+                            Ok(bytes) => decode(&bytes),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Failed to read LFS-materialized content for {}: {err}. Leaving content NULL.",
+                                    full_path
+                                );
+                                None
                             }
                         }
-                    } else {
-                        decode(blob.content())
                     }
                 } else {
-                    None
-                };
-
-                // Get commit history for this file to determine created/updated times
-                let (created_at, updated_at) =
-                    Self::get_file_timestamps(&repo, &full_path, commit_oid);
-
-                entries.push(GitFileEntry {
-                    name: entry_name.to_string(),
-                    path: full_path,
-                    size,
-                    sha,
-                    mode,
-                    tree_sha: tree_sha.clone(),
-                    commit_sha: Some(commit_sha.clone()),
-                    version: Some(version.clone()),
-                    created_at,
-                    updated_at,
-                    content,
-                });
-
-                count += 1;
-                TreeWalkResult::Ok
-            })
-            .or_else(|err| {
-                // A user-initiated abort (when the configured limit is reached)
-                // is a normal termination, not an error.
-                if matches!(err.code(), git2::ErrorCode::User) {
-                    Ok(())
-                } else {
-                    Err(err)
+                    let _loading = options.blob_load_lock.lock();
+                    match repo.find_blob(entry.id()) {
+                        Ok(blob) => decode(blob.content()),
+                        Err(source) => {
+                            failure = Some(Error::GitError { source });
+                            return TreeWalkResult::Abort;
+                        }
+                    }
                 }
-            })
-            .context(GitSnafu)?;
+            } else {
+                None
+            };
 
-            Ok::<Vec<GitFileEntry>, Error>(entries)
+            // Get commit history for this file to determine created/updated times
+            let (created_at, updated_at) = if options.fetch_timestamps {
+                Self::get_file_timestamps(repo, &full_path, commit_oid, stopped)
+            } else {
+                (None, None)
+            };
+            content_bytes += content.as_ref().map_or(0, String::len);
+
+            entries.push(GitFileEntry {
+                name: entry_name.to_string(),
+                path: full_path,
+                size,
+                sha,
+                mode,
+                tree_sha: tree_sha.clone(),
+                commit_sha: Some(commit_sha.clone()),
+                version: Some(version.clone()),
+                created_at,
+                updated_at,
+                content,
+            });
+
+            count += 1;
+            if entries.len() < options.batch_rows && content_bytes < MAX_BATCH_CONTENT_BYTES {
+                return TreeWalkResult::Ok;
+            }
+            let sent = Self::entries_to_record_batch(&entries, Arc::clone(schema))
+                .and_then(&mut emit);
+            entries.clear();
+            content_bytes = 0;
+            match sent {
+                Ok(true) => TreeWalkResult::Ok,
+                Ok(false) => TreeWalkResult::Abort,
+                Err(err) => {
+                    failure = Some(err);
+                    TreeWalkResult::Abort
+                }
+            }
         })
-        .await
-        .context(SpawnBlockingSnafu)??;
+        .or_else(|err| {
+            // A user-initiated abort (the configured limit is reached, or
+            // the query stopped reading) is a normal termination, not an error.
+            if matches!(err.code(), git2::ErrorCode::User) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        })
+        .context(GitSnafu)?;
 
-        // Convert entries to RecordBatch
-        Self::entries_to_record_batch(&entries, schema)
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        if stopped() {
+            return Ok(());
+        }
+        if !entries.is_empty() {
+            emit(Self::entries_to_record_batch(&entries, Arc::clone(schema))?)?;
+        }
+        Ok(())
     }
 
     /// Blocking version of `resolve_reference` for use in `spawn_blocking`
@@ -1160,11 +1500,12 @@ impl GitClient {
         })
     }
 
-    /// Get timestamps for a file by walking its commit history
+    /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
     fn get_file_timestamps(
         repo: &Repository,
         path: &str,
         start_commit: Oid,
+        stopped: &dyn Fn() -> bool,
     ) -> (Option<i64>, Option<i64>) {
         let Ok(mut revwalk) = repo.revwalk() else {
             return (None, None);
@@ -1178,6 +1519,9 @@ impl GitClient {
         let mut last_commit_time = None;
 
         for oid in revwalk.flatten() {
+            if stopped() {
+                break;
+            }
             let Ok(commit) = repo.find_commit(oid) else {
                 continue;
             };
@@ -1201,10 +1545,7 @@ impl GitClient {
     }
 
     /// Convert file entries to Arrow `RecordBatch`
-    fn entries_to_record_batch(
-        entries: &[GitFileEntry],
-        schema: SchemaRef,
-    ) -> Result<Vec<RecordBatch>> {
+    fn entries_to_record_batch(entries: &[GitFileEntry], schema: SchemaRef) -> Result<RecordBatch> {
         let mut name_builder = StringBuilder::new();
         let mut path_builder = StringBuilder::new();
         let mut size_builder = Int64Builder::new();
@@ -1216,7 +1557,14 @@ impl GitClient {
         let mut created_at_builder = TimestampMillisecondBuilder::new();
         let mut updated_at_builder = TimestampMillisecondBuilder::new();
         let mut content_builder = if schema.fields().iter().any(|f| f.name() == "content") {
-            Some(StringBuilder::new())
+            // At its final size, because growing it leaves a trail of freed buffers of up to twice
+            // the size of the content, which the allocator keeps.
+            let bytes = entries
+                .iter()
+                .filter_map(|entry| entry.content.as_ref())
+                .map(String::len)
+                .sum();
+            Some(StringBuilder::with_capacity(entries.len(), bytes))
         } else {
             None
         };
@@ -1279,10 +1627,86 @@ impl GitClient {
             columns.push(Arc::new(builder.finish()));
         }
 
-        let batch =
-            RecordBatch::try_new(schema, columns).context(UnableToConstructRecordBatchSnafu)?;
+        RecordBatch::try_new(schema, columns).context(UnableToConstructRecordBatchSnafu)
+    }
+}
 
-        Ok(vec![batch])
+/// The repository a Git URL names: the URL without HTTP(S) credentials, which can change while the
+/// repository does not, or trailing slashes.
+///
+/// Everything else can name a different repository or connection, so it is kept: an SSH user, whose
+/// home directory relative paths start from; the scheme; and a `.git` suffix, because a server or a
+/// directory can hold both `repo` and `repo.git`.
+fn repository_identity(repo_url: &str) -> String {
+    let Ok(mut url) = Url::parse(repo_url) else {
+        // `git@host:org/repo`, which is not a URL.
+        return repo_url.trim_end_matches('/').to_string();
+    };
+    // These fail only for a URL without a host, which has no user or password.
+    let _ = url.set_password(None);
+    if matches!(url.scheme(), "http" | "https") {
+        let _ = url.set_username("");
+    }
+    let path = url.path().trim_end_matches('/').to_string();
+    url.set_path(&path);
+    url.to_string()
+}
+
+/// The directory name of a dataset's default cache: a readable form of the repository, then a digest
+/// of the URL. The readable form alone is not unique, because `/`, `:` and `_` all read as `_`, so
+/// `host/a/b_c` and `host/a_b/c` would share one clone. The digest covers credentials in the URL,
+/// because a server can show each user different branches of one repository.
+///
+/// The readable form is cut short so that a long URL still makes a file name, which most file
+/// systems limit to 255 bytes.
+fn default_cache_dir_name(repo_url: &str) -> String {
+    let readable = repository_identity(repo_url)
+        .replace("https://", "")
+        .replace("git@", "")
+        .replace([':', '/'], "_");
+    let readable = &readable[..readable.floor_char_boundary(200)];
+    let digest = Sha256::digest(repo_url.as_bytes());
+    let suffix = digest[..8].iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    });
+    format!("{readable}-{suffix}")
+}
+
+/// Prepares an existing clone to be fetched for `repo_url`, or refuses it when it is a clone of
+/// another repository, whose rows would otherwise be returned as this dataset's.
+///
+/// Fetches, `git lfs` included, connect to the clone's `origin`. It is set to this dataset's URL so
+/// that they never use credentials that another dataset, or an earlier configuration, put in it.
+fn adopt_clone(repo: &Repository, cache_path: &Path, repo_url: &str) -> Result<()> {
+    // Read from the configuration, because `Remote::url` applies `url.<base>.insteadOf` rewrites.
+    let config = repo.config().context(GitSnafu)?;
+    let cached_url = config.get_string("remote.origin.url").context(GitSnafu)?;
+    ensure!(
+        repository_identity(&cached_url) == repository_identity(repo_url),
+        CacheHoldsAnotherRepositorySnafu {
+            cache_path: cache_path.display().to_string(),
+            cached_url: sanitize_repo_url(&cached_url),
+            repo_url: sanitize_repo_url(repo_url),
+        }
+    );
+    if cached_url != repo_url {
+        repo.remote_set_url("origin", repo_url).context(GitSnafu)?;
+    }
+    Ok(())
+}
+
+/// Whether something is at `cache_path` that a clone must not be written over.
+///
+/// A missing or empty directory is cloned into. libgit2 empties the directory it was cloning
+/// into when the clone fails but leaves the directory itself, so an empty one must not be taken
+/// for a repository: opening it would fail on every later attempt.
+fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(cache_path) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Ok(true),
+        Err(err) => Err(err),
     }
 }
 
@@ -2161,5 +2585,606 @@ mod tests {
         let cred = GitClient::resolve_credentials(&enabled, Some("git"), CredentialType::SSH_KEY)
             .expect("`ssh_use_agent` must produce an ssh-agent credential");
         assert_eq!(credtype_of(&cred), credtype_bits(CredentialType::SSH_KEY));
+    }
+
+    /// A repository on disk that a test's `file://` remote URL names.
+    struct LocalRemote {
+        dir: tempfile::TempDir,
+    }
+
+    impl LocalRemote {
+        /// The parent directory only: the repository does not exist yet, so a clone fails.
+        fn missing() -> Self {
+            Self {
+                dir: tempfile::tempdir().expect("create the remote's parent directory"),
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("remote")
+        }
+
+        fn url(&self) -> String {
+            Url::from_file_path(self.path())
+                .expect("a temporary directory is an absolute path")
+                .to_string()
+        }
+
+        /// Creates the repository with one commit holding `README.md` and `src/lib.rs`.
+        fn create(&self) {
+            self.create_with("src/lib.rs");
+        }
+
+        /// Creates the repository with one commit holding `README.md` and `file`.
+        fn create_with(&self, file: &str) {
+            let repo = Repository::init(self.path()).expect("create the remote repository");
+            std::fs::create_dir_all(self.path().join("src")).expect("create src/");
+            std::fs::write(self.path().join("README.md"), "# Readme\n").expect("write README.md");
+            std::fs::write(self.path().join(file), "").expect("write the second file");
+            let mut index = repo.index().expect("open the index");
+            index
+                .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+                .expect("stage the files");
+            let tree = index.write_tree().expect("write the tree");
+            let tree = repo.find_tree(tree).expect("find the tree");
+            let author = git2::Signature::now("Spice Test", "test@example.com")
+                .expect("build the commit signature");
+            repo.commit(Some("HEAD"), &author, &author, "Add files", &tree, &[])
+                .expect("commit the files");
+        }
+    }
+
+    /// Loads a dataset over `remote` with one attempt, and returns the paths a scan reads.
+    async fn load_paths(remote: &LocalRemote, cache_path: &Path) -> Result<Vec<String>> {
+        load_url_paths(&remote.url(), cache_path).await
+    }
+
+    async fn load_url_paths(repo_url: &str, cache_path: &Path) -> Result<Vec<String>> {
+        let provider = GitTableProvider::new(
+            repo_url,
+            None,
+            None,
+            GitTableConfig {
+                fetch_content: false,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache_path.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig {
+                    max_retries: 0,
+                    ..GitResilienceConfig::default()
+                },
+            },
+        )
+        .await?;
+        let batches = provider
+            .client
+            .fetch_files(None, None, false, Arc::clone(&provider.schema))
+            .await?;
+        let mut paths = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column_by_name("path")
+                .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+                .expect("path is a Utf8 column");
+            paths.extend(column.iter().flatten().map(ToString::to_string));
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// A provider over a repository of `files`, with the directories that hold the repository and
+    /// its clone. Every scan fetches from the repository, so both have to outlive the provider.
+    async fn provider_of(
+        files: &[(String, String)],
+    ) -> (GitTableProvider, (LocalRemote, tempfile::TempDir)) {
+        let remote = LocalRemote::missing();
+        remote.create();
+        for (path, content) in files {
+            std::fs::write(remote.path().join(path), content).expect("write a file");
+        }
+        let repo = Repository::open(remote.path()).expect("open the remote repository");
+        let mut index = repo.index().expect("open the index");
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .expect("stage the files");
+        let tree = index.write_tree().expect("write the tree");
+        let tree = repo.find_tree(tree).expect("find the tree");
+        let author = git2::Signature::new(
+            "Spice Test",
+            "test@example.com",
+            &git2::Time::new(4_000_000_000, 0),
+        )
+        .expect("build the commit signature");
+        let parent = repo
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .expect("find the first commit");
+        repo.commit(Some("HEAD"), &author, &author, "Add", &tree, &[&parent])
+            .expect("commit the files");
+
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let provider = GitTableProvider::new(
+            &remote.url(),
+            None,
+            None,
+            GitTableConfig {
+                fetch_content: true,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache.path().join("clone")),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig::default(),
+            },
+        )
+        .await
+        .expect("load the dataset");
+        (provider, (remote, cache))
+    }
+
+    fn numbered_files(count: usize) -> Vec<(String, String)> {
+        (0..count)
+            .map(|i| (format!("f{i:02}.txt"), format!("content of file {i}")))
+            .collect()
+    }
+
+    /// A session whose scans send one row per batch.
+    fn one_row_batches() -> datafusion::prelude::SessionContext {
+        datafusion::prelude::SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new()
+                .with_batch_size(1)
+                .with_target_partitions(1),
+        )
+    }
+
+    /// A scan that waits for its reader leaves the clone free. Were it to keep the lock, a query
+    /// that reads two datasets of one clone in turn would never end.
+    #[tokio::test]
+    async fn a_scan_whose_reader_stopped_does_not_block_another_scan_of_the_clone() {
+        use futures::StreamExt;
+        let (provider, _directories) = provider_of(&numbered_files(10)).await;
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        let plan = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan the first scan");
+        let mut first = plan
+            .execute(0, ctx.task_ctx())
+            .expect("start the first scan");
+        let batch = first
+            .next()
+            .await
+            .expect("the first scan has rows")
+            .expect("read the first batch");
+        assert_eq!(batch.num_rows(), 1, "the batch size bounds each batch");
+
+        let second = async {
+            let plan = provider
+                .scan(&state, None, &[], None)
+                .await
+                .expect("plan the second scan");
+            datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("read the second scan")
+        };
+        let second = tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("the second scan ends while the first waits for its reader");
+        // `README.md`, `src/lib.rs` and the 10 numbered files.
+        assert_eq!(second.iter().map(RecordBatch::num_rows).sum::<usize>(), 12);
+
+        let mut rest = 0;
+        while let Some(batch) = first.next().await {
+            rest += batch.expect("read on after the pause").num_rows();
+        }
+        assert_eq!(rest, 11, "the paused scan still returns every other row");
+    }
+
+    /// A query for some of the columns returns the values a query for all of them does, and a limit
+    /// or an empty projection counts the same rows.
+    #[tokio::test]
+    async fn a_projection_returns_the_values_of_the_full_scan() {
+        let (provider, _directories) = provider_of(&numbered_files(5)).await;
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        let schema = provider.schema();
+        let read = async |projection: Option<&Vec<usize>>, limit| {
+            let plan = provider
+                .scan(&state, projection, &[], limit)
+                .await
+                .expect("plan the scan");
+            let schema = plan.schema();
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("read the scan");
+            arrow::compute::concat_batches(&schema, &batches).expect("one schema for every batch")
+        };
+
+        let all = read(None, None).await;
+        assert_eq!(all.num_rows(), 7);
+        let contents = all
+            .column_by_name("content")
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+            .expect("content is a Utf8 column");
+        assert!(
+            contents.iter().flatten().any(|c| c == "content of file 3"),
+            "the full scan reads the text of the files"
+        );
+        for column in ["content", "created_at", "updated_at"] {
+            let values = all.column_by_name(column).expect("the column exists");
+            assert_eq!(values.null_count(), 0, "{column} is set for every file");
+        }
+
+        for index in 0..schema.fields().len() {
+            let one = read(Some(&vec![index]), None).await;
+            assert_eq!(one, all.project(&[index]).expect("project the full scan"));
+        }
+        let reversed: Vec<usize> = (0..schema.fields().len()).rev().collect();
+        assert_eq!(
+            read(Some(&reversed), None).await,
+            all.project(&reversed).expect("project the full scan")
+        );
+        assert_eq!(read(Some(&vec![]), None).await.num_rows(), 7);
+        assert_eq!(read(None, Some(3)).await, all.slice(0, 3));
+    }
+
+    /// A walk whose reader is gone ends at the next file. Otherwise it would hold its thread, and
+    /// read the history of every file left, for rows that nobody takes.
+    #[tokio::test]
+    async fn a_walk_whose_reader_is_gone_ends_at_the_next_file() {
+        let (provider, _directories) = provider_of(&numbered_files(10)).await;
+        let repo = Repository::open(&provider.client.cache_path).expect("open the clone");
+        let options = ReadOptions {
+            limit: None,
+            include: None,
+            fetch_content: true,
+            fetch_timestamps: false,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            lfs_content_root: None,
+            batch_rows: DEFAULT_BATCH_ROWS,
+            blob_load_lock: Arc::default(),
+        };
+        let (commit, rows) = provider
+            .client
+            .resolve_commit(&options, &provider.schema)
+            .await
+            .expect("resolve the commit");
+        assert_eq!(rows, 12);
+        let read_until = |entries: usize| {
+            let checks = std::cell::Cell::new(0);
+            let mut rows = 0;
+            GitClient::read_commit(
+                &repo,
+                commit,
+                &options,
+                &provider.schema,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() > entries
+                },
+                |batch| {
+                    rows += batch.num_rows();
+                    Ok(true)
+                },
+            )
+            .expect("a walk without a reader is not an error");
+            (checks.get(), rows)
+        };
+        // The check that ends the walk, and the one after it that drops the rows read so far.
+        assert_eq!(read_until(3), (5, 0));
+        // 13 tree entries (12 files and `src/`), then the check before the last batch.
+        assert_eq!(read_until(usize::MAX), (14, 12));
+    }
+
+    /// The row count a plan reports as exact is the number of rows it returns, whatever leaves files
+    /// out, because `DataFusion` answers `COUNT(*)` with it.
+    #[tokio::test]
+    async fn the_row_count_of_a_plan_is_exact() {
+        let mut files = numbered_files(10);
+        files.push(("large.txt".to_string(), "x".repeat(2_000)));
+        let (mut provider, _directories) = provider_of(&files).await;
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        let numbered = globset::GlobSetBuilder::new()
+            .add(globset::Glob::new("f*.txt").expect("a valid pattern"))
+            .build()
+            .expect("a valid set");
+        // (include, max_file_bytes, max_files, limit of the query, rows)
+        let cases = [
+            (None, 5_000, 100, None, 13),
+            (None, 1_000, 100, None, 12),
+            (Some(Arc::new(numbered)), 5_000, 100, None, 10),
+            (None, 5_000, 4, None, 4),
+            (None, 5_000, 100, Some(3), 3),
+            (Some(Arc::new(GlobSet::empty())), 5_000, 100, None, 0),
+        ];
+        for (include, max_file_bytes, max_files, limit, rows) in cases {
+            provider.include = include;
+            provider.client.max_file_bytes = max_file_bytes;
+            provider.max_files = max_files;
+            let plan = provider
+                .scan(&state, None, &[], limit)
+                .await
+                .expect("plan the scan");
+            let statistics = datafusion::physical_plan::statistics::StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .expect("compute the statistics");
+            assert_eq!(statistics.num_rows, Precision::Exact(rows));
+            let read = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("read the scan");
+            assert_eq!(read.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+        }
+    }
+
+    /// A query over the content of many files reads them one batch at a time. A `RepartitionExec`
+    /// would gather them all first.
+    #[tokio::test]
+    async fn an_aggregate_over_the_content_does_not_gather_every_file_first() {
+        let (provider, _directories) = provider_of(&numbered_files(10)).await;
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        ctx.register_table("files", Arc::new(provider))
+            .expect("register the table");
+        let plan = ctx
+            .sql("SELECT sum(octet_length(content)) FROM files")
+            .await
+            .expect("plan the query")
+            .create_physical_plan()
+            .await
+            .expect("plan the query's execution");
+        let plan = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(plan.contains("GitExec: "), "{plan}");
+        assert!(!plan.contains("RepartitionExec"), "{plan}");
+    }
+
+    /// A file whose object the clone lost fails the query. It must not go missing from the rows.
+    #[tokio::test]
+    async fn a_file_whose_object_is_lost_fails_the_scan() {
+        let (provider, _directories) = provider_of(&numbered_files(3)).await;
+        let ctx = one_row_batches();
+        let blob = Oid::hash_object(git2::ObjectType::Blob, b"content of file 1")
+            .expect("hash the content");
+        // The clone holds its objects in one pack. Write them again as loose objects, without `blob`.
+        let git_dir = provider.client.cache_path.join(".git");
+        let mut kept = Vec::new();
+        {
+            let repo = Repository::open(&git_dir).expect("open the clone");
+            let objects = repo.odb().expect("open the clone's objects");
+            let mut ids = Vec::new();
+            objects
+                .foreach(|id| {
+                    ids.push(*id);
+                    true
+                })
+                .expect("list the objects");
+            assert!(ids.contains(&blob), "the clone starts with the file");
+            for id in ids.into_iter().filter(|id| *id != blob) {
+                let object = objects.read(id).expect("read an object");
+                kept.push((object.kind(), object.data().to_vec()));
+            }
+        }
+        std::fs::remove_dir_all(git_dir.join("objects/pack")).expect("delete the pack");
+        std::fs::create_dir(git_dir.join("objects/pack")).expect("leave an empty pack directory");
+        let repo = Repository::open(&git_dir).expect("open the clone without its pack");
+        let objects = repo.odb().expect("open the empty object store");
+        for (kind, data) in &kept {
+            objects.write(*kind, data).expect("write a loose object");
+        }
+
+        let err = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect_err("a lost file is an error");
+        assert!(
+            err.to_string().contains(&blob.to_string()),
+            "names the object: {err}"
+        );
+    }
+
+    // regression test for #17769
+    #[tokio::test]
+    async fn a_dataset_loads_once_the_remote_exists_after_a_failed_first_clone() {
+        let remote = LocalRemote::missing();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+
+        load_paths(&remote, &cache_path)
+            .await
+            .expect_err("the remote does not exist yet");
+        // The same cause is reported again, not the state the first attempt left behind.
+        let second = load_paths(&remote, &cache_path)
+            .await
+            .expect_err("the remote still does not exist")
+            .to_string();
+        assert!(
+            !second.contains(&*cache_path.to_string_lossy()),
+            "the error must name the remote's failure, not the cache directory: {second}"
+        );
+
+        remote.create();
+        // Two datasets on one repository share the cache directory.
+        let (first, second) = tokio::join!(
+            load_paths(&remote, &cache_path),
+            load_paths(&remote, &cache_path)
+        );
+        let expected = vec!["README.md".to_string(), "src/lib.rs".to_string()];
+        assert_eq!(first.expect("the first dataset loads"), expected);
+        assert_eq!(second.expect("the second dataset loads"), expected);
+    }
+
+    #[tokio::test]
+    async fn a_cache_path_holding_other_files_is_refused_and_left_unchanged() {
+        let remote = LocalRemote::missing();
+        remote.create();
+        let cache = tempfile::tempdir().expect("create the cache directory");
+        let kept = cache.path().join("notes.txt");
+        std::fs::write(&kept, "keep me").expect("write a file that is not a clone's");
+
+        let error = load_paths(&remote, cache.path())
+            .await
+            .expect_err("a directory holding other files is not a clone");
+        assert!(
+            matches!(&error, Error::GitError { source } if source.code() == git2::ErrorCode::NotFound),
+            "expected a missing repository, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).expect("the file is still there"),
+            "keep me"
+        );
+        assert_eq!(
+            std::fs::read_dir(cache.path())
+                .expect("list the cache directory")
+                .count(),
+            1,
+            "nothing was cloned beside the existing file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cache_path_holding_another_repository_is_refused_and_left_unchanged() {
+        let (cached, other) = (LocalRemote::missing(), LocalRemote::missing());
+        cached.create();
+        other.create_with("src/other.rs");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        let expected = vec!["README.md".to_string(), "src/lib.rs".to_string()];
+        assert_eq!(
+            load_paths(&cached, &cache_path)
+                .await
+                .expect("the first repository loads"),
+            expected
+        );
+
+        let error = load_paths(&other, &cache_path)
+            .await
+            .expect_err("the clone's rows are not this repository's");
+        let path = cache_path.display();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The `cache_path` directory '{path}' holds a clone of {}, not of {}. Set `cache_path` to a directory of its own for this repository, or delete '{path}' to clone again. See https://spiceai.org/docs/components/data-connectors/git",
+                cached.url(),
+                other.url()
+            )
+        );
+
+        assert_eq!(
+            load_paths(&cached, &cache_path)
+                .await
+                .expect("the first repository still loads from its clone"),
+            expected
+        );
+    }
+
+    /// Fetches use the clone's `origin`, credentials in it included, so it must be the URL of the
+    /// dataset that fetches, not of the one that cloned.
+    #[tokio::test]
+    async fn a_reused_clone_fetches_from_the_dataset_s_own_url() {
+        let remote = LocalRemote::missing();
+        remote.create();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        for url in [remote.url(), format!("{}/", remote.url()), remote.url()] {
+            assert_eq!(
+                load_url_paths(&url, &cache_path)
+                    .await
+                    .expect("both spellings name the cloned repository"),
+                vec!["README.md".to_string(), "src/lib.rs".to_string()]
+            );
+            let origin = Repository::open(&cache_path)
+                .and_then(|clone| clone.config())
+                .and_then(|config| config.get_string("remote.origin.url"))
+                .expect("read the clone's origin");
+            assert_eq!(origin, url);
+        }
+    }
+
+    #[test]
+    fn different_repositories_never_share_a_default_cache_directory() {
+        let urls = [
+            "https://example.com/a/b_c",
+            "https://example.com/a/b_c.git",
+            "https://example.com/a_b/c",
+            "https://example.com/a:b/c",
+            "https://example.com/A/b_c",
+            "https://example.com:8443/a/b_c",
+            "http://example.com/a/b_c",
+            "git@example.com:a/b_c",
+            "git@example.com:a/b_c.git",
+            "alice@example.com:a/b_c",
+            "ssh://git@example.com/a/b_c",
+            "ssh://alice@example.com/~/repo",
+            "ssh://bob@example.com/~/repo",
+            "file:///srv/repo",
+            "file:///srv/repo.git",
+        ];
+        let names: std::collections::HashSet<_> =
+            urls.iter().map(|url| default_cache_dir_name(url)).collect();
+        assert_eq!(names.len(), urls.len(), "{names:?}");
+        for name in &names {
+            assert!(!name.contains(['/', ':']), "one path component: {name}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_a_url_separate_default_caches_without_being_readable() {
+        // The digests are from `printf %s <url> | shasum -a 256`.
+        for (url, name) in [
+            (
+                "https://example.com/a/b_c",
+                "example.com_a_b_c-b1d957e520b4dae6",
+            ),
+            (
+                "https://user:s3cret@example.com/a/b_c",
+                "example.com_a_b_c-d1cceb8d54decdaf",
+            ),
+        ] {
+            assert_eq!(default_cache_dir_name(url), name);
+        }
+    }
+
+    #[test]
+    fn a_long_url_still_makes_a_file_name() {
+        for group in ["group/", "\u{e9}\u{6f22}/"] {
+            let groups = group.repeat(100);
+            let names = ["one", "two"].map(|repo| {
+                let name = default_cache_dir_name(&format!("git@example.com:{groups}{repo}"));
+                assert!(name.len() <= 255, "{} bytes: {name}", name.len());
+                name
+            });
+            assert_ne!(names[0], names[1], "the digest covers the whole URL");
+        }
+    }
+
+    #[test]
+    fn one_repository_has_one_identity_however_its_url_is_spelled() {
+        for url in [
+            "https://example.com/a/b_c",
+            "https://example.com/a/b_c/",
+            "https://Example.com:443/a/b_c",
+            "https://user:s3cret@example.com/a/b_c",
+            "https://rotated@example.com/a/b_c",
+        ] {
+            assert_eq!(repository_identity(url), "https://example.com/a/b_c");
+        }
+        for (url, identity) in [
+            ("git@example.com:a/b.git/", "git@example.com:a/b.git"),
+            (
+                "ssh://git:s3cret@example.com/a/b.git",
+                "ssh://git@example.com/a/b.git",
+            ),
+            ("file:///srv/repo/", "file:///srv/repo"),
+        ] {
+            assert_eq!(repository_identity(url), identity);
+        }
     }
 }

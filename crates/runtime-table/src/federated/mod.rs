@@ -63,6 +63,7 @@ use util::warn_once;
 /// explicitly rather than silently returning zero rows.
 struct UnavailableTableProvider {
     schema: SchemaRef,
+    constraints: Option<Constraints>,
     /// The error every scan returns.
     message: String,
 }
@@ -71,6 +72,7 @@ impl UnavailableTableProvider {
     fn new(schema: SchemaRef, dataset_name: &str) -> Self {
         Self {
             schema,
+            constraints: None,
             message: format!(
                 "Data source unavailable for '{dataset_name}': the connection to the federated source could not be established. The runtime may be shutting down or the source is unreachable."
             ),
@@ -84,6 +86,7 @@ impl UnavailableTableProvider {
         let cause = cause.trim_end_matches('.');
         Self {
             schema,
+            constraints: None,
             message: format!(
                 "Dataset {dataset_name} has no matching rows in its acceleration, and the `on_zero_results: use_source` fallback could not query the source: {cause}. Queries the existing acceleration can answer are still served from it; retry this query once the source is reachable."
             ),
@@ -105,6 +108,10 @@ impl TableProvider for UnavailableTableProvider {
 
     fn table_type(&self) -> datafusion::datasource::TableType {
         datafusion::datasource::TableType::Base
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.constraints.as_ref()
     }
 
     async fn scan(
@@ -132,7 +139,12 @@ pub enum FederatedTable {
 pub struct DeferredTableProvider {
     /// The deferred task's result. Waiters await it in turn, under the lock.
     receiver: Mutex<oneshot::Receiver<Arc<dyn TableProvider>>>,
-    table: OnceLock<Arc<dyn TableProvider>>,
+    /// The resolved provider. The background task sets it before it sends the
+    /// provider to `receiver`, so a caller that does not wait on the channel (an
+    /// `on_zero_results: use_source` fallback, a write, an index walk) reads the
+    /// source's provider as soon as the task has it, not once a waiter has taken it
+    /// from the channel.
+    table: Arc<OnceLock<Arc<dyn TableProvider>>>,
     /// True when the deferred task failed to produce a real provider (e.g. was
     /// cancelled during shutdown or panicked) and [`FederatedTable::table_provider`]
     /// returned an [`UnavailableTableProvider`] as a fallback. Readiness paths can
@@ -229,6 +241,23 @@ impl DeferredTableProvider {
 }
 
 impl FederatedTable {
+    /// Schema and constraints for a replicated acceleration, with no source provider.
+    #[must_use]
+    pub fn read_replica(
+        schema: SchemaRef,
+        constraints: Constraints,
+        dataset_name: &str,
+        recorded_address: &str,
+    ) -> Self {
+        Self::Immediate(Arc::new(UnavailableTableProvider {
+            schema,
+            constraints: Some(constraints),
+            message: format!(
+                "Failed to read the source for dataset '{dataset_name}' (cayenne): this instance is a read replica of '{recorded_address}' and does not read the source."
+            ),
+        }))
+    }
+
     /// Creates a federated table without checking if the schema matches the existing acceleration checkpoint.
     pub fn new_unchecked(table_provider: Arc<dyn TableProvider>) -> Self {
         Self::Immediate(table_provider)
@@ -390,7 +419,7 @@ impl FederatedTable {
                     tracing::warn!(
                         dataset = %dataset.name,
                         "Schema change detected ({change}), but the '{engine}' acceleration engine does not support in-place schema evolution. Serving the existing acceleration and retrying the source until its schema matches",
-                        engine = engine.map(|e| e.to_string()).unwrap_or_default(),
+                        engine = engine.map_or_default(|e| e.to_string()),
                     );
                     return Self::Deferred(Self::new_deferred_with_schema(
                         Arc::clone(&dataset),
@@ -540,7 +569,9 @@ impl FederatedTable {
 
     /// Attempts to return the [`TableProvider`] without waiting for a deferred [`TableProvider`] that has not resolved yet.
     ///
-    /// Returns `None` until the [`DeferredTableProvider`] has resolved.
+    /// Returns `None` until the [`DeferredTableProvider`] has resolved: its background
+    /// task has produced the source's provider, or a waiter found that the task ended
+    /// without one.
     pub fn try_table_provider_sync(&self) -> Option<Arc<dyn TableProvider>> {
         Some(Arc::clone(self.try_table_provider_sync_ref()?))
     }
@@ -573,7 +604,9 @@ impl FederatedTable {
     /// and waits for that attempt only, at most [`FALLBACK_SOURCE_WAIT`]: when the
     /// source answers the fallback scans it, and otherwise the returned provider fails
     /// the scan with why the source could not be reached. A fallback right after a
-    /// failed attempt fails at once with that attempt's cause.
+    /// failed attempt fails at once with that attempt's cause, unless the source's
+    /// provider has arrived since: the background task publishes it before anything
+    /// receives it, so the fallback scans it as soon as the task has it.
     pub async fn fallback_table_provider(&self) -> Arc<dyn TableProvider> {
         self.fallback_table_provider_within(FALLBACK_SOURCE_WAIT)
             .await
@@ -719,6 +752,8 @@ impl FederatedTable {
         let accelerated_schema = Arc::clone(&schema);
 
         let (tx, rx) = oneshot::channel();
+        let table = Arc::new(OnceLock::new());
+        let task_table = Arc::clone(&table);
         let (source_reached_tx, source_reached) = watch::channel(false);
         let (failed_attempts_tx, failed_attempts) = watch::channel(FailedAttempts::default());
         let retry_now = Arc::new(Notify::new());
@@ -786,6 +821,11 @@ impl FederatedTable {
                 &dataset.metadata,
                 &dataset.columns,
             );
+            // Publish it before sending it: a fallback reads `table` without waiting on
+            // the channel, and nothing may receive from the channel for a while (no
+            // refresh may be due), so a provider that only sat in the channel would
+            // leave fallbacks answering with the last failed attempt.
+            let _ = task_table.set(Arc::clone(&table_provider));
             if tx.send(table_provider).is_err() {
                 tracing::error!(
                     "Failed to send deferred table provider for dataset '{}': Channel closed.",
@@ -798,7 +838,7 @@ impl FederatedTable {
         DeferredTableProvider {
             receiver: Mutex::new(rx),
             schema,
-            table: OnceLock::new(),
+            table,
             resolved_unavailable: AtomicBool::new(false),
             dataset_name: dataset_name_str,
             constraints,
@@ -875,7 +915,7 @@ mod tests {
         };
         let table = FederatedTable::Deferred(DeferredTableProvider {
             receiver: Mutex::new(rx),
-            table: OnceLock::new(),
+            table: Arc::new(OnceLock::new()),
             resolved_unavailable: AtomicBool::new(false),
             schema: schema(),
             dataset_name: "deferred_ds".to_string(),

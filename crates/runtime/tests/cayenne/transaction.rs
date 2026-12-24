@@ -85,7 +85,7 @@ fn make_txn_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(Params::from_string_map(params)),
         primary_key: Some("id".to_string()),
@@ -148,12 +148,7 @@ pub(crate) async fn run_txn(rt: &Runtime, sql: &str) -> Result<Vec<RecordBatch>,
     context
         .scope(async move { run_transaction(&df, &statements, None, false, |_| 0).await })
         .await
-        .map(|outcome| {
-            outcome
-                .result
-                .map(|(batches, _)| batches)
-                .unwrap_or_default()
-        })
+        .map(|outcome| outcome.result.map_or_default(|(batches, _)| batches))
 }
 
 /// Human-readable rendering of a [`TransactionError`] (the type derives neither
@@ -261,7 +256,7 @@ async fn test_txn_commit_applies_update() -> Result<(), String> {
             assert!(
                 result.is_ok(),
                 "transaction should commit, got {}",
-                result.err().map(|e| describe(&e)).unwrap_or_default()
+                result.err().map_or_default(|e| describe(&e))
             );
 
             assert_eq!(
@@ -650,7 +645,7 @@ async fn run_test_txn_multi_table_atomic() -> Result<(), String> {
             assert!(
                 ok.is_ok(),
                 "two-table commit should succeed, got {}",
-                ok.err().map(|e| describe(&e)).unwrap_or_default()
+                ok.err().map_or_default(|e| describe(&e))
             );
             assert_eq!(read_n(&rt, "t1", "a").await, Some(1), "t1 committed");
             assert_eq!(read_n(&rt, "t2", "a").await, Some(1), "t2 committed");

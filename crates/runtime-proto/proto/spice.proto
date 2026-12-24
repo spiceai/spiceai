@@ -43,6 +43,24 @@ service ClusterService {
     // to close the TOCTOU window: any DDL committed on the scheduler between the
     // GetAppDefinition snapshot and now is returned so the executor can replay it.
     rpc GetDdlCatchup(GetDdlCatchupRequest) returns (GetDdlCatchupResponse);
+
+    // Run a chat request on a model the scheduler places on the executors, at the
+    // executor that serves it as rank 0, and stream the answer back.
+    // Called by an executor that does not serve the model, such as one that runs
+    // the ai() function in a stage of a distributed query.
+    rpc ModelChat(ModelChatRequest) returns (stream ModelChatReply);
+}
+
+// Internal service of the instance that publishes (writes) a dataset whose
+// acceleration several instances share: it commits batches other instances
+// staged for the dataset. Served only on the internal port
+// (`--node-bind-address`), never on a public one.
+service PublisherService {
+    // Commit a change another instance prepared for a dataset this instance
+    // publishes. Sent by any instance sharing the dataset's acceleration to
+    // the instance its writer lease names, at the internal address that lease
+    // names.
+    rpc Publish(PublishRequest) returns (PublishReply);
 }
 
 // Request message for GetAppDefinition RPC.
@@ -88,6 +106,20 @@ message ExpandSecretRequest {
 message ExpandSecretResponse {
     string key = 1;
     string value = 2;
+}
+
+// Request message for ModelChat RPC.
+message ModelChatRequest {
+    string executor_id = 1;
+    // The request as JSON: the model, whether to stream the answer, and the chat
+    // completion request.
+    bytes body = 2;
+}
+
+// One message of the answer to a ModelChat request, as JSON: the whole
+// response, one chunk of a streamed one, or the error the model gave.
+message ModelChatReply {
+    bytes body = 1;
 }
 
 // Request message for GetSchedulers RPC.
@@ -138,6 +170,8 @@ message ExecutorControlMessage {
         PartitionsLoaded partitions_loaded = 6;
         ExecutorStatistics executor_statistics = 7;
         FlightEndpoint flight_endpoint = 9;
+        GpuInventory gpu_inventory = 10;
+        HeldModels held_models = 11;
     }
     // Per-process id of the executor, set on the first message of a stream. A
     // new value under the same executor_id means the executor restarted.
@@ -191,7 +225,34 @@ message SchedulerControlMessage {
         UpdatePartitions update_partitions = 3;
         CancelTasksCommand cancel_tasks = 4;
         RefreshDatasetCommand refresh_dataset = 5;
+        PlaceModel place_model = 6;
+        ListGpus list_gpus = 7;
     }
+}
+
+// The scheduler asks this executor to list its GPUs again, once every rank of a placement on it
+// loaded: only then does the free memory it reports hold the placement's share. A rank other
+// than 0 of a split gets its share from rank 0 after its own load ends.
+message ListGpus {
+    // Grows with each request. The `GpuInventory` listed after this executor got it carries it
+    // in `listed_for`.
+    uint64 request = 1;
+}
+
+// The scheduler places a model that runs on GPUs on this executor: alone, as rank 0 of 1, or as
+// one rank of a model split across several executors. Rank 0 loads the weights and serves the
+// model's requests; every other rank serves its GPUs to rank 0. A message with no ranks takes the
+// model off this executor.
+message PlaceModel {
+    // The model's name in the app.
+    string model = 1;
+    // This executor's rank.
+    uint32 rank = 2;
+    // Where each rank serves its GPUs, in rank order: the address its executor advertises.
+    repeated string ranks = 3;
+    // Grows with each placement the scheduler makes. An executor ignores a placement of a model
+    // older than the last one it took.
+    uint64 sequence = 4;
 }
 
 message UpdatePartitions {
@@ -268,6 +329,68 @@ message ExecutorHeartbeat {
 message FlightEndpoint {
     // Executor's advertise URL, used to reach it.
     string executor_url = 1;
+}
+
+// The executor's GPUs, sent on every control stream once the executor has listed them, and again
+// after it loads or unloads a placement, and when a scheduler asks (`ListGpus`). The scheduler
+// places models that run on GPUs by them. An executor without a GPU sends none.
+message GpuInventory {
+    repeated Gpu gpus = 1;
+    // The highest `ListGpus.request` this executor got before it listed `gpus`, so their free
+    // memory holds the placements that request was sent for. 0 before the first.
+    uint64 listed_for = 2;
+}
+
+// One GPU of an executor, as the inference engine reports it.
+message Gpu {
+    // What the device is, such as "NVIDIA H100 80GB HBM3".
+    string description = 1;
+    uint64 total_bytes = 2;
+    // Free when the executor listed it.
+    uint64 free_bytes = 3;
+}
+
+// The models the scheduler placed on this executor, each with its load state. Sent on every
+// control stream, and again each time a placement or a model's load state changes. Each report
+// lists every placed model, so it replaces the one before. A scheduler that starts again adopts
+// these placements, and every scheduler forwards a model's requests to its rank 0.
+message HeldModels {
+    // Grows with each report of this executor process: a scheduler ignores a report older than
+    // the last it took, as reports can arrive out of order.
+    uint64 version = 1;
+    repeated HeldModel models = 2;
+}
+
+// One model the scheduler placed on this executor.
+message HeldModel {
+    // The model's name in the app.
+    string model = 1;
+    // The `PlaceModel.sequence` of the placement.
+    uint64 sequence = 2;
+    // This executor's rank.
+    uint32 rank = 3;
+    // Where each rank serves its GPUs, in rank order.
+    repeated string ranks = 4;
+    HeldModelState state = 5;
+    // Why the model failed to load, when `state` is `HELD_MODEL_STATE_ERROR`.
+    string error = 6;
+    // The model's token limits, once it is ready, where the engine reports them.
+    optional uint64 context_window = 7;
+    optional uint64 max_output_tokens = 8;
+    // This executor serves the model as rank 0 of a split, and lost the connection to another
+    // rank after the model loaded: the model fails every request until a placement loads it
+    // again.
+    bool lost_rank = 9;
+}
+
+enum HeldModelState {
+    HELD_MODEL_STATE_UNSPECIFIED = 0;
+    // Placed, and loading or waiting to load.
+    HELD_MODEL_STATE_LOADING = 1;
+    // Loaded: rank 0 serves the model's requests.
+    HELD_MODEL_STATE_READY = 2;
+    // The last attempt to load it failed. It is retried.
+    HELD_MODEL_STATE_ERROR = 3;
 }
 
 // Executor shutdown notification sent by executor to scheduler.
@@ -525,4 +648,97 @@ message RrfTextSearchQuery {
 message RrfVectorSearchQuery {
     VectorSearchArgs args = 1;
     optional double rank_weight = 2;
+}
+
+// Internal: a change one instance prepared for a dataset in a shared
+// acceleration's location, sent to the instance that publishes (writes) the
+// dataset for it to commit, in the `PublisherService.Publish` RPC.
+message PublishRequest {
+    // The wire format of this request: 1, or 2 for a request that sets
+    // `signal`, which a publisher that reads only 1 refuses before committing
+    // anything. Replies are format 1.
+    uint32 format = 1;
+    // The dataset the change is for.
+    string dataset = 2;
+    // The change. A publisher that does not know the variant a request
+    // carries refuses it before committing, so a variant can be added
+    // without a new format.
+    oneof change {
+        // An append of data files staged in the dataset's location, as the
+        // dataset's engine encodes their declaration (its own versioned
+        // record: files, sizes, statistics, partition keys, slice and batch
+        // number).
+        bytes staged_files = 3;
+        // Rows to append to the dataset, as an Arrow IPC stream, for a
+        // dataset whose acceleration takes no staged batches (one with a
+        // primary key, for example). The publisher writes them as it writes
+        // its own appends, which commit together with the other writes
+        // waiting. Answered committed, refused or not the publisher.
+        bytes inline_rows = 4;
+    }
+    // Kept for a variant of `change` that replaces data files with others (a
+    // compaction's result), which the publisher resolves against the changes
+    // committed since the files were read.
+    reserved 5;
+    reserved "replace_files";
+    // The OpenTelemetry signal whose records the change holds (`logs`,
+    // `metrics` or `traces`), or empty for any other rows. The publisher
+    // refuses the change unless the dataset stores that signal, so records
+    // sent just before a Spicepod edit changed what the dataset stores are not
+    // committed into it, and their exporter retries them. A request that sets
+    // it is format 2.
+    string signal = 6;
+}
+
+// What the publisher did with a change. Each outcome is definite; a failure
+// whose outcome is unknown is an error status instead.
+message PublishReply {
+    uint32 format = 1;
+    oneof outcome {
+        // The change committed now.
+        PublishCommitted committed = 2;
+        // The dataset already holds the change; nothing was added.
+        PublishAlreadyCommitted already_committed = 3;
+        // The change was not committed, and never will be as sent.
+        PublishRefused refused = 4;
+        // The instance asked does not write the dataset and committed nothing.
+        PublishNotPublisher not_publisher = 5;
+        // The change was not committed, as its slice has not committed the
+        // change before it; sent again once that one has, it commits.
+        PublishOutOfOrder out_of_order = 6;
+        // The change was not committed, as it conflicts with a change the
+        // dataset committed after the sender prepared it. Prepared again
+        // against the dataset as it is now, it may commit.
+        PublishConflict conflict = 7;
+    }
+}
+
+message PublishCommitted {
+    // The rows the change added.
+    uint64 rows = 1;
+}
+
+message PublishAlreadyCommitted {
+    // The number of the change's slice's last committed change.
+    uint64 position = 1;
+}
+
+message PublishRefused {
+    string reason = 1;
+}
+
+message PublishOutOfOrder {
+    // The number of the change's slice's last committed change.
+    uint64 position = 1;
+    string reason = 2;
+}
+
+message PublishNotPublisher {
+    // The instance ID of the instance the one asked knows writes the dataset;
+    // empty when it knows none.
+    string publisher = 1;
+}
+
+message PublishConflict {
+    string reason = 1;
 }

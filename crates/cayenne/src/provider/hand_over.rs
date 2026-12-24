@@ -33,7 +33,13 @@ limitations under the License.
 //! failed: a publication that runs on in a task of its own, so that a
 //! cancelled caller cannot stop it halfway, holds a permit of its own until
 //! it ends, and the commit of changes a deferred scope buffered runs under
-//! the permit of the write that buffered them. Before it reads any of the
+//! the permit of the write that buffered them. A staged batch is admitted
+//! when it is sent for its commit, before it is checked or queued, and the
+//! round that commits it holds its permit until the batch is answered
+//! ([`super::table::CayenneTableProvider::commit_staged_files`]): its
+//! commit reaches the shared catalog itself, past this instance's
+//! [`FencedCatalog`], so the permit is what makes a replacement wait for it
+//! or refuse it. Before it reads any of the
 //! table's state, a replacement closes the admission of every instance opened
 //! over the same pins before it and waits until each has no admitted write
 //! left ([`HandOver::take_over`]), then waits for the catalog to finish any
@@ -602,10 +608,17 @@ impl MetadataCatalog for FencedCatalog {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
+            .set_current_snapshot(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                read_files,
+                manifest,
+            )
             .await
     }
 
@@ -640,6 +653,7 @@ impl MetadataCatalog for FencedCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -649,6 +663,7 @@ impl MetadataCatalog for FencedCatalog {
                 updated_data,
                 deleted_inlined_ids,
                 replaced_delete_file_ids,
+                removed_files,
             )
             .await
     }
@@ -824,9 +839,10 @@ impl MetadataCatalog for FencedCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -834,9 +850,10 @@ impl MetadataCatalog for FencedCatalog {
                 table_id,
                 replaced_snapshot_id,
                 new_snapshot_id,
-                cutoff,
+                clear,
                 protected_snapshot_ids_to_clear,
                 read_files,
+                manifest,
             )
             .await
     }
@@ -847,7 +864,7 @@ impl MetadataCatalog for FencedCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
         let _change = self.admit_change()?;
         self.inner
@@ -856,7 +873,7 @@ impl MetadataCatalog for FencedCatalog {
                 old_snapshot_ids,
                 new_snapshot_id,
                 new_sequence_number,
-                files,
+                manifest,
             )
             .await
     }
@@ -867,7 +884,7 @@ impl MetadataCatalog for FencedCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
@@ -877,7 +894,7 @@ impl MetadataCatalog for FencedCatalog {
                 new_snapshot_id,
                 inlined,
                 delete_files,
-                files,
+                manifest,
                 table_statistics,
             )
             .await
@@ -899,6 +916,10 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>> {
         self.inner.get_table_statistics(table_id).await
+    }
+
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        self.inner.unsketched_files(table_id).await
     }
 
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
@@ -951,6 +972,32 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.upsert_snapshot_files(files).await
     }
 
+    async fn append_with_index_runs(
+        &self,
+        snapshot_id: &str,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
+        requires_current: bool,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .append_with_index_runs(snapshot_id, table_id, manifest, requires_current)
+            .await
+    }
+
+    async fn publish_protected_with_index_runs(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .publish_protected_with_index_runs(snapshot_id, sequence, table_id, manifest)
+            .await
+    }
+
     async fn upsert_current_snapshot_files(
         &self,
         table_id: &str,
@@ -1000,6 +1047,10 @@ impl MetadataCatalog for FencedCatalog {
 
     fn keeps_retirement_record(&self) -> bool {
         self.inner.keeps_retirement_record()
+    }
+
+    fn saves_scan_file_statistics(&self) -> bool {
+        self.inner.saves_scan_file_statistics()
     }
 
     fn committed_files_below(
@@ -1204,6 +1255,18 @@ impl MetadataCatalog for FencedCatalog {
             .await
     }
 
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        self.inner
+            .get_inlined_data_range(table_id, after_sequence, through_sequence, max_bytes)
+            .await
+    }
+
     async fn get_inlined_data_for_partition(
         &self,
         table_id: &str,
@@ -1304,6 +1367,7 @@ impl MetadataCatalog for FencedCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
         let _change = self.admit_change()?;
         self.inner
@@ -1313,6 +1377,7 @@ impl MetadataCatalog for FencedCatalog {
                 deleted_inlined_ids,
                 data,
                 assigned_sequence,
+                delete_files,
             )
             .await
     }

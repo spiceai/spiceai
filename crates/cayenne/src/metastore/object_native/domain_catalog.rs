@@ -19,7 +19,7 @@ limitations under the License.
 use super::{
     super::actions,
     Domain,
-    domain::{Blobs, table_stats_action},
+    domain::{BlobHold, Blobs, inline_table_stats, table_stats_action},
     invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
     validate_uuid,
@@ -52,11 +52,11 @@ impl MetadataCatalog for Domain {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.inner.take().await.flush().await
+        self.group_flush(None).await
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.inner.take().await.flush_table(table_id).await
+        self.group_flush(Some(table_id)).await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
@@ -128,9 +128,23 @@ impl MetadataCatalog for Domain {
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
+        if let Some(follower) = &self.late_arrival_follower
+            && self.is_registry()
+        {
+            return follower
+                .advance(self, served_revision, super::late_arrival::clock_ms)
+                .await;
+        }
         self.inner.take().await.follow(served_revision).await
     }
     async fn init(&self) -> CatalogResult<()> {
+        if self
+            .late_arrival_follower
+            .as_ref()
+            .is_some_and(|follower| !follower.ready())
+        {
+            return Ok(());
+        }
         self.read().await?;
         Ok(())
     }
@@ -139,6 +153,13 @@ impl MetadataCatalog for Domain {
         inner.flush().await
     }
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
+        if self
+            .late_arrival_follower
+            .as_ref()
+            .is_some_and(|follower| !follower.ready())
+        {
+            return Ok(Vec::new());
+        }
         Ok(self.read().await?.list_table_names())
     }
     async fn get_table(&self, table_name: &str) -> CatalogResult<TableMetadata> {
@@ -186,16 +207,20 @@ impl MetadataCatalog for Domain {
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>> {
         self.read().await?.get_table_statistics(table_id).await
     }
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        Ok(self.read().await?.unsketched_files(table_id))
+    }
     async fn get_snapshot_file_statistics(
         &self,
         table_id: &str,
         snapshot_id: &str,
         file_path: &str,
     ) -> CatalogResult<Option<SnapshotFileStatistics>> {
-        self.read()
-            .await?
-            .get_snapshot_file_statistics(table_id, snapshot_id, file_path)
-            .await
+        // A data file's statistics are recorded with its entry, and scans
+        // read them there (`SnapshotFile::recorded_statistics`); none are
+        // saved apart from it.
+        let _ = (table_id, snapshot_id, file_path);
+        Ok(None)
     }
     async fn get_all_snapshot_files(&self, table_id: &str) -> CatalogResult<Vec<SnapshotFile>> {
         Ok(self.read().await?.get_all_snapshot_files(table_id))
@@ -280,6 +305,7 @@ impl MetadataCatalog for Domain {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
         inner.check_snapshot(table_id, replaced_snapshot_id).await?;
@@ -288,13 +314,21 @@ impl MetadataCatalog for Domain {
                 .check_snapshot_files_read(table_id, replaced_snapshot_id, read)
                 .await?;
         }
-        inner
-            .commit(vec![actions::set_current(
+        let mut batch = vec![actions::set_current(
+            table_id,
+            new_snapshot_id,
+            Some(replaced_snapshot_id),
+        )];
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut batch,
                 table_id,
                 new_snapshot_id,
-                Some(replaced_snapshot_id),
-            )])
-            .await
+                manifest,
+                false,
+            )?;
+        }
+        inner.commit(batch).await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
         self.reserve_sequence_numbers(table_id, 1).await
@@ -347,6 +381,7 @@ impl MetadataCatalog for Domain {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         if delete_files.iter().any(|f| f.table_id != table_id) {
             return Err(invalid(
@@ -356,6 +391,14 @@ impl MetadataCatalog for Domain {
         let mut inner = self.inner.take().await;
         let (_, mut batch) =
             inner.delete_batch_after_removal(&delete_files, &replaced_delete_file_ids)?;
+        if !removed_files.is_empty() {
+            inner
+                .check_snapshot(table_id, &removed_files.snapshot_id)
+                .await?;
+            let removal =
+                remove_files_from_snapshot(inner.table(table_id)?, table_id, &removed_files)?;
+            batch.splice(0..0, removal);
+        }
         if !replaced_delete_file_ids.is_empty() {
             batch.insert(
                 0,
@@ -574,14 +617,29 @@ impl MetadataCatalog for Domain {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
         for id in protected_snapshot_ids_to_clear {
             validate_uuid("protected snapshot id", id)?;
+        }
+        if let crate::catalog::TombstoneClear::DeleteFiles { retire, relink } = clear {
+            // Data files here are flat, so a rewrite keeps every file it carries at
+            // its key and never relinks a delete file.
+            if !relink.is_empty() {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: "the object-native catalog keeps data files flat; a compaction \
+                              commit relinks no delete file"
+                        .to_string(),
+                });
+            }
+            for id in retire {
+                validate_uuid("delete file id", id)?;
+            }
         }
         let mut inner = self.inner.take().await;
         inner.check_snapshot(table_id, replaced_snapshot_id).await?;
@@ -605,19 +663,40 @@ impl MetadataCatalog for Domain {
                 missing,
             });
         }
-        inner
-            .commit(vec![
+        let mut batch = match clear {
+            crate::catalog::TombstoneClear::Through(cutoff) => vec![
                 actions::remove_delete_files(table_id, proto::Select::All, &[], Some(cutoff)),
                 actions::clear_insert_records(table_id, Some(cutoff)),
-                actions::remove_groups(
+            ],
+            crate::catalog::TombstoneClear::DeleteFiles { retire: [], .. } => Vec::new(),
+            crate::catalog::TombstoneClear::DeleteFiles { retire, .. } => {
+                vec![actions::remove_delete_files(
                     table_id,
                     proto::Select::Listed,
-                    protected_snapshot_ids_to_clear,
-                    true,
-                ),
-                actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
-            ])
-            .await
+                    retire,
+                    None,
+                )]
+            }
+        };
+        batch.extend([
+            actions::remove_groups(
+                table_id,
+                proto::Select::Listed,
+                protected_snapshot_ids_to_clear,
+                true,
+            ),
+            actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
+        ]);
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut batch,
+                table_id,
+                new_snapshot_id,
+                manifest,
+                false,
+            )?;
+        }
+        inner.commit(batch).await
     }
     async fn swap_protected_snapshots(
         &self,
@@ -625,16 +704,13 @@ impl MetadataCatalog for Domain {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
         for id in old_snapshot_ids {
             validate_uuid("old_snapshot_id", id)?;
         }
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
-            .transpose()?;
         let mut inner = self.inner.take().await;
         let table = inner.table(table_id)?;
         let unique: std::collections::BTreeSet<_> = old_snapshot_ids.iter().collect();
@@ -657,7 +733,15 @@ impl MetadataCatalog for Domain {
             actions::remove_groups(table_id, proto::Select::Listed, old_snapshot_ids, true),
             actions::set_group(table_id, new_snapshot_id, new_sequence_number),
         ];
-        batch.extend(manifest);
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut batch,
+                table_id,
+                new_snapshot_id,
+                manifest,
+                false,
+            )?;
+        }
         inner.commit(batch).await?;
         Ok(true)
     }
@@ -667,7 +751,7 @@ impl MetadataCatalog for Domain {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
@@ -677,9 +761,18 @@ impl MetadataCatalog for Domain {
                 "Overwrite statistics must belong to table '{table_id}'"
             )));
         }
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
-            .transpose()?;
+        // Checked before the statistics go up, so a refused run leaves no
+        // blob behind.
+        let mut manifest_actions = Vec::new();
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut manifest_actions,
+                table_id,
+                new_snapshot_id,
+                manifest,
+                false,
+            )?;
+        }
         // Stored before taking the log's state, so the commit does not wait
         // for the uploads.
         let statistics = match table_statistics {
@@ -687,10 +780,14 @@ impl MetadataCatalog for Domain {
             None => None,
         };
         let mut inner = self.inner.take().await;
+        let statistics = match &statistics {
+            Some(staged) => Some(staged.action(&inner).await?),
+            None => None,
+        };
         let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
         // After the flip, so the record checks the new snapshot's files against
         // the files it retires.
-        batch.extend(manifest);
+        batch.extend(manifest_actions);
         if let Some(data) = inlined {
             batch.push(actions::add_inlined(
                 table_id,
@@ -699,7 +796,7 @@ impl MetadataCatalog for Domain {
                 data.sequence_number,
             ));
         }
-        batch.push(actions::add_delete_files(table_id, delete_files));
+        batch.extend(actions::add_delete_files(table_id, delete_files));
         // After the clear, which removes the replaced rows' record.
         batch.extend(statistics);
         inner.commit(batch).await
@@ -742,8 +839,11 @@ impl MetadataCatalog for Domain {
         Ok(id)
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
-        let action = self.store_table_stats_blobs(stats).await?;
-        self.inner.take().await.commit(vec![action]).await
+        let staged = self.store_table_stats_blobs(stats).await?;
+        let mut inner = self.inner.take().await;
+        let action = staged.action(&inner).await?;
+        // `staged` holds its uploads until the commit has named them.
+        inner.commit(vec![action]).await
     }
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
         self.inner
@@ -756,47 +856,25 @@ impl MetadataCatalog for Domain {
         &self,
         stats: &SnapshotFileStatistics,
     ) -> CatalogResult<()> {
-        // Statistics for a snapshot replaced since the scan collected them
-        // would be dropped by the commit: skip the upload and the commit.
-        if !self
-            .read()
-            .await?
-            .keeps_file_statistics(&stats.table_id, &stats.snapshot_id)
-        {
-            return Ok(());
-        }
-        let blob = self.blobs().await?.put(&stats.statistics_blob).await?;
-        self.inner
-            .take()
-            .await
-            .commit(vec![actions::set_file_stats(|_| blob.clone(), stats)])
-            .await
+        // Its writer records a data file's statistics in the commit that adds
+        // the file, and a scan never writes them.
+        Err(invalid(format!(
+            "file statistics for '{}' are recorded with the file in the commit that adds it, not saved by a scan",
+            stats.file_path
+        )))
     }
     async fn clear_snapshot_file_statistics_except(
         &self,
         table_id: &str,
         snapshot_id: &str,
     ) -> CatalogResult<()> {
-        self.inner
-            .take()
-            .await
-            .commit(vec![actions::remove_file_stats(
-                table_id,
-                proto::Select::AllExcept,
-                &[snapshot_id.to_string()],
-            )])
-            .await
+        // No statistics are saved apart from their files, so none to clear.
+        let _ = (table_id, snapshot_id);
+        Ok(())
     }
     async fn clear_snapshot_file_statistics(&self, table_id: &str) -> CatalogResult<()> {
-        self.inner
-            .take()
-            .await
-            .commit(vec![actions::remove_file_stats(
-                table_id,
-                proto::Select::All,
-                &[],
-            )])
-            .await
+        let _ = table_id;
+        Ok(())
     }
     async fn upsert_snapshot_file(&self, file: &SnapshotFile) -> CatalogResult<()> {
         self.inner
@@ -834,14 +912,11 @@ impl MetadataCatalog for Domain {
         self.inner
             .take()
             .await
-            .commit(vec![
-                actions::remove_files(table_id, proto::Select::Listed, &[snapshot_id.to_string()]),
-                actions::remove_file_stats(
-                    table_id,
-                    proto::Select::Listed,
-                    &[snapshot_id.to_string()],
-                ),
-            ])
+            .commit(vec![actions::remove_files(
+                table_id,
+                proto::Select::Listed,
+                &[snapshot_id.to_string()],
+            )])
             .await
     }
     async fn clear_snapshot_files_except(
@@ -868,8 +943,6 @@ impl MetadataCatalog for Domain {
         if file_names.is_empty() {
             return Ok(());
         }
-        // The log removes a snapshot's files by snapshot, so one record removes
-        // the snapshot's manifest and adds back the files it still holds.
         // A replaced snapshot's files come from its kept delta.
         let mut inner = self.inner.take().await;
         let kept: Vec<proto::FileEntry> = inner
@@ -880,20 +953,9 @@ impl MetadataCatalog for Domain {
             .filter(|(path, _)| !file_names.iter().any(|name| name.as_str() == path.as_ref()))
             .map(|(_, file)| (*file).clone())
             .collect();
-        let mut batch = vec![actions::remove_files(
-            table_id,
-            proto::Select::Listed,
-            &[snapshot_id.to_string()],
-        )];
-        if !kept.is_empty() {
-            batch.push(Action::new(Kind::AddFiles(proto::AddFiles {
-                table_id: table_id.to_string(),
-                snapshot_id: snapshot_id.to_string(),
-                files: kept,
-                upsert: false,
-            })));
-        }
-        inner.commit(batch).await
+        inner
+            .commit(keep_only_snapshot_files(table_id, snapshot_id, kept))
+            .await
     }
     async fn verify_existing_stored_data_files(
         &self,
@@ -944,12 +1006,7 @@ impl MetadataCatalog for Domain {
                 .await?;
             inner.check_table_state_read(table_id, read).await?;
         }
-        for file in cold_files {
-            inner.blob(&file.statistics_blob).await?;
-            if let Some(bloom) = &file.pk_bloom {
-                inner.blob(bloom).await?;
-            }
-        }
+        let cold_blobs = cold_blobs(&inner, table_id, cold_files).await?;
         // The vectors are listed from the state this writer holds, which the
         // commit is conditioned on, so none committed since can be missed.
         let mut batch = match keep {
@@ -996,7 +1053,7 @@ impl MetadataCatalog for Domain {
                 batch
             }
         };
-        batch.push(actions::add_cold(ObjRef::of, table_id, cold_files));
+        batch.push(actions::add_cold(table_id, cold_files, cold_blobs));
         inner.commit(batch).await
     }
     async fn swap_cold_tier_files(
@@ -1024,12 +1081,7 @@ impl MetadataCatalog for Domain {
             .filter(|entry| !removed_file_urls.contains(&entry.url))
             .cloned()
             .collect();
-        for file in added {
-            inner.blob(&file.statistics_blob).await?;
-            if let Some(bloom) = &file.pk_bloom {
-                inner.blob(bloom).await?;
-            }
-        }
+        let added_blobs = cold_blobs(&inner, table_id, added).await?;
         inner
             .commit(vec![
                 Action::new(Kind::ClearColdFiles(actions::table(table_id))),
@@ -1037,7 +1089,7 @@ impl MetadataCatalog for Domain {
                     table_id: table_id.to_string(),
                     files: kept,
                 })),
-                actions::add_cold(ObjRef::of, table_id, added),
+                actions::add_cold(table_id, added, added_blobs),
             ])
             .await?;
         Ok(true)
@@ -1072,7 +1124,7 @@ impl MetadataCatalog for Domain {
         index_blob: &[u8],
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
-        let index = inner.blob(index_blob).await?;
+        let index = inner.blob(table_id, index_blob).await?;
         inner
             .commit(vec![Action::new(Kind::SetPkIndex(proto::SetPkIndex {
                 table_id: table_id.to_string(),
@@ -1149,6 +1201,20 @@ impl MetadataCatalog for Domain {
             .await?
             .get_inlined_data_above_sequence(table_id, after_sequence))
     }
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        Ok(self.read().await?.get_inlined_data_range(
+            table_id,
+            after_sequence,
+            through_sequence,
+            max_bytes,
+        ))
+    }
     async fn clear_inlined_data(&self, table_id: &str) -> CatalogResult<()> {
         self.inner
             .take()
@@ -1212,8 +1278,12 @@ impl MetadataCatalog for Domain {
             removed_inlined_delete_ids,
             insert_records,
             table_statistics,
-            keep_file_statistics_of,
+            // File statistics are recorded with each file's entry, so none are
+            // saved apart from them to keep or drop.
+            keep_file_statistics_of: _,
             manifest_files,
+            full_text_runs,
+            lookup_runs,
             requires_current_snapshot,
         } = commit;
         if !insert_pk_bytes.is_empty()
@@ -1249,6 +1319,13 @@ impl MetadataCatalog for Domain {
                 "Mem-tier commit rows must belong to table '{table_id}'"
             )));
         }
+        if !full_text_runs.is_empty() && manifest_files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        let run_actions = full_text_runs
+            .iter()
+            .map(|run| super::publish::full_text_run_action(&table_id, run))
+            .collect::<CatalogResult<Vec<_>>>()?;
         let mut inner = self.inner.take().await;
         if let Some(snapshot_id) = &requires_current_snapshot {
             inner.check_snapshot(&table_id, snapshot_id).await?;
@@ -1266,6 +1343,13 @@ impl MetadataCatalog for Domain {
             .collect();
         let (_, deletes) = inner.delete_batch(&pure_delete_files)?;
         batch.extend(deletes);
+        batch.extend(run_actions);
+        super::publish::add_lookup_run_actions(
+            &mut batch,
+            &table_id,
+            &manifest_files,
+            &lookup_runs,
+        )?;
         let mut by_snapshot: Vec<(&str, Vec<SnapshotFile>)> = Vec::new();
         for file in &manifest_files {
             match by_snapshot
@@ -1322,13 +1406,6 @@ impl MetadataCatalog for Domain {
         }
         if let Some(stats) = &table_statistics {
             batch.push(inner.table_stats_action(stats).await?);
-        }
-        if let Some(snapshot_id) = keep_file_statistics_of {
-            batch.push(actions::remove_file_stats(
-                &table_id,
-                proto::Select::AllExcept,
-                &[snapshot_id],
-            ));
         }
         if batch.is_empty() {
             return Ok(());
@@ -1404,8 +1481,13 @@ impl MetadataCatalog for Domain {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
-        if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
+        if updated_data.is_empty()
+            && deleted_inlined_ids.is_empty()
+            && data.is_empty()
+            && delete_files.is_empty()
+        {
             return Ok(None);
         }
         let mut batch = rewrite_inline(table_id, &updated_data, &deleted_inlined_ids, false)?;
@@ -1425,7 +1507,9 @@ impl MetadataCatalog for Domain {
                 assigned_sequence,
             ));
         }
-        self.inner.take().await.commit(batch).await?;
+        let mut inner = self.inner.take().await;
+        batch.extend(inner.conflict_batch(delete_files, table_id, &[], None, None)?);
+        inner.commit(batch).await?;
         Ok((!data.is_empty()).then_some(assigned_sequence))
     }
     async fn clear_inlined_deletes(&self, table_id: &str) -> CatalogResult<()> {
@@ -1502,6 +1586,9 @@ impl MetadataCatalog for Domain {
     fn keeps_retirement_record(&self) -> bool {
         true
     }
+    fn saves_scan_file_statistics(&self) -> bool {
+        false
+    }
     fn committed_files_below(
         &self,
         table_id: &str,
@@ -1545,6 +1632,8 @@ impl MetadataCatalog for Domain {
         let table = inner.table(table_id)?;
         let mut keys = table.live_keys();
         keys.extend(table.retired.iter().cloned());
+        // Blobs uploaded without the state, which a commit is still to name.
+        keys.extend(self.inner.held_blobs.held(table_id));
         Ok(Some(keys))
     }
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool> {
@@ -1626,26 +1715,40 @@ impl MetadataCatalog for Domain {
         if files.is_empty() {
             return Ok(());
         }
-        let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
-        for file in files {
-            match groups.iter_mut().find(|(table, snapshot, _)| {
-                *table == file.table_id && *snapshot == file.snapshot_id
-            }) {
-                Some((_, _, rows)) => rows.push(file.clone()),
-                None => groups.push((&file.table_id, &file.snapshot_id, vec![file.clone()])),
-            }
-        }
         self.inner
             .take()
             .await
-            .commit(
-                groups
-                    .iter()
-                    .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, true))
-                    .collect(),
-            )
+            .commit(super::domain::snapshot_file_actions(files))
             .await
     }
+    async fn publish_protected_with_index_runs(
+        &self,
+        snapshot_id: &str,
+        sequence: i64,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        let mut batch = vec![actions::set_group(table_id, snapshot_id, sequence)];
+        super::publish::add_manifest_actions(&mut batch, table_id, snapshot_id, manifest, false)?;
+        self.inner.take().await.commit(batch).await
+    }
+
+    async fn append_with_index_runs(
+        &self,
+        snapshot_id: &str,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
+        requires_current: bool,
+    ) -> CatalogResult<()> {
+        let mut batch = Vec::new();
+        super::publish::add_manifest_actions(&mut batch, table_id, snapshot_id, manifest, true)?;
+        let mut inner = self.inner.take().await;
+        if requires_current {
+            inner.check_snapshot(table_id, snapshot_id).await?;
+        }
+        inner.commit(batch).await
+    }
+
     async fn upsert_current_snapshot_files(
         &self,
         table_id: &str,
@@ -1722,6 +1825,13 @@ impl Domain {
             || !files.iter().all(|file| readable.contains(file.as_str()))
         {
             return Ok(false);
+        }
+        if table
+            .index_runs
+            .get(&(run.index_key.clone(), run.run_name.clone()))
+            == Some(&(run.row_count, run.size_bytes))
+        {
+            return Ok(true);
         }
         drop(readable);
         inner
@@ -1840,26 +1950,184 @@ impl Domain {
         Ok(Some(keys))
     }
 
-    /// The log's blob store, for uploads made before taking its state so a
-    /// commit on the log never waits for them. Refused while the log accepts
-    /// no change, so a replica uploads nothing; the commit checks again, since
-    /// the log may stop accepting changes in between.
-    async fn blobs(&self) -> CatalogResult<Blobs> {
+    /// The log's blob store and table `table_id`'s directory in it, for
+    /// uploads made before taking its state so a commit on the log never waits
+    /// for them. Refused while the log accepts no change, so a replica uploads
+    /// nothing; the commit checks again, since the log may stop accepting
+    /// changes in between.
+    async fn blobs(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<(Blobs, Option<object_store::path::Path>, usize)> {
         let inner = self.inner.take().await;
         inner.ensure_accepting()?;
-        Ok(inner.blobs())
+        Ok((
+            inner.blobs(),
+            inner.reader.blob_dir(table_id),
+            inner.config.log.spill_above_bytes,
+        ))
     }
 
-    /// The action that sets `stats`, with its blobs stored before the log's
-    /// state is taken.
-    async fn store_table_stats_blobs(&self, stats: &TableStatistics) -> CatalogResult<Action> {
-        let blobs = self.blobs().await?;
-        let (blob, ndv) = futures::try_join!(blobs.put(&stats.statistics_blob), async {
+    /// `stats`, with the blobs the table's stored statistics do not already
+    /// hold (NDV sketches a record republishes unchanged) uploaded before the
+    /// log's state is taken. Column statistics small enough to carry in the
+    /// record ([`inline_table_stats`]) upload nothing. Each upload is held from
+    /// the orphan sweep until the result drops, after the commit that names
+    /// it.
+    async fn store_table_stats_blobs<'a>(
+        &self,
+        stats: &'a TableStatistics,
+    ) -> CatalogResult<StagedStats<'a>> {
+        let dataset = self.read().await?;
+        let (blobs, dir, spill_above_bytes) = self.blobs(&stats.table_id).await?;
+        let holds = &self.inner.held_blobs;
+        let stage = async |bytes: &[u8]| -> CatalogResult<(Option<ObjRef>, Option<BlobHold>)> {
+            if dataset
+                .stored_table_stats_blob(&stats.table_id, bytes)
+                .is_some()
+            {
+                return Ok((None, None));
+            }
+            let (reference, hold) = blobs
+                .put_held(holds, &stats.table_id, dir.as_ref(), bytes)
+                .await?;
+            Ok((Some(reference), hold))
+        };
+        let column_stats = async {
+            match inline_table_stats(&stats.statistics_blob, spill_above_bytes) {
+                Some(inline) => Ok((Some(inline), None)),
+                None => stage(&stats.statistics_blob).await,
+            }
+        };
+        let ((blob, blob_hold), ndv) = futures::try_join!(column_stats, async {
             match &stats.ndv_sketches {
-                Some(bytes) => blobs.put(bytes).await.map(Some),
+                Some(bytes) => stage(bytes).await.map(Some),
                 None => Ok(None),
             }
         })?;
-        Ok(table_stats_action(stats, blob, ndv))
+        let (ndv, ndv_hold) = ndv.unzip();
+        Ok(StagedStats {
+            stats,
+            blob,
+            ndv: ndv.flatten(),
+            _holds: [blob_hold, ndv_hold.flatten()]
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
     }
+}
+
+/// Table statistics with their blobs uploaded before the log's state was
+/// taken ([`Domain::store_table_stats_blobs`]): a reference for each blob it
+/// uploaded or the record carries, none for one the stored statistics held
+/// then.
+struct StagedStats<'a> {
+    stats: &'a TableStatistics,
+    blob: Option<ObjRef>,
+    ndv: Option<ObjRef>,
+    /// Keep the uploads from the orphan sweep until the commit names them.
+    _holds: Vec<BlobHold>,
+}
+
+impl StagedStats<'_> {
+    /// The action that sets the statistics, from the state `inner` holds: a
+    /// blob the stored statistics held when it was staged is reused only if
+    /// they still hold it, since a commit in between may have replaced and
+    /// retired it, and uploaded again otherwise.
+    async fn action(&self, inner: &super::Inner) -> CatalogResult<Action> {
+        let table_id = &self.stats.table_id;
+        let blob = match &self.blob {
+            Some(uploaded) => uploaded.clone(),
+            None => {
+                inner
+                    .stats_blob(table_id, &self.stats.statistics_blob)
+                    .await?
+            }
+        };
+        let ndv = match (&self.ndv, &self.stats.ndv_sketches) {
+            (Some(uploaded), _) => Some(uploaded.clone()),
+            (None, Some(bytes)) => Some(inner.stats_blob(table_id, bytes).await?),
+            (None, None) => None,
+        };
+        Ok(table_stats_action(self.stats, blob, ndv))
+    }
+}
+
+/// The blobs of each of `files` (its statistics and bloom filter), stored
+/// for table `table_id` while `inner` holds the log's state.
+async fn cold_blobs(
+    inner: &super::Inner,
+    table_id: &str,
+    files: &[ColdTierFile],
+) -> CatalogResult<Vec<(ObjRef, Option<ObjRef>)>> {
+    let mut blobs = Vec::with_capacity(files.len());
+    for file in files {
+        let stats = inner.blob(table_id, &file.statistics_blob).await?;
+        let bloom = match &file.pk_bloom {
+            Some(bloom) => Some(inner.blob(table_id, bloom).await?),
+            None => None,
+        };
+        blobs.push((stats, bloom));
+    }
+    Ok(blobs)
+}
+
+/// The actions that leave `snapshot_id` of `table_id` holding only `kept`: the
+/// log removes a snapshot's files by snapshot, so they remove its manifest and
+/// add back the files it still holds.
+fn keep_only_snapshot_files(
+    table_id: &str,
+    snapshot_id: &str,
+    kept: Vec<proto::FileEntry>,
+) -> Vec<Action> {
+    let mut batch = vec![actions::remove_files(
+        table_id,
+        proto::Select::Listed,
+        &[snapshot_id.to_string()],
+    )];
+    if !kept.is_empty() {
+        batch.push(Action::new(Kind::AddFiles(proto::AddFiles {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            files: kept,
+            upsert: false,
+        })));
+    }
+    batch
+}
+
+/// The actions that take `removed`'s files out of their snapshot of `table`,
+/// each of which the snapshot must name. The record that applies them retires
+/// exactly the removed files.
+fn remove_files_from_snapshot(
+    table: &cayenne_metastore_actions::TableState,
+    table_id: &str,
+    removed: &crate::catalog::RemovedDataFiles,
+) -> CatalogResult<Vec<Action>> {
+    let manifest = table
+        .snapshot_manifest(&removed.snapshot_id)
+        .unwrap_or_default();
+    if let Some(missing) = removed
+        .paths
+        .iter()
+        .find(|path| !manifest.contains_key(path.as_str()))
+    {
+        return Err(invalid(format!(
+            "cannot remove data file '{missing}' of table_id '{table_id}': snapshot '{}' does not name it",
+            removed.snapshot_id
+        )));
+    }
+    let removed_paths: std::collections::HashSet<&str> =
+        removed.paths.iter().map(String::as_str).collect();
+    let kept: Vec<proto::FileEntry> = manifest
+        .into_iter()
+        .filter(|(path, _)| !removed_paths.contains(path.as_ref()))
+        .map(|(_, file)| (*file).clone())
+        .collect();
+    Ok(keep_only_snapshot_files(
+        table_id,
+        &removed.snapshot_id,
+        kept,
+    ))
 }

@@ -27,20 +27,37 @@ use tokio::sync::Notify;
 pub(super) struct StateSlot {
     pub(super) inner: Mutex<Option<Inner>>,
     pub(super) available: Notify,
+    /// The head writer is lent to a commit in flight
+    /// ([`super::group_commit`]). Meanwhile only a caller that buffers, and the
+    /// group flush, take the state; every other caller waits for the commit.
+    pub(super) lending: std::sync::atomic::AtomicBool,
+    /// The log commits every change when it is made, so no caller only
+    /// buffers, and none takes the state while the writer is lent.
+    pub(super) immediate: bool,
     /// Held by a transaction across datasets from its `Prepare` to its
     /// `Resolve`: every other caller waits, so nothing on this log is refused
     /// by the reservation.
     pub(super) reserved: std::sync::atomic::AtomicBool,
-    /// The state as of the last lease returned while the log served reads, or
-    /// `None` while it serves none. Reads load it without taking the state, so a
-    /// read never waits for a lease holder's storage I/O, and never sees a change
-    /// whose commit is still in flight: a commit applies its record to the
-    /// lease's state, which is published only when the lease is returned.
+    /// The committed state as of the last lease returned while the log served
+    /// reads, or `None` while it serves none. Reads load it without taking the
+    /// state, so a read never waits for a lease holder's storage I/O, and never
+    /// sees a change that has not committed: a change applied to the lease's
+    /// state reaches it only once its commit is accepted
+    /// ([`Inner::readers_state`]).
     pub(super) published: ArcSwapOption<DatasetStateReader>,
+    /// The lease's state with every buffered change applied, published with
+    /// [`Self::published`], for a write's own view of the rows it rewrites
+    /// ([`crate::catalog::read_buffered`]).
+    pub(super) published_buffered: ArcSwapOption<DatasetStateReader>,
     /// Whether [`Self::published`] is a replica's state, which may lack the
     /// writer's latest commits until the replica follows them. Set before
     /// publishing replica state and cleared after publishing writer state.
     pub(super) replica: std::sync::atomic::AtomicBool,
+    /// The generation this process writes the log at as of the last lease
+    /// returned, or 0 while it does not write it or the log is stopped
+    /// ([`super::Domain::published_writer_generation`]). Read without taking the state, so a
+    /// check of who writes the log never waits for a commit in flight.
+    pub(super) writer_generation: std::sync::atomic::AtomicU64,
     /// Notified whenever a lease is returned to a log that serves reads, so a
     /// read waiting for a stopped log to read its state back checks again.
     pub(super) serving: Notify,
@@ -51,6 +68,10 @@ pub(super) struct StateSlot {
     /// for the state by it, since the recovery holds the state across storage
     /// requests that may hang.
     pub(super) reading_back: Mutex<Option<(Stop, String, std::time::Duration)>>,
+    /// Blobs uploaded without the state, which a commit is still to name: the
+    /// orphan sweep counts them as named ([`super::domain::BlobHolds`]). Kept
+    /// here, not in the state, so a reload of the state keeps them.
+    pub(super) held_blobs: Arc<super::domain::BlobHolds>,
     /// Runs in [`Self::published`] between its reservation check and its load,
     /// so a test can take a reservation there.
     #[cfg(test)]
@@ -61,6 +82,14 @@ pub(super) struct StateSlot {
     /// Runs after a takeover opens the data-write gate.
     #[cfg(test)]
     pub(super) after_writer_gate_open: Mutex<Option<SlotHook>>,
+    /// Runs in a group commit's return of the head writer, after its outcome
+    /// is recorded and before its lease is returned.
+    #[cfg(test)]
+    pub(super) in_commit_return: Mutex<Option<SlotHook>>,
+    /// Awaited by a group commit's task right after it returned the state, so
+    /// a test can hold the task there while another commit starts.
+    #[cfg(test)]
+    pub(super) after_commit_return: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 #[cfg(test)]
 pub(super) type SlotHook = Box<dyn FnOnce(&StateSlot) + Send>;
@@ -69,25 +98,76 @@ pub(super) struct StateLease<'a> {
     inner: Option<Inner>,
 }
 impl StateSlot {
+    /// Whether the log is reading its state back, after a commit whose outcome
+    /// it does not know or another instance's takeover: a read or commit
+    /// through it waits for that, up to
+    /// [`super::NativeCatalogConfig::read_back_wait`]. Waits for nothing.
+    pub(super) fn reads_state_back(&self) -> bool {
+        self.reading_back.lock().is_some()
+    }
+
+    /// The state. Inside a deferred scope a caller only buffers, which a
+    /// commit in flight allows; any other caller may need the head writer,
+    /// and waits until the commit in flight returns it.
     pub(super) async fn take(self: &Arc<Self>) -> StateLease<'_> {
-        self.take_as(false).await
+        let buffers_only = !self.immediate && crate::catalog::commits_deferred();
+        self.take_as(false, buffers_only).await
     }
 
-    /// The state for the transaction holding the reservation.
+    /// The state for the transaction holding the reservation, which commits.
     pub(super) async fn take_reserved(self: &Arc<Self>) -> StateLease<'_> {
-        self.take_as(true).await
+        self.take_as(true, false).await
     }
 
-    async fn take_as(self: &Arc<Self>, holder: bool) -> StateLease<'_> {
+    /// The state even while a commit is in flight, for the group flush and the
+    /// commit's own return of the writer.
+    pub(super) async fn take_for_flush(self: &Arc<Self>) -> StateLease<'_> {
+        self.take_as(false, true).await
+    }
+
+    /// Mark the head writer lent to a commit in flight.
+    fn begin_lending(&self) {
+        self.lending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Mark the head writer lent to a commit in flight until the returned
+    /// guard drops, even by a panic or a cancelled task: a writer whose
+    /// lending never ended would keep every caller but the group flush
+    /// waiting for good. The commit drops it while it holds the state again:
+    /// the flag does not tell one commit's lending from the next one's.
+    pub(super) fn lend(self: &Arc<Self>) -> Lending {
+        self.begin_lending();
+        Lending(Arc::clone(self))
+    }
+
+    /// The commit in flight returned the head writer: wake the callers that
+    /// waited for it.
+    fn end_lending(&self) {
+        self.lending
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.available.notify_waiters();
+    }
+
+    async fn take_as(self: &Arc<Self>, holder: bool, during_flight: bool) -> StateLease<'_> {
         use std::sync::atomic::Ordering;
         loop {
             let notified = self.available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let inner = if holder || !self.reserved.load(Ordering::Acquire) {
-                self.inner.lock().take()
-            } else {
-                None
+            // Checked under the state's lock, with the take: lending and the
+            // reservation are only ever set while their setter holds the state,
+            // which it returns under this lock. Checked before taking the lock,
+            // a commit could start and return the state in between, and a
+            // caller that must wait for it would take the state anyway.
+            let inner = {
+                let mut state = self.inner.lock();
+                let flight_allows = during_flight || !self.lending.load(Ordering::Acquire);
+                if flight_allows && (holder || !self.reserved.load(Ordering::Acquire)) {
+                    state.take()
+                } else {
+                    None
+                }
             };
             if let Some(inner) = inner {
                 return StateLease {
@@ -107,6 +187,19 @@ impl StateSlot {
     /// published under a reservation is stored after the reservation is taken,
     /// so a load that returns it sees the reservation on the second check.
     pub(super) fn published(&self) -> Option<Arc<DatasetStateReader>> {
+        self.load_published(&self.published)
+    }
+
+    /// [`Self::published`] with every buffered change applied, for
+    /// [`crate::catalog::read_buffered`].
+    pub(super) fn published_buffered(&self) -> Option<Arc<DatasetStateReader>> {
+        self.load_published(&self.published_buffered)
+    }
+
+    fn load_published(
+        &self,
+        state: &ArcSwapOption<DatasetStateReader>,
+    ) -> Option<Arc<DatasetStateReader>> {
         use std::sync::atomic::Ordering;
         if self.reserved.load(Ordering::Acquire) {
             return None;
@@ -115,7 +208,7 @@ impl StateSlot {
         if let Some(hook) = self.before_load.lock().take() {
             hook(self);
         }
-        let published = self.published.load_full();
+        let published = state.load_full();
         if self.reserved.load(Ordering::Acquire) {
             return None;
         }
@@ -144,6 +237,14 @@ impl StateSlot {
     /// the one already published, and a lease that changed nothing publishes
     /// nothing.
     fn publish(&self, inner: &Inner) {
+        // A writer lent to a commit in flight keeps the generation it had
+        // until the commit returns it.
+        if !matches!(inner.head, Head::Lent) {
+            self.writer_generation.store(
+                inner.writer_generation(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         *self.reading_back.lock() = match inner.stop {
             Some(stop @ (Stop::Unresolved | Stop::Fenced)) => {
                 Some((stop, inner.stop_message(stop), inner.config.read_back_wait))
@@ -152,17 +253,28 @@ impl StateSlot {
         };
         if !matches!(inner.stop, None | Some(Stop::Replica)) {
             self.published.store(None);
+            self.published_buffered.store(None);
             return;
         }
         // Wakes reads waiting for the log to serve again; the lease is returned
         // after this, so a woken read that takes it sees this state.
         self.serving.notify_waiters();
+        let committed = inner.readers_state();
         let state_changed = !self
             .published
             .load()
             .as_ref()
-            .is_some_and(|published| Arc::ptr_eq(published, &inner.reader));
-        if matches!(inner.head, Head::Replica(_)) {
+            .is_some_and(|published| Arc::ptr_eq(published, committed));
+        if !self
+            .published_buffered
+            .load()
+            .as_ref()
+            .is_some_and(|published| Arc::ptr_eq(published, &inner.reader))
+        {
+            self.published_buffered
+                .store(Some(Arc::clone(&inner.reader)));
+        }
+        if matches!(inner.head, Head::Replica(_) | Head::ReplicatedCopy) {
             self.replica
                 .store(true, std::sync::atomic::Ordering::Release);
             #[cfg(test)]
@@ -170,11 +282,11 @@ impl StateSlot {
                 hook(self);
             }
             if state_changed {
-                self.published.store(Some(Arc::clone(&inner.reader)));
+                self.published.store(Some(Arc::clone(committed)));
             }
         } else {
             if state_changed {
-                self.published.store(Some(Arc::clone(&inner.reader)));
+                self.published.store(Some(Arc::clone(committed)));
             }
             #[cfg(test)]
             if let Some(hook) = self.between_role_and_state.lock().take() {
@@ -188,7 +300,10 @@ impl StateSlot {
     /// Wait for the reservation and hold it until the returned guard drops.
     pub(super) async fn reserve(self: &Arc<Self>) -> Reservation<'_> {
         use std::sync::atomic::Ordering;
-        let lease = self.take().await;
+        // Never during a commit in flight, even in a deferred scope: the
+        // commit's return of the head writer waits for no reservation, and
+        // the reservation holder's own take waits for that return.
+        let lease = self.take_as(false, false).await;
         self.reserved.store(true, Ordering::Release);
         drop(lease);
         Reservation { slot: self }
@@ -198,6 +313,13 @@ impl StateSlot {
         self.reserved
             .store(false, std::sync::atomic::Ordering::Release);
         self.available.notify_waiters();
+    }
+}
+/// Ends the lending of the head writer when dropped ([`StateSlot::lend`]).
+pub(super) struct Lending(Arc<StateSlot>);
+impl Drop for Lending {
+    fn drop(&mut self) {
+        self.0.end_lending();
     }
 }
 pub(super) struct Reservation<'a> {
@@ -329,16 +451,23 @@ mod tests {
         let before = reader();
         let resolved = reader();
         let slot = StateSlot {
+            held_blobs: Arc::default(),
             inner: Mutex::new(None),
             available: Notify::new(),
             reserved: AtomicBool::new(false),
             published: ArcSwapOption::from(Some(Arc::clone(&before))),
+            published_buffered: ArcSwapOption::from(Some(Arc::clone(&before))),
+            lending: AtomicBool::new(false),
+            immediate: false,
             replica: AtomicBool::new(false),
+            writer_generation: std::sync::atomic::AtomicU64::new(0),
             serving: Notify::new(),
             reading_back: Mutex::new(None),
             before_load: Mutex::new(None),
             between_role_and_state: Mutex::new(None),
             after_writer_gate_open: Mutex::new(None),
+            in_commit_return: Mutex::new(None),
+            after_commit_return: Mutex::new(None),
         };
         let published = Arc::clone(&resolved);
         *slot.before_load.lock() = Some(Box::new(move |slot: &StateSlot| {

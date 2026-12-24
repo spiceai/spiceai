@@ -52,9 +52,8 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -101,6 +100,13 @@ pub enum InvalidRefreshOverrides {
         "Append mode requires either `time_column` or `primary_key` to be specified in the dataset configuration. For details, visit: https://spiceai.org/docs/components/data-accelerators/data-refresh#append"
     ))]
     AppendRequiresTimeColumnOrPrimaryKey,
+
+    /// A refresh other than `append` of a dataset whose source reads no rows (`sink`,
+    /// `otlp`): it would replace every row written to the dataset with none.
+    #[snafu(display(
+        "A '{mode}' refresh of dataset '{dataset}' would replace every row written to it with its source's, and its source holds none. Refresh it with `refresh_mode: append`. See: https://spiceai.org/docs/components/data-accelerators/data-refresh"
+    ))]
+    ReplacesWrittenRows { dataset: String, mode: &'static str },
 }
 
 /// The name a refresh mode is written with in a spicepod or a refresh request.
@@ -255,6 +261,30 @@ impl RefreshOverrides {
             && !has_primary_key
         {
             return AppendRequiresTimeColumnOrPrimaryKeySnafu.fail();
+        }
+        Ok(())
+    }
+
+    /// Checks that the refresh keeps the rows of a dataset whose source reads none
+    /// (`sink`, `otlp`): its mode, or the dataset's own when the overrides set none, is
+    /// `append`, which adds the source's rows (none) to those written. Any other mode
+    /// replaces the written rows with the source's, deleting them all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidRefreshOverrides::ReplacesWrittenRows`] for any other mode.
+    pub fn validate_keeps_written_rows(
+        &self,
+        dataset_name: &TableReference,
+        refresh: &Refresh,
+    ) -> Result<(), InvalidRefreshOverrides> {
+        let mode = self.mode.unwrap_or(refresh.mode);
+        if mode != RefreshMode::Append {
+            return ReplacesWrittenRowsSnafu {
+                dataset: dataset_name.to_string(),
+                mode: refresh_mode_name(mode),
+            }
+            .fail();
         }
         Ok(())
     }
@@ -959,7 +989,9 @@ pub struct Refresher {
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Shared with the drain so it waits only for this generation's refresh saves.
+    pub(super) refresh_write: Arc<Mutex<()>>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -979,6 +1011,10 @@ pub struct Refresher {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; the checkpoint after it records the source
+    /// schema it read.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl std::fmt::Debug for Refresher {
@@ -994,6 +1030,11 @@ impl std::fmt::Debug for Refresher {
 }
 
 impl Refresher {
+    /// The runtime's status, which tells whether it is shutting down.
+    pub(crate) fn runtime_status(&self) -> &Arc<status::RuntimeStatus> {
+        &self.runtime_status
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         runtime_status: Arc<status::RuntimeStatus>,
@@ -1005,7 +1046,7 @@ impl Refresher {
         cpu_runtime: Option<Handle>,
         cdc_apply_runtime: Option<Handle>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -1037,6 +1078,7 @@ impl Refresher {
             resource_monitor: None,
             query_runtime_env: None,
             accelerator_write_mutex,
+            refresh_write: Arc::default(),
             bootstrap_status: BootstrapStatus::none(),
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
@@ -1045,6 +1087,7 @@ impl Refresher {
             data_update_publisher: None,
             initial_status: None,
             append_cursor_store: None,
+            source_schema_evolution: None,
         }
     }
 
@@ -1213,6 +1256,16 @@ impl Refresher {
     /// Set whether the acceleration uses S3 Express One Zone storage.
     pub fn with_s3_express_acceleration(&mut self, is_s3_express: bool) -> &mut Self {
         self.is_s3_express_acceleration = is_s3_express;
+        self
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    pub fn with_source_schema_evolution(
+        &mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> &mut Self {
+        self.source_schema_evolution = evolution;
         self
     }
 
@@ -1676,6 +1729,9 @@ impl Refresher {
             refresh_task_runner.with_engine_type_rewrites(self.engine_type_rewrites);
 
         refresh_task_runner =
+            refresh_task_runner.with_source_schema_evolution(self.source_schema_evolution.clone());
+
+        refresh_task_runner =
             refresh_task_runner.with_snapshot_refresh_state(self.snapshot_refresh_state.clone());
 
         refresh_task_runner =
@@ -1689,7 +1745,8 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner = refresh_task_runner.build();
+        let mut refresh_task_runner =
+            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -1709,6 +1766,7 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let accelerator = Arc::clone(&self.accelerator);
+        let source_schema_evolution = self.source_schema_evolution.clone();
 
         let synchronize_with = self.synchronize_with.clone();
 
@@ -1901,8 +1959,8 @@ impl Refresher {
                         tracing::debug!("Received refresh task completion callback for request {request_id}: {res:?}");
 
                         let refresh_succeeded = res.is_ok();
-                        // A retention failure can happen after a successful write, so cached
-                        // query results must be invalidated even though the refresh reports an error.
+                        // A copy can fail after the parent and other copies committed.
+                        // Invalidate their derived caches even on that failure.
                         // An `UpToDate` refresh wrote nothing, so cached results stay valid.
                         let refresh_changed_accelerator = refresh_result_changed_accelerator(&res);
 
@@ -1952,6 +2010,21 @@ impl Refresher {
 
                         if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer {
                             let refresh_sql = refresh.read().await.sql.as_ref().map(RefreshSQL::to_sql);
+                            // Once a full refresh took a new source schema (evolving the table
+                            // to it), the checkpoint records that schema, as a restart would.
+                            let checkpoint_schema = match source_schema_evolution
+                                .as_ref()
+                                .and_then(super::refresh_task::SourceSchemaEvolution::adopted_schema)
+                            {
+                                Some(adopted_schema) => canonical_checkpoint_schema(
+                                    &accelerator.schema(),
+                                    &super::checkpoint_primary_key::with_acceleration_primary_key(
+                                        adopted_schema,
+                                        &accelerator,
+                                    ),
+                                ),
+                                None => Arc::clone(&checkpoint_schema),
+                            };
                             create_checkpoint_and_snapshot(
                                 checkpointer,
                                 snapshot_manager.as_ref(),
@@ -2081,8 +2154,9 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
 
         let refresh_completion = self.refresh_completion.clone();
+        let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build();
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,
@@ -2155,7 +2229,10 @@ pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(result, Ok(RefreshOutcome::Refreshed))
+    matches!(
+        result,
+        Ok(RefreshOutcome::Refreshed) | Err(super::Error::RefreshFailedAfterCommit { .. })
+    )
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -2394,6 +2471,45 @@ mod tests {
             .validate_append_keys(&full, false)
             .expect("only an append override is checked");
         }
+    }
+
+    /// A dataset whose rows all arrive by write keeps them only through an append, which
+    /// adds its source's rows (none); any other mode replaces them with none.
+    #[test]
+    fn a_refresh_of_written_rows_must_append() {
+        let dataset = TableReference::bare("otel_traces");
+        let overrides = |mode| RefreshOverrides {
+            sql: None,
+            mode,
+            max_jitter: None,
+        };
+        let append = Refresh::new(RefreshMode::Append);
+        for mode in [None, Some(RefreshMode::Append)] {
+            overrides(mode)
+                .validate_keeps_written_rows(&dataset, &append)
+                .expect("an append keeps the written rows");
+        }
+        let err = overrides(Some(RefreshMode::Full))
+            .validate_keeps_written_rows(&dataset, &append)
+            .expect_err("a full refresh would replace them");
+        assert_eq!(
+            err.to_string(),
+            "A 'full' refresh of dataset 'otel_traces' would replace every row written to it with its source's, and its source holds none. Refresh it with `refresh_mode: append`. See: https://spiceai.org/docs/components/data-accelerators/data-refresh"
+        );
+        // With no mode of its own, the refresh runs in the dataset's.
+        let err = overrides(None)
+            .validate_keeps_written_rows(&dataset, &Refresh::new(RefreshMode::Full))
+            .expect_err("the dataset refreshes in full");
+        assert!(
+            matches!(
+                err,
+                InvalidRefreshOverrides::ReplacesWrittenRows { mode: "full", .. }
+            ),
+            "{err}"
+        );
+        overrides(Some(RefreshMode::Append))
+            .validate_keeps_written_rows(&dataset, &Refresh::new(RefreshMode::Full))
+            .expect("an append override keeps them");
     }
 
     #[test]
@@ -2884,6 +3000,15 @@ mod tests {
             RefreshOutcome::UpToDate
         )));
 
+        assert!(refresh_result_changed_accelerator(&Err(
+            super::super::Error::RefreshFailedAfterCommit {
+                source: Box::new(super::super::Error::FailedToWriteData {
+                    source: datafusion::error::DataFusionError::Execution(
+                        "copy refused write".into()
+                    ),
+                }),
+            }
+        )));
         assert!(!refresh_result_changed_accelerator(&Err(
             super::super::Error::FailedToRefreshDataset {
                 source: datafusion::error::DataFusionError::Execution(
@@ -2945,7 +3070,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3264,7 +3389,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
@@ -3370,7 +3495,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.caching(&Some(Arc::clone(&caching)));
@@ -3510,7 +3635,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.with_refresh_completion(refresh_completion.clone());
         refresher.checkpointer(Some(MockCheckpointer::new_arc(
@@ -3708,7 +3833,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
         refresher.set_initial_status(Some(status::ComponentStatus::Ready));
         refresher
@@ -3773,7 +3898,7 @@ mod tests {
             None,
             None,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         );
 
         refresher.with_refresh_completion(refresh_completion.clone());
@@ -3982,7 +4107,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4134,7 +4259,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4270,7 +4395,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
@@ -4476,7 +4601,7 @@ mod tests {
                 None,
                 None,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());

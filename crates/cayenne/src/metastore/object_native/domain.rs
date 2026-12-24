@@ -25,11 +25,11 @@ use super::{
     fenced_message, invalid, not_writer_message, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
-    unit::{OpenAs, Units},
+    unit::{Handoff, OpenAs, Units},
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
-    metadata::{CreateTableOptions, TableStatistics},
+    metadata::{CreateTableOptions, InlinedData, SnapshotFile, TableStatistics},
 };
 use arrow_schema::SchemaRef;
 use cayenne_metastore_actions::{Action, DatasetState, Kind, ObjRef, Record, proto};
@@ -40,10 +40,33 @@ use prost::Message;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+tokio::task_local! {
+    static REPLICA_CATALOG_VIEW: ReplicaCatalogView;
+}
+
+/// The catalog state a provider has adopted for scans, even when the shared
+/// log has already followed another commit.
+#[derive(Clone)]
+pub(crate) struct ReplicaCatalogView {
+    pub(crate) followed: crate::catalog::FollowedCommits,
+    pub(crate) reader: Arc<DatasetStateReader>,
+    domain: Arc<Domain>,
+}
+
+impl ReplicaCatalogView {
+    pub(crate) async fn scope<F: std::future::Future>(&self, read: F) -> F::Output {
+        REPLICA_CATALOG_VIEW.scope(self.clone(), read).await
+    }
+}
+
 impl Domain {
     /// The dataset this log holds; empty for the name registry.
     pub(super) fn dataset_name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn is_registry(&self) -> bool {
+        self.name.is_empty()
     }
 
     /// Where the log is, for what it reports.
@@ -57,6 +80,27 @@ impl Domain {
         let inner = self.inner.take().await;
         match &inner.head {
             Head::Writer(writer) if inner.stop.is_none() => Some(writer.state().head.lease),
+            _ => None,
+        }
+    }
+
+    /// [`Self::writer_generation`] as of the last time the log's state was
+    /// returned: read without waiting for a commit in flight.
+    pub(super) fn published_writer_generation(&self) -> Option<u64> {
+        let generation = self
+            .inner
+            .writer_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        (generation != 0).then_some(generation)
+    }
+
+    /// The generation this process took the log over at and commits under,
+    /// while it writes the log: unlike [`Self::writer_generation`], not the
+    /// last head read, which may carry a later writer's generation.
+    pub(super) async fn own_generation(&self) -> Option<u64> {
+        let inner = self.inner.take().await;
+        match &inner.head {
+            Head::Writer(writer) if inner.stop.is_none() => Some(writer.generation()),
             _ => None,
         }
     }
@@ -148,33 +192,51 @@ impl Domain {
 
     /// Hand writing over at a commit boundary: stop data writes, commit the
     /// changes accepted so far, then follow the committed state as a replica.
-    /// `to` is the instance taking over, when known.
-    pub(super) async fn hand_over(&self, to: Option<&str>) {
+    /// Returns whether this process was writing the log.
+    pub(super) async fn hand_over(&self, handoff: Handoff<'_>) -> bool {
         let mut inner = self.inner.take().await;
         if !matches!(inner.head, Head::Writer(_)) {
             drop(inner);
             self.forget_own_writer();
-            return;
+            return false;
         }
         self.data_writes.set(false);
-        self.name_writer(to.map(Arc::from));
+        self.name_writer(handoff.recipient().map(Arc::from));
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
                 subject(&self.name)
             );
         }
-        match inner.reload_committed(fenced_message(&self.name)).await {
-            Ok(()) => tracing::info!("{}", super::handed_over_message(&self.name, to)),
-            Err(error) => {
-                inner.stop = Some(Stop::Fenced);
+        let refusal = match handoff {
+            Handoff::Transfer(_) => fenced_message(&self.name),
+            Handoff::Shutdown => super::shutting_down_message(&self.name),
+        };
+        let reloaded = inner.reload_committed(refusal).await;
+        if reloaded.is_err() {
+            inner.stop = Some(Stop::Fenced);
+        }
+        match (handoff, reloaded) {
+            (Handoff::Transfer(to), Ok(())) => {
+                tracing::info!("{}", super::handed_over_message(&self.name, to));
+            }
+            (Handoff::Transfer(to), Err(error)) => {
                 tracing::warn!("{} {error}", super::handed_over_message(&self.name, to));
             }
+            (Handoff::Shutdown, Err(error)) => {
+                tracing::debug!(
+                    "{} failed to read its committed state during shutdown: {error}",
+                    subject(&self.name)
+                );
+            }
+            (Handoff::Shutdown, Ok(())) => {}
         }
+        true
     }
 
-    /// Record this log as a member of its unit, which renews the unit's lease
-    /// from now on and opens its data writes once every member is written.
+    /// Record this log as a member of its unit, whose keeper renews the unit's
+    /// lease from now on and opens its data writes once every member is
+    /// written.
     pub(super) async fn join_unit(self: &Arc<Self>) {
         if let Some(unit) = &self.unit {
             unit.join(self).await;
@@ -376,6 +438,42 @@ impl Domain {
         self.inner.take().await.commit(actions).await
     }
 
+    /// Commit `actions`, which register dataset `dataset` under `entry`, only
+    /// while `entry` holds no value and the dataset's bookkeeping kept here is
+    /// exactly `moved`, checked against the state the commit applies to.
+    /// Returns whether it committed. A create that began before the registry
+    /// changed writer, and resumed after this instance wrote it again, must
+    /// neither replace the folder another instance registered meanwhile nor
+    /// leave behind bookkeeping recorded after it moved the rest.
+    pub(super) async fn register_if_unregistered(
+        &self,
+        entry: &(String, String),
+        dataset: &str,
+        moved: &[((String, String), Vec<u8>)],
+        actions: Vec<Action>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let positions = &inner.reader.state.positions;
+        let kept = positions
+            .iter()
+            .filter(|((source, _), _)| {
+                source
+                    .split_once('/')
+                    .is_some_and(|(_, named)| named == dataset)
+            })
+            .count();
+        if positions.contains_key(entry)
+            || kept != moved.len()
+            || moved
+                .iter()
+                .any(|(key, value)| positions.get(key) != Some(value))
+        {
+            return Ok(false);
+        }
+        inner.commit(actions).await?;
+        Ok(true)
+    }
+
     /// The transactions prepared on this log and not yet resolved, with their
     /// footprints.
     pub(super) async fn unresolved(&self) -> Vec<(String, Vec<String>)> {
@@ -393,24 +491,63 @@ impl Domain {
     /// The state for a read: as of the last change that returned, without
     /// waiting for one in progress ([`StateSlot::published`]). While nothing is
     /// published it waits for the state ([`Self::take_serving`]).
+    ///
+    /// The state is the committed one, unless the caller reads the buffered
+    /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        if let Some(published) = self.inner.published() {
+        self.ensure_late_arrival_ready()?;
+        if let Ok(Some(reader)) = REPLICA_CATALOG_VIEW.try_with(|view| {
+            std::ptr::eq(self, Arc::as_ptr(&view.domain)).then(|| Arc::clone(&view.reader))
+        }) {
+            return Ok(reader);
+        }
+        let buffered = crate::catalog::reads_buffered();
+        let published = if buffered {
+            self.inner.published_buffered()
+        } else {
+            self.inner.published()
+        };
+        if let Some(published) = published {
             return Ok(published);
         }
         // A returned lease of a log that serves reads holds the state it published.
-        Ok(Arc::clone(&self.take_serving().await?.reader))
+        Ok(Arc::clone(self.take_serving().await?.state_for_read()))
+    }
+
+    pub(super) async fn follow_replica_view(
+        self: &Arc<Self>,
+        served: u64,
+    ) -> CatalogResult<ReplicaCatalogView> {
+        self.ensure_late_arrival_ready()?;
+        let mut inner = self.inner.take().await;
+        let followed = inner.follow(served).await?;
+        Ok(ReplicaCatalogView {
+            followed,
+            reader: Arc::clone(inner.readers_state()),
+            domain: Arc::clone(self),
+        })
     }
 
     /// Initialization owns its retry loop, so it must not wait inside a read
     /// while unresolved recovery needs the location to return. Watch lease
     /// returns too: recovery can begin while this read waits for the state.
     pub(super) async fn read_for_initialization(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        self.ensure_late_arrival_ready()?;
         if let Some(published) = self.inner.published() {
             return Ok(published);
         }
         Ok(Arc::clone(
             &self.take_serving_with_retry(true).await?.reader,
         ))
+    }
+
+    fn ensure_late_arrival_ready(&self) -> CatalogResult<()> {
+        if let Some(follower) = &self.late_arrival_follower
+            && !follower.ready()
+        {
+            return Err(follower.not_ready(self.dataset_name()));
+        }
+        Ok(())
     }
 
     /// The state, once the log serves reads. A log stopped by a commit whose
@@ -516,7 +653,7 @@ impl Domain {
                             },
                         });
                     }
-                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
+                    let message = reading_back.map_or_default(|(_, message, _)| message);
                     return Err(CatalogError::InvalidOperationNoSource { message });
                 }
             }
@@ -527,10 +664,12 @@ impl Domain {
     /// writer's published state does, so the read does not wait; a replica
     /// takes the state and follows the writer's commits first.
     async fn read_followed(&self) -> CatalogResult<Arc<DatasetStateReader>> {
-        if let Some(published) = self.inner.published_by_writer() {
+        if !crate::catalog::reads_buffered()
+            && let Some(published) = self.inner.published_by_writer()
+        {
             return Ok(published);
         }
-        Ok(Arc::clone(&self.take_followed().await?.reader))
+        Ok(Arc::clone(self.take_followed().await?.state_for_read()))
     }
 
     /// The state, after following the writer's commits on a replica. Waits for
@@ -538,7 +677,9 @@ impl Domain {
     async fn take_followed(&self) -> CatalogResult<StateLease<'_>> {
         let mut inner = self.take_serving().await?;
         let served = inner.revision;
-        inner.follow(served).await?;
+        if self.late_arrival_follower.is_none() {
+            inner.follow(served).await?;
+        }
         Ok(inner)
     }
 
@@ -638,38 +779,116 @@ impl Domain {
             None,
         )
         .await?;
-        let mut inner = inner;
+        Ok(Self::from_opened(
+            inner,
+            opened,
+            data_writes,
+            unit,
+            writer,
+            None,
+        ))
+    }
+
+    pub(super) async fn open_read_replica(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        mut config: NativeCatalogConfig,
+        anchor: Option<Arc<str>>,
+        dataset: &str,
+        location: super::ReplicatedLocation,
+    ) -> CatalogResult<Self> {
+        config.access = Access::Replica;
+        let (follower, state, opened) = super::late_arrival::LateArrivalFollower::open(
+            Arc::clone(&store),
+            prefix.clone(),
+            anchor.clone(),
+            dataset,
+            location,
+        )
+        .await?;
+        let (inner, _) = Inner::assemble(
+            store,
+            prefix,
+            config,
+            dataset.is_empty() || config.commit_each_change,
+            anchor,
+            Arc::from(dataset),
+            (
+                Head::ReplicatedCopy,
+                opened.lease,
+                Replayed {
+                    state,
+                    floor_state: DatasetState::default(),
+                    since_floor: Vec::new(),
+                },
+            ),
+        );
+        Ok(Self::from_opened(
+            inner,
+            opened,
+            crate::catalog::DataWriteGate::closed(),
+            None,
+            tokio::sync::watch::Sender::new(None),
+            Some(Box::new(follower)),
+        ))
+    }
+
+    fn from_opened(
+        mut inner: Inner,
+        opened: OpenSummary,
+        data_writes: crate::catalog::DataWriteGate,
+        unit: Option<Arc<super::unit::UnitLease>>,
+        writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+        late_arrival_follower: Option<Box<super::late_arrival::LateArrivalFollower>>,
+    ) -> Self {
+        let immediate = inner.immediate;
+        let name = Arc::clone(&inner.dataset);
+        let published = if late_arrival_follower.is_some() {
+            Some(Arc::clone(inner.readers_state()))
+        } else {
+            None
+        };
         inner.data_writes = data_writes.clone();
         inner.retake = if unit.is_some() {
             super::Retake::ByLease
         } else {
             super::Retake::Reopen
         };
-        Ok(Self {
+        Self {
             opened,
+            late_arrival_follower,
             folder: String::new(),
             data_writes,
             unit,
-            name: Arc::from(dataset),
+            name,
             writer,
             declined: std::sync::atomic::AtomicBool::new(false),
             reopens: tokio::sync::watch::Sender::new(0),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
+                lending: std::sync::atomic::AtomicBool::new(false),
+                immediate,
                 reserved: std::sync::atomic::AtomicBool::new(false),
+                writer_generation: std::sync::atomic::AtomicU64::new(inner.writer_generation()),
                 inner: Mutex::new(Some(inner)),
-                published: arc_swap::ArcSwapOption::empty(),
+                published: arc_swap::ArcSwapOption::from(published),
+                published_buffered: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
                 reading_back: Mutex::new(None),
+                held_blobs: Arc::default(),
                 #[cfg(test)]
                 before_load: Mutex::new(None),
                 #[cfg(test)]
                 between_role_and_state: Mutex::new(None),
                 #[cfg(test)]
                 after_writer_gate_open: Mutex::new(None),
+                #[cfg(test)]
+                in_commit_return: Mutex::new(None),
+                #[cfg(test)]
+                after_commit_return: Mutex::new(None),
             }),
-        })
+        }
     }
 }
 pub(super) struct Replayed {
@@ -734,14 +953,9 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     let floor_state = state.clone();
     let mut since_floor = Vec::with_capacity(opened.records.len());
     for entry in opened.records {
-        let mut records = Vec::new();
-        for payload in Group::decode(entry.record.payload)
-            .map_err(invalid)?
-            .payloads
-        {
-            let record = Record::decode(payload).map_err(invalid)?;
-            state.apply(&record).map_err(invalid)?;
-            records.push(record);
+        let records = commit_records(entry.record.payload)?;
+        for record in &records {
+            state.apply(record).map_err(invalid)?;
         }
         since_floor.push((entry.commit, records));
     }
@@ -753,6 +967,23 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         floor_state,
         since_floor,
     })
+}
+
+pub(super) fn commit_records(payload: bytes::Bytes) -> CatalogResult<Vec<Record>> {
+    Group::decode(payload)
+        .map_err(invalid)?
+        .payloads
+        .into_iter()
+        .map(|payload| Record::decode(payload).map_err(invalid))
+        .collect()
+}
+
+pub(super) fn commit_time(records: &[Record]) -> Option<u64> {
+    records
+        .iter()
+        .map(|record| record.committed_unix_ms)
+        .filter(|ms| *ms > 0)
+        .min()
 }
 
 /// Most batches the head may list above its floor while a checkpoint uploads
@@ -1054,11 +1285,15 @@ impl Inner {
             Ok(())
         }
     }
-    pub(super) async fn blob(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
+    /// Store `bytes` as a blob of table `table_id`, which must be in the state
+    /// ([`Blobs::put`]). The state is held until the commit naming the blob,
+    /// so the orphan sweep, which reads the state, cannot run in between.
+    pub(super) async fn blob(&self, table_id: &str, bytes: &[u8]) -> CatalogResult<ObjRef> {
         // A log that accepts no change could never commit a reference to the
         // blob, so it does not upload one: a replica writes nothing.
         self.ensure_accepting()?;
-        self.blobs().put(bytes).await
+        let dir = self.reader.blob_dir(table_id);
+        self.blobs().put(dir.as_ref(), bytes).await
     }
 
     /// Where this log's blobs are stored, for uploads made without its state.
@@ -1069,17 +1304,34 @@ impl Inner {
         }
     }
 
-    /// The action that sets `stats`, with its blobs stored.
+    /// The action that sets `stats`, with its blobs stored. Bytes the table's
+    /// stored statistics already hold are not uploaded again.
     pub(super) async fn table_stats_action(
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = self.blob(&stats.statistics_blob).await?;
+        let blob =
+            match inline_table_stats(&stats.statistics_blob, self.config.log.spill_above_bytes) {
+                Some(inline) => inline,
+                None => {
+                    self.stats_blob(&stats.table_id, &stats.statistics_blob)
+                        .await?
+                }
+            };
         let ndv = match &stats.ndv_sketches {
-            Some(bytes) => Some(self.blob(bytes).await?),
+            Some(bytes) => Some(self.stats_blob(&stats.table_id, bytes).await?),
             None => None,
         };
         Ok(table_stats_action(stats, blob, ndv))
+    }
+
+    /// The reference to `bytes` for table `table_id`'s statistics: the stored
+    /// one when it holds them, else a new upload.
+    pub(super) async fn stats_blob(&self, table_id: &str, bytes: &[u8]) -> CatalogResult<ObjRef> {
+        match self.reader.stored_table_stats_blob(table_id, bytes) {
+            Some(stored) => Ok(stored),
+            None => self.blob(table_id, bytes).await,
+        }
     }
 
     pub(super) async fn commit(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
@@ -1169,7 +1421,7 @@ impl Inner {
         };
         let applied = applied.map(|state| {
             self.revision += 1;
-            self.replace_state(state);
+            self.advance_state(state);
         });
         Ok((
             Record {
@@ -1197,16 +1449,64 @@ impl Inner {
             .sum()
     }
 
+    /// Make `state`, the state with the next record applied, the one this log
+    /// writes from. The state readers see stays as it is until the change
+    /// commits (see [`Self::committed_record`]).
+    fn advance_state(&mut self, state: DatasetState) {
+        if self.committed.is_none() {
+            self.committed = Some(Arc::clone(&self.reader));
+        }
+        self.reader = Arc::new(self.reader.with_state(state));
+    }
+
+    /// The generation this process writes the log at, while it writes it and
+    /// the log accepts changes; 0 otherwise.
+    pub(super) fn writer_generation(&self) -> u64 {
+        match &self.head {
+            Head::Writer(writer) if self.stop.is_none() => writer.state().head.lease,
+            _ => 0,
+        }
+    }
+
+    /// The committed state, which reads that readers share are served from.
+    pub(super) fn readers_state(&self) -> &Arc<DatasetStateReader> {
+        self.committed.as_ref().unwrap_or(&self.reader)
+    }
+
+    /// The state a read of the current task is served: the buffered one inside
+    /// [`crate::catalog::read_buffered`], the committed one otherwise.
+    pub(super) fn state_for_read(&self) -> &Arc<DatasetStateReader> {
+        if crate::catalog::reads_buffered() {
+            &self.reader
+        } else {
+            self.readers_state()
+        }
+    }
+
+    /// A commit of `record` was accepted: apply it to the committed state too.
+    /// Once nothing applied here waits for a commit, the state is the
+    /// committed one again.
+    pub(super) fn committed_record(&mut self, record: &Record) {
+        if let Some(committed) = self.committed.as_mut()
+            && let Err(error) = Arc::make_mut(committed).state.apply(record)
+        {
+            // The record applied to the state with every buffered change, and
+            // the log holds it now, so the committed state can no longer be
+            // told apart: stop, as a refused record does, until reopened.
+            self.stop = Some(Stop::Refused);
+            let message = refused_change_message(&self.dataset, &error.to_string());
+            tracing::error!("{message}");
+            return;
+        }
+        if self.pending.is_empty() && self.in_flight.is_none() {
+            self.committed = None;
+        }
+    }
+
     /// Replace the state with `state`, read back from the log.
     fn replace_state(&mut self, state: DatasetState) {
-        self.reader = Arc::new(
-            DatasetStateReader::from_state(
-                state,
-                Arc::clone(&self.reader.store),
-                self.reader.prefix.clone(),
-            )
-            .with_anchor(self.reader.anchor.clone()),
-        );
+        self.committed = None;
+        self.reader = Arc::new(self.reader.with_state(state));
     }
 
     /// Set the commit time on the actions that keep one.
@@ -1261,6 +1561,8 @@ impl Domain {
         let deletions = table
             .delete_files
             .values()
+            // An inline vector has no object to cache.
+            .filter(|dv| dv.inline.is_none())
             .map(|dv| super::CommittedFile {
                 key: table.delete_file_key(dv),
                 size: size(dv.size),
@@ -1349,6 +1651,59 @@ impl Domain {
             .collect()
     }
 
+    /// The counter `name` kept under `key` by
+    /// [`Self::advance_sidecar_counters`], read by its name alone; `None` when
+    /// none was kept, or for the empty name, which is the value of
+    /// [`Self::set_sidecar_value`], not a counter.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened.
+    pub async fn sidecar_counter(&self, key: &str, name: &str) -> CatalogResult<Option<i64>> {
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let reader = self.read().await?;
+        reader
+            .state
+            .positions
+            .get(&(key.to_string(), name.to_string()))
+            .map(|value| {
+                let bytes: [u8; 8] = value.as_slice().try_into().map_err(|_| {
+                    invalid(format!("counter '{name}' under '{key}' is not 8 bytes"))
+                })?;
+                Ok(i64::from_be_bytes(bytes))
+            })
+            .transpose()
+    }
+
+    /// Remove the counters `names` kept under `key`, in one commit (or in the
+    /// enclosing deferred record); a name with no counter is skipped, and so
+    /// is the empty name, which is the value of [`Self::set_sidecar_value`].
+    /// # Errors
+    /// Returns an error when the commit is not accepted.
+    pub(super) async fn clear_sidecar_counters(
+        &self,
+        key: &str,
+        names: &[String],
+    ) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        let actions: Vec<Action> = names
+            .iter()
+            .filter(|name| {
+                !name.is_empty()
+                    && inner
+                        .reader
+                        .state
+                        .positions
+                        .contains_key(&(key.to_string(), (*name).clone()))
+            })
+            .map(|name| super::position(key, name, None))
+            .collect();
+        if actions.is_empty() && inner.stop.is_none() {
+            return Ok(());
+        }
+        inner.commit(actions).await
+    }
+
     /// Change the value under `key` and advance its counters in the same commit.
     /// # Errors
     /// Returns an error when a counter name is empty or the commit is not accepted.
@@ -1363,14 +1718,6 @@ impl Domain {
             ValueChange::Set(value) => Some(Some(value)),
             ValueChange::Remove => Some(None),
         };
-        let mut highest = std::collections::BTreeMap::<&str, i64>::new();
-        for (name, count) in counters {
-            if name.is_empty() {
-                return Err(invalid(format!("a counter under '{key}' has no name")));
-            }
-            let entry = highest.entry(name.as_str()).or_insert(*count);
-            *entry = (*entry).max(*count);
-        }
         let mut inner = self.inner.take().await;
         let mut actions = Vec::new();
         if let Some(value) = value
@@ -1390,30 +1737,158 @@ impl Domain {
                 },
             )));
         }
-        for (name, count) in highest {
-            let stored = inner
-                .reader
-                .state
-                .positions
-                .get(&(key.to_string(), name.to_string()))
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-                .map(i64::from_be_bytes);
-            if stored.is_some_and(|stored| stored >= count) {
-                continue;
-            }
-            actions.push(Action::new(Kind::AdvanceSourcePosition(
-                proto::AdvanceSourcePosition {
-                    source: key.to_string(),
-                    partition: name.to_string(),
-                    position: count.to_be_bytes().to_vec(),
-                    clear: false,
-                },
-            )));
-        }
+        actions.extend(counter_actions(&inner.reader.state, key, counters)?);
         if actions.is_empty() && inner.stop.is_none() {
             return Ok(());
         }
         inner.commit(actions).await
+    }
+
+    /// Record `files`, all of `table_id`, in their snapshots' manifests and
+    /// advance the counters of each `(key, counters)` of `groups` as
+    /// [`Self::set_sidecar_value_and_counters`] does, in one commit (or in the
+    /// enclosing deferred record): the counters never commit without the
+    /// files, nor the files without the counters, whatever other change of
+    /// the same table commits meanwhile. The full-text run over the files,
+    /// when given, commits with them.
+    ///
+    /// Only files the table does not name yet are added. When one of `files`
+    /// is in any snapshot's manifest, or retired, nothing commits and its path
+    /// is returned: naming it again would count its rows twice or make a
+    /// retired file live, which the state refuses and which would stop the
+    /// log. The check and the commit hold the log, so no retirement lands in
+    /// between.
+    /// # Errors
+    /// Returns an error when a counter name is empty, the table is unknown, or
+    /// the commit is not accepted.
+    pub(super) async fn add_new_snapshot_files_and_advance_counters(
+        &self,
+        table_id: &str,
+        files: &[SnapshotFile],
+        full_text_runs: &[crate::metadata::IndexRunRecord],
+        groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
+    ) -> CatalogResult<Option<String>> {
+        let mut inner = self.inner.take().await;
+        // A log that accepts no change may still hold, applied, a change that
+        // never committed, until it has read its state back: a file found
+        // in that state is not one the table names.
+        inner.ensure_accepting()?;
+        let table = inner.table(table_id)?;
+        // Under the log, which a takeover by this process holds while it
+        // closes the gate: a gate that allows the write here saw no takeover
+        // since its table opened, and one after this drops what is buffered
+        // here, so the files' checks, made by that table, still cover every
+        // sweep that could have removed them.
+        if let Some(gate) = gate
+            && !gate.allows()
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: gate.refusal_during_write(&table.name),
+            });
+        }
+        if let Some(named) = first_named_file(table, files) {
+            return Ok(Some(named));
+        }
+        let mut actions = snapshot_file_actions_with(files, false);
+        for run in full_text_runs {
+            actions.push(super::publish::full_text_run_action(table_id, run)?);
+        }
+        for (key, counters) in groups {
+            actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        }
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        inner.commit(actions).await?;
+        Ok(None)
+    }
+
+    /// Add `data`, inline entries of `table_id`, at `sequence`, as
+    /// [`crate::catalog::MetadataCatalog::commit_inlined_mutation`] adds the
+    /// rows of an append, and advance the counters of each `(key, counters)`
+    /// of `groups` as [`Self::set_sidecar_value_and_counters`] does, in one
+    /// commit (or in the enclosing deferred record): the counters never commit
+    /// without the entries, nor the entries without the counters, whatever
+    /// other change of the same table commits meanwhile.
+    ///
+    /// Each entry is added under the id it carries, and its payload goes
+    /// into the record as it is, without a copy. When the table already
+    /// holds an entry under one of them, nothing commits and that id is
+    /// returned: adding it again would hold its rows twice, which the state
+    /// refuses and which would stop the log. The check and the commit hold
+    /// the log, so no other entry lands in between.
+    ///
+    /// With `gate`, the write gate of the table that checked the entries,
+    /// nothing commits unless the gate allows the write when they are
+    /// recorded.
+    /// # Errors
+    /// Returns an error when an entry carries no id, two of them carry the
+    /// same one, one is of another table, a counter name is empty, the table
+    /// is unknown, the commit is not accepted, or the gate no longer allows
+    /// the write.
+    pub(super) async fn add_inlined_data_and_advance_counters(
+        &self,
+        table_id: &str,
+        data: Vec<InlinedData>,
+        sequence: i64,
+        groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
+    ) -> CatalogResult<Option<String>> {
+        let mut inner = self.inner.take().await;
+        // A log that accepts no change may still hold, applied, a change that
+        // never committed, until it has read its state back: an entry found
+        // in that state is not one the table holds.
+        inner.ensure_accepting()?;
+        let table = inner.table(table_id)?;
+        // Under the log, as for a batch of files
+        // ([`Self::add_new_snapshot_files_and_advance_counters`]): the
+        // entries' checks were made by the gate's table. After a takeover
+        // since it opened, another instance may have committed the same
+        // entries and moved their rows to a file, and the check below, by the
+        // ids the table still holds, would no longer find them.
+        if let Some(gate) = gate
+            && !gate.allows()
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: gate.refusal_during_write(&table.name),
+            });
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in &data {
+            if entry.table_id != table_id {
+                return Err(invalid("inline data table does not match commit table"));
+            }
+            if entry.inlined_id.is_empty() {
+                return Err(invalid(
+                    "an inline entry that commits with counters carries no id",
+                ));
+            }
+            if !ids.insert(entry.inlined_id.as_str()) {
+                return Err(invalid(format!(
+                    "inline entry id {} is given twice",
+                    entry.inlined_id
+                )));
+            }
+        }
+        if let Some(held) = data
+            .iter()
+            .find(|entry| table.inlined_data.contains_key(&entry.inlined_id))
+        {
+            return Ok(Some(held.inlined_id.clone()));
+        }
+        let mut actions: Vec<Action> = data
+            .into_iter()
+            .map(|entry| actions::add_inlined_owned(entry, sequence))
+            .collect();
+        for (key, counters) in groups {
+            actions.extend(counter_actions(&inner.reader.state, key, counters)?);
+        }
+        if actions.is_empty() {
+            return Ok(None);
+        }
+        inner.commit(actions).await?;
+        Ok(None)
     }
 
     /// The bookkeeping value under `key`, recording `make()` first when there
@@ -1432,7 +1907,7 @@ impl Domain {
         if let Some(value) = inner.reader.state.positions.get(&position) {
             return Ok(Some(value.clone()));
         }
-        if !matches!(inner.head, Head::Writer(_)) {
+        if !matches!(inner.head, Head::Writer(_) | Head::Lent) {
             return Ok(None);
         }
         let value = make();
@@ -1508,7 +1983,19 @@ impl Domain {
             .await??;
         }
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(options.schema.as_ref())?;
-        let schema = Some(inner.blob(schema.as_bytes()).await?);
+        // The table is not in the state yet: its directory is the one its
+        // record names.
+        let dir = inner.reader.datasets.as_ref().and_then(|datasets| {
+            state_reader::blob_dir(
+                inner.reader.anchor.as_deref(),
+                datasets,
+                &options.base_path,
+                false,
+                &id,
+            )
+        });
+        inner.ensure_accepting()?;
+        let schema = Some(inner.blobs().put(dir.as_ref(), schema.as_bytes()).await?);
         let primary_key_json = if options.primary_key.is_empty() {
             None
         } else {
@@ -1570,7 +2057,7 @@ impl Domain {
         };
         refuse_stored_column_name(&inner.reader.get_table(&name).await?, schema)?;
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
-        let reference = inner.blob(schema.as_bytes()).await?;
+        let reference = inner.blob(table_id, schema.as_bytes()).await?;
         let mut batch = vec![Action::new(Kind::SetSchema(proto::SetSchema {
             table_id: table_id.to_string(),
             schema: Some(reference),
@@ -1578,7 +2065,6 @@ impl Domain {
         if drop_statistics {
             batch.extend([
                 actions::clear_table_stats(table_id),
-                actions::remove_file_stats(table_id, proto::Select::All, &[]),
                 Action::new(Kind::ClearColdStats(actions::table(table_id))),
             ]);
         }
@@ -1689,7 +2175,7 @@ impl Inner {
         }
         // Replicas serve the writer's stored settings and schema. Taking the
         // writer lease reloads the dataset and applies this instance's options.
-        if !matches!(self.head, Head::Writer(_)) {
+        if !matches!(self.head, Head::Writer(_) | Head::Lent) {
             return Ok(stored.table_id);
         }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
@@ -1724,7 +2210,7 @@ impl Inner {
         // visible only once committed. A replica applies no change and commits
         // nothing, so it keeps the stored one; it takes the configured one when
         // it reopens as the writer.
-        if matches!(self.head, Head::Writer(_)) {
+        if matches!(self.head, Head::Writer(_) | Head::Lent) {
             stored.vortex_config.cdc_durability = new_vc.cdc_durability;
         }
         stored
@@ -1765,7 +2251,7 @@ impl Inner {
                 let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(
                     plan.evolved_schema.as_ref(),
                 )?;
-                let schema = self.blob(schema.as_bytes()).await?;
+                let schema = self.blob(&stored.table_id, schema.as_bytes()).await?;
                 batch.push(Action::new(Kind::SetSchema(proto::SetSchema {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
@@ -1773,7 +2259,6 @@ impl Inner {
                 if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
-                        actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),
                         Action::new(Kind::ClearColdStats(actions::table(&stored.table_id))),
                     ]);
                 }
@@ -1967,6 +2452,7 @@ impl Inner {
                         // history it replayed tells whether it did.
                         let message = self.stop_message(Stop::Unresolved);
                         self.drop_unconfirmed(message, carried_landed);
+                        self.hand_outcomes_to(&mut reopened);
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
                         // yet keeps the log stopped, so the next retry reopens
@@ -2034,6 +2520,15 @@ impl Inner {
                 // log's vote aborts and leaves it to this log. Only the reopen
                 // resolves prepared transactions from their decisions.
                 if !self.reader.state.prepared.is_empty() {
+                    return Ok(false);
+                }
+                // Changes buffered behind the attempt were answered with its
+                // unknown outcome, so their writers may check for them, find
+                // them absent and write them again. Resuming here would keep
+                // them buffered for the next commit to carry, so only the
+                // reopen, which keeps what committed and nothing buffered,
+                // resumes this log.
+                if !self.pending.is_empty() {
                     return Ok(false);
                 }
                 self.accepted(commit, unresolved.record).await;
@@ -2105,6 +2600,26 @@ impl Inner {
         Ok(())
     }
 
+    /// Give the changes' outcomes to `next`, the state that replaces this one,
+    /// failing every change still buffered, which `next` does not carry. The
+    /// ids keep counting from here, so a write still waiting on a change of
+    /// this state never takes a change of `next` for its own.
+    fn hand_outcomes_to(&mut self, next: &mut Self) {
+        let dropped: Vec<u64> = self
+            .pending
+            .drain(..)
+            .flat_map(|buffer| buffer.ids)
+            .collect();
+        self.outcomes.failed(
+            dropped,
+            &format!(
+                "{} read its state back from what committed, so a change that had not committed was not saved; retry it.",
+                subject(&self.dataset)
+            ),
+        );
+        next.outcomes = std::mem::take(&mut self.outcomes);
+    }
+
     /// Take the log over as its writer at `generation` (the head's next when
     /// `None`): the same open a writer does at startup, which raises the
     /// head's generation so the previous writer's next commit fails, then
@@ -2134,6 +2649,7 @@ impl Inner {
         // outcome is unknown can no longer land, and the history it replayed
         // tells whether it did.
         self.drop_unconfirmed(not_writer_message(&self.dataset), carried_landed);
+        self.hand_outcomes_to(&mut writer);
         *self = writer;
         self.resolve_decided_transactions().await
     }
@@ -2158,16 +2674,21 @@ impl Inner {
     /// nothing. Otherwise its scopes learn their changes were dropped, as they
     /// do when the history no longer holds the evidence. Nothing here waits,
     /// so the scopes are told in the same step that installs that history.
-    fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
+    pub(super) fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
         let unconfirmed = self.unconfirmed.take();
         let pending_message = unconfirmed
             .as_ref()
             .map_or(message, |unconfirmed| unconfirmed.message.clone());
+        // The writes waiting on those changes learn it too, each with the
+        // same error ([`super::group_commit::BufferOutcomes`]).
+        let mut dropped = Vec::new();
         for buffer in std::mem::take(&mut self.pending) {
+            dropped.extend(buffer.ids);
             for scope in buffer.scopes {
                 scope.dropped_by(&pending_message);
             }
         }
+        self.outcomes.failed(dropped, &pending_message);
         let Some(unconfirmed) = unconfirmed else {
             return;
         };
@@ -2213,21 +2734,142 @@ pub(super) struct Blobs {
 }
 
 impl Blobs {
-    /// Store `bytes`, returning the reference a record names them by.
-    pub(super) async fn put(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
-        let reference = ObjRef::of(bytes);
-        let path = self
-            .prefix
-            .clone()
-            .join("objects")
-            .join("blobs")
-            .join(blake3::hash(bytes).to_hex().as_str());
-        self.store
-            .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
-            .await
-            .map_err(invalid)?;
-        Ok(reference)
+    /// Store `bytes` for a table whose directory in the store is `dir`,
+    /// returning the reference a record names them by.
+    ///
+    /// With a directory, the blob is a new object under it (`blobs/<id>`),
+    /// written once and never overwritten, which the table's live keys hold
+    /// until a record drops the reference and retires it, and the retirement
+    /// sweep deletes after the retention, as it does a data file. A table whose
+    /// data path is not a dataset folder's data in the location has no directory
+    /// in its store ([`state_reader::blob_dir`]); its blob is named by its digest
+    /// under the log's `objects/blobs/`, is not reclaimed while the dataset
+    /// lives, and goes with the log's folder when the dataset is dropped.
+    pub(super) async fn put(&self, dir: Option<&Path>, bytes: &[u8]) -> CatalogResult<ObjRef> {
+        let Some(dir) = dir else {
+            let path = self
+                .prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(blake3::hash(bytes).to_hex().as_str());
+            self.store
+                .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
+                .await
+                .map_err(invalid)?;
+            return Ok(ObjRef::of(bytes));
+        };
+        let name = blob_key();
+        object_store_occ::put_immutable(
+            self.store.as_ref(),
+            &crate::object_child(dir, &name),
+            bytes::Bytes::copy_from_slice(bytes),
+        )
+        .await
+        .map_err(invalid)?;
+        Ok(ObjRef::named(bytes, name))
     }
+
+    /// [`Self::put`], with the new object held from before its upload until
+    /// the returned hold drops: an upload made without the log's state, whose
+    /// commit is still to come, is never taken for an orphan.
+    pub(super) async fn put_held(
+        &self,
+        holds: &Arc<BlobHolds>,
+        table_id: &str,
+        dir: Option<&Path>,
+        bytes: &[u8],
+    ) -> CatalogResult<(ObjRef, Option<BlobHold>)> {
+        let Some(dir) = dir else {
+            return Ok((self.put(None, bytes).await?, None));
+        };
+        let name = blob_key();
+        let hold = holds.hold(table_id, &name);
+        object_store_occ::put_immutable(
+            self.store.as_ref(),
+            &crate::object_child(dir, &name),
+            bytes::Bytes::copy_from_slice(bytes),
+        )
+        .await
+        .map_err(invalid)?;
+        Ok((ObjRef::named(bytes, name), Some(hold)))
+    }
+}
+
+/// A new blob's key under its table's directory: `blobs/<id>`, unique to the
+/// upload.
+fn blob_key() -> String {
+    format!("{}/{}", crate::metastore::BLOB_DIR, uuid::Uuid::now_v7())
+}
+
+/// The blobs this process uploaded without a dataset log's state and has not
+/// committed yet, by table: the keys a commit is still to name. The orphan
+/// sweep counts them as named, whatever their age.
+#[derive(Default)]
+pub(crate) struct BlobHolds(
+    parking_lot::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+);
+
+impl BlobHolds {
+    fn hold(self: &Arc<Self>, table_id: &str, key: &str) -> BlobHold {
+        self.0
+            .lock()
+            .entry(table_id.to_string())
+            .or_default()
+            .insert(key.to_string());
+        BlobHold {
+            holds: Arc::clone(self),
+            table_id: table_id.to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    /// The keys held for `table_id`.
+    pub(crate) fn held(&self, table_id: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .get(table_id)
+            .map_or_default(|keys| keys.iter().cloned().collect())
+    }
+}
+
+/// Holds one uploaded blob until it drops ([`BlobHolds`]).
+pub(crate) struct BlobHold {
+    holds: Arc<BlobHolds>,
+    table_id: String,
+    key: String,
+}
+
+impl Drop for BlobHold {
+    fn drop(&mut self) {
+        let mut holds = self.holds.0.lock();
+        if let Some(keys) = holds.get_mut(&self.table_id) {
+            keys.remove(&self.key);
+            if keys.is_empty() {
+                holds.remove(&self.table_id);
+            }
+        }
+    }
+}
+
+/// The largest column statistics a statistics record carries itself
+/// ([`ObjRef::carrying`]). A table's column statistics change with nearly every
+/// record, so stored as an object they would leave one object per record
+/// until the retirement sweep deletes it; carried in the record, the record
+/// that replaces them leaves nothing. Their size grows with the table's
+/// columns; a table wider than this stores them as an object. At most half
+/// the head log's spill threshold ([`inline_table_stats`]), so a statistics
+/// record that carries them stays in the log's window instead of spilling to
+/// an object of its own. A record that also names many files its NDV
+/// sketches newly cover can still spill.
+pub(super) const INLINE_TABLE_STATS_MAX_BYTES: usize = 8 * 1024;
+
+/// The reference a statistics record carries column statistics `bytes` in,
+/// when they are small enough: [`INLINE_TABLE_STATS_MAX_BYTES`], and at most
+/// half the log's `spill_above_bytes`.
+pub(super) fn inline_table_stats(bytes: &[u8], spill_above_bytes: usize) -> Option<ObjRef> {
+    (bytes.len() <= INLINE_TABLE_STATS_MAX_BYTES.min(spill_above_bytes / 2))
+        .then(|| ObjRef::carrying(bytes))
 }
 
 /// The action that sets `stats`, whose blobs are stored as `blob` and `ndv`.
@@ -2242,6 +2884,7 @@ pub(super) fn table_stats_action(
         ndv,
         num_rows: stats.num_rows,
         exact: stats.num_rows_exact,
+        sketched: stats.sketched_files.clone(),
     }))
 }
 
@@ -2271,9 +2914,10 @@ impl Inner {
             lease,
         };
         let stop = match head {
-            Head::Writer(_) => None,
-            Head::Replica(_) => Some(Stop::Replica),
+            Head::Writer(_) | Head::Lent => None,
+            Head::Replica(_) | Head::ReplicatedCopy => Some(Stop::Replica),
         };
+        let datasets = super::registry::datasets_of_log(&prefix, &dataset);
         (
             Self {
                 collector: Arc::new(tokio::sync::Mutex::new(Collector::new(
@@ -2282,11 +2926,14 @@ impl Inner {
                     config.retain_below_floor,
                 ))),
                 reader: Arc::new(
-                    DatasetStateReader::from_state(state, store, prefix).with_anchor(anchor),
+                    DatasetStateReader::from_state(state, store, prefix)
+                        .with_anchor(anchor)
+                        .with_datasets(datasets),
                 ),
                 head,
                 revision: 0,
                 followed_revisions: std::collections::VecDeque::new(),
+                timed_followed_revision: None,
                 reread: false,
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
@@ -2302,6 +2949,9 @@ impl Inner {
                 page_encoder: new_page_encoder(),
                 checkpoint_upload: None,
                 pending: Vec::new(),
+                in_flight: None,
+                committed: None,
+                outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
             },
             opened,
@@ -2320,14 +2970,16 @@ impl Inner {
     pub(super) fn writer(&self) -> CatalogResult<&Writer> {
         match &self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::ReplicatedCopy => Err(replica_error(&self.dataset)),
+            Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
 
     pub(super) fn writer_mut(&mut self) -> CatalogResult<&mut Writer> {
         match &mut self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::ReplicatedCopy => Err(replica_error(&self.dataset)),
+            Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
 
@@ -2341,10 +2993,11 @@ impl Inner {
         &mut self,
         served: u64,
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
-        if matches!(self.head, Head::Writer(_)) {
+        if matches!(self.head, Head::Writer(_) | Head::Lent) {
             return self.confirm_writer_current(served).await;
         }
         let Head::Replica(reader) = &mut self.head else {
+            // Only the copy's follower reads its head.
             return Ok(self.followed(served));
         };
         let poll = if self.reread {
@@ -2353,23 +3006,26 @@ impl Inner {
             reader.poll().await.map_err(super::read_failure)?
         };
         match poll {
-            Poll::Unchanged => {}
+            Poll::Unchanged | Poll::NotArrived => {}
             Poll::Records(entries) => {
                 if entries.is_empty() {
                     return Ok(self.followed(served));
                 }
-                let oldest =
-                    Self::oldest_committed(&entries).unwrap_or_else(|| reader.published_ms());
-                self.revision += 1;
-                self.note_followed_revision(oldest);
-                // Applied to a copy, so the state published for reads holds
-                // either none of the batch or all of it.
+                // A failed replay publishes none of the batch.
+                let published_ms = reader.published_ms();
                 let mut state = self.reader.state.clone();
-                if let Err(error) = Self::apply_followed(&mut state, entries) {
-                    self.reread = true;
-                    return Err(error);
-                }
+                let (oldest, latest) = match Self::apply_followed(&mut state, entries) {
+                    Ok(times) => times,
+                    Err(error) => {
+                        self.reread = true;
+                        return Err(error);
+                    }
+                };
                 Arc::make_mut(&mut self.reader).state = state;
+                self.revision += 1;
+                self.note_followed_revision(oldest.or(Some(published_ms)), latest);
+                // A replica's state is what the writer committed.
+                self.committed = None;
             }
             Poll::Reopen => {
                 // The writer checkpointed past this replica's cursor and the
@@ -2411,49 +3067,49 @@ impl Inner {
         Ok(self.followed(served))
     }
 
-    /// When the writer built the oldest of `entries` to commit it, among records
-    /// whose writers recorded that time.
-    fn oldest_committed(entries: &[object_store_occ::headlog::RecordWithCommit]) -> Option<u64> {
-        let mut oldest = None;
-        for entry in entries {
-            for payload in Group::decode(entry.record.payload.clone()).ok()?.payloads {
-                let record = Record::decode(payload).ok()?;
-                if record.committed_unix_ms > 0 {
-                    oldest = Some(oldest.map_or(record.committed_unix_ms, |ms: u64| {
-                        ms.min(record.committed_unix_ms)
-                    }));
-                }
-            }
-        }
-        oldest
-    }
-
     /// Remember when the writer built the current revision's oldest record to
     /// commit it, at `oldest_ms`.
-    fn note_followed_revision(&mut self, oldest_ms: u64) {
-        if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
-            self.followed_revisions.pop_front();
+    fn note_followed_revision(&mut self, oldest_ms: Option<u64>, latest_ms: Option<u64>) {
+        if let Some(oldest_ms) = oldest_ms {
+            if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
+                self.followed_revisions.pop_front();
+            }
+            self.followed_revisions
+                .push_back((self.revision, oldest_ms));
         }
-        self.followed_revisions
-            .push_back((self.revision, oldest_ms));
+        if let Some(latest_ms) = latest_ms {
+            self.timed_followed_revision = Some((self.revision, latest_ms));
+        }
     }
 
     /// The revision, and when the writer built the oldest unserved record to
     /// commit it, for a table serving revision `served`.
-    fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
+    pub(super) fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
         let oldest_unserved_ms = if served == self.revision {
             None
         } else {
             self.followed_revisions
                 .iter()
                 .find(|(revision, _)| *revision > served)
-                .or_else(|| self.followed_revisions.back())
+                .or_else(|| {
+                    (served == u64::MAX)
+                        .then(|| self.followed_revisions.back())
+                        .flatten()
+                })
                 .map(|(_, ms)| *ms)
         };
         crate::catalog::FollowedCommits {
             revision: self.revision,
             oldest_unserved_ms,
+            timed_revision: self.timed_followed_revision,
         }
+    }
+
+    pub(super) fn adopt_arrived_version(&mut self, state: DatasetState, committed_ms: Option<u64>) {
+        Arc::make_mut(&mut self.reader).state = state;
+        self.committed = None;
+        self.revision += 1;
+        self.note_followed_revision(committed_ms, committed_ms);
     }
 
     /// Read the committed log again from its head and follow it from there as
@@ -2471,12 +3127,19 @@ impl Inner {
         // The records after the floor carry their commit times. Commits folded
         // into the checkpoint are older, so a lag measured from these is a
         // lower bound.
-        let oldest =
-            Self::oldest_committed(&opened.records).unwrap_or_else(|| reader.published_ms());
         let replayed = replay_state(opened)?;
+        let oldest = replayed
+            .since_floor
+            .first()
+            .and_then(|(_, records)| commit_time(records))
+            .or(Some(reader.published_ms()));
+        let latest = replayed
+            .since_floor
+            .last()
+            .and_then(|(_, records)| commit_time(records));
         self.replace_state(replayed.state);
         self.revision += 1;
-        self.note_followed_revision(oldest);
+        self.note_followed_revision(oldest, latest);
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         // An upload staged from the replaced floor state is not recorded.
@@ -2486,21 +3149,36 @@ impl Inner {
         Ok(landed)
     }
 
-    /// Apply records followed from the writer, in order.
+    /// Apply records followed from the writer and retain the oldest and
+    /// newest commit times for lag reporting.
     fn apply_followed(
         state: &mut DatasetState,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<(Option<u64>, Option<u64>)> {
+        let mut oldest: Option<u64> = None;
+        let mut latest = None;
         for entry in entries {
-            for payload in Group::decode(entry.record.payload)
-                .map_err(invalid)?
-                .payloads
-            {
-                let record = Record::decode(payload).map_err(invalid)?;
-                state.apply(&record).map_err(invalid)?;
+            let records = commit_records(entry.record.payload)?;
+            latest = commit_time(&records);
+            if let Some(time) = latest {
+                oldest = Some(oldest.map_or(time, |prior| prior.min(time)));
+            }
+            for record in &records {
+                state.apply(record).map_err(invalid)?;
             }
         }
-        Ok(())
+        Ok((oldest, latest))
+    }
+}
+
+/// Only a caller that buffers takes the state while the head writer is lent
+/// ([`super::slot::StateSlot::take`]), so this is a bug if reached.
+fn lent_error(dataset: &str) -> CatalogError {
+    CatalogError::InvalidOperationNoSource {
+        message: format!(
+            "{} could not commit a change because another commit had its writer; retry the change.",
+            subject(dataset)
+        ),
     }
 }
 
@@ -2510,8 +3188,112 @@ fn replica_error(dataset: &str) -> CatalogError {
     }
 }
 
+/// The actions that move each named counter under `key` up to its given value,
+/// keeping the larger of the stored and given values; none for a counter
+/// already at or past it.
+fn counter_actions(
+    state: &DatasetState,
+    key: &str,
+    counters: &[(String, i64)],
+) -> CatalogResult<Vec<Action>> {
+    let mut highest = std::collections::BTreeMap::<&str, i64>::new();
+    for (name, count) in counters {
+        if name.is_empty() {
+            return Err(invalid(format!("a counter under '{key}' has no name")));
+        }
+        let entry = highest.entry(name.as_str()).or_insert(*count);
+        *entry = (*entry).max(*count);
+    }
+    let mut actions = Vec::new();
+    for (name, count) in highest {
+        let stored = state
+            .positions
+            .get(&(key.to_string(), name.to_string()))
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(i64::from_be_bytes);
+        if stored.is_some_and(|stored| stored >= count) {
+            continue;
+        }
+        actions.push(Action::new(Kind::AdvanceSourcePosition(
+            proto::AdvanceSourcePosition {
+                source: key.to_string(),
+                partition: name.to_string(),
+                position: count.to_be_bytes().to_vec(),
+                clear: false,
+            },
+        )));
+    }
+    Ok(actions)
+}
+
+/// The actions that record `files` in their snapshots' manifests, one per
+/// `(table, snapshot)`, replacing rows a snapshot already names.
+/// The path of the first of `files` that `table` names already: in any
+/// snapshot's manifest, or retired.
+fn first_named_file(
+    table: &cayenne_metastore_actions::TableState,
+    files: &[SnapshotFile],
+) -> Option<String> {
+    if let Some(retired) = files.iter().find(|file| {
+        table
+            .retired
+            .contains(&cayenne_metastore_actions::TableState::file_key(
+                &file.file_path,
+            ))
+    }) {
+        return Some(retired.file_path.clone());
+    }
+    let declared: std::collections::HashSet<&str> =
+        files.iter().map(|file| file.file_path.as_str()).collect();
+    table
+        .files
+        .keys()
+        .find(|(_, path)| declared.contains(path.as_ref()))
+        .map(|(_, path)| path.to_string())
+}
+
+pub(super) fn snapshot_file_actions(files: &[SnapshotFile]) -> Vec<Action> {
+    snapshot_file_actions_with(files, true)
+}
+
+/// The actions that add `files` to their snapshots' manifests; with `upsert`
+/// false, the state refuses one a snapshot already names.
+fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Action> {
+    let mut groups: Vec<(&str, &str, Vec<SnapshotFile>)> = Vec::new();
+    for file in files {
+        match groups
+            .iter_mut()
+            .find(|(table, snapshot, _)| *table == file.table_id && *snapshot == file.snapshot_id)
+        {
+            Some((_, _, rows)) => rows.push(file.clone()),
+            None => groups.push((&file.table_id, &file.snapshot_id, vec![file.clone()])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(table, snapshot, rows)| actions::add_files(table, snapshot, rows, upsert))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    /// Column statistics carried in a record take at most half the head
+    /// log's spill threshold, leaving room for the rest of the record: the
+    /// default threshold carries up to the cap, a smaller one less.
+    #[test]
+    fn carried_column_statistics_leave_room_under_the_spill_threshold() {
+        let spill = object_store_occ::headlog::HeadLogConfig::default().spill_above_bytes;
+        assert!(2 * super::INLINE_TABLE_STATS_MAX_BYTES <= spill);
+        let carried = |len: usize, spill: usize| {
+            super::inline_table_stats(&vec![0; len], spill)
+                .is_some_and(|reference| reference.inline.is_some())
+        };
+        assert!(carried(super::INLINE_TABLE_STATS_MAX_BYTES, spill));
+        assert!(!carried(super::INLINE_TABLE_STATS_MAX_BYTES + 1, spill));
+        assert!(carried(50, 100));
+        assert!(!carried(51, 100));
+    }
+
     use super::super::unit::Units;
     use super::super::{LeaseSettings, WriteUnits};
     use super::{
@@ -2521,9 +3303,166 @@ mod tests {
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
 
+    /// A registration commits only while the dataset is unregistered and its
+    /// bookkeeping is exactly what the create moved: not over another
+    /// registration, nor past a value changed or a key added since.
+    #[tokio::test]
+    async fn a_registration_commits_only_over_the_bookkeeping_it_moved() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let registry = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the registry");
+        let entry = ("cayenne:datasets".to_string(), "t".to_string());
+        let register = |folder: &str| {
+            vec![super::super::position(
+                &entry.0,
+                &entry.1,
+                Some(folder.as_bytes().to_vec()),
+            )]
+        };
+        let kept = (("store/t".to_string(), String::new()), b"1".to_vec());
+        registry
+            .commit_actions(vec![super::super::position(
+                &kept.0.0,
+                "",
+                Some(kept.1.clone()),
+            )])
+            .await
+            .expect("record the bookkeeping");
+
+        // The bookkeeping moved was read before a key was added: refused.
+        assert!(
+            !registry
+                .register_if_unregistered(&entry, "t", &[], register("mine"))
+                .await
+                .expect("checked")
+        );
+        // A value moved that changed since: refused.
+        let stale = (kept.0.clone(), b"0".to_vec());
+        assert!(
+            !registry
+                .register_if_unregistered(&entry, "t", &[stale], register("mine"))
+                .await
+                .expect("checked")
+        );
+        // Exactly what is kept: registered.
+        assert!(
+            registry
+                .register_if_unregistered(
+                    &entry,
+                    "t",
+                    std::slice::from_ref(&kept),
+                    register("mine")
+                )
+                .await
+                .expect("registered")
+        );
+        // Registered already: refused, and the registered folder stays.
+        assert!(
+            !registry
+                .register_if_unregistered(
+                    &entry,
+                    "t",
+                    std::slice::from_ref(&kept),
+                    register("theirs")
+                )
+                .await
+                .expect("checked")
+        );
+        assert_eq!(
+            registry.positions_under(&entry.0).await,
+            vec![("t".to_string(), b"mine".to_vec())]
+        );
+    }
+
     const KEY: &str = "cdc-checkpoint";
     const REPLICA_VALUE: &[u8] = b"replica-state";
     const LATEST_VALUE: &[u8] = b"log-latest";
+
+    #[tokio::test]
+    async fn followed_batch_lag_uses_the_oldest_recorded_commit_time() {
+        use object_store::ObjectStoreExt;
+        use object_store_occ::headlog::{HeadLog, Outcome, Writer};
+        use prost::Message;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let config = NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        };
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config.log)
+            .await
+            .expect("create the writer's log");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, 1)
+            .await
+            .expect("open the writer's log");
+        let replica = Domain::open_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            config,
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the replica before any records have committed");
+
+        for (served, times, oldest, timed_revision) in [
+            (0, [0, 1_000], Some(1_000), (1, 1_000)),
+            (1, [3_000, 2_000], Some(2_000), (2, 2_000)),
+            (2, [0, 0], None, (2, 2_000)),
+        ] {
+            for committed_unix_ms in times {
+                let commit = writer.state().head.commit + 1;
+                let record = super::Record {
+                    committed_unix_ms,
+                    actions: vec![super::super::position(
+                        KEY,
+                        "",
+                        Some(commit.to_be_bytes().to_vec()),
+                    )],
+                };
+                let attempt = writer
+                    .prepare_group(vec![record.encode_to_vec().into()])
+                    .await
+                    .expect("prepare the record with its supplied time");
+                assert_eq!(
+                    writer.commit(&attempt).await.expect("publish the record"),
+                    Outcome::Accepted { commit }
+                );
+            }
+            let published = store
+                .head(&prefix.clone().join("head"))
+                .await
+                .expect("read the head's publication time");
+            let published_ms =
+                u64::try_from(published.last_modified.timestamp_millis()).expect("positive time");
+            let mut inner = replica.inner.take().await;
+            let followed = inner.follow(served).await.expect("follow both records");
+            assert_eq!(
+                followed,
+                crate::catalog::FollowedCommits {
+                    revision: served + 1,
+                    oldest_unserved_ms: oldest.or(Some(published_ms)),
+                    timed_revision: Some(timed_revision),
+                }
+            );
+            assert_eq!(
+                value(inner.readers_state()),
+                Some(writer.state().head.commit.to_be_bytes().to_vec())
+            );
+        }
+    }
 
     fn leased_config(identity: &'static str) -> NativeCatalogConfig {
         NativeCatalogConfig {
@@ -2542,6 +3481,171 @@ mod tests {
             .positions
             .get(&(KEY.to_string(), String::new()))
             .cloned()
+    }
+
+    #[tokio::test]
+    async fn deferred_updates_reuse_the_buffer_in_order() {
+        use crate::catalog::MetadataCatalog;
+        let domain = Domain::create_with_config(
+            Arc::new(InMemory::new()),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        crate::catalog::with_deferred_commits(async {
+            domain.set_sidecar_value(KEY, Some(vec![1])).await?;
+            let storage = {
+                let mut inner = domain.inner.take().await;
+                let buffer = &mut inner.pending[0];
+                buffer.actions.reserve(3);
+                buffer.ids.reserve(3);
+                (buffer.actions.as_ptr().addr(), buffer.ids.as_ptr().addr())
+            };
+            for n in 2..=4 {
+                domain.set_sidecar_value(KEY, Some(vec![n])).await?;
+                let inner = domain.inner.take().await;
+                let buffer = &inner.pending[0];
+                assert_eq!(
+                    (buffer.actions.as_ptr().addr(), buffer.ids.as_ptr().addr()),
+                    storage,
+                    "appending within capacity must not copy the group"
+                );
+            }
+            let expected: Vec<_> = (1..=4)
+                .map(|n| super::super::position(KEY, "", Some(vec![n])))
+                .collect();
+            assert_eq!(domain.inner.take().await.pending[0].actions, expected);
+            domain.commit_pending().await
+        })
+        .await
+        .expect("commit the group");
+        let reader = domain.inner.published().expect("committed state");
+        assert_eq!(value(&reader), Some(vec![4]));
+    }
+
+    /// A panic while a group commit returns the head writer, after its
+    /// outcome is recorded, ends the writer's lending all the same: a write
+    /// that needs the writer still commits.
+    #[tokio::test]
+    async fn a_panic_while_a_commit_returns_the_writer_does_not_stall_the_log() {
+        use crate::catalog::MetadataCatalog;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            store,
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        *domain.inner.in_commit_return.lock() = Some(Box::new(|_| {
+            panic!("injected: a panic while the commit returns the writer");
+        }));
+        let flushed = crate::catalog::with_deferred_commits(async {
+            domain.set_sidecar_value(KEY, Some(b"1".to_vec())).await?;
+            domain.commit_pending().await
+        })
+        .await;
+        assert!(
+            flushed.is_err(),
+            "the commit's task panicked, so its caller is told: {flushed:?}"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            domain.set_sidecar_value(KEY, Some(b"2".to_vec())),
+        )
+        .await
+        .expect("a write that needs the head writer is not left waiting for it")
+        .expect("the write commits");
+        let reader = domain
+            .inner
+            .published()
+            .expect("the log publishes its state");
+        assert_eq!(value(&reader), Some(b"2".to_vec()));
+    }
+
+    /// A commit whose task has returned the state, but has not ended yet,
+    /// does not end the lending of the commit that starts next: a write that
+    /// needs the head writer waits for that commit instead of being refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_commit_does_not_end_the_next_commits_lending() {
+        use crate::catalog::MetadataCatalog;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        // On the paused clock a commit stays in flight until every task waits.
+        let store = ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_put_per_call: std::time::Duration::from_secs(1),
+                ..ThrottleConfig::default()
+            },
+        );
+        let domain = Arc::new(
+            Domain::create_with_config(
+                Arc::new(store),
+                Path::from("catalog"),
+                NativeCatalogConfig::default(),
+                false,
+                None,
+                "orders",
+                None,
+            )
+            .await
+            .expect("create the log"),
+        );
+        let returned = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *domain.inner.after_commit_return.lock() = Some({
+            let (returned, resume) = (Arc::clone(&returned), Arc::clone(&resume));
+            Box::pin(async move {
+                returned.notify_one();
+                resume.notified().await;
+            })
+        });
+        let grouped = |key: &'static str| {
+            let domain = Arc::clone(&domain);
+            tokio::spawn(crate::catalog::with_deferred_commits(async move {
+                domain.set_sidecar_value(key, Some(b"1".to_vec())).await?;
+                domain.commit_pending().await
+            }))
+        };
+        let in_flight = || {
+            domain
+                .inner
+                .inner
+                .lock()
+                .as_ref()
+                .is_some_and(|inner| inner.in_flight.is_some())
+        };
+
+        let first = grouped("first");
+        returned.notified().await;
+        let second = grouped("second");
+        while !in_flight() {
+            tokio::task::yield_now().await;
+        }
+        resume.notify_one();
+        first
+            .await
+            .expect("the first write runs")
+            .expect("the first write commits");
+        assert!(in_flight(), "the second commit is still in flight");
+
+        domain
+            .set_sidecar_value(KEY, Some(b"1".to_vec()))
+            .await
+            .expect("a write that needs the head writer waits for the commit in flight");
+        second
+            .await
+            .expect("the second write runs")
+            .expect("the second write commits");
     }
 
     /// The two instances' write units, kept alive while the test runs: a unit
@@ -2619,7 +3723,7 @@ mod tests {
             .unit
             .as_ref()
             .expect("a leased log has a unit")
-            .hand_over(None)
+            .hand_over(super::Handoff::Transfer(None))
             .await;
         Instances {
             replica,
@@ -2994,6 +4098,462 @@ mod tests {
         assert_eq!(current(&replayed.state), current(&written.state));
     }
 
+    const ROWS_TABLE: &str = "t";
+    const SLICE_POSITIONS: &str = "spice_sys_staged_batches/orders";
+    const SLICE_ACTIVITY: &str = "spice_sys_staged_slice_activity/orders";
+
+    /// A log holding the table [`ROWS_TABLE`] of dataset `orders`, in `store`.
+    async fn log_with_a_table(store: &Arc<dyn ObjectStore>, config: NativeCatalogConfig) -> Domain {
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let domain = Domain::create_with_config(
+            Arc::clone(store),
+            Path::from("catalog"),
+            config,
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        domain
+            .commit_actions(vec![Action::new(Kind::CreateTable(proto::CreateTable {
+                table_id: ROWS_TABLE.into(),
+                name: "orders".into(),
+                path: "data".into(),
+                current_snapshot_id: "s0".into(),
+                ..proto::CreateTable::default()
+            }))])
+            .await
+            .expect("create the table");
+        domain
+    }
+
+    /// An inline entry of [`ROWS_TABLE`] under `id`, holding `payload`.
+    fn inline_entry(id: &str, payload: &[u8], rows: i64) -> crate::metadata::InlinedData {
+        crate::metadata::InlinedData {
+            inlined_id: id.to_string(),
+            table_id: ROWS_TABLE.to_string(),
+            partition_key: None,
+            data_ipc: payload.to_vec(),
+            encoding: crate::inline_payload::Encoding::ArrowIpc,
+            record_count: rows,
+            sequence_number: 0,
+            created_at: String::new(),
+        }
+    }
+
+    /// The counters a staged batch of slice `a` commits with its rows: its
+    /// number as the slice's position, and `stamp` as the slice's activity.
+    fn slice_counters(number: i64, stamp: i64) -> [(&'static str, Vec<(String, i64)>); 2] {
+        [
+            (SLICE_POSITIONS, vec![("a".to_string(), number)]),
+            (SLICE_ACTIVITY, vec![("a".to_string(), stamp)]),
+        ]
+    }
+
+    /// The log in `store`, replayed from what the store holds.
+    async fn replayed_from(store: &Arc<dyn ObjectStore>) -> super::Replayed {
+        let (_, opened) = Reader::open(Arc::clone(store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        replay_state(opened).expect("replay the log")
+    }
+
+    /// An inline entry's `(payload, rows, sequence)`, then slice `a`'s position
+    /// and its activity, as a state holds them.
+    type RowsAndCounters = (Option<(Vec<u8>, i64, i64)>, Option<i64>, Option<i64>);
+
+    /// The inline entry `id` of [`ROWS_TABLE`] in `state`, and slice `a`'s
+    /// position and activity.
+    fn rows_and_counters(state: &DatasetState, id: &str) -> RowsAndCounters {
+        let counter = |key: &str| {
+            state
+                .positions
+                .get(&(key.to_string(), "a".to_string()))
+                .map(|bytes| {
+                    i64::from_be_bytes(bytes.as_slice().try_into().expect("an 8-byte counter"))
+                })
+        };
+        (
+            state.tables[ROWS_TABLE]
+                .inlined_data
+                .get(id)
+                .map(|entry| (entry.raw_payload.to_vec(), entry.count, entry.seq)),
+            counter(SLICE_POSITIONS),
+            counter(SLICE_ACTIVITY),
+        )
+    }
+
+    /// Inline rows and the counters given with them commit in one record of
+    /// the log, and its replay yields both: the entry under its id with its
+    /// payload, row count and sequence, and each counter at its value. An
+    /// entry the table already holds is answered with its id and commits
+    /// nothing, the counters given with it included, and the log goes on.
+    #[tokio::test]
+    async fn inline_rows_and_their_counters_commit_in_one_record() {
+        use cayenne_metastore_actions::Kind;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = log_with_a_table(&store, NativeCatalogConfig::default()).await;
+        let counters = slice_counters(1, 1_000);
+        let groups: Vec<(&str, &[(String, i64)])> = counters
+            .iter()
+            .map(|(key, counters)| (*key, counters.as_slice()))
+            .collect();
+        assert_eq!(
+            domain
+                .add_inlined_data_and_advance_counters(
+                    ROWS_TABLE,
+                    vec![inline_entry("e1", b"rows-1", 3)],
+                    7,
+                    &groups,
+                    None,
+                )
+                .await
+                .expect("commit the rows with the counters"),
+            None,
+            "the entry is new, so it commits"
+        );
+
+        let replayed = replayed_from(&store).await;
+        let carrying: Vec<Vec<&'static str>> = replayed
+            .since_floor
+            .iter()
+            .flat_map(|(_, records)| records)
+            .filter(|record| {
+                record.actions.iter().any(
+                    |action| matches!(&action.kind, Some(Kind::AddInlinedData(row)) if row.id == "e1"),
+                )
+            })
+            .map(|record| {
+                record
+                    .actions
+                    .iter()
+                    .map(|action| match &action.kind {
+                        Some(Kind::AddInlinedData(_)) => "rows",
+                        Some(Kind::AdvanceSourcePosition(position))
+                            if position.source == SLICE_POSITIONS
+                                && position.partition == "a"
+                                && position.position == 1_i64.to_be_bytes() =>
+                        {
+                            "position"
+                        }
+                        Some(Kind::AdvanceSourcePosition(position))
+                            if position.source == SLICE_ACTIVITY
+                                && position.partition == "a"
+                                && position.position == 1_000_i64.to_be_bytes() =>
+                        {
+                            "activity"
+                        }
+                        _ => "other",
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            carrying,
+            vec![vec!["rows", "position", "activity"]],
+            "one record carries the rows, the position and the activity, and nothing else"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed.state, "e1"),
+            (Some((b"rows-1".to_vec(), 3, 7)), Some(1), Some(1_000)),
+            "the replayed log holds the entry and both counters"
+        );
+
+        // The same entry again, with counters past the committed ones.
+        let later = slice_counters(2, 2_000);
+        let later_groups: Vec<(&str, &[(String, i64)])> = later
+            .iter()
+            .map(|(key, counters)| (*key, counters.as_slice()))
+            .collect();
+        assert_eq!(
+            domain
+                .add_inlined_data_and_advance_counters(
+                    ROWS_TABLE,
+                    vec![inline_entry("e1", b"rows-1-again", 3)],
+                    8,
+                    &later_groups,
+                    None,
+                )
+                .await
+                .expect("an entry the table holds is answered, not refused by the log"),
+            Some("e1".to_string()),
+            "the table already holds the entry"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e1"),
+            (Some((b"rows-1".to_vec(), 3, 7)), Some(1), Some(1_000)),
+            "an entry the table holds commits nothing: neither its rows nor the counters given with it"
+        );
+        assert_eq!(
+            domain
+                .add_inlined_data_and_advance_counters(
+                    ROWS_TABLE,
+                    vec![inline_entry("e2", b"rows-2", 1)],
+                    8,
+                    &later_groups,
+                    None,
+                )
+                .await
+                .expect("the log still accepts changes"),
+            None
+        );
+        let state = replayed_from(&store).await.state;
+        assert_eq!(
+            rows_and_counters(&state, "e2"),
+            (Some((b"rows-2".to_vec(), 1, 8)), Some(2), Some(2_000))
+        );
+        assert_eq!(
+            rows_and_counters(&state, "e1").0,
+            Some((b"rows-1".to_vec(), 3, 7)),
+            "the first entry is kept as it was"
+        );
+    }
+
+    /// Inline rows and their counters land together or not at all. When the
+    /// store refuses the record, the log holds neither the entry nor a
+    /// counter, and a retry commits both. When the store applies the record
+    /// and its answer is lost, the log holds both, and a retry is answered
+    /// that the table holds the entry.
+    #[tokio::test]
+    async fn inline_rows_and_their_counters_land_together_or_not_at_all() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let domain = log_with_a_table(
+            &store,
+            // No retry: the commit's first answer is its outcome.
+            NativeCatalogConfig {
+                publish_attempts: 0,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await;
+        let is_head = |path: &Path| path.as_ref().ends_with("/head");
+        let commit = |id: &'static str, number: i64, stamp: i64| {
+            let domain = &domain;
+            async move {
+                let counters = slice_counters(number, stamp);
+                let groups: Vec<(&str, &[(String, i64)])> = counters
+                    .iter()
+                    .map(|(key, counters)| (*key, counters.as_slice()))
+                    .collect();
+                domain
+                    .add_inlined_data_and_advance_counters(
+                        ROWS_TABLE,
+                        vec![inline_entry(id, id.as_bytes(), 2)],
+                        number,
+                        &groups,
+                        None,
+                    )
+                    .await
+            }
+        };
+        // Once the log has read its state back after a commit that failed.
+        let retried = |id: &'static str, number: i64, stamp: i64| {
+            let commit = &commit;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        match commit(id, number, stamp).await {
+                            Ok(held) => break held,
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the log accepts changes again once it has read its state back")
+            }
+        };
+
+        // The log's writer sends a record's head three times before it gives
+        // up: refuse all three.
+        let refused_heads = || {
+            faults
+                .blocked()
+                .iter()
+                .filter(|(path, _, _)| is_head(path))
+                .count()
+        };
+        let refused_before = refused_heads();
+        for _ in 0..3 {
+            faults.arm(Op::Cas, is_head, Fault::Fail);
+        }
+        let error = commit("e1", 1, 1_000)
+            .await
+            .expect_err("a commit the store refused fails");
+        assert_eq!(
+            refused_heads() - refused_before,
+            3,
+            "precondition: the record was refused, got: {error}"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e1"),
+            (None, None, None),
+            "a refused record leaves neither the rows nor a counter"
+        );
+        assert_eq!(
+            retried("e1", 1, 1_000).await,
+            None,
+            "the retry of a record that did not land commits it"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e1"),
+            (Some((b"e1".to_vec(), 2, 1)), Some(1), Some(1_000))
+        );
+
+        // The record lands and its answer is lost, and the log writer's own
+        // read of the head fails too, so the commit reports a failure.
+        let seen = faults.log().len();
+        faults.arm(Op::Cas, is_head, Fault::DropResponse);
+        faults.arm(Op::Get, is_head, Fault::Fail);
+        commit("e2", 2, 2_000)
+            .await
+            .expect_err("a commit whose answer was lost reports a failure");
+        assert_eq!(
+            faults.log()[seen..]
+                .iter()
+                .filter(|applied| applied.op == Op::Cas && is_head(&applied.path))
+                .map(|applied| applied.result.is_ok())
+                .next(),
+            Some(true),
+            "precondition: the record was applied and its answer lost"
+        );
+        assert_eq!(
+            rows_and_counters(&replayed_from(&store).await.state, "e2"),
+            (Some((b"e2".to_vec(), 2, 2)), Some(2), Some(2_000)),
+            "a record that landed holds the rows and both counters"
+        );
+        assert_eq!(
+            retried("e2", 2, 2_000).await,
+            Some("e2".to_string()),
+            "the retry of a record that landed finds its entry"
+        );
+    }
+
+    /// Files whose record the store refused are not answered as files the
+    /// table names. The refused record stays applied to the log's own state
+    /// until the log has read its state back, so a second call made at once
+    /// must not judge the files by that state: it commits nothing, as the
+    /// first did, and a call made once the log accepts changes again commits
+    /// the files with their counters.
+    #[tokio::test]
+    async fn files_whose_record_was_refused_are_not_answered_as_named() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let domain = log_with_a_table(
+            &store,
+            // No retry: the commit's first answer is its outcome.
+            NativeCatalogConfig {
+                publish_attempts: 0,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await;
+        let is_head = |path: &Path| path.as_ref().ends_with("/head");
+        let file = crate::metadata::SnapshotFile {
+            table_id: ROWS_TABLE.to_string(),
+            snapshot_id: "s0".to_string(),
+            file_path: "data/f1.vortex".to_string(),
+            row_count: 2,
+            file_size_bytes: 10,
+            min_sequence: 1,
+            max_sequence: 1,
+            digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
+        };
+        let counters = slice_counters(1, 1_000);
+        let groups: Vec<(&str, &[(String, i64)])> = counters
+            .iter()
+            .map(|(key, counters)| (*key, counters.as_slice()))
+            .collect();
+        let commit = || {
+            domain.add_new_snapshot_files_and_advance_counters(
+                ROWS_TABLE,
+                std::slice::from_ref(&file),
+                &[],
+                &groups,
+                None,
+            )
+        };
+        // The files the table names and slice `a`'s position, as the store
+        // holds them.
+        let stored = || async {
+            let state = replayed_from(&store).await.state;
+            let files: Vec<String> = state.tables[ROWS_TABLE]
+                .files
+                .keys()
+                .map(|(_, path)| path.to_string())
+                .collect();
+            (files, rows_and_counters(&state, "none").1)
+        };
+
+        // The log's writer sends a record's head three times before it gives
+        // up: refuse all three.
+        let refused_heads = || {
+            faults
+                .blocked()
+                .iter()
+                .filter(|(path, _, _)| is_head(path))
+                .count()
+        };
+        let refused_before = refused_heads();
+        for _ in 0..3 {
+            faults.arm(Op::Cas, is_head, Fault::Fail);
+        }
+        let error = commit()
+            .await
+            .expect_err("a commit the store refused fails");
+        assert_eq!(
+            refused_heads() - refused_before,
+            3,
+            "precondition: the record was refused, got: {error}"
+        );
+        assert_eq!(
+            stored().await,
+            (Vec::new(), None),
+            "precondition: a refused record leaves neither the file nor a counter"
+        );
+
+        // At once, before the log has read its state back.
+        let again = commit().await;
+        assert!(
+            !matches!(again, Ok(Some(_))),
+            "files whose record never committed are not answered as files the table names, got: {again:?}"
+        );
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                match commit().await {
+                    Ok(named) => break named,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("the log accepts changes again once it has read its state back");
+        let (files, position) = stored().await;
+        assert_eq!(
+            (files, position),
+            (vec!["data/f1.vortex".to_string()], Some(1)),
+            "the files and their counters are committed, whichever call committed them: the last answered {committed:?}"
+        );
+    }
+
     /// A compaction naming every file of a large table is restated and applied
     /// away from the runtime thread: a task beside the commit, on the same
     /// single-threaded runtime, keeps running while it does.
@@ -3253,5 +4813,102 @@ mod tests {
             fenced,
             crate::CatalogError::InvalidOperationNoSource { .. }
         ));
+    }
+
+    /// A table's new blobs are named under its directory only when its data is a
+    /// dataset folder's data in the catalog's location, whether the catalog's own
+    /// log holds the table or a dataset's log does: the catalog's `datasets/`
+    /// folder is beside its own log, and holds each dataset's log. Any other
+    /// table's blobs go by digest under the log's `objects/blobs/`, never at a key
+    /// derived from a data path the location does not hold (#17674).
+    #[tokio::test]
+    async fn new_blobs_are_named_only_for_data_in_a_dataset_folder() {
+        use crate::MetadataCatalog;
+        use crate::metadata::{CreateTableOptions, VortexConfig};
+        use futures::TryStreamExt;
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let mut placed = Vec::new();
+        for (prefix, dataset) in [
+            ("v1/catalog", ""),
+            (
+                "v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000",
+                "orders",
+            ),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let domain = Domain::create_with_config(
+                Arc::clone(&store),
+                Path::from(prefix),
+                NativeCatalogConfig::default(),
+                false,
+                None,
+                dataset,
+                None,
+            )
+            .await
+            .expect("create the log");
+            for (name, data) in [
+                (
+                    "inside",
+                    "s3://bucket/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data",
+                ),
+                (
+                    "outside",
+                    "s3://bucket/elsewhere/v1/datasets/events-0190c2c4-0000-7000-8000-000000000001/data",
+                ),
+            ] {
+                let id = domain
+                    .create_table(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec!["id".to_string()],
+                        on_conflict: None,
+                        base_path: data.to_string(),
+                        partition_column: None,
+                        vortex_config: VortexConfig::default(),
+                    })
+                    .await
+                    .expect("create the table");
+                let named = domain
+                    .committed_file_keys(&id)
+                    .await
+                    .expect("read the committed keys")
+                    .expect("settled state")
+                    .into_iter()
+                    .filter(|key| key.starts_with("blobs/"))
+                    .count();
+                // Objects at the table's directory, `<data path's key>/<id>`.
+                let data_key = data.strip_prefix("s3://bucket/").expect("a bucket URL");
+                let under_data = store
+                    .list(Some(&Path::from(format!("{data_key}/{id}"))))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .expect("list the table's directory")
+                    .len();
+                placed.push((dataset, name, named, under_data));
+            }
+            let by_digest = store
+                .list(Some(&Path::from(prefix).join("objects").join("blobs")))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list the log's blobs")
+                .len();
+            placed.push((dataset, "by digest", by_digest, 0));
+        }
+        assert_eq!(
+            placed,
+            vec![
+                ("", "inside", 1, 1),
+                ("", "outside", 0, 0),
+                ("", "by digest", 1, 0),
+                ("orders", "inside", 1, 1),
+                ("orders", "outside", 0, 0),
+                ("orders", "by digest", 1, 0),
+            ],
+            "each log names the schema blob of the table whose data is in a dataset \
+             folder under the table's directory, and keeps the other's by digest"
+        );
     }
 }

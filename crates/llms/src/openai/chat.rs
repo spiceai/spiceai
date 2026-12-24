@@ -15,9 +15,11 @@ limitations under the License.
 */
 #![allow(clippy::missing_errors_doc)]
 
+use std::sync::atomic::Ordering;
+
 use crate::chat::nsql::structured_output::StructuredOutputSqlGeneration;
 use crate::chat::nsql::{SqlGeneration, json::JsonSchemaSqlGeneration};
-use crate::chat::{Chat, TokenLimits};
+use crate::chat::{Chat, TokenLimits, drop_earlier_reasoning};
 use async_openai::config::Config;
 use async_openai::error::OpenAIError;
 use async_openai::types::chat::{
@@ -25,6 +27,7 @@ use async_openai::types::chat::{
     ChatCompletionRequestUserMessageContent, ChatCompletionResponseStream,
     CreateChatCompletionRequest, CreateChatCompletionResponse,
 };
+use async_openai::types::stream::StreamResponse;
 use async_trait::async_trait;
 use futures::StreamExt;
 use tracing_futures::Instrument;
@@ -58,25 +61,17 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
         }
 
         let outer_model = req.model.clone();
-        let mut inner_req = req.clone();
-        inner_req.model.clone_from(&self.model);
-
-        let permit = self
-            .rate_controller
-            .acquire()
-            .await
-            .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?;
-
-        // Parsed as `UpstreamChunk`, so that an upstream's `reasoning` reaches the client as
-        // `reasoning_content`.
-        let stream = self
-            .client
-            .chat()
-            .create_stream_byot::<_, UpstreamChunk>(inner_req)
-            .await?;
-
-        drop(permit); // drop the permit after acquiring the stream, instead of after receiving the response
-        // semaphore permits aren't `Copy`, so we can't move it into the closure in `.flat_map`
+        let older = self
+            .limits_with_max_tokens()
+            .then(|| with_max_tokens(&req))
+            .flatten();
+        let stream = match older {
+            Some(older) => match self.create_chat_stream(older).await {
+                Err(e) if self.learns_max_tokens_refused(&e) => self.create_chat_stream(req).await,
+                result => result,
+            },
+            None => self.create_chat_stream(req).await,
+        }?;
 
         Ok(Box::pin(stream.flat_map(move |chunk| {
             let (first, second) = match chunk {
@@ -91,9 +86,7 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
         })))
     }
 
-    // Custom health check that caps the reply length. Reasoning models refuse the deprecated
-    // `max_tokens`, so send `max_completion_tokens` wherever the endpoint accepts it.
-    #[expect(deprecated)]
+    // Custom health check that caps the reply length.
     async fn health(&self) -> Result<(), crate::chat::Error> {
         let span = tracing::span!(target: "task_history", tracing::Level::INFO, "health", input = "health");
 
@@ -106,6 +99,7 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
                     ),
                 },
             )],
+            max_completion_tokens: Some(300),
             ..Default::default()
         };
 
@@ -113,13 +107,10 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
             req.reasoning_effort = Some(async_openai::types::chat::ReasoningEffort::Low);
         }
 
-        if self.supports_max_completion_tokens() {
-            req.max_completion_tokens = Some(300);
-        } else {
-            req.max_tokens = Some(300);
-        }
-
-        let result = self.chat_request(req).instrument(span.clone()).await;
+        let result = self
+            .request_with_limit(req, !self.supports_max_completion_tokens())
+            .instrument(span.clone())
+            .await;
         tracing::debug!("{} model health check response: {:?}", self.model, result);
         if let Err(e) = result {
             tracing::error!(target: "task_history", parent: &span, "{e}");
@@ -134,15 +125,62 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
+        let max_tokens = self.limits_with_max_tokens();
+        self.request_with_limit(req, max_tokens).await
+    }
+}
+
+impl<C: Config + Send + Sync + Clone> Openai<C> {
+    /// Send `req`, with its reply limit in `max_tokens` when `max_tokens` is set. A model the name
+    /// does not mark as reasoning, behind an endpoint the API base does not identify, may refuse
+    /// that parameter; the request is then sent once more as it came.
+    async fn request_with_limit(
+        &self,
+        req: CreateChatCompletionRequest,
+        max_tokens: bool,
+    ) -> Result<CreateChatCompletionResponse, OpenAIError> {
         if self.chat_backend == ChatBackend::Responses {
             return self.chat_completions_request_using_responses_api(req).await;
         }
 
         let outer_model = req.model.clone();
-        let mut inner_req = req.clone();
-        inner_req.model.clone_from(&self.model);
+        let older = max_tokens.then(|| with_max_tokens(&req)).flatten();
+        let mut resp = match older {
+            Some(older) => match self.create_chat(older).await {
+                Err(e) if self.learns_max_tokens_refused(&e) => self.create_chat(req).await,
+                result => result,
+            },
+            None => self.create_chat(req).await,
+        }?;
+        resp.model = outer_model;
+        Ok(resp)
+    }
 
-        let permit = self
+    /// Whether `error` refuses `max_tokens`, which later requests then leave out.
+    fn learns_max_tokens_refused(&self, error: &OpenAIError) -> bool {
+        let refused = refuses_max_tokens(error);
+        if refused {
+            self.refuses_max_tokens.store(true, Ordering::Relaxed);
+        }
+        refused
+    }
+
+    /// `req` as the chat completions endpoint takes it.
+    fn upstream_request(
+        &self,
+        mut req: CreateChatCompletionRequest,
+    ) -> CreateChatCompletionRequest {
+        req.model.clone_from(&self.model);
+        drop_earlier_reasoning(&mut req.messages);
+        req
+    }
+
+    async fn create_chat(
+        &self,
+        req: CreateChatCompletionRequest,
+    ) -> Result<CreateChatCompletionResponse, OpenAIError> {
+        // Held until the reply is complete.
+        let _permit = self
             .rate_controller
             .acquire()
             .await
@@ -150,20 +188,34 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
 
         // Parsed as `UpstreamResponse`, so that an upstream's `reasoning` reaches the client as
         // `reasoning_content`.
-        let UpstreamResponse(mut resp) = self
+        let UpstreamResponse(resp) = self
             .client
             .chat()
-            .create_byot::<_, UpstreamResponse>(inner_req)
+            .create_byot::<_, UpstreamResponse>(self.upstream_request(req))
             .await?;
-
-        drop(permit);
-
-        resp.model = outer_model;
         Ok(resp)
     }
-}
 
-impl<C: Config + Send + Sync + Clone> Openai<C> {
+    async fn create_chat_stream(
+        &self,
+        req: CreateChatCompletionRequest,
+    ) -> Result<StreamResponse<UpstreamChunk>, OpenAIError> {
+        // Held until the stream starts, not until it ends: permits aren't `Copy`, so the stream
+        // can't own this one.
+        let _permit = self
+            .rate_controller
+            .acquire()
+            .await
+            .map_err(|e| OpenAIError::InvalidArgument(e.to_string()))?;
+
+        // Parsed as `UpstreamChunk`, so that an upstream's `reasoning` reaches the client as
+        // `reasoning_content`.
+        self.client
+            .chat()
+            .create_stream_byot::<_, UpstreamChunk>(self.upstream_request(req))
+            .await
+    }
+
     async fn chat_completions_stream_using_responses_api(
         &self,
         req: CreateChatCompletionRequest,
@@ -204,6 +256,62 @@ impl<C: Config + Send + Sync + Clone> Openai<C> {
         drop(permit);
 
         responses_adapter::chat_completion_response_from_response(response, outer_model)
+    }
+}
+
+/// `req` with its `max_completion_tokens` moved to the older `max_tokens`. `None` when it has no
+/// such limit, or already sets `max_tokens`.
+#[expect(deprecated)]
+fn with_max_tokens(req: &CreateChatCompletionRequest) -> Option<CreateChatCompletionRequest> {
+    if req.max_tokens.is_some() || req.max_completion_tokens.is_none() {
+        return None;
+    }
+    let mut older = req.clone();
+    older.max_tokens = older.max_completion_tokens.take();
+    Some(older)
+}
+
+/// Whether the server refused a request because it carried `max_tokens`, as `OpenAI` answers a
+/// reasoning model: `unsupported_parameter` naming `max_tokens`.
+fn refuses_max_tokens(error: &OpenAIError) -> bool {
+    matches!(
+        error,
+        OpenAIError::ApiError(api) if api.param.as_deref() == Some("max_tokens")
+            && api.code.as_deref() == Some("unsupported_parameter")
+    )
+}
+
+#[cfg(test)]
+mod refuses_max_tokens_tests {
+    use async_openai::error::{ApiError, OpenAIError};
+
+    fn api_error(param: Option<&str>, code: Option<&str>) -> OpenAIError {
+        OpenAIError::ApiError(ApiError {
+            message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.".to_string(),
+            r#type: Some("invalid_request_error".to_string()),
+            param: param.map(str::to_string),
+            code: code.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn only_an_unsupported_max_tokens_error_asks_again() {
+        assert!(super::refuses_max_tokens(&api_error(
+            Some("max_tokens"),
+            Some("unsupported_parameter")
+        )));
+        assert!(!super::refuses_max_tokens(&api_error(
+            Some("temperature"),
+            Some("unsupported_parameter")
+        )));
+        assert!(!super::refuses_max_tokens(&api_error(
+            Some("max_tokens"),
+            Some("invalid_value")
+        )));
+        assert!(!super::refuses_max_tokens(&api_error(None, None)));
+        assert!(!super::refuses_max_tokens(&OpenAIError::InvalidArgument(
+            "max_tokens".to_string()
+        )));
     }
 }
 

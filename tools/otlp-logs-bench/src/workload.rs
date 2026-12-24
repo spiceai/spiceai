@@ -16,10 +16,12 @@ limitations under the License.
 
 use crate::cluster::LocalCluster;
 use crate::corpus;
-use crate::generator::{LogBatchGenerator, PreBuiltBatchRing, hex_encode, single_probe_request};
+use crate::generator::{
+    LogBatchGenerator, PreBuiltBatchRing, hex_encode, now_unix_nanos, single_probe_request,
+};
 use crate::metrics::{
-    CorrectnessMetrics, FreshnessMetrics, IngestMetrics, LatencySummary, NodeCorrectness,
-    QueryMetric,
+    CorrectnessMetrics, ExportSample, FreshnessMetrics, IngestMetrics, LatencySummary,
+    NodeCorrectness, QueryMetric,
 };
 use crate::s3_proxy::{S3OpCounters, S3OpSnapshot};
 use anyhow::{Context, Result};
@@ -127,10 +129,11 @@ async fn connect_bounded(endpoint: &Endpoint) -> Result<Channel> {
 /// `connect_failures` counts failed attempts, so a run whose writers could not all connect says so.
 async fn connect_until_stopped(
     url: &str,
+    keepalive: Option<Duration>,
     stop: &AtomicBool,
     connect_failures: &AtomicU64,
 ) -> Option<Channel> {
-    let endpoint = match Endpoint::from_shared(url.to_string()) {
+    let endpoint = match grpc_endpoint(url.to_string(), keepalive) {
         Ok(ep) => ep,
         Err(err) => {
             eprintln!("[otlp-logs-bench] Invalid OTLP endpoint '{url}': {err}");
@@ -170,39 +173,71 @@ impl ExportCounters {
     }
 }
 
-/// One OTLP writer: sends ring batches to `url` until `stop` is set, and returns the latency of
-/// every acknowledged or timed-out export.
+/// Where one OTLP writer sends: the node's URL, its index among the nodes taking writes, and the
+/// HTTP/2 keepalive for its connections.
+struct ExportTarget {
+    url: String,
+    node: usize,
+    keepalive: Option<Duration>,
+}
+
+/// One writer's exports: every acknowledged one, and every failed one (timed-out ones included)
+/// with how long it took to fail.
+#[derive(Debug, Default)]
+struct WriterSamples {
+    acked: Vec<ExportSample>,
+    failed: Vec<ExportSample>,
+    /// The latency in milliseconds of each timed-out export, each the whole timeout or more.
+    timed_out_ms: Vec<f64>,
+}
+
+/// One OTLP writer: sends ring batches to `target` until `stop` is set, and returns every
+/// export it sent.
 ///
 /// Each export (channel readiness, request, and reply) is bounded by `export_timeout`. A timed-out
 /// export counts as failed, and the writer drops its connection and opens a new one: a connection
 /// that lost one reply tends to lose the next one too.
 async fn run_export_writer(
-    url: String,
+    target: ExportTarget,
     ring: Arc<PreBuiltBatchRing>,
     next_slot: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     counters: Arc<ExportCounters>,
     export_timeout: Duration,
     start: Instant,
-) -> Vec<Duration> {
-    let mut latencies = Vec::with_capacity(512);
-    let Some(channel) = connect_until_stopped(&url, &stop, &counters.connect_failures).await else {
-        return latencies;
+) -> WriterSamples {
+    let ExportTarget {
+        url,
+        node,
+        keepalive,
+    } = target;
+    let mut samples = WriterSamples {
+        acked: Vec::with_capacity(512),
+        ..WriterSamples::default()
+    };
+    let Some(channel) =
+        connect_until_stopped(&url, keepalive, &stop, &counters.connect_failures).await
+    else {
+        return samples;
     };
     let mut grpc = Grpc::new(channel);
 
     while !stop.load(Ordering::Relaxed) {
         let slot = next_slot.fetch_add(1, Ordering::Relaxed);
         let batch = ring.get(slot);
+        let payload = batch.payload_at(now_unix_nanos());
         let t0 = Instant::now();
-        match tokio::time::timeout(
-            export_timeout,
-            send_pre_encoded_export(&mut grpc, batch.payload.clone()),
-        )
-        .await
-        {
+        let sent =
+            tokio::time::timeout(export_timeout, send_pre_encoded_export(&mut grpc, payload)).await;
+        let sample = ExportSample {
+            sent_at_secs: t0.duration_since(start).as_secs_f64(),
+            latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            node,
+            rows: batch.rows,
+        };
+        match sent {
             Ok(Ok(())) => {
-                latencies.push(t0.elapsed());
+                samples.acked.push(sample);
                 counters.acked_exports.fetch_add(1, Ordering::Relaxed);
                 counters.acked_rows.fetch_add(batch.rows, Ordering::Relaxed);
                 counters
@@ -214,14 +249,16 @@ async fn run_export_writer(
                     .fetch_max(since_start, Ordering::Relaxed);
             }
             Ok(Err(_)) => {
+                samples.failed.push(sample);
                 counters.failed_exports.fetch_add(1, Ordering::Relaxed);
             }
             Err(_elapsed) => {
                 // The export waited the whole timeout; keep that wait in the latency tail.
-                latencies.push(t0.elapsed());
+                samples.timed_out_ms.push(sample.latency_ms);
+                samples.failed.push(sample);
                 counters.record_timeout(batch.rows);
                 let Some(channel) =
-                    connect_until_stopped(&url, &stop, &counters.connect_failures).await
+                    connect_until_stopped(&url, keepalive, &stop, &counters.connect_failures).await
                 else {
                     break;
                 };
@@ -229,7 +266,7 @@ async fn run_export_writer(
             }
         }
     }
-    latencies
+    samples
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,12 +295,30 @@ pub struct WorkloadConfig {
     pub needle_token: String,
     pub write_mode: WriteMode,
     pub post_query_runs: usize,
+    /// HTTP/2 PING interval on every OTLP gRPC connection; `None` sends none.
+    pub grpc_keepalive: Option<Duration>,
     pub corpus_dir: Option<std::path::PathBuf>,
     pub corpus_max_date: Option<String>,
     /// Longest one OTLP export (channel readiness, request, and reply) may take. An export that
     /// exceeds it counts as failed and timed out, and its writer reconnects: a connection that
     /// lost one reply tends to lose the next one too.
     pub export_timeout: Duration,
+}
+
+/// How long a connection may leave an HTTP/2 PING unanswered before its exports
+/// fail. A PING goes out every keepalive interval, so a stall fails its exports
+/// within the interval plus this.
+const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn grpc_endpoint(url: String, keepalive: Option<Duration>) -> Result<Endpoint> {
+    let endpoint = Endpoint::from_shared(url)?;
+    Ok(match keepalive {
+        Some(interval) => endpoint
+            .http2_keep_alive_interval(interval)
+            .keep_alive_timeout(GRPC_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true),
+        None => endpoint,
+    })
 }
 
 pub struct WorkloadOutput {
@@ -314,9 +369,12 @@ pub async fn run_workload(
         LogBatchGenerator::new(cfg.seed, 9999, cfg.services, cfg.needle_token.clone());
     let warmup_batch = warmup_gen.next_batch(cfg.batch_size.min(100));
     let mut warmup_client = LogsServiceClient::new(
-        connect_bounded(&Endpoint::from_shared(writer_flight_url.clone())?)
-            .await
-            .context("Failed to connect OTLP gRPC client for warmup")?,
+        connect_bounded(&grpc_endpoint(
+            writer_flight_url.clone(),
+            cfg.grpc_keepalive,
+        )?)
+        .await
+        .context("Failed to connect OTLP gRPC client for warmup")?,
     );
     tokio::time::timeout(
         cfg.export_timeout,
@@ -368,7 +426,7 @@ pub async fn run_workload(
                 cfg.batch_size,
                 cfg.services,
                 &cfg.needle_token,
-            )),
+            )?),
             "svc-07".to_string(),
             cfg.needle_token.clone(),
             "error".to_string(),
@@ -386,8 +444,13 @@ pub async fn run_workload(
     // Spawn concurrent OTLP gRPC writers pulling pre-encoded payloads from the ring buffer.
     let writer_tasks: Vec<_> = (0..cfg.writers)
         .map(|w| {
+            let node = w % target_flight_urls.len();
             tokio::spawn(run_export_writer(
-                target_flight_urls[w % target_flight_urls.len()].clone(),
+                ExportTarget {
+                    url: target_flight_urls[node].clone(),
+                    node,
+                    keepalive: cfg.grpc_keepalive,
+                },
                 Arc::clone(&ring),
                 Arc::clone(&next_slot),
                 Arc::clone(&stop),
@@ -414,10 +477,12 @@ pub async fn run_workload(
         let needle = cfg.needle_token.clone();
         let counters = Arc::clone(&counters);
         let probe_export_timeouts = Arc::clone(&probe_export_timeouts);
+        let keepalive = cfg.grpc_keepalive;
 
         tokio::spawn(async move {
             let Some(channel) =
-                connect_until_stopped(&writer_url, &stop, &counters.connect_failures).await
+                connect_until_stopped(&writer_url, keepalive, &stop, &counters.connect_failures)
+                    .await
             else {
                 return;
             };
@@ -446,9 +511,13 @@ pub async fn run_workload(
                         // Counted like a writer timeout, so the saved result records it.
                         probe_export_timeouts.fetch_add(1, Ordering::Relaxed);
                         counters.record_timeout(1);
-                        let Some(channel) =
-                            connect_until_stopped(&writer_url, &stop, &counters.connect_failures)
-                                .await
+                        let Some(channel) = connect_until_stopped(
+                            &writer_url,
+                            keepalive,
+                            &stop,
+                            &counters.connect_failures,
+                        )
+                        .await
                         else {
                             break;
                         };
@@ -519,9 +588,15 @@ pub async fn run_workload(
     stop.store(true, Ordering::Relaxed);
 
     let mut export_samples = Vec::with_capacity(8192);
+    let mut failed_export_samples = Vec::new();
+    // Acknowledged and timed-out exports: a timed-out export's wait stays in the latency tail.
+    let mut export_latencies_ms = Vec::with_capacity(8192);
     for t in writer_tasks {
-        if let Ok(latencies) = t.await {
-            export_samples.extend(latencies);
+        if let Ok(samples) = t.await {
+            export_latencies_ms.extend(samples.acked.iter().map(|sample| sample.latency_ms));
+            export_latencies_ms.extend(samples.timed_out_ms);
+            export_samples.extend(samples.acked);
+            failed_export_samples.extend(samples.failed);
         }
     }
     // The ingest window is the configured duration, extended by exports in flight at the stop
@@ -590,7 +665,9 @@ pub async fn run_workload(
         sustained_rows_per_sec,
         sustained_raw_mib_per_sec,
         error_rate_pct,
-        export_latency: LatencySummary::from_durations(&export_samples),
+        export_latency: LatencySummary::from_millis(&export_latencies_ms),
+        export_samples,
+        failed_export_samples,
     };
 
     let freshness = FreshnessMetrics {
@@ -895,13 +972,17 @@ mod tests {
                 .serve_with_incoming(incoming),
         );
 
-        let ring = Arc::new(PreBuiltBatchRing::build(7, 2, 10, 2, "NEEDLE"));
+        let ring = Arc::new(PreBuiltBatchRing::build(7, 2, 10, 2, "NEEDLE").expect("ring"));
         let rows_per_batch = ring.get(0).rows;
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(ExportCounters::default());
         let export_timeout = Duration::from_millis(200);
         let writer = tokio::spawn(run_export_writer(
-            format!("http://{addr}"),
+            ExportTarget {
+                url: format!("http://{addr}"),
+                node: 0,
+                keepalive: None,
+            },
             ring,
             Arc::new(AtomicUsize::new(0)),
             Arc::clone(&stop),
@@ -912,7 +993,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         stop.store(true, Ordering::Relaxed);
-        let latencies = tokio::time::timeout(Duration::from_secs(5), writer)
+        let samples = tokio::time::timeout(Duration::from_secs(5), writer)
             .await
             .expect("the writer must stop although no export ever gets a reply")
             .expect("writer task");
@@ -928,8 +1009,17 @@ mod tests {
             counters.timed_out_rows.load(Ordering::Relaxed),
             timed_out * rows_per_batch
         );
-        assert_eq!(latencies.len() as u64, timed_out);
-        assert!(latencies.iter().all(|l| *l >= export_timeout));
+        assert!(samples.acked.is_empty());
+        assert_eq!(samples.timed_out_ms.len() as u64, timed_out);
+        assert_eq!(samples.failed.len() as u64, timed_out);
+        let timeout_ms = export_timeout.as_secs_f64() * 1000.0;
+        assert!(samples.timed_out_ms.iter().all(|ms| *ms >= timeout_ms));
+        assert!(
+            samples
+                .failed
+                .iter()
+                .all(|sample| sample.latency_ms >= timeout_ms)
+        );
         // One connection to start and one after each timed-out export, except possibly the
         // last, whose reconnect stops because the run has stopped.
         let connections = accepted.load(Ordering::Relaxed);

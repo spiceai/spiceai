@@ -1258,9 +1258,7 @@ async fn execute_status(
                 );
 
                 (
-                    instances
-                        .map(|response| response.status.pod_statuses)
-                        .unwrap_or_default(),
+                    instances.map_or_default(|response| response.status.pod_statuses),
                     datasets.unwrap_or_default(),
                 )
             }

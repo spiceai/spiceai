@@ -163,11 +163,13 @@ endif
 # out: spiced's enrollment client does not trust the test's HTTPS mock, on Linux
 # or macOS, because nothing gives it the test's certificate authority.
 #
-# `llms`'s `anthropic_stream_errors` and `list_models_errors` modules are
+# `llms`'s `bedrock_nova_reasoning`, `anthropic_stream_errors`, and
+# `list_models_errors` modules are
 # selected for the same reason: each stands a local one-shot HTTP server up on an
 # ephemeral port and drives a provider adapter against it, so they exercise the
-# real client's error mapping with no credentials and no external service, as
-# do `model2vec_hf_cache`, `safetensors_hf_cache` and `gguf_hf_cache` against a local Hugging Face cache. They are modules
+# real client's error mapping with no credentials and no external service.
+# `embeddinggemma2` uses a local checkpoint. `model2vec_hf_cache`, `safetensors_hf_cache`
+# and `gguf_hf_cache` use a local Hugging Face cache. They are modules
 # of `llms`'s `integration` binary; its `llms` module calls the live provider
 # APIs and needs a `.env`, so it stays in the nightly gate.
 #
@@ -248,7 +250,7 @@ print-rust-gate-features:
 # contract's checks: the committed conformance vectors, the X-Wing draft's own
 # vectors, and the heap-residue probes that fail if a private key is freed
 # unwiped. Each runs in milliseconds and needs no service.
-NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtime) & binary(=rate_control)) + (package(=runtime) & binary(=cayenne_runtime_tuning)) + (package(=cayenne) & kind(=test)) + (package(=runtime-acceleration) & binary(=optional_snapshot_files)) + (package(=vortex-datafusion) & kind(=test)) + (package(=runtime-cloud-connect) & kind(=test)) + (package(=spice) & binary(=cli_integration)) + (package(=spice) & binary(=connect_service_cli)) + binary(=metrics) + (package(=testoperator) & (test(=commands::tests::benchmark_dispatches_validate_results_against_an_oracle) | test(=commands::tests::nextest_filter_selects_the_oracle_dispatch_guard_by_its_rustc_name))) + (package(=runtime-udfs-api) & binary(=json_semantics)) + (package(=connector-adbc) & binary(=adbc_cancellation)) + (binary_id(=llms::integration) & test(/^(anthropic_stream_errors|list_models_errors|model2vec_hf_cache|safetensors_hf_cache|gguf_hf_cache)::/)) + (binary_id(=llms-llamacpp::integration) & test(/^load_errors::/)) + binary_id(=llama-cpp::integration) + binary_id(=duckdb-oracle::integration) + (binary_id(=spiced::integration) - test(/^cloud_connect_bootstrap::/)) + (package(=runtime) & binary(=results_cache_growth)) + (package(=runtime-http) & binary(=chat_tool_use)) + (package(=runtime-datafusion) & binary(=is_distinct_from_precedence)) + binary_id(=accelerator-cayenne::integration) + (package(=data_components) & binary(=avro_decode_allocation)) + binary_id(=cloud-connect-crypto::integration)
+NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtime) & binary(=rate_control)) + (package(=runtime) & binary(=cayenne_runtime_tuning)) + (package(=cayenne) & kind(=test)) + (package(=runtime-acceleration) & binary(=optional_snapshot_files)) + (package(=vortex-datafusion) & kind(=test)) + (package(=runtime-cloud-connect) & kind(=test)) + (package(=spice) & binary(=cli_integration)) + (package(=spice) & binary(=connect_service_cli)) + binary(=metrics) + (package(=testoperator) & (test(=commands::tests::benchmark_dispatches_validate_results_against_an_oracle) | test(=commands::tests::nextest_filter_selects_the_oracle_dispatch_guard_by_its_rustc_name))) + (package(=runtime-udfs-api) & binary(=json_semantics)) + (package(=connector-adbc) & binary(=adbc_cancellation)) + (binary_id(=llms::integration) & test(/^(bedrock_nova_reasoning|anthropic_stream_errors|list_models_errors|embeddinggemma2|model2vec_hf_cache|safetensors_hf_cache|gguf_hf_cache)::/)) + (binary_id(=llms-llamacpp::integration) & test(/^load_errors::/)) + binary_id(=llama-cpp::integration) + binary_id(=duckdb-oracle::integration) + (binary_id(=spiced::integration) - test(/^cloud_connect_bootstrap::/)) + (package(=runtime) & binary(=results_cache_growth)) + (package(=runtime-http) & binary(=chat_tool_use)) + (package(=runtime-datafusion) & binary(=is_distinct_from_precedence)) + binary_id(=accelerator-cayenne::integration) + (package(=data_components) & binary(=avro_decode_allocation)) + binary_id(=cloud-connect-crypto::integration)
 # Tests that run after merge, in `trunk_tests.yml` (`make nextest-post-merge`),
 # and not in the gate that sign-off and the merge queue run. Each is slow, and
 # none has caught a defect in the gate:
@@ -263,6 +265,14 @@ NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtim
 #   SSB lanes take seconds and stay in the gate.
 # - `sim_regret_report`, which prints a report of the tuning simulation and
 #   asserts nothing.
+# - The two lookup-index readiness checks, that a first bulk load with repeated
+#   keys and a large overwrite are fully indexed when they become visible. Each
+#   has to write more than the 1,048,576 rows a write may leave for its index to
+#   finish in the background, so each spent 141-316s in a contended sign-off
+#   (35s and 19s alone). They guard when a write becomes fully indexed, not
+#   query results: a lookup scans a file its index does not cover yet, and the
+#   other lookup-index tests, which stay in the gate, compare lookup results
+#   with an unindexed table. No issue records a gate failure of either.
 #
 # Only `test(=…)` terms: nextest rejects a `binary_id(=…)` that matches no built
 # binary, which a narrowed run (NEXTEST_FILTER_EXTRA) that does not build
@@ -272,7 +282,7 @@ NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtim
 # than it names. `nextest-packages`, sign-off's targeted pre-check, leaves them
 # out too: `sim_regret_report` is a `cayenne` unit test, which it would
 # otherwise run whenever a branch touches `cayenne`.
-NEXTEST_POST_MERGE_FILTER := test(=result_correctness_vs_duckdb_test::chbench_sf1_load_mode_matrix_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpcds_and_clickbench_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::spicebench_sf1_tpch_scenario_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpch_full_result_parity_vs_duckdb) | test(=result_correctness_vs_sqlite_test::tpcds_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::tpch_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::chbench_full_result_parity_vs_sqlite) | test(=provider::tuning_sim::sim_regret_report)
+NEXTEST_POST_MERGE_FILTER := test(=result_correctness_vs_duckdb_test::chbench_sf1_load_mode_matrix_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpcds_and_clickbench_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::spicebench_sf1_tpch_scenario_parity_vs_duckdb) | test(=result_correctness_vs_duckdb_test::tpch_full_result_parity_vs_duckdb) | test(=result_correctness_vs_sqlite_test::tpcds_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::tpch_full_result_parity_vs_sqlite) | test(=result_correctness_vs_sqlite_test::chbench_full_result_parity_vs_sqlite) | test(=provider::tuning_sim::sim_regret_report) | test(=bulk_load_index_coverage_test::bulk_load_with_repeats_is_indexed_when_it_returns_impl_on_data_store) | test(=lookup_index_test::a_large_overwrite_is_covered_when_it_becomes_visible)
 # Extra narrowing for callers that can't run everything (CI lacks credentials
 # for some tests). It has to *intersect* the expression above rather than sit
 # beside it: nextest unions repeated `-E` flags, so a second `-E 'not (…)'` would

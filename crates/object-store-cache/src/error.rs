@@ -18,9 +18,9 @@ use std::path::PathBuf;
 
 use snafu::Snafu;
 
-/// Errors of the node cache and its block stores. Opening a cache can fail
-/// with any of them; on the read path the cache treats every one as a miss and
-/// reads the object store instead.
+/// Errors of the warm tier's blocks and their block stores. Opening the warm
+/// tier can fail with any of them; on the read path every one sends the read to
+/// the object store instead.
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
@@ -33,6 +33,9 @@ pub enum Error {
 
     #[snafu(display("A blocking warm tier task failed: {source}"))]
     Join { source: tokio::task::JoinError },
+
+    #[snafu(display("A blocking warm tier task failed: its read panicked"))]
+    ReadThread,
 
     #[snafu(display(
         "The block key is {len} bytes, more than the {max} bytes an entry header holds"

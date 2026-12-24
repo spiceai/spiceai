@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository.workspace = true
-description = "Node-local disk cache of immutable object-store byte blocks"
+description = "The Cayenne warm tier's blocks: node-local disk copies of immutable object-store byte blocks"
 autotests = false
 autobenches = false
 
@@ -13,9 +13,12 @@ async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+cpu-budget.workspace = true
 crc-fast.workspace = true
+crossbeam-channel = "0.5"
 fs4.workspace = true
 futures.workspace = true
+libc = "0.2"
 lru.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
@@ -28,7 +31,6 @@ tokio-util.workspace = true
 test-util = []
 
 [dev-dependencies]
-libc = "0.2"
 object-store-cache = { path = ".", features = ["test-util"] }
 runtime-resources = { path = "../runtime-resources" }
 tempfile.workspace = true

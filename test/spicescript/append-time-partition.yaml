@@ -1,9 +1,10 @@
 name: append-time-partition
-duration: 8s
+duration: 11s
 description: >
   Append refresh into Cayenne with a time column paired with a day
-  partition column (`time_partition_column`), with a date as the time
-  column, and with epoch milliseconds paired with a day partition. Rows
+  partition column (`time_partition_column`), with a date or a day held as
+  ISO 8601 text as the time column, and with epoch milliseconds paired with
+  a day partition. Rows
   arriving later on the day already loaded, on the next day, and before
   1970 are each added exactly once, and a refresh with nothing new adds
   nothing.
@@ -17,6 +18,10 @@ variants:
     datasets:
       events: { time_column: day, time_format: date, time_partition_column: null, time_partition_format: null }
       old: { time_column: day, time_format: date, time_partition_column: null, time_partition_format: null }
+  day-text-only:
+    datasets:
+      events: { time_column: day_text, time_format: ISO8601, time_partition_column: null, time_partition_format: null }
+      old: { time_column: day_text, time_format: ISO8601, time_partition_column: null, time_partition_format: null }
   millis-and-day:
     datasets:
       events: { time_column: ms, time_format: unix_millis }
@@ -68,7 +73,7 @@ steps:
   - start: {}
   - query: SELECT * FROM events
   - query: SELECT * FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
 
   # Later the same day, and the next day.
   - source-exec: { src: "SELECT add_rows('events', ARRAY['2031-05-01 12:00Z', '2031-05-02 01:00Z']::timestamptz[])" }
@@ -88,18 +93,18 @@ steps:
   # 1969, and into 1970. (Epoch milliseconds before 1970 fail the refresh:
   # known-failing/append-and-retention/append-negative-epoch.yaml.)
   - source-exec: { src: "SELECT add_rows('old', ARRAY['1969-12-30 12:00Z', '1969-12-31 23:59:59Z']::timestamptz[])" }
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - refresh: old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - query: SELECT * FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - source-exec: { src: "SELECT add_rows('old', ARRAY['1969-12-31 23:59:59.5Z', '1970-01-01 00:00Z', '1970-01-01 00:00:01Z']::timestamptz[])" }
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - refresh: old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - query: SELECT * FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - refresh: old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, day-text-only]

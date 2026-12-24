@@ -1,0 +1,141 @@
+name: object-native-otlp-staging
+duration: 11s
+tags: []
+description: >
+  Three instances share one state location in a RustFS bucket and one OTLP
+  logs dataset: A writes (publishes) it. Every instance stores the OTLP/HTTP
+  log exports it takes through staged batches
+  (`runtime.params.cayenne_vnext: enabled`): A commits its own, and B and C,
+  which do not write the dataset, send theirs to A. A lane keeps one batch
+  that carries its rows in flight, and several that are written as data
+  files, staging the next while earlier ones commit. A small batch carries
+  its rows once its stager holds a time of the store to date it by, whichever
+  instance writes the dataset: A's and C's batches do.
+  B stages every batch as data files (a test control) and holds the first
+  send of each slice's batch 2 (a test fault) until a later batch has
+  reached A ahead of it: A answers that batch as out of order, and it is
+  sent again behind it. A second load starts on B and C once batch 2 is
+  held, so a later batch forms on B even when every export of the first
+  load waits in it. All three take exports at once, and each answers an
+  export only once the batch carrying it is committed, so once every export
+  is answered each instance reads exactly the records acknowledged: no
+  record lost, none twice.
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  a: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  # B stages every batch as data files, so its lanes keep several in flight,
+  # and holds the first send of batch 2.
+  b: { env: { SPICE_TEST_OTLP_STAGING_FORM: files, SPICE_TEST_OTLP_STAGING_HOLD_SEND: '2:60000', SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  # C's lanes pick each batch's form: rows for a small batch, which A
+  # commits.
+  c: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-staging
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first export opens the dataset, so A writes it.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['10']] }
+    eventually: 60s
+    only: [b, c]
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: [b, c]
+
+  # Each instance sends 40 exports of 50 records, 4 at a time, all three at
+  # once; every export must be acknowledged. Once B holds batch 2, B and C
+  # each also send 4 more exports, one at a time, from a client the hold does
+  # not wait on.
+  - background: { id: load, otlp-logs: { exports: 40, records: 50 }, concurrency: 4 }
+  - assert-log: { contains: "Holding the first send of batch 2 of staged slice 'otlp-[^']+' of dataset 'otel_logs' until a later batch of it reaches its writer" }
+    eventually: 60s
+    only: b
+  - background: { id: late, otlp-logs: { exports: 4, records: 50 }, concurrency: 1 }
+    only: [b, c]
+  - stop-background: late
+    only: [b, c]
+  - stop-background: load
+
+  # Exactly the acknowledged records, each once, on every instance.
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['6410', '6410']] }
+    eventually: 30s
+  - query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '1']
+        - ['a', 'load', '2000', '40']
+        - ['b', 'late', '200', '4']
+        - ['b', 'load', '2000', '40']
+        - ['c', 'late', '200', '4']
+        - ['c', 'load', '2000', '40']
+
+  # Every instance stored its exports through staged batches, A, which
+  # writes the dataset, included.
+  - assert-log: { contains: "Staging OpenTelemetry log exports of dataset 'otel_logs' as slice 'otlp-" }
+  # B staged its batches as data files, sent some while earlier ones of
+  # their slice waited for their commit, and some reached A ahead of the held
+  # batch 2.
+  - assert-log:
+      contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files"
+      lacks: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
+    only: b
+  - assert-log: { contains: "Sending batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' while \\d+ earlier batch\\(es\\) of it wait for their commit" }
+    only: b
+  # A batch after the held batch 2 reached A while batch 2 (or batch 1, when
+  # it overtook both) had not committed.
+  - assert-log: { contains: "Batch ([3-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' reached its writer before batch [12] of the slice committed, so it is sent again behind it" }
+    only: b
+  # A, which commits its own batches, and C, which sends its batches to A,
+  # staged batches that carried their rows.
+  - assert-log: { contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows" }
+    only: [a, c]

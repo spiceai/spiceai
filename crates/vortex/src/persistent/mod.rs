@@ -8,7 +8,9 @@ mod conjunct_evaluator;
 mod write_observer;
 pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;
+pub use conjunct_evaluator::{CachedTerm, KnownRows, RecordRows};
 mod deferred_projection;
+mod encode_lease;
 mod format;
 mod key_blocks;
 pub mod metrics;
@@ -28,6 +30,7 @@ pub use access_plan::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
     VortexRuntimeAccessPlanProvider, exclude_by_index, include_by_index,
 };
+pub use encode_lease::EncodeLease;
 pub use format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 pub use format::ProjectionPushdown;
 pub use format::ScanConcurrency;
@@ -1794,6 +1797,119 @@ mod tests {
             "LayoutReader retained segment buffers after active chunk reads dropped"
         );
         drop(layout_reader);
+        Ok(())
+    }
+
+    /// Guard for the fork's static file-statistics proof (`FileStatsLayoutReader`): a polled
+    /// pruning request caches its proof for later requests with the same filter.
+    #[tokio::test]
+    async fn a_cached_file_statistics_proof_prunes_without_polling() -> anyhow::Result<()> {
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::expr::{get_item, gt, lit, root};
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::file::v2::FileStatsLayoutReader;
+        use vortex::mask::Mask;
+
+        let session = VortexSession::default();
+        let row_count = 1_000usize;
+        let table = StructArray::try_new(
+            ["id"].into(),
+            vec![PrimitiveArray::from_iter(0..row_count as i64).into_array()],
+            row_count,
+            Validity::NonNullable,
+        )?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes.freeze())?;
+        let reader = file.layout_reader()?;
+        assert!(
+            reader.as_any().is::<FileStatsLayoutReader>(),
+            "the file is read through its statistics"
+        );
+
+        let rows = 0..row_count as u64;
+        let beyond_max = gt(get_item("id", root()), lit(row_count as i64)).bind(reader.dtype())?;
+        let cold = reader.pruning_evaluation(&rows, &beyond_max, Mask::new_true(row_count))?;
+        assert_eq!(cold.await?, Mask::new_false(row_count));
+        let warm = reader.pruning_evaluation(&rows, &beyond_max, Mask::new_true(row_count))?;
+        assert_eq!(warm.peek(), Some(&Mask::new_false(row_count)));
+
+        let within = gt(get_item("id", root()), lit(10i64)).bind(reader.dtype())?;
+        for _ in 0..2 {
+            let mask = reader
+                .pruning_evaluation(&rows, &within, Mask::new_true(row_count))?
+                .await?;
+            assert_eq!(
+                mask,
+                Mask::new_true(row_count),
+                "pruning keeps rows the filter may match"
+            );
+        }
+        Ok(())
+    }
+
+    /// Guard for spiceai/vortex#110 (exact default footer min/max for a string column whose bounds
+    /// fit the default byte bound): a short string column reads back `Exact`, a longer max `Inexact`.
+    #[tokio::test]
+    async fn a_short_string_columns_footer_min_max_are_exact() -> anyhow::Result<()> {
+        use crate::footer_statistics;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
+        use datafusion::common::stats::Precision;
+        use object_store::path::Path;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::file::OpenOptionsSessionExt;
+
+        // Far past Vortex's default byte bound for string statistics (64 bytes, crate-private).
+        let long_max = "z".repeat(4096);
+
+        let session = VortexSession::default();
+        let table = StructArray::try_new(
+            ["short", "long"].into(),
+            vec![
+                VarBinArray::from_iter(
+                    [Some("apple"), Some("bb")],
+                    DType::Utf8(Nullability::NonNullable),
+                )
+                .into_array(),
+                VarBinArray::from_iter(
+                    [Some("a"), Some(long_max.as_str())],
+                    DType::Utf8(Nullability::NonNullable),
+                )
+                .into_array(),
+            ],
+            2,
+            Validity::NonNullable,
+        )?;
+        let mut bytes = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut bytes, table.into_array().to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(bytes.freeze())?;
+
+        let schema = Schema::new(vec![
+            Field::new("short", DataType::Utf8, false),
+            Field::new("long", DataType::Utf8, false),
+        ]);
+        let stats = footer_statistics(&session, &Path::from("a.vortex"), file.footer(), &schema)?;
+
+        let utf8 = |s: &str| ScalarValue::Utf8(Some(s.to_string()));
+        let short = &stats.column_statistics[0];
+        assert_eq!(short.min_value, Precision::Exact(utf8("apple")));
+        assert_eq!(short.max_value, Precision::Exact(utf8("bb")));
+        let long = &stats.column_statistics[1];
+        assert_eq!(long.min_value, Precision::Exact(utf8("a")));
+        assert!(
+            matches!(long.max_value, Precision::Inexact(_)),
+            "a max past the default byte bound is truncated, so it is Inexact: {:?}",
+            long.max_value
+        );
         Ok(())
     }
 

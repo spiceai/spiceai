@@ -186,6 +186,10 @@ impl AccelerationSource for Dataset {
         self.app()
     }
 
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.runtime.state_location_check()
+    }
+
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
         self.runtime.secrets()
     }
@@ -233,6 +237,10 @@ impl AccelerationSource for Dataset {
 
     fn time_column(&self) -> Option<&str> {
         self.time_column.as_deref()
+    }
+
+    fn native_full_text_column(&self) -> Option<&str> {
+        DatasetSpec::native_full_text_column(self)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

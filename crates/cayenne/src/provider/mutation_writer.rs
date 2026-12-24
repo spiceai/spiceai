@@ -120,6 +120,20 @@ impl InlineMutationPolicy {
     }
 }
 
+impl CayenneTableProvider {
+    /// Whether an append's rows may be kept in this table's inline tier: not
+    /// in a table with a partition column or with retention delete filters,
+    /// whose appends are written as data files.
+    pub(crate) fn append_inline_policy(&self) -> InlineMutationPolicy {
+        InlineMutationPolicy::from_blocking_conditions([
+            false,
+            false,
+            self.metadata().partition_column.is_some(),
+            self.has_retention_delete_filters(),
+        ])
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InlineBatchBuffer {
     schema: SchemaRef,
@@ -1473,12 +1487,7 @@ impl<'a> AppendMutationWriter<'a> {
             has_on_conflict_deletions
         );
 
-        let inline_policy = InlineMutationPolicy::from_blocking_conditions([
-            false,
-            false,
-            self.table.metadata().partition_column.is_some(),
-            self.table.has_retention_delete_filters(),
-        ]);
+        let inline_policy = self.table.append_inline_policy();
 
         // Size estimate for the staged write. Populated from the inline buffer
         // whenever we attempt to inline first: an exact size when the buffer
@@ -1492,10 +1501,20 @@ impl<'a> AppendMutationWriter<'a> {
         let mut estimated_bytes: Option<u64> = None;
 
         if inline_policy.can_inline() {
-            match self
-                .try_inline_or_restream(prepared_stream, &post_validation)
-                .await?
-            {
+            let attempt = self.try_inline_or_restream(prepared_stream, &post_validation);
+            // Inside a grouped write, an inline write buffers its catalog
+            // change and leaves its publish to the caller, which commits after
+            // releasing the write lock, in one commit with other writes.
+            let outcome = match crate::catalog::grouped_inline() {
+                Some(grouped) => {
+                    let (outcome, after_commit) =
+                        crate::catalog::with_same_record_commits(attempt).await;
+                    grouped.leave(after_commit);
+                    outcome?
+                }
+                None => attempt.await?,
+            };
+            match outcome {
                 InlineMutationOutcome::Inlined {
                     rows,
                     post_validation,
@@ -1792,6 +1811,27 @@ impl<'a> AppendMutationWriter<'a> {
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
     ) -> Result<()> {
+        // A refused index upload must precede any durable conflict deletion.
+        let files = self.table.uncommitted_files().files(new_snapshot_id);
+        let staged = async {
+            let full_text_runs = self
+                .table
+                .stage_full_text_run(new_snapshot_id, new_snapshot_id, &files)
+                .await?;
+            let lookup_runs = self
+                .table
+                .stage_lookup_runs(new_snapshot_id, &files)
+                .await?;
+            Ok((full_text_runs, lookup_runs))
+        };
+        let (full_text_runs, lookup_runs) = match staged.await {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.table.uncommitted_files().forget(new_snapshot_id);
+                return Err(error);
+            }
+        };
+
         // Acquiring the visibility lock + listing fence serializes this table's
         // commits; under concurrent upserts `publish_lock_wait` is the contention
         // signal (commits queueing). Split it out so it is not hidden inside the
@@ -1839,7 +1879,12 @@ impl<'a> AppendMutationWriter<'a> {
 
         // Durably record the new snapshot's sequence before making it visible.
         self.table
-            .record_written_snapshot_sequence(new_snapshot_id, new_sequence)
+            .record_written_snapshot_sequence(
+                new_snapshot_id,
+                new_sequence,
+                &full_text_runs,
+                &lookup_runs,
+            )
             .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_seq", seq_start);
         // Atomically publish the deletion-cache update and the protected snapshot

@@ -17,14 +17,11 @@ limitations under the License.
 //! Predicate caching: the rows of an immutable data file where an expensive
 //! filter conjunct is TRUE, remembered per file and reused by later scans.
 //!
-//! A logs or alerting workload repeats the same expensive filters
-//! (`body LIKE '%timeout%'`) on every refresh of a dashboard. Without a cache
-//! each run decodes every `body` value of every file. With it, the first scan
-//! that needs a file's answer evaluates the conjunct over the whole file once
-//! and keeps the exact set of row positions where it is TRUE as a roaring
-//! bitmap; every later scan of that file reads only those rows (a row
-//! selection) and leaves the conjunct out of that file's filter, so the
-//! conjunct's columns are not read at all.
+//! A cache miss never reads a file. The ordinary Vortex filter supplies two
+//! sets of absolute row positions: those it evaluated, and the subset that
+//! were TRUE. A later scan tests only input rows outside the first set and
+//! keeps matching rows from both. Only complete coverage lets a runtime
+//! access plan replace the conjunct with a file-wide selection.
 //!
 //! # Why the answer is exact
 //!
@@ -35,22 +32,29 @@ limitations under the License.
 //!   write stages its files and publishes them by moving them into the
 //!   snapshot's directory, and a subset compaction links unchanged files into a
 //!   new one, and each is the same file under the same name.
-//! * The positions are computed by the scan's own machinery
-//!   ([`VortexConjunctEvaluator`]): the conjunct is rewritten to the file's
-//!   schema by the scan's expression adapter and evaluated by the same Vortex
-//!   zone pruning and filter evaluation a scan split applies. A FALSE or NULL
-//!   result excludes the row, exactly as the scan's filter does, so `NOT LIKE`
-//!   over a NULL value is excluded.
-//! * Only a top-level conjunct of the scan's predicate is cached, so the rows
-//!   it excludes fail the whole predicate. A conjunct inside an `OR` is never a
-//!   top-level conjunct.
+//! * A split's input mask already accounts for zone pruning, row selections
+//!   and earlier conjuncts. Skipped rows stay unknown, including when a scan
+//!   stops early or another tenant reads a different part of the same file.
+//!   An entry can therefore stay partial indefinitely (e.g. a position
+//!   delete or a pruned prefix). FALSE and NULL both fail the filter, even
+//!   for `NOT LIKE`.
+//! * Concurrent scans can contribute overlapping masks in any order: union
+//!   both sets outside the store lock and publish the pair only if the
+//!   snapshot is still current. An eviction loses only reuse.
+//! * Only a top-level conjunct of the scan's predicate is answered, so the rows
+//!   it excludes fail the whole predicate. A top-level `OR` is TRUE for exactly
+//!   the union of the rows its branches are TRUE for, whichever of the others
+//!   are NULL, so it is answered from an entry per branch. That holds only
+//!   there: an `OR` under a `NOT` is not split, and no branch alone excludes a
+//!   row.
 //! * Deleted rows are not this cache's concern: position deletes travel in the
 //!   file's planning-time access plan, which the opener intersects with the
 //!   selection returned here, and key deletes are filtered above the scan. A
 //!   row deleted after its bitmap was built therefore stays excluded.
-//! * Two different conjuncts never share an entry: the key is the conjunct's
-//!   structural `Hash`/`Eq` (not its display string) plus the name and type of
-//!   every column it reads, so a column whose type changed is a new key.
+//! * Two different conjuncts or branches never share an entry: the key is the
+//!   expression's structural `Hash`/`Eq` (not its display string) plus the name
+//!   and type of every column it reads, so a column whose type changed is a new
+//!   key.
 //!
 //! # What is cached
 //!
@@ -61,30 +65,30 @@ limitations under the License.
 //! regular-expression matches, and predicates over a `json_get*` function.
 //! Cheap comparisons (`timestamp > literal`, `severity_text = 'ERROR'`) are
 //! not: their literal usually changes from query to query, and evaluating them
-//! costs less than a selection saves.
+//! costs less than a selection saves. An `OR` is a candidate when every branch
+//! is, and its branches are then tracked, admitted and stored as if each were a
+//! conjunct, so `a OR b` shares its entries with `a`, `b` and `b OR c`.
 //!
 //! A candidate is admitted only once a second scan of the table has used it,
-//! so a one-off search costs no memory and no extra pass. The scan that admits
-//! it fills each file's entry as the file opens (single-flight across the
-//! file's splits and across concurrent queries), and uses the result at once.
+//! so a one-off search stores no positions. Writes do no filter evaluation.
 //!
 //! # Memory
 //!
-//! Entries live in one process-wide store bounded by [`BUDGET_BYTES`] and
-//! evicted least recently used first, across all tables. The bound is fixed:
-//! the store is an accelerator for repeated filters, never a place data must
-//! fit. Entries for retired files are the first evicted (see
-//! [`PredicateCache::retire`] for why they are not dropped), and a table's
-//! entries are dropped with the table.
+//! Entries live in one process-wide [`Store`] and are evicted least recently
+//! used first, across all tables. The runtime sizes the store from the memory
+//! it keeps outside its pools (see [`set_budget`]): it is an accelerator for
+//! repeated filters, never a place data must fit. Entries for retired files
+//! are the first evicted (see [`PredicateCache::retire`] for why they are not
+//! dropped), and a table's entries are dropped with the table.
 //!
 //! Only conjuncts the Vortex scan evaluates reach a file's open: a regular
 //! expression or a `json_get*` predicate is evaluated above the scan today, so
 //! a scan never asks for one and the classification above only admits them for
 //! when it does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use arrow::array::{Array, BooleanArray, RecordBatch};
@@ -100,7 +104,7 @@ use datafusion_physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr,
     IsNullExpr, LikeExpr, Literal, NegativeExpr, NotExpr, TryCastExpr,
 };
-use datafusion_physical_expr::utils::split_conjunction;
+use datafusion_physical_expr::utils::{split_conjunction, split_disjunction};
 use datafusion_physical_expr::{PhysicalExprRef, ScalarFunctionExpr};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -108,21 +112,50 @@ use object_store::path::Path;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 use vortex_datafusion::{
-    VortexAccessPlan, VortexConjunctEvaluator, VortexRuntimeAccessPlanProvider, VortexWriteObserver,
+    CachedTerm, KnownRows, VortexAccessPlan, VortexConjunctEvaluator,
+    VortexRuntimeAccessPlanProvider, VortexWriteObserver,
 };
 use vortex_scan::selection::Selection;
 
-/// Bytes of cached positions every table together may hold.
-pub(crate) const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+use super::scan_cache_store::{Store, StoreKey};
 
-/// Bytes an entry costs beyond its bitmap: its key and bookkeeping.
-const ENTRY_OVERHEAD_BYTES: usize = 128;
+/// Bytes of cached positions every table together may hold until the runtime
+/// sets the budget (see [`set_budget`]).
+const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bytes an entry costs beyond its serialized bitmap when the bitmap is empty:
+/// its key, the store's index and recency entries, and the bitmap. Measured as
+/// resident bytes per entry (glibc malloc, each case in its own process) and
+/// averaged over the load the store's index keeps as it grows: 643 for an
+/// empty bitmap (8 bytes serialized; 580 to 745 across that load) and 1,058
+/// for one container of ten positions (48 serialized; 995 to 1,160).
+const ENTRY_OVERHEAD_BYTES: usize = 640;
+
+/// Bytes a non-empty bitmap's first container costs beyond its serialized
+/// form: the B-tree leaf that holds the bitmap's high keys, and the container.
+/// Measured as above.
+const FIRST_CONTAINER_BYTES: usize = 380;
+
+/// Bytes each container of a bitmap past the first costs beyond its
+/// serialized form: its slot in the bitmap and its own allocation. Measured as
+/// resident bytes per bitmap of 1 to 256 sparse containers: 62 with glibc
+/// malloc, 38 with jemalloc.
+const CONTAINER_OVERHEAD_BYTES: usize = 64;
 
 /// Distinct conjuncts a table remembers having seen, for admission.
 const MAX_TRACKED_CONJUNCTS: usize = 256;
 
+/// Abandoned fills (unfinished, and no caller awaits them) a table keeps for
+/// the next caller to resume. Each new fill drops the oldest beyond this many,
+/// so a table holds at most this many plus the fills running when its last
+/// fill started.
+const MAX_PARKED_FILLS: usize = 16;
+
 /// Scans of a table that must have used a conjunct before it is admitted.
 const ADMIT_AFTER_SCANS: u32 = 2;
+
+/// Branches an `OR` may have and still be answered from the cache.
+const MAX_BRANCHES: usize = 8;
 
 /// Admitted conjuncts a write evaluates on its rows: the most recently used.
 const MAX_WRITE_CONJUNCTS: usize = 8;
@@ -132,13 +165,20 @@ const MAX_WRITE_CONJUNCTS: usize = 8;
 const WRITE_CONJUNCT_IDLE: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// Process-wide store of cached positions.
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BUDGET_BYTES)));
+static STORE: LazyLock<Mutex<Store<EntryKey, CachedRows>>> =
+    LazyLock::new(|| Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)));
+
+/// Bounds the store by `bytes`, evicting what no longer fits.
+pub(crate) fn set_budget(bytes: usize) {
+    STORE.lock().resize(bytes);
+}
 
 /// Distinguishes the entries of one [`PredicateCache`] (one table) from
 /// another's in the shared store.
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A conjunct's identity: its structure, and the columns it reads.
+/// The identity of a conjunct, or of a branch of one that is an `OR`: its
+/// structure, and the columns it reads.
 #[derive(Clone)]
 pub(crate) struct ConjunctKey {
     conjunct: PhysicalExprRef,
@@ -179,120 +219,161 @@ struct EntryKey {
     /// The file's name, the last segment of its path.
     name: Arc<str>,
     size: u64,
-    conjunct: Arc<ConjunctKey>,
+    /// The id the table tracks the conjunct under (see [`Seen::id`]).
+    conjunct: u64,
 }
 
-struct StoreEntry {
-    positions: Arc<RoaringTreemap>,
-    bytes: usize,
-    last_used: u64,
+impl StoreKey for EntryKey {
+    fn table(&self) -> u64 {
+        self.cache
+    }
+
+    fn file(&self) -> &Arc<str> {
+        &self.name
+    }
 }
 
-/// Where a store's clock starts. Uses count up from here; a retired entry takes
-/// a tick below every other (see [`Store::demote`]), counting down from here.
-const CLOCK_START: u64 = 1 << 62;
-
-/// Cached positions under a byte budget, evicted least recently used first.
-struct Store {
-    budget: usize,
-    bytes: usize,
-    clock: u64,
-    /// The tick the last demoted entry took; every use's tick is above it.
-    front: u64,
-    entries: HashMap<EntryKey, StoreEntry>,
-    /// `last_used` → key, oldest first.
-    recency: BTreeMap<u64, EntryKey>,
-    evictions: u64,
+/// A missing coverage bitmap means that every row has been evaluated. In
+/// particular, no matches with partial coverage cannot rule out a file.
+#[derive(Clone)]
+struct CachedRows {
+    covered: Option<Arc<RoaringTreemap>>,
+    matches: Arc<RoaringTreemap>,
 }
 
-impl Store {
-    fn new(budget: usize) -> Self {
+impl CachedRows {
+    fn complete(matches: Arc<RoaringTreemap>) -> Self {
         Self {
-            budget,
-            bytes: 0,
-            clock: CLOCK_START,
-            front: CLOCK_START,
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            evictions: 0,
+            covered: None,
+            matches,
         }
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
+    fn into_complete(self) -> Option<Arc<RoaringTreemap>> {
+        self.is_complete().then_some(self.matches)
     }
 
-    fn get(&mut self, key: &EntryKey) -> Option<Arc<RoaringTreemap>> {
-        let now = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        self.recency.remove(&entry.last_used);
-        entry.last_used = now;
-        self.recency.insert(now, key.clone());
-        Some(Arc::clone(&entry.positions))
+    fn is_complete(&self) -> bool {
+        self.covered.is_none()
     }
 
-    /// Keeps `positions` under `key`, evicting the least recently used entries
-    /// to make room. Returns whether it was kept: an entry larger than the
-    /// whole budget is not.
-    fn insert(&mut self, key: EntryKey, positions: Arc<RoaringTreemap>) -> bool {
-        let bytes = entry_bytes(&positions);
-        if bytes > self.budget {
-            return false;
+    fn bytes(&self) -> usize {
+        entry_bytes(&self.matches) + self.covered.as_deref().map_or(0, bitmap_bytes)
+    }
+}
+
+/// Successful evaluations from one open. Merge owned split bitmaps into
+/// the accumulator, without copying the running total after each split.
+/// Flush at a MiB of inputs so a large file cannot buffer all its splits.
+#[derive(Default)]
+struct PendingRows {
+    row_count: u64,
+    input_bytes: usize,
+    covered: RoaringTreemap,
+    matches: RoaringTreemap,
+}
+
+struct ScanFill {
+    cache: Arc<PredicateCache>,
+    key: EntryKey,
+    pending: Mutex<PendingRows>,
+}
+
+impl ScanFill {
+    fn add(&self, row_count: u64, covered: RoaringTreemap, matches: RoaringTreemap) {
+        let bytes = bitmap_bytes(&covered) + bitmap_bytes(&matches);
+        let mut pending = self.pending.lock();
+        pending.row_count = row_count;
+        pending.input_bytes += bytes;
+        pending.covered |= covered;
+        pending.matches |= matches;
+        if pending.input_bytes >= 1024 * 1024 {
+            let batch = std::mem::take(&mut *pending);
+            drop(pending);
+            self.publish(batch);
         }
-        self.remove(&key);
-        while self.bytes + bytes > self.budget {
-            let Some((_, oldest)) = self.recency.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.bytes -= evicted.bytes;
-                self.evictions += 1;
+    }
+
+    fn publish(&self, batch: PendingRows) {
+        if batch.covered.is_empty() {
+            return;
+        }
+        let counters = &self.cache.counters;
+        match record(
+            self.cache.store,
+            &self.key,
+            batch.row_count,
+            batch.covered,
+            batch.matches,
+        ) {
+            Some(true) => {
+                counters.fills.fetch_add(1, Ordering::Relaxed);
+                counters.inserts.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(false) => {}
+            None => {
+                counters.fills_declined.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let now = self.tick();
-        self.recency.insert(now, key.clone());
-        self.entries.insert(
-            key,
-            StoreEntry {
-                positions,
-                bytes,
-                last_used: now,
-            },
-        );
-        self.bytes += bytes;
-        true
     }
+}
 
-    fn remove(&mut self, key: &EntryKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.recency.remove(&entry.last_used);
-            self.bytes -= entry.bytes;
-        }
+impl Drop for ScanFill {
+    fn drop(&mut self) {
+        // The last callback went away. Even on cancellation, successful
+        // splits are useful and the others have not contributed any rows.
+        let batch = std::mem::take(self.pending.get_mut());
+        self.publish(batch);
+        self.cache
+            .counters
+            .scan_fills
+            .fetch_sub(1, Ordering::Release);
     }
+}
 
-    /// Makes `key` the next entry evicted, ahead of every entry not demoted;
-    /// a later use moves it back like any other.
-    fn demote(&mut self, key: &EntryKey) {
-        let Some(entry) = self.entries.get_mut(key) else {
-            return;
+/// Publish one open's evaluations. A competing open may publish between
+/// snapshot and insertion. Retry with its rows so neither loses coverage.
+/// Returns whether this created an entry, or None when over budget.
+fn record(
+    store: &Mutex<Store<EntryKey, CachedRows>>,
+    key: &EntryKey,
+    row_count: u64,
+    mut covered: RoaringTreemap,
+    mut matches: RoaringTreemap,
+) -> Option<bool> {
+    loop {
+        let prior = match store.lock().peek(key) {
+            Some((_, true) | (CachedRows { covered: None, .. }, _)) => return Some(false),
+            Some((rows, _)) => Some(rows.clone()),
+            None => None,
         };
-        self.recency.remove(&entry.last_used);
-        self.front -= 1;
-        entry.last_used = self.front;
-        self.recency.insert(self.front, key.clone());
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&EntryKey) -> bool) {
-        let dropped: Vec<EntryKey> = self
-            .entries
-            .keys()
-            .filter(|key| !keep(key))
-            .cloned()
-            .collect();
-        for key in &dropped {
-            self.remove(key);
+        if let Some(rows) = &prior
+            && let Some(known) = &rows.covered
+        {
+            // A concurrent scan may have published the same rows. Keep
+            // its snapshot so other publishers need not retry.
+            if covered.is_subset(known) {
+                return Some(false);
+            }
+            covered |= known.as_ref();
+            matches |= rows.matches.as_ref();
         }
+        let rows = CachedRows {
+            covered: (!covered.contains_range(0..row_count)).then(|| compact(&covered)),
+            matches: compact(&matches),
+        };
+        let bytes = rows.bytes();
+        let mut store = store.lock();
+        // A published pair always has a fresh matches Arc, even when empty.
+        match (store.peek(key), &prior) {
+            (Some((_, true)), _) => return Some(false),
+            (Some((current, _)), Some(old)) if Arc::ptr_eq(&current.matches, &old.matches) => {}
+            (None, None) => {}
+            _ => continue,
+        }
+        return store
+            .insert(key.clone(), rows, bytes)
+            .then_some(prior.is_none());
     }
 }
 
@@ -301,19 +382,49 @@ fn file_name(path: &Path) -> &str {
     path.filename().unwrap_or(path.as_ref())
 }
 
+/// `positions` as the store keeps them, with what they cost against the
+/// budget: a copy whose containers hold no spare capacity, since a bitmap
+/// built a range at a time can hold up to twice what [`entry_bytes`] counts.
+/// Computed before the store's lock is taken for a whole-file fill.
+fn stored(positions: &RoaringTreemap) -> (Arc<RoaringTreemap>, usize) {
+    let positions = compact(positions);
+    let bytes = entry_bytes(&positions);
+    (positions, bytes)
+}
+
+fn compact(positions: &RoaringTreemap) -> Arc<RoaringTreemap> {
+    Arc::new(positions.clone())
+}
+
 /// What an entry of `positions` costs against the budget.
 fn entry_bytes(positions: &RoaringTreemap) -> usize {
-    positions.serialized_size() + ENTRY_OVERHEAD_BYTES
+    ENTRY_OVERHEAD_BYTES + bitmap_bytes(positions)
+}
+
+fn bitmap_bytes(positions: &RoaringTreemap) -> usize {
+    let containers: usize = positions
+        .bitmaps()
+        .map(|(_, bitmap)| bitmap.statistics().n_containers as usize)
+        .sum();
+    positions.serialized_size()
+        + containers.min(1) * FIRST_CONTAINER_BYTES
+        + containers.saturating_sub(1) * CONTAINER_OVERHEAD_BYTES
 }
 
 /// Scans per conjunct, bounded to the most recently seen conjuncts.
 #[derive(Default)]
 struct SeenConjuncts {
     clock: u64,
+    /// The last [`Seen::id`] given.
+    last_id: u64,
     seen: HashMap<Arc<ConjunctKey>, Seen>,
 }
 
 struct Seen {
+    /// Names the conjunct's entries in the store, given when the table began
+    /// tracking it: entries hold no expression, so those of a conjunct the
+    /// table forgot hold nothing but their positions and age out.
+    id: u64,
     scans: u32,
     last: u64,
     last_used: std::time::Instant,
@@ -324,37 +435,45 @@ struct Seen {
 
 impl SeenConjuncts {
     /// Records one more scan that used `key` over `schema` and returns how many
-    /// have.
-    fn record(&mut self, key: &Arc<ConjunctKey>, schema: &Arc<Schema>) -> u32 {
+    /// have, the id this table tracks the conjunct under, and the id of the
+    /// conjunct forgotten to make room for `key`, if any. A conjunct forgotten
+    /// and scanned again is tracked under a new id.
+    fn record(&mut self, key: &Arc<ConjunctKey>, schema: &Arc<Schema>) -> (u32, u64, Option<u64>) {
         self.clock += 1;
         let clock = self.clock;
+        let mut forgotten = None;
         if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_CONJUNCTS {
             let oldest = self
                 .seen
                 .iter()
                 .min_by_key(|(_, seen)| seen.last)
                 .map(|(key, _)| Arc::clone(key));
-            if let Some(oldest) = oldest {
-                self.seen.remove(&oldest);
-            }
+            forgotten = oldest
+                .and_then(|oldest| self.seen.remove(&oldest))
+                .map(|seen| seen.id);
         }
         let now = std::time::Instant::now();
-        let entry = self.seen.entry(Arc::clone(key)).or_insert_with(|| Seen {
-            scans: 0,
-            last: clock,
-            last_used: now,
-            schema: Arc::clone(schema),
+        let last_id = &mut self.last_id;
+        let seen = self.seen.entry(Arc::clone(key)).or_insert_with(|| {
+            *last_id += 1;
+            Seen {
+                id: *last_id,
+                scans: 0,
+                last: clock,
+                last_used: now,
+                schema: Arc::clone(schema),
+            }
         });
-        entry.scans = entry.scans.saturating_add(1);
-        entry.last = clock;
-        entry.last_used = now;
-        entry.scans
+        seen.scans = seen.scans.saturating_add(1);
+        seen.last = clock;
+        seen.last_used = now;
+        (seen.scans, seen.id, forgotten)
     }
 
     /// The admitted conjuncts a write evaluates: those a scan used within
     /// [`WRITE_CONJUNCT_IDLE`], at most [`MAX_WRITE_CONJUNCTS`] of them, most
     /// recently used first, each with the schema it was planned against.
-    fn for_writes(&self) -> Vec<(Arc<ConjunctKey>, Arc<Schema>)> {
+    fn for_writes(&self) -> Vec<WriteConjunct> {
         let mut admitted: Vec<(&Arc<ConjunctKey>, &Seen)> = self
             .seen
             .iter()
@@ -366,7 +485,11 @@ impl SeenConjuncts {
         admitted
             .into_iter()
             .take(MAX_WRITE_CONJUNCTS)
-            .map(|(key, seen)| (Arc::clone(key), Arc::clone(&seen.schema)))
+            .map(|(key, seen)| WriteConjunct {
+                id: seen.id,
+                conjunct: Arc::clone(&key.conjunct),
+                schema: Arc::clone(&seen.schema),
+            })
             .collect()
     }
 }
@@ -377,16 +500,18 @@ impl SeenConjuncts {
 pub struct PredicateCacheCounters {
     /// Scans whose predicate held at least one cacheable conjunct.
     pub scans_observed: u64,
-    /// Conjuncts admitted, summed over scans.
+    /// Conjuncts admitted, summed over scans, each branch of an `OR` counted
+    /// as one.
     pub conjuncts_admitted: u64,
-    /// File opens answered from a cached entry.
+    /// Cached entries that decided a conjunct for a file open.
     pub hits: u64,
-    /// Whole-file evaluations run to fill an entry.
+    /// First evaluations for a new file and conjunct.
     pub fills: u64,
-    /// Evaluations that produced no answer (the conjunct could not be
-    /// evaluated in the scan, or the evaluation failed); the file was then
-    /// read with the conjunct in its filter.
+    /// Evaluations that failed or did not fit the store.
     pub fills_declined: u64,
+    /// Fills not run because the conjuncts a file open already had left no
+    /// row: the file is not read.
+    pub fills_skipped_empty: u64,
     /// File opens that left at least one conjunct out of the file's filter.
     pub files_decided: u64,
     /// Entries this table kept in the store, from scans and from writes.
@@ -394,32 +519,102 @@ pub struct PredicateCacheCounters {
     /// Entries a write filled from the batches it wrote, so no scan had to
     /// evaluate the file.
     pub write_fills: u64,
-    /// Entries of this table the store holds now (eviction and retirement
-    /// remove them).
+    /// Newly evaluated input rows, including non-matches.
+    pub rows_evaluated: u64,
+    /// Input rows answered from cached entries that left some evaluation to
+    /// the scan, counted once for each entry.
+    pub rows_reused: u64,
+    /// Entries of this table the store holds now (eviction removes them;
+    /// retirement only puts them first in line for it).
     pub resident_entries: u64,
 }
 
 #[derive(Default)]
 struct Counters {
+    scan_fills: AtomicUsize,
     scans_observed: AtomicU64,
     conjuncts_admitted: AtomicU64,
     hits: AtomicU64,
     fills: AtomicU64,
     fills_declined: AtomicU64,
+    fills_skipped_empty: AtomicU64,
     files_decided: AtomicU64,
     inserts: AtomicU64,
     write_fills: AtomicU64,
+    rows_evaluated: AtomicU64,
+    rows_reused: AtomicU64,
 }
 
-type Fill = Shared<BoxFuture<'static, Option<Arc<RoaringTreemap>>>>;
+/// A file's evaluation: its positions as [`stored`] returns them.
+type Fill = Shared<BoxFuture<'static, Option<(Arc<RoaringTreemap>, usize)>>>;
+
+/// A table's unfinished fills, each with the order it started in.
+#[derive(Default)]
+struct Fills {
+    started: u64,
+    running: HashMap<EntryKey, (u64, Fill)>,
+}
+
+impl Fills {
+    fn insert(&mut self, key: EntryKey, fill: Fill) {
+        self.started += 1;
+        self.running.insert(key, (self.started, fill));
+    }
+
+    /// Removes the fills no caller awaits whose keys `pick` selects.
+    fn remove_parked(&mut self, pick: impl Fn(&EntryKey) -> bool) -> Vec<Fill> {
+        let keys: Vec<EntryKey> = self
+            .running
+            .iter()
+            .filter(|(key, (_, fill))| parked(fill) && pick(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.iter()
+            .filter_map(|key| self.running.remove(key))
+            .map(|(_, fill)| fill)
+            .collect()
+    }
+
+    /// Removes the oldest fills no caller awaits beyond [`MAX_PARKED_FILLS`].
+    fn trim_parked(&mut self) -> Vec<Fill> {
+        let mut parked: Vec<(u64, EntryKey)> = self
+            .running
+            .iter()
+            .filter(|(_, (_, fill))| parked(fill))
+            .map(|(key, (started, _))| (*started, key.clone()))
+            .collect();
+        let excess = parked.len().saturating_sub(MAX_PARKED_FILLS);
+        if excess == 0 {
+            return Vec::new();
+        }
+        parked.select_nth_unstable_by_key(excess - 1, |(started, _)| *started);
+        parked[..excess]
+            .iter()
+            .filter_map(|(_, key)| self.running.remove(key))
+            .map(|(_, fill)| fill)
+            .collect()
+    }
+}
+
+/// Whether no caller awaits `fill`: only its table's map holds it.
+fn parked(fill: &Fill) -> bool {
+    fill.strong_count() == Some(1)
+}
 
 /// One table's predicate cache: its admission state and in-flight fills, and
 /// its entries in the process-wide store.
 pub(crate) struct PredicateCache {
     id: u64,
-    store: &'static Mutex<Store>,
+    store: &'static Mutex<Store<EntryKey, CachedRows>>,
     seen: Mutex<SeenConjuncts>,
-    fills: Mutex<HashMap<EntryKey, Fill>>,
+    /// Only control tables in the integration suite request eager fills.
+    eager: OnceLock<()>,
+    /// Fills not finished yet, each published and removed by the first of its
+    /// callers to see it finish. One whose callers all left stays here, so the
+    /// next caller resumes it rather than evaluating the file again, until its
+    /// file is retired, its conjunct forgotten, a new fill finds
+    /// [`MAX_PARKED_FILLS`] newer ones, or the table dropped.
+    fills: Mutex<Fills>,
     counters: Counters,
 }
 
@@ -437,6 +632,7 @@ impl Default for PredicateCache {
             id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             store: &STORE,
             seen: Mutex::default(),
+            eager: OnceLock::new(),
             fills: Mutex::default(),
             counters: Counters::default(),
         }
@@ -445,12 +641,15 @@ impl Default for PredicateCache {
 
 impl Drop for PredicateCache {
     fn drop(&mut self) {
-        let id = self.id;
-        self.store.lock().retain(|key| key.cache != id);
+        self.drop_entries();
     }
 }
 
 impl PredicateCache {
+    pub(crate) fn use_eager_fills_for_test(&self) {
+        self.eager.get_or_init(|| ());
+    }
+
     /// Makes the entries of files Cayenne retired the first to be evicted.
     ///
     /// They are not dropped, because a retired path need not be the file's
@@ -461,40 +660,47 @@ impl PredicateCache {
     /// Dropping it made the first scan after each sweep evaluate every
     /// unchanged file again. A demoted entry a later scan uses is moved back by
     /// that use; one no scan uses again goes before any other.
+    ///
+    /// A fill of a retired file that no caller awaits is dropped: no scan may
+    /// open that name again to resume it.
     pub(crate) fn retire<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
-        let names: std::collections::HashSet<&str> = paths.into_iter().map(file_name).collect();
+        let names: HashSet<&str> = paths.into_iter().map(file_name).collect();
         if names.is_empty() {
             return;
         }
-        let id = self.id;
-        let mut store = self.store.lock();
-        let retired: Vec<EntryKey> = store
-            .entries
-            .keys()
-            .filter(|key| key.cache == id && names.contains(key.name.as_ref()))
-            .cloned()
-            .collect();
-        for key in &retired {
-            store.demote(key);
-        }
+        self.store.lock().demote_files(self.id, &names);
+        let abandoned = self
+            .fills
+            .lock()
+            .remove_parked(|key| names.contains(key.name.as_ref()));
+        // Dropping an unfinished evaluation can take longer than the lock
+        // should be held.
+        drop(abandoned);
     }
 
-    /// Every entry of this table: file path, file size, conjunct, positions.
-    /// For checks that compare how entries were filled.
+    /// Every entry of this table: file path, file size, conjunct (its id once
+    /// forgotten), positions. For checks that compare how entries were filled.
     pub(crate) fn entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
-        let id = self.id;
+        let conjuncts: HashMap<u64, String> = self
+            .seen
+            .lock()
+            .seen
+            .iter()
+            .map(|(key, seen)| (seen.id, key.conjunct.to_string()))
+            .collect();
         let mut entries: Vec<(String, u64, String, Vec<u64>)> = self
             .store
             .lock()
-            .entries
-            .iter()
-            .filter(|(key, _)| key.cache == id)
-            .map(|(key, entry)| {
+            .table_entries(self.id)
+            .map(|(key, positions)| {
                 (
                     key.name.to_string(),
                     key.size,
-                    key.conjunct.conjunct.to_string(),
-                    entry.positions.iter().collect(),
+                    conjuncts
+                        .get(&key.conjunct)
+                        .cloned()
+                        .unwrap_or_else(|| format!("forgotten conjunct {}", key.conjunct)),
+                    positions.matches.iter().collect(),
                 )
             })
             .collect();
@@ -502,22 +708,33 @@ impl PredicateCache {
         entries
     }
 
+    /// Fills of this table that have not finished.
+    pub(crate) fn pending_fills(&self) -> usize {
+        self.fills.lock().running.len() + self.counters.scan_fills.load(Ordering::Acquire)
+    }
+
+    /// Handles callers hold on this table's unfinished fills of the file
+    /// `name`: two for each caller awaiting one.
+    pub(crate) fn fill_waiters(&self, name: &str) -> usize {
+        self.fills
+            .lock()
+            .running
+            .iter()
+            .filter(|(key, _)| &*key.name == name)
+            .map(|(_, (_, fill))| fill.strong_count().map_or(0, |handles| handles - 1))
+            .sum()
+    }
+
     /// Drops every entry of this table, keeping what it has admitted.
     pub(crate) fn drop_entries(&self) {
-        let id = self.id;
-        self.store.lock().retain(|key| key.cache != id);
+        // Freed once the lock is released.
+        let entries = self.store.lock().drop_table(self.id);
+        drop(entries);
     }
 
     pub(crate) fn counters(&self) -> PredicateCacheCounters {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let id = self.id;
-        let resident_entries = self
-            .store
-            .lock()
-            .entries
-            .keys()
-            .filter(|key| key.cache == id)
-            .count() as u64;
+        let resident_entries = self.store.lock().table_keys(self.id).count() as u64;
         PredicateCacheCounters {
             resident_entries,
             scans_observed: load(&self.counters.scans_observed),
@@ -525,9 +742,12 @@ impl PredicateCache {
             hits: load(&self.counters.hits),
             fills: load(&self.counters.fills),
             fills_declined: load(&self.counters.fills_declined),
+            fills_skipped_empty: load(&self.counters.fills_skipped_empty),
             files_decided: load(&self.counters.files_decided),
             inserts: load(&self.counters.inserts),
             write_fills: load(&self.counters.write_fills),
+            rows_evaluated: load(&self.counters.rows_evaluated),
+            rows_reused: load(&self.counters.rows_reused),
         }
     }
 
@@ -541,74 +761,196 @@ impl PredicateCache {
         let Some(predicate) = predicate else {
             return Vec::new();
         };
-        let mut candidates: Vec<AdmittedConjunct> = Vec::new();
+        let mut candidates: Vec<(&PhysicalExprRef, Vec<Arc<ConjunctKey>>)> = Vec::new();
         for conjunct in split_conjunction(predicate) {
-            let Some(columns) = cacheable_columns(conjunct, file_schema) else {
+            if candidates.iter().any(|(seen, _)| *seen == conjunct) {
                 continue;
-            };
-            let key = Arc::new(ConjunctKey {
-                conjunct: Arc::clone(conjunct),
-                columns,
-            });
-            if !candidates.iter().any(|candidate| candidate.key == key) {
-                candidates.push(AdmittedConjunct {
-                    conjunct: Arc::clone(conjunct),
-                    key,
-                });
+            }
+            if let Some(branches) = cacheable_branches(conjunct, file_schema) {
+                candidates.push((conjunct, branches));
             }
         }
         if candidates.is_empty() {
-            return candidates;
+            return Vec::new();
         }
         self.counters.scans_observed.fetch_add(1, Ordering::Relaxed);
-        let admitted: Vec<AdmittedConjunct> = {
+        let mut forgotten: Vec<u64> = Vec::new();
+        // One scan is one use of a key, however many of its conjuncts hold it.
+        let mut ids: HashMap<&Arc<ConjunctKey>, Option<u64>> = HashMap::new();
+        {
             let mut seen = self.seen.lock();
-            candidates
-                .into_iter()
-                .filter(|candidate| seen.record(&candidate.key, file_schema) >= ADMIT_AFTER_SCANS)
-                .collect()
-        };
+            for key in candidates.iter().flat_map(|(_, branches)| branches) {
+                ids.entry(key).or_insert_with(|| {
+                    let (scans, id, gone) = seen.record(key, file_schema);
+                    forgotten.extend(gone);
+                    (scans >= ADMIT_AFTER_SCANS).then_some(id)
+                });
+            }
+        }
+        if !forgotten.is_empty() {
+            // No caller asks for a forgotten conjunct until it is admitted again.
+            let abandoned = self
+                .fills
+                .lock()
+                .remove_parked(|key| forgotten.contains(&key.conjunct));
+            drop(abandoned);
+        }
         self.counters
             .conjuncts_admitted
-            .fetch_add(admitted.len() as u64, Ordering::Relaxed);
-        admitted
+            .fetch_add(ids.values().flatten().count() as u64, Ordering::Relaxed);
+        candidates
+            .iter()
+            .map(|(conjunct, branches)| AdmittedConjunct {
+                conjunct: Arc::clone(conjunct),
+                branches: branches
+                    .iter()
+                    .map(|key| Branch {
+                        expr: Arc::clone(&key.conjunct),
+                        columns: key.columns.clone(),
+                        id: ids.get(key).copied().flatten(),
+                    })
+                    .collect(),
+            })
+            .filter(|conjunct| conjunct.branches.iter().any(|branch| branch.id.is_some()))
+            .collect()
     }
 
-    /// The positions of `file` where `admitted` is TRUE: the cached entry, or
-    /// one evaluation of the whole file shared by every split and query that
-    /// asks while it runs. `None` when the conjunct cannot be evaluated in the
-    /// scan; the file is then read with the conjunct in its filter.
-    async fn positions(
-        &self,
+    /// The key of the entry for the conjunct or branch tracked under `id` in
+    /// the file named `name` of `size` bytes.
+    fn entry_key(&self, name: &Arc<str>, size: u64, id: u64) -> EntryKey {
+        EntryKey {
+            cache: self.id,
+            name: Arc::clone(name),
+            size,
+            conjunct: id,
+        }
+    }
+
+    /// The rows of `file` where `conjunct` is TRUE, when a complete answer for
+    /// each of its branches is cached. Only that can remove the conjunct from
+    /// the scan. Otherwise let the ordinary filter reuse and extend the rows
+    /// each branch covers.
+    fn observe_file(
+        self: &Arc<Self>,
         file: &PartitionedFile,
-        admitted: &AdmittedConjunct,
+        name: &Arc<str>,
+        conjunct: &AdmittedConjunct,
+    ) -> Option<Arc<RoaringTreemap>> {
+        // A branch not admitted yet has no entry, and keeps none.
+        let entries: Vec<Option<(EntryKey, Option<CachedRows>)>> = {
+            let mut store = self.store.lock();
+            conjunct
+                .branches
+                .iter()
+                .map(|branch| {
+                    let key = self.entry_key(name, file.object_meta.size, branch.id?);
+                    let rows = store.get(&key);
+                    Some((key, rows))
+                })
+                .collect()
+        };
+        let complete: Option<Vec<&Arc<RoaringTreemap>>> = entries
+            .iter()
+            .map(|entry| match entry {
+                Some((_, Some(rows))) if rows.is_complete() => Some(&rows.matches),
+                _ => None,
+            })
+            .collect();
+        if let Some(branches) = complete {
+            self.counters
+                .hits
+                .fetch_add(branches.len() as u64, Ordering::Relaxed);
+            return union(&branches);
+        }
+        let terms = conjunct
+            .branches
+            .iter()
+            .zip(entries)
+            .map(|(branch, entry)| {
+                let Some((key, rows)) = entry else {
+                    return CachedTerm {
+                        term: Arc::clone(&branch.expr),
+                        known: None,
+                        record: None,
+                    };
+                };
+                self.counters.scan_fills.fetch_add(1, Ordering::Relaxed);
+                let accumulator = ScanFill {
+                    cache: Arc::clone(self),
+                    key,
+                    pending: Mutex::default(),
+                };
+                CachedTerm {
+                    term: Arc::clone(&branch.expr),
+                    known: rows.map(|rows| KnownRows {
+                        covered: rows.covered,
+                        matches: rows.matches,
+                    }),
+                    record: Some(Arc::new(move |row_count, reused, covered, matches| {
+                        let counters = &accumulator.cache.counters;
+                        if reused != 0 {
+                            counters.rows_reused.fetch_add(reused, Ordering::Relaxed);
+                        }
+                        if !covered.is_empty() {
+                            counters
+                                .rows_evaluated
+                                .fetch_add(covered.len(), Ordering::Relaxed);
+                            accumulator.add(row_count, covered, matches);
+                        }
+                    })),
+                }
+            })
+            .collect();
+        VortexAccessPlan::cache_conjunct(file, &conjunct.conjunct, terms);
+        None
+    }
+
+    /// The cached positions under `key`, if the store holds them.
+    fn cached(&self, key: &EntryKey) -> Option<Arc<RoaringTreemap>> {
+        let positions = self
+            .store
+            .lock()
+            .get(key)
+            .and_then(CachedRows::into_complete);
+        if positions.is_some() {
+            self.counters.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        positions
+    }
+
+    /// The positions of `file` where `conjunct` is TRUE, for a file open that
+    /// [`Self::cached`] did not answer under `key`: one evaluation of the whole
+    /// file shared by every split and query that asks while it runs, and
+    /// resumed by the next one to ask if they all leave first. `None` when the
+    /// conjunct cannot be evaluated in the scan; the file is then read with the
+    /// conjunct in its filter.
+    async fn fill(
+        &self,
+        key: EntryKey,
+        file: &PartitionedFile,
+        conjunct: &PhysicalExprRef,
         evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<RoaringTreemap>> {
-        let key = EntryKey {
-            cache: self.id,
-            name: Arc::from(file_name(&file.object_meta.location)),
-            size: file.object_meta.size,
-            conjunct: Arc::clone(&admitted.key),
-        };
-        if let Some(positions) = self.store.lock().get(&key) {
-            self.counters.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(positions);
-        }
-        let shared_fill = {
+        let (shared, abandoned) = {
             let mut in_flight = self.fills.lock();
-            if let Some(running) = in_flight.get(&key) {
-                running.clone()
-            } else if let Some(positions) = self.store.lock().get(&key) {
-                // Published between the lookup above and taking the lock.
+            if let Some((_, running)) = in_flight.running.get(&key) {
+                (running.clone(), Vec::new())
+            } else if let Some(positions) = self
+                .store
+                .lock()
+                .get(&key)
+                .and_then(CachedRows::into_complete)
+            {
+                // Published between the caller's lookup and taking the lock.
                 self.counters.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(positions);
             } else {
                 let evaluator = Arc::clone(evaluator);
-                let conjunct = Arc::clone(&admitted.conjunct);
+                let conjunct = Arc::clone(conjunct);
                 let location = file.object_meta.location.clone();
                 let evaluation = async move {
                     match evaluator.true_positions(&conjunct).await {
-                        Ok(positions) => positions.map(Arc::new),
+                        Ok(positions) => positions.as_ref().map(stored),
                         Err(error) => {
                             tracing::debug!(
                                 file = %location,
@@ -624,10 +966,13 @@ impl PredicateCache {
                 .shared();
                 in_flight.insert(key.clone(), evaluation.clone());
                 self.counters.fills.fetch_add(1, Ordering::Relaxed);
-                evaluation
+                (evaluation, in_flight.trim_parked())
             }
         };
-        let positions = shared_fill.clone().await;
+        drop(abandoned);
+        // `shared` is held until the answer is published, so the finished fill
+        // never looks abandoned to another caller's trim in between.
+        let evaluated = shared.clone().await;
         // The first waiter to finish publishes the answer and retires the fill,
         // in that order and under the fills lock, so no caller can find neither
         // the entry nor the fill and evaluate the file again. A fill started
@@ -635,12 +980,17 @@ impl PredicateCache {
         {
             let mut in_flight = self.fills.lock();
             if in_flight
+                .running
                 .get(&key)
-                .is_some_and(|current| current.ptr_eq(&shared_fill))
+                .is_some_and(|(_, current)| current.ptr_eq(&shared))
             {
-                match positions.as_ref() {
-                    Some(positions) => {
-                        if self.store.lock().insert(key.clone(), Arc::clone(positions)) {
+                match &evaluated {
+                    Some((positions, bytes)) => {
+                        if self.store.lock().insert(
+                            key.clone(),
+                            CachedRows::complete(Arc::clone(positions)),
+                            *bytes,
+                        ) {
                             self.counters.inserts.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -648,10 +998,10 @@ impl PredicateCache {
                         self.counters.fills_declined.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                in_flight.remove(&key);
+                in_flight.running.remove(&key);
             }
         }
-        positions
+        evaluated.map(|(positions, _)| positions)
     }
 }
 
@@ -663,13 +1013,8 @@ impl PredicateCache {
     /// Steady-state queries under ingest then find every new file, and every
     /// file compaction writes, already answered.
     pub(crate) fn write_observer(self: &Arc<Self>) -> Option<Arc<dyn VortexWriteObserver>> {
-        let conjuncts: Vec<WriteConjunct> = self
-            .seen
-            .lock()
-            .for_writes()
-            .into_iter()
-            .map(|(key, schema)| WriteConjunct { key, schema })
-            .collect();
+        self.eager.get()?;
+        let conjuncts: Vec<WriteConjunct> = self.seen.lock().for_writes();
         (!conjuncts.is_empty()).then(|| {
             Arc::new(PredicateCacheWriteObserver {
                 cache: Arc::clone(self),
@@ -681,7 +1026,9 @@ impl PredicateCache {
 }
 
 struct WriteConjunct {
-    key: Arc<ConjunctKey>,
+    /// The id the table tracks the conjunct under.
+    id: u64,
+    conjunct: PhysicalExprRef,
     /// The schema the conjunct's columns index into.
     schema: Arc<Schema>,
 }
@@ -713,7 +1060,7 @@ impl PredicateCacheWriteObserver {
     ) -> datafusion_common::Result<Vec<usize>> {
         let adapter = DefaultPhysicalExprAdapterFactory
             .create(Arc::clone(&conjunct.schema), batch.schema())?;
-        let expr = adapter.rewrite(Arc::clone(&conjunct.key.conjunct))?;
+        let expr = adapter.rewrite(Arc::clone(&conjunct.conjunct))?;
         let values = expr.evaluate(batch)?.into_array(batch.num_rows())?;
         let values = values
             .as_any()
@@ -721,7 +1068,7 @@ impl PredicateCacheWriteObserver {
             .ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(
                     "predicate {} did not evaluate to booleans",
-                    conjunct.key.conjunct
+                    conjunct.conjunct
                 ))
             })?;
         let truth = match values.nulls() {
@@ -742,7 +1089,7 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
                 Err(error) => {
                     tracing::debug!(
                         file = %file_path,
-                        conjunct = %conjunct.key.conjunct,
+                        conjunct = %conjunct.conjunct,
                         %error,
                         "Predicate cache could not evaluate a conjunct on a written batch; a scan evaluates the file instead"
                     );
@@ -782,18 +1129,24 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
         let Some(positions) = self.files.lock().remove(file_path) else {
             return;
         };
+        let name: Arc<str> = Arc::from(file_name(file_path));
+        let entries: Vec<(EntryKey, (Arc<RoaringTreemap>, usize))> = self
+            .conjuncts
+            .iter()
+            .zip(positions)
+            .filter_map(|(conjunct, positions)| {
+                let key = EntryKey {
+                    cache: self.cache.id,
+                    name: Arc::clone(&name),
+                    size,
+                    conjunct: conjunct.id,
+                };
+                Some((key, stored(&positions?)))
+            })
+            .collect();
         let mut store = self.cache.store.lock();
-        for (conjunct, positions) in self.conjuncts.iter().zip(positions) {
-            let Some(positions) = positions else {
-                continue;
-            };
-            let key = EntryKey {
-                cache: self.cache.id,
-                name: Arc::from(file_name(file_path)),
-                size,
-                conjunct: Arc::clone(&conjunct.key),
-            };
-            if store.insert(key, Arc::new(positions)) {
+        for (key, (positions, bytes)) in entries {
+            if store.insert(key, CachedRows::complete(positions), bytes) {
                 self.cache.counters.inserts.fetch_add(1, Ordering::Relaxed);
                 self.cache
                     .counters
@@ -807,8 +1160,19 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
 /// A conjunct a scan may answer from the cache.
 #[derive(Clone)]
 struct AdmittedConjunct {
+    /// The scan's own conjunct, which it evaluates and marks decided.
     conjunct: PhysicalExprRef,
-    key: Arc<ConjunctKey>,
+    /// The branches of a conjunct that is an `OR`, or else the conjunct alone:
+    /// it is TRUE where any of them is. At least one is admitted.
+    branches: Vec<Branch>,
+}
+
+#[derive(Clone)]
+struct Branch {
+    expr: PhysicalExprRef,
+    columns: Vec<FieldRef>,
+    /// The id the table tracks the branch under, once it is admitted.
+    id: Option<u64>,
 }
 
 /// The predicate cache's view of one table scan: whether the scan's
@@ -867,36 +1231,105 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
         predicate: Option<&PhysicalExprRef>,
         evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<VortexAccessPlan>> {
-        let admitted = Arc::clone(self.scan.admitted.get_or_init(|| {
+        let predicate = predicate?;
+        let admitted = self.scan.admitted.get_or_init(|| {
             self.scan
                 .cache
-                .observe_scan(predicate, &self.file_schema)
+                .observe_scan(Some(predicate), &self.file_schema)
                 .into()
-        }));
+        });
+        if admitted.is_empty() {
+            return None;
+        }
+        let conjuncts = split_conjunction(predicate);
+        let cache = &self.scan.cache;
+        let name: Arc<str> = Arc::from(file_name(&file.object_meta.location));
         let mut selection: Option<RoaringTreemap> = None;
         let mut decided = Vec::with_capacity(admitted.len());
+        let eager = cache.eager.get().is_some();
+        let mut missed = Vec::new();
         for conjunct in admitted.iter() {
-            let Some(positions) = self.scan.cache.positions(file, conjunct, evaluator).await else {
+            // Admission is shared across branches; a selection is sound only
+            // for a top-level conjunct this branch has with the same schema.
+            let mut columns = conjunct.branches.iter().flat_map(|branch| &branch.columns);
+            if !conjuncts.contains(&&conjunct.conjunct)
+                || !columns.all(|field| {
+                    self.file_schema
+                        .field_with_name(field.name())
+                        .is_ok_and(|current| current == field.as_ref())
+                })
+            {
+                continue;
+            }
+            let positions = if eager {
+                // An eager fill evaluates a file for one expression, so an `OR`
+                // stays in the filter.
+                let [Branch { id: Some(id), .. }] = conjunct.branches.as_slice() else {
+                    continue;
+                };
+                let key = cache.entry_key(&name, file.object_meta.size, *id);
+                let Some(positions) = cache.cached(&key) else {
+                    missed.push((key, &conjunct.conjunct));
+                    continue;
+                };
+                positions
+            } else {
+                let Some(positions) = cache.observe_file(file, &name, conjunct) else {
+                    continue;
+                };
+                positions
+            };
+            selection = Some(intersect(selection.take(), &positions));
+            decided.push(Arc::clone(&conjunct.conjunct));
+            if !eager && selection.as_ref().is_some_and(RoaringTreemap::is_empty) {
+                break;
+            }
+        }
+        let mut missed = missed.into_iter();
+        while let Some((key, conjunct)) = missed.next() {
+            if selection.as_ref().is_some_and(RoaringTreemap::is_empty) {
+                cache
+                    .counters
+                    .fills_skipped_empty
+                    .fetch_add(1 + missed.len() as u64, Ordering::Relaxed);
+                break;
+            }
+            let Some(positions) = cache.fill(key, file, conjunct, evaluator).await else {
                 continue;
             };
-            selection = Some(match selection {
-                None => positions.as_ref().clone(),
-                Some(selection) => selection & positions.as_ref(),
-            });
-            decided.push(Arc::clone(&conjunct.conjunct));
+            selection = Some(intersect(selection.take(), &positions));
+            decided.push(Arc::clone(conjunct));
         }
         let selection = selection?;
-        self.scan
-            .cache
-            .counters
-            .files_decided
-            .fetch_add(1, Ordering::Relaxed);
+        cache.counters.files_decided.fetch_add(1, Ordering::Relaxed);
         Some(Arc::new(
             VortexAccessPlan::default()
                 .with_selection(Selection::IncludeRoaring(selection))
                 .with_decided_conjuncts(decided),
         ))
     }
+}
+
+/// The rows of `selection`, or every row when there is none yet, that are in
+/// `positions`.
+fn intersect(selection: Option<RoaringTreemap>, positions: &RoaringTreemap) -> RoaringTreemap {
+    match selection {
+        None => positions.clone(),
+        Some(selection) => selection & positions,
+    }
+}
+
+/// The rows in any of `branches`, or `None` when there are none.
+fn union(branches: &[&Arc<RoaringTreemap>]) -> Option<Arc<RoaringTreemap>> {
+    let (first, rest) = branches.split_first()?;
+    if rest.is_empty() {
+        return Some(Arc::clone(first));
+    }
+    let mut rows = first.as_ref().clone();
+    for branch in rest {
+        rows |= branch.as_ref();
+    }
+    Some(Arc::new(rows))
 }
 
 /// Runs several runtime access plan providers over the same file and reads
@@ -974,6 +1407,27 @@ fn may_hold_cacheable_conjunct(filter: &Expr) -> bool {
 
 fn is_json_get(name: &str) -> bool {
     name.starts_with("json_get")
+}
+
+/// The keys `conjunct` is cached under: its branches when it is an `OR` with
+/// at most [`MAX_BRANCHES`], or else itself. `None` unless each is worth caching.
+fn cacheable_branches(
+    conjunct: &PhysicalExprRef,
+    file_schema: &Schema,
+) -> Option<Vec<Arc<ConjunctKey>>> {
+    let branches = split_disjunction(conjunct);
+    if branches.len() > MAX_BRANCHES {
+        return None;
+    }
+    branches
+        .into_iter()
+        .map(|branch| {
+            Some(Arc::new(ConjunctKey {
+                conjunct: Arc::clone(branch),
+                columns: cacheable_columns(branch, file_schema)?,
+            }))
+        })
+        .collect()
 }
 
 /// The columns `conjunct` reads, when it is worth caching: deterministic,
@@ -1197,6 +1651,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_or_is_cached_by_at_most_eight_expensive_branches_and_never_under_a_not() {
+        let schema = schema();
+        let branches = |expr: &Expr| {
+            cacheable_branches(&physical(expr), &schema).map(|branches| {
+                branches
+                    .iter()
+                    .map(|key| key.conjunct.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let term = |i| col("body").like(lit(format!("%term{i}%")));
+        let eight = (1..8).fold(term(0), |expr, i| expr.or(term(i)));
+        let each: Vec<String> = (0..8).map(|i| physical(&term(i)).to_string()).collect();
+        assert_eq!(branches(&eight), Some(each));
+        assert_eq!(branches(&term(8).or(eight.clone())), None);
+        assert_eq!(branches(&Expr::Not(Box::new(eight))), None);
+        assert_eq!(
+            branches(&term(1).or(term(2).or(col("body").like(lit("prefix%"))))),
+            None
+        );
+        assert_eq!(branches(&term(1).or(term(2).and(term(3)))), None);
+    }
+
+    #[test]
     fn the_key_tells_conjuncts_apart_structurally() {
         let schema = schema();
         let key = |expr: Expr| {
@@ -1226,12 +1704,12 @@ pub(crate) mod tests {
         );
     }
 
-    fn entry(cache: u64, path: &str, conjunct: &Arc<ConjunctKey>) -> EntryKey {
+    fn entry(cache: u64, path: &str) -> EntryKey {
         EntryKey {
             cache,
             name: Arc::from(path),
             size: 1,
-            conjunct: Arc::clone(conjunct),
+            conjunct: 1,
         }
     }
 
@@ -1242,51 +1720,172 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overlapping_masks_promote_only_after_the_last_gap_closes() {
+        let file = entry(1, "a");
+        let store = Mutex::new(Store::new(DEFAULT_BUDGET_BYTES));
+        let add = |covered: &[u64], matches: &[u64]| {
+            assert!(
+                record(
+                    &store,
+                    &file,
+                    8,
+                    covered.iter().copied().collect(),
+                    matches.iter().copied().collect(),
+                )
+                .is_some()
+            );
+        };
+
+        add(&[0, 1, 2, 3], &[1, 3]);
+        let snapshot = store.lock().get(&file).expect("first scan");
+        add(&[1, 2], &[1]);
+        let duplicate = store.lock().get(&file).expect("same rows");
+        assert!(Arc::ptr_eq(&snapshot.matches, &duplicate.matches));
+        add(&[2, 3, 6, 7], &[3, 7]);
+        // Eight evaluations but only six distinct rows. Another open still
+        // holding the first snapshot must see its original pair of bitmaps.
+        let partial = store.lock().get(&file).expect("overlapping scan");
+        assert_eq!(
+            partial.covered.as_deref(),
+            Some(&[0, 1, 2, 3, 6, 7].into_iter().collect())
+        );
+        assert_eq!(*partial.matches, [1, 3, 7].into_iter().collect());
+        assert_eq!(snapshot.covered.as_deref(), Some(&(0..4).collect()));
+        assert_eq!(*snapshot.matches, [1, 3].into_iter().collect());
+        assert_eq!(store.lock().bytes(), partial.bytes());
+
+        // A scan with no hits also contributes coverage.
+        add(&[4, 5], &[]);
+        let complete = store.lock().get(&file).expect("all eight covered");
+        assert_eq!(complete.covered, None);
+        assert_eq!(*complete.matches, [1, 3, 7].into_iter().collect());
+        assert_eq!(store.lock().bytes(), complete.bytes());
+        assert!(store.lock().bytes() < partial.bytes());
+        // A late result from an older open cannot replace the complete answer.
+        add(&[0, 1], &[1]);
+        let late = store.lock().get(&file).expect("late result");
+        assert_eq!(late.covered, None);
+        assert_eq!(late.matches, complete.matches);
+    }
+
+    #[test]
+    fn the_budget_includes_rows_evaluated_even_when_none_matched() {
+        let file = entry(1, "sparse");
+        let covered: RoaringTreemap = (0..1024).step_by(2).collect();
+        let empty = RoaringTreemap::new();
+        let bytes = ENTRY_OVERHEAD_BYTES
+            + FIRST_CONTAINER_BYTES
+            + covered.serialized_size()
+            + empty.serialized_size();
+        let store = Mutex::new(Store::new(bytes));
+        assert_eq!(
+            record(&store, &file, 1024, covered.clone(), empty.clone()),
+            Some(true)
+        );
+        assert_eq!(store.lock().bytes(), bytes);
+        let too_small = Mutex::new(Store::new(bytes - 1));
+        assert_eq!(record(&too_small, &file, 1024, covered, empty), None);
+        assert_eq!(too_small.lock().bytes(), 0);
+        assert!(too_small.lock().get(&file).is_none());
+    }
+
+    #[test]
+    fn a_late_partial_fill_keeps_a_retired_file_first_for_eviction() {
+        let store = Mutex::new(Store::new(DEFAULT_BUDGET_BYTES));
+        let a = entry(1, "a");
+        let b = entry(1, "b");
+        for key in [&a, &b] {
+            assert_eq!(
+                record(&store, key, 10, (0..5).collect(), (0..2).collect()),
+                Some(true)
+            );
+        }
+        store.lock().demote_files(1, &HashSet::from(["b"]));
+        assert_eq!(
+            record(&store, &b, 10, (5..10).collect(), (5..7).collect()),
+            Some(false)
+        );
+        let mut store = store.lock();
+        assert_eq!(store.eviction_order(), [b.clone(), a.clone()]);
+        let one = store.bytes() / 2;
+        store.resize(one);
+        assert!(store.get(&b).is_none());
+        assert!(store.get(&a).is_some());
+    }
+
+    #[test]
     fn the_store_evicts_least_recently_used_entries_to_fit_its_budget() {
-        let conjunct = Arc::new(ConjunctKey {
-            conjunct: physical(&col("body").like(lit("%a%"))),
-            columns: Vec::new(),
-        });
         let one = entry_bytes(&positions(0..10));
         let mut store = Store::new(2 * one);
-        assert!(store.insert(entry(1, "a", &conjunct), positions(0..10)));
-        assert!(store.insert(entry(1, "b", &conjunct), positions(0..10)));
+        assert!(store.insert(entry(1, "a"), CachedRows::complete(positions(0..10)), one));
+        assert!(store.insert(entry(1, "b"), CachedRows::complete(positions(0..10)), one));
         // Touch `a`, so `b` is the least recently used.
-        assert!(store.get(&entry(1, "a", &conjunct)).is_some());
-        assert!(store.insert(entry(1, "c", &conjunct), positions(0..10)));
-        assert!(store.get(&entry(1, "a", &conjunct)).is_some());
-        assert!(store.get(&entry(1, "b", &conjunct)).is_none());
-        assert!(store.get(&entry(1, "c", &conjunct)).is_some());
-        assert_eq!(store.evictions, 1);
-        assert_eq!(store.bytes, 2 * one);
+        assert!(store.get(&entry(1, "a")).is_some());
+        assert!(store.insert(entry(1, "c"), CachedRows::complete(positions(0..10)), one));
+        assert!(store.get(&entry(1, "a")).is_some());
+        assert!(store.get(&entry(1, "b")).is_none());
+        assert!(store.get(&entry(1, "c")).is_some());
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.bytes(), 2 * one);
 
-        store.retain(|key| key.name.as_ref() != "a");
-        assert!(store.get(&entry(1, "a", &conjunct)).is_none());
-        assert_eq!(store.bytes, one);
+        store.resize(one);
+        assert!(store.get(&entry(1, "a")).is_none());
+        assert!(store.get(&entry(1, "c")).is_some());
+        assert_eq!(store.bytes(), one);
 
         let mut tiny = Store::new(one - 1);
         assert!(
-            !tiny.insert(entry(1, "a", &conjunct), positions(0..10)),
+            !tiny.insert(entry(1, "a"), CachedRows::complete(positions(0..10)), one),
             "an entry larger than the budget is not kept"
         );
-        assert_eq!(tiny.bytes, 0);
+        assert_eq!(tiny.bytes(), 0);
+    }
+
+    #[test]
+    fn a_full_store_evicts_retired_entries_before_any_other() {
+        let one = entry_bytes(&positions(0..10));
+        let mut store = Store::new(2 * one);
+        assert!(store.insert(entry(1, "a"), CachedRows::complete(positions(0..10)), one));
+        assert!(store.insert(entry(1, "b"), CachedRows::complete(positions(0..10)), one));
+        store.demote_files(1, &HashSet::from(["b"]));
+        assert!(store.insert(entry(1, "c"), CachedRows::complete(positions(0..10)), one));
+        assert!(
+            store.get(&entry(1, "b")).is_none(),
+            "the demoted entry went first"
+        );
+        assert!(store.get(&entry(1, "a")).is_some());
+        assert!(store.get(&entry(1, "c")).is_some());
+        assert_eq!((store.len(), store.bytes()), (2, 2 * one));
     }
 
     #[test]
     fn retiring_a_path_makes_its_entries_the_first_evicted() {
-        let cache = PredicateCache::default();
-        let conjunct = Arc::new(ConjunctKey {
-            conjunct: physical(&col("body").like(lit("%a%"))),
-            columns: Vec::new(),
-        });
+        // A store of its own, since the test reads the whole store's order.
+        let cache = PredicateCache {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            store: Box::leak(Box::new(Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)))),
+            seen: Mutex::default(),
+            eager: OnceLock::new(),
+            fills: Mutex::default(),
+            counters: Counters::default(),
+        };
         let other_table = cache.id + 1_000_000;
         {
             let mut store = cache.store.lock();
             for name in ["a.vortex", "b.vortex"] {
-                assert!(store.insert(entry(cache.id, name, &conjunct), positions(0..4)));
+                assert!(store.insert(
+                    entry(cache.id, name),
+                    CachedRows::complete(positions(0..4)),
+                    1
+                ));
             }
             // Another table's file of the same name is not this table's to retire.
-            assert!(store.insert(entry(other_table, "a.vortex", &conjunct), positions(0..4)));
+            assert!(store.insert(
+                entry(other_table, "a.vortex"),
+                CachedRows::complete(positions(0..4)),
+                1
+            ));
+            assert!(store.get(&entry(cache.id, "a.vortex")).is_some());
         }
         // A sweep unlinked the file's old name; another directory may still hold it.
         cache.retire([&Path::from("table/snapshot/a.vortex")]);
@@ -1299,8 +1898,8 @@ pub(crate) mod tests {
         let mut store = cache.store.lock();
         // `a` was used after `b`, yet the retirement put it first in line.
         let order: Vec<(u64, String)> = store
-            .recency
-            .values()
+            .eviction_order()
+            .into_iter()
             .map(|key| (key.cache, key.name.to_string()))
             .collect();
         assert_eq!(
@@ -1312,35 +1911,211 @@ pub(crate) mod tests {
             ]
         );
         // A use moves it back behind the entries used before it.
-        assert!(store.get(&entry(cache.id, "a.vortex", &conjunct)).is_some());
+        assert!(store.get(&entry(cache.id, "a.vortex")).is_some());
         let first = store
-            .recency
-            .values()
-            .next()
+            .eviction_order()
+            .first()
             .map(|key| key.name.to_string());
         assert_eq!(first.as_deref(), Some("b.vortex"));
-        store.retain(|key| key.cache != other_table);
     }
 
-    #[test]
-    fn a_full_store_evicts_retired_entries_before_any_other() {
-        let conjunct = Arc::new(ConjunctKey {
-            conjunct: physical(&col("body").like(lit("%a%"))),
-            columns: Vec::new(),
-        });
-        let one = entry_bytes(&positions(0..10));
-        let mut store = Store::new(2 * one);
-        assert!(store.insert(entry(1, "a", &conjunct), positions(0..10)));
-        assert!(store.insert(entry(1, "b", &conjunct), positions(0..10)));
-        store.demote(&entry(1, "b", &conjunct));
-        assert!(store.insert(entry(1, "c", &conjunct), positions(0..10)));
+    /// An evaluator whose answer never comes, so a fill stays unfinished.
+    fn stalled_evaluator() -> Arc<dyn VortexConjunctEvaluator> {
+        struct Stalled;
+        #[async_trait]
+        impl VortexConjunctEvaluator for Stalled {
+            async fn true_positions(
+                &self,
+                _conjunct: &PhysicalExprRef,
+            ) -> DFResult<Option<RoaringTreemap>> {
+                std::future::pending().await
+            }
+        }
+        Arc::new(Stalled)
+    }
+
+    fn like(pattern: &str) -> PhysicalExprRef {
+        physical(&col("body").like(lit(pattern)))
+    }
+
+    /// The id of `body LIKE pattern`, scanned twice so that `cache` admits it.
+    fn admit(cache: &PredicateCache, pattern: &str) -> u64 {
+        let schema = Arc::new(schema());
+        assert!(cache.observe_scan(Some(&like(pattern)), &schema).is_empty());
+        let admitted = cache.observe_scan(Some(&like(pattern)), &schema);
+        assert_eq!(admitted.len(), 1, "admitted on its second scan");
+        admitted[0].branches[0].id.expect("admitted")
+    }
+
+    /// Starts the fill of the conjunct tracked under `id` over the file `name`.
+    /// The returned future is its caller: dropping it leaves the fill parked.
+    fn start_fill<'a>(
+        cache: &'a PredicateCache,
+        name: &str,
+        id: u64,
+        evaluator: &'a Arc<dyn VortexConjunctEvaluator>,
+    ) -> BoxFuture<'a, Option<Arc<RoaringTreemap>>> {
+        let key = cache.entry_key(&Arc::from(name), 1, id);
+        let file = PartitionedFile::new(name.to_string(), 1);
+        let mut caller =
+            async move { cache.fill(key, &file, &like("%a%"), evaluator).await }.boxed();
         assert!(
-            store.get(&entry(1, "b", &conjunct)).is_none(),
-            "the demoted entry went first"
+            (&mut caller).now_or_never().is_none(),
+            "the fill is stalled"
         );
-        assert!(store.get(&entry(1, "a", &conjunct)).is_some());
-        assert!(store.get(&entry(1, "c", &conjunct)).is_some());
-        assert_eq!((store.evictions, store.bytes), (1, 2 * one));
+        caller
+    }
+
+    fn parked_files(cache: &PredicateCache) -> Vec<String> {
+        let mut names: Vec<String> = cache
+            .fills
+            .lock()
+            .running
+            .iter()
+            .filter(|(_, (_, fill))| parked(fill))
+            .map(|(key, _)| key.name.to_string())
+            .collect();
+        names.sort_by_key(|name| name.trim_end_matches(".vortex").parse::<u32>().ok());
+        names
+    }
+
+    /// A new fill leaves its table the newest [`MAX_PARKED_FILLS`] abandoned
+    /// fills, and never drops a fill a caller awaits, however old.
+    #[test]
+    fn a_new_fill_keeps_the_sixteen_newest_abandoned_fills() {
+        let cache = PredicateCache::default();
+        let evaluator = stalled_evaluator();
+        let admitted = admit(&cache, "%a%");
+        let oldest = start_fill(&cache, "0.vortex", admitted, &evaluator);
+        for file in 1..=20 {
+            drop(start_fill(
+                &cache,
+                &format!("{file}.vortex"),
+                admitted,
+                &evaluator,
+            ));
+        }
+        let newest = start_fill(&cache, "21.vortex", admitted, &evaluator);
+        let kept: Vec<String> = (5..=20).map(|file| format!("{file}.vortex")).collect();
+        assert_eq!(parked_files(&cache), kept);
+        assert_eq!(
+            cache.fill_waiters("0.vortex"),
+            2,
+            "an awaited fill is kept, its caller holding two handles"
+        );
+        assert_eq!(cache.pending_fills(), MAX_PARKED_FILLS + 2);
+        drop((oldest, newest));
+    }
+
+    /// When admission forgets a conjunct, the table drops the fills of it that
+    /// no caller awaits, and keeps the others.
+    #[test]
+    fn forgetting_a_conjunct_drops_its_abandoned_fills() {
+        let cache = PredicateCache::default();
+        let schema = Arc::new(schema());
+        let evaluator = stalled_evaluator();
+        let old = admit(&cache, "%old%");
+        drop(start_fill(&cache, "1.vortex", old, &evaluator));
+        let new = admit(&cache, "%new%");
+        drop(start_fill(&cache, "2.vortex", new, &evaluator));
+        // Two tracked, so the last of these makes the table forget the oldest.
+        for i in 1..MAX_TRACKED_CONJUNCTS {
+            cache.observe_scan(Some(&like(&format!("%new{i}%"))), &schema);
+        }
+        assert_eq!(
+            parked_files(&cache),
+            vec!["2.vortex".to_string()],
+            "only the forgotten conjunct's fill is dropped"
+        );
+    }
+
+    /// Entries name their conjunct by the id the table tracks it under, so
+    /// they keep no expression alive: those of a forgotten conjunct hold only
+    /// their positions, and a scan after the conjunct is admitted again fills
+    /// its files again.
+    #[test]
+    fn a_forgotten_conjuncts_entries_keep_no_expression_alive() {
+        let cache = PredicateCache::default();
+        let schema = Arc::new(schema());
+        let old = admit(&cache, "%old%");
+        let tracked = Arc::downgrade(cache.seen.lock().seen.keys().next().expect("tracked"));
+        let name: Arc<str> = Arc::from("0.vortex");
+        let (positions, bytes) = stored(&positions(0..4));
+        assert!(cache.store.lock().insert(
+            cache.entry_key(&name, 1, old),
+            CachedRows::complete(positions),
+            bytes
+        ));
+        for i in 0..MAX_TRACKED_CONJUNCTS {
+            cache.observe_scan(Some(&like(&format!("%new{i}%"))), &schema);
+        }
+        assert_eq!(cache.entries().len(), 1, "the entry stays until evicted");
+        assert!(
+            tracked.upgrade().is_none(),
+            "no entry keeps the forgotten conjunct"
+        );
+
+        let again = admit(&cache, "%old%");
+        assert!(
+            cache.cached(&cache.entry_key(&name, 1, again)).is_none(),
+            "a conjunct admitted again fills its files again"
+        );
+    }
+
+    /// Fills keep bitmaps without the spare capacity a bitmap built one
+    /// position at a time holds, which the charge does not count.
+    #[test]
+    fn a_fill_keeps_its_bitmap_without_spare_capacity() {
+        struct Grown;
+        #[async_trait]
+        impl VortexConjunctEvaluator for Grown {
+            async fn true_positions(
+                &self,
+                _conjunct: &PhysicalExprRef,
+            ) -> DFResult<Option<RoaringTreemap>> {
+                let mut bitmap = RoaringTreemap::new();
+                for position in 0..2_049 {
+                    bitmap.insert(2 * position);
+                }
+                Ok(Some(bitmap))
+            }
+        }
+        let spare = |bitmap: &RoaringTreemap| -> u64 {
+            bitmap
+                .bitmaps()
+                .map(|(_, bitmap)| {
+                    let statistics = bitmap.statistics();
+                    // `statistics` counts each array slot as four bytes.
+                    statistics.n_bytes_array_containers
+                        - 4 * u64::from(statistics.n_values_array_containers)
+                })
+                .sum()
+        };
+        let evaluator: Arc<dyn VortexConjunctEvaluator> = Arc::new(Grown);
+        let grown = evaluator
+            .true_positions(&like("%a%"))
+            .now_or_never()
+            .expect("ready")
+            .expect("evaluated")
+            .expect("positions");
+        assert!(
+            spare(&grown) > 0,
+            "precondition: the evaluated bitmap has spare capacity"
+        );
+
+        let cache = PredicateCache::default();
+        let admitted = admit(&cache, "%a%");
+        let key = cache.entry_key(&Arc::from("0.vortex"), 1, admitted);
+        let file = PartitionedFile::new("0.vortex".to_string(), 1);
+        let filled = cache
+            .fill(key.clone(), &file, &like("%a%"), &evaluator)
+            .now_or_never()
+            .expect("ready")
+            .expect("filled");
+        let kept = cache.cached(&key).expect("published");
+        assert!(Arc::ptr_eq(&filled, &kept));
+        assert_eq!(kept.len(), 2_049);
+        assert_eq!(spare(&kept), 0);
     }
 
     #[test]

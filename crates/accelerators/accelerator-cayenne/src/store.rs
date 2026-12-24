@@ -21,18 +21,22 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
 use cayenne::CayenneTransaction;
-use cayenne::{CayenneStagedAppend, CayenneTableProvider};
+use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
+    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+
+use crate::CayenneAccelerator;
 
 #[derive(Debug)]
 pub struct CayenneStore(pub Arc<CayenneTableProvider>);
@@ -69,6 +73,14 @@ impl AcceleratedStore for CayenneStore {
         self.0.refuses_work_until_reload()
     }
 
+    fn reload_after_failed_change(&self) -> bool {
+        self.0.reload_after_failed_change()
+    }
+
+    async fn settle_before_replacement(&self) -> bool {
+        self.0.settle_before_replacement().await
+    }
+
     async fn begin_staged_append(
         &self,
         data: SendableRecordBatchStream,
@@ -80,6 +92,72 @@ impl AcceleratedStore for CayenneStore {
             .await
             .map_err(DataFusionError::from)?;
         Ok(Box::new(CayenneStaged(staged)))
+    }
+
+    fn stages_batches(&self) -> bool {
+        self.0.stages_files()
+    }
+
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
+        self.0.staged_rows_bound().map(|bound| StagedRowsBound {
+            max_rows: bound.max_rows,
+            max_bytes: bound.max_bytes,
+        })
+    }
+
+    async fn stage_batch(
+        &self,
+        data: SendableRecordBatchStream,
+        slice: &str,
+        number: u64,
+        stage_as: StageBatchAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch, BoxError> {
+        let batch = self
+            .0
+            .stage_append(
+                data,
+                cayenne::provider::StagedBatchId {
+                    slice: slice.to_string(),
+                    number,
+                },
+                match stage_as {
+                    StageBatchAs::EngineChoice => cayenne::provider::StageAs::RowsWhenSmall,
+                    StageBatchAs::Rows => cayenne::provider::StageAs::Rows,
+                    StageBatchAs::Files => cayenne::provider::StageAs::Files,
+                },
+                max_rows_bytes,
+            )
+            .await?;
+        let form = if batch.inline.is_some() {
+            StagedBatchForm::Rows
+        } else {
+            StagedBatchForm::Files
+        };
+        Ok(StagedBatch {
+            bytes: batch.encode(),
+            form,
+        })
+    }
+
+    async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
+        let committed = match cayenne::provider::StagedBatch::decode(batch) {
+            Ok(batch) => self.0.commit_staged_files(batch).await,
+            Err(error) => Err(error),
+        };
+        // A table that handed the dataset over to its replacement refuses
+        // the batch before anything changed, and for nothing about the
+        // batch: sent again as it is, it commits through the replacement
+        // once that is the table the dataset's batches reach. So its sender
+        // is told to send it again, not to stage its rows again.
+        if matches!(
+            committed,
+            Err(cayenne::provider::Error::WriteConflict { .. })
+        ) && self.0.is_handed_over()
+        {
+            return Ok(PublishOutcome::NotPublisher);
+        }
+        staged_batch_outcome(committed)
     }
 
     fn is_durable_write_back(&self) -> bool {
@@ -131,6 +209,34 @@ impl AcceleratedStore for CayenneStore {
         self.0.table_schema()
     }
 
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError> {
+        // The table stores what the engine makes of each source type: a type it cannot
+        // store is mapped, dropped or refused as the dataset says, as when the table was
+        // created and as registration evolves it.
+        let evolved = transform_schema_for_vortex(
+            plan.evolved_schema.as_ref(),
+            CayenneAccelerator::get_unsupported_type_action(source),
+        )?;
+        // The guard on key and partition columns is applied again by the live evolution.
+        let context = EvolutionContext {
+            constraint_columns: &[],
+        };
+        match classify(&self.0.table_schema(), &evolved, &context) {
+            SchemaEvolution::Identical => Ok(()),
+            SchemaEvolution::Widening(plan) => {
+                self.0.evolve_schema_live(&plan).await?;
+                Ok(())
+            }
+            SchemaEvolution::Incompatible { reason } => Err(Box::new(DataFusionError::Plan(
+                format!("the stored types cannot be widened in place: {reason}"),
+            ))),
+        }
+    }
+
     fn runtime_env(&self) -> Arc<RuntimeEnv> {
         self.0.runtime_env()
     }
@@ -169,6 +275,45 @@ impl AcceleratedStore for CayenneStore {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+}
+
+/// A staged batch's commit as the runtime reports it: the refusals that
+/// commit nothing are definite (a batch ahead of its slice's predecessors
+/// commits once they have), and any other error leaves the outcome unknown
+/// to the sender, which sends the batch again.
+fn staged_batch_outcome(
+    committed: cayenne::provider::Result<cayenne::provider::StagedCommit>,
+) -> Result<PublishOutcome, BoxError> {
+    use cayenne::provider::{Error, StagedCommit};
+    match committed {
+        Ok(StagedCommit::Committed { rows }) => Ok(PublishOutcome::Committed { rows }),
+        Ok(StagedCommit::AlreadyCommitted { position }) => {
+            Ok(PublishOutcome::AlreadyCommitted { position })
+        }
+        Err(Error::StagedBatchNotPublisher { .. }) => Ok(PublishOutcome::NotPublisher),
+        Err(error @ Error::StagedBatchOutOfOrder { position, .. }) => {
+            Ok(PublishOutcome::OutOfOrder {
+                position,
+                reason: error.to_string(),
+            })
+        }
+        // Definite: refused before any record was sent. The files the batch
+        // was staged against changed (a write conflict) or its schema no
+        // longer fits, so the sender stages its rows again.
+        Err(error @ (Error::StagedBatchConflict { .. } | Error::WriteConflict { .. })) => {
+            Ok(PublishOutcome::Conflict {
+                reason: error.to_string(),
+            })
+        }
+        Err(
+            error @ (Error::StagedAppendUnsupported { .. }
+            | Error::StagedBatchRefused { .. }
+            | Error::StagedBatchUndecodable { .. }),
+        ) => Ok(PublishOutcome::Refused {
+            reason: error.to_string(),
+        }),
+        Err(error) => Err(Box::new(error)),
     }
 }
 
@@ -298,5 +443,50 @@ impl data_accelerator_api::MetadataSchema for CayenneMetadataSchema {
             !metadata.primary_key.is_empty(),
             metadata.on_conflict.is_some(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cayenne::provider::Error;
+
+    /// A sender stages its rows again only on a definite conflict, and sends
+    /// the same batch again only when the outcome is unknown: a conflict read
+    /// as unknown would resend files that may no longer be held, and an
+    /// unknown outcome read as a conflict would stage rows that may have
+    /// committed a second time.
+    #[test]
+    fn only_a_refusal_before_the_record_is_a_conflict() {
+        let conflict = Error::StagedBatchConflict {
+            table: "t".to_string(),
+            rows: 2,
+            reason: "its files' statistics are not for the dataset's current schema".to_string(),
+        };
+        assert!(matches!(
+            staged_batch_outcome(Err(conflict)),
+            Ok(PublishOutcome::Conflict { reason }) if reason.contains("current schema")
+        ));
+        assert!(matches!(
+            staged_batch_outcome(Err(Error::WriteConflict {
+                table: "t".to_string()
+            })),
+            Ok(PublishOutcome::Conflict { .. })
+        ));
+        assert!(matches!(
+            staged_batch_outcome(Err(Error::StagedBatchRefused {
+                table: "t".to_string(),
+                rows: 2,
+                reason: "its file 'a' is already part of the dataset".to_string(),
+            })),
+            Ok(PublishOutcome::Refused { .. })
+        ));
+        assert!(
+            staged_batch_outcome(Err(Error::StagedCommitStopped {
+                table: "t".to_string()
+            }))
+            .is_err(),
+            "a commit that stopped mid-way leaves its outcome unknown"
+        );
     }
 }
