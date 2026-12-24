@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `8fb255e90e5486a95636cc172941b963fb988223` | `spiceai-55` |
+| [datafusion](#datafusion) | `77a297bacc898258fa82af3cb18c60a82daf5e65` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `84add30d561f03c48036a5f3227bb50ba6c802dc` | `spiceai-55` |
+| [vortex](#vortex) | `259d61193605d9ce65141ab20e46dbbb3a08ea6b` | `spiceai-55` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -181,6 +181,10 @@ The fork's `vortex-datafusion` is upstream's unmodified from `0.93.0`, and the
 fork's session-stored `WriteStrategyBuilder` (#6) is dropped:
 `VortexFormat::with_write_strategy` carries Cayenne's strategy explicitly.
 
+The pin's move to spiceai/vortex#115 changes only the OnPair encoding and the fork's own
+ledger, so every row below is still present at the new revision; it adds one row, the
+OnPair `LIKE` kernel backported from upstream `0.94.0`.
+
 Fork PR #33, which made the sink honour `target_file_size_mb`, is one of those
 vendored patches — it touches `vortex-datafusion` and nothing else — so it has no
 row here. Its behaviour is covered where the code lives, by
@@ -217,6 +221,7 @@ row here. Its behaviour is covered where the code lives, by
 | Exact default footer min/max for `Utf8`/`Binary` columns that fit the default byte bound, bounded (`Inexact`) otherwise (spiceai/vortex#110) | Footer min/max of every string column read back `Inexact`, so `footer_statistics` never reports an exact bound and `MIN`/`MAX` over short strings cannot be answered from file statistics | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_short_string_columns_footer_min_max_are_exact` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
 | A completed static file-statistics proof is reused without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`; spiceai/vortex#114). A polled pruning future caches the proof. Later requests reuse a completed static proof, and validate the child's mask length when the file may contain matches | Every pruning request otherwise builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_cached_file_statistics_proof_prunes_without_polling`, which checks that the second mask for the out-of-range filter is ready before polling and that the in-range filter still receives an all-true mask |
+| `LIKE` on OnPair-compressed strings runs on the codes (`vortex-onpair` `compute/like.rs`; spiceai/vortex#115, backported from upstream vortex-data/vortex#11501, which ships from `0.94.0`, so the row goes at the next upstream merge) | `LIKE '%term%'` on an OnPair string column, such as a log body, decompresses every value again before matching; under ingest load the six `LIKE` queries of a log mix ran at about twice the CPU, and query p99 rose from 6.1 s to 11.2 s | silent (perf) | **GAP** — a perf-only row; the fork's `cargo test -p vortex-onpair --lib compute::like` checks its results against the decompressing path |
 
 ## datafusion
 
@@ -308,8 +313,14 @@ sqllogictest for a partitioned TopK over a `UNION ALL` whose arms tag their rows
 keeps the cast of `round`'s first argument when the PostgreSQL dialect makes it a `numeric`; and #346
 names the derived tables of a plan decoded from Substrait on every dialect, not only on one that
 requires a derived-table alias, and keeps the name off a relation beside the derived table and off a
-column a field access reads. None changes a manifest. The pin is #346's merge commit
-(`8fb255e90e5486a95636cc172941b963fb988223`).
+column a field access reads. None changes a manifest. On top of #346, #347 takes the parts of
+apache/datafusion#26836, apache/datafusion#26747 and apache/datafusion#26459 that drop the constants of a
+side that an outer join pads with NULLs; #348 backports five fixes for sorts around limits, offsets and
+merges (apache/datafusion#24932, apache/datafusion#25408, apache/datafusion#26654,
+apache/datafusion#27060, apache/datafusion#26763); and #349 backports apache/datafusion#25053, which stops
+a join from claiming the order of both its inputs. On top of #349, #350 rounds a timestamp literal by
+operator when a comparison is rewritten to the column's unit. None changes a manifest. The pin is
+#350's merge commit (`77a297bacc898258fa82af3cb18c60a82daf5e65`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -494,6 +505,10 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | A spilling `RepartitionExec` whose spill pool holds two open files reads whichever file has the next batch (`SpillPoolReader` in `physical-plan/src/spill/spill_pool.rs`; backport of apache/datafusion#24891; spiceai/datafusion#326) | When two input tasks spill to one output partition at once, the reader waits on the oldest file for a batch that sits in the newer one, and the writers wait for the reader: the query or Cayenne compaction pass never finishes and returns no error, and the refreshes queued behind a compaction pass stop with it | silent (hang) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_spilling_repartition_finishes_when_two_inputs_spill_at_once`; in the fork, `memory_limit::repartition_mem_limit` and `spill_pool.rs`'s scenario fuzzer |
 | A file scan that advertises an output ordering reads each partition's own files in order, even when `LimitPushdown` pushes a `SortPreservingMergeExec`'s fetch into it and clears its `preserve_order`: no file work stealing and no Parquet limit pruning for such a scan (`FileScanConfig::preserves_file_order` in `datasource/src/file_scan_config/mod.rs`, read by `create_sibling_state` and the Parquet morselizer; backport of the core of apache/datafusion#26434, in `56.0.0`; spiceai/datafusion#335) | An `ORDER BY ... LIMIT` over a Cayenne table whose files are sorted runs returns rows out of order: a scan partition takes another partition's sorted run from the shared file queue after its own while still advertising its order, and the merge above it emits a smaller key after a larger one ([#17530](https://github.com/spiceai/spiceai/issues/17530)). Over an ordered Parquet table, limit pruning can also skip the row group that holds the smallest matching keys | silent (wrong data) | `crates/cayenne/tests/datafusion_ordered_scan_backport_test.rs::an_ordered_scan_keeps_each_partitions_files_under_a_limit` (in `cayenne`'s `integration` target) for work stealing, and `crates/runtime-datafusion/src/fork_backport_guards.rs::an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit` for limit pruning; in the fork, `file_scan_config::tests::output_ordering_keeps_files_in_order` and the ordered cases in `limit_pruning.slt` |
 | A sort added under a merge or with a `fetch` over more than one partition keeps a sort key that is constant within each partition but differs between partitions (`AcrossPartitions::Heterogeneous`), instead of dropping it like a constant (`ordering_without_constants` in `physical-optimizer/src/utils.rs`, used by `add_sort_above` and `add_sort_above_with_distribution`; backport of apache/datafusion#26455, spiceai/datafusion#338) | `ORDER BY ... LIMIT` over a `UNION ALL` whose arms each tag their rows with a different constant returns rows from the wrong arm: the partitioned TopK sorts on the key without the constant, and all its partitions share one threshold, so the threshold one arm publishes discards the rows another arm needs (apache/datafusion#26454). A query that ranks distinct values above the rest with such a constant returns one value repeated | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm`, and `test/spicescript/union-all-topk-arm-constant.yaml` for multi-file Parquet, federated and in Cayenne; in the fork, the `heterogeneous_const` cases in `topk.slt` and `union_topk_partition_constant.slt` (spiceai/datafusion#340) |
+| A side that a `LEFT`, `RIGHT` or `FULL` join pads with NULLs loses its constants, literals and computed equalities in the join's output (`EquivalenceClass::null_pad` in `physical-expr/src/equivalence/class.rs`), and `CrossJoinExec` describes itself as an `INNER` join; partial backport of apache/datafusion#26836, apache/datafusion#26747 and apache/datafusion#26459, spiceai/datafusion#347 | `ORDER BY` a column that is constant before an outer join (a literal, or `WHERE v = 10`) returns the rows in the order of the other keys, and with a `LIMIT` the wrong rows (#17855) | silent (wrong data) | `test/spicescript/nested-order-by-semantics.yaml`, steps on outer joins; in the fork, `order.slt` |
+| A limit, an offset and a merge keep the sorts they depend on: a fetch is not handed below an operator that cannot pass it on, a sort is not pushed below a `SortPreservingMergeExec`, nor below a limit or an offset unless it refines the sort directly below it, a merge of several partitions keeps only the order of its keys, and a sort below an offset stays when a projection hides its key (`enforce_sorting/sort_pushdown.rs` and `enforce_sorting/mod.rs` in `physical-optimizer`, `sorts/sort_preserving_merge.rs` in `physical-plan`; backports of apache/datafusion#24932, apache/datafusion#25408, apache/datafusion#26654, apache/datafusion#27060 and apache/datafusion#26763, spiceai/datafusion#348) | A query around a subquery with `ORDER BY` and `LIMIT` or `OFFSET` returns rows that should have been skipped, too few rows, or rows in the order of the subquery (#17859, #17860, #17865, #17868) | silent (wrong data) | `test/spicescript/nested-order-by-semantics.yaml`, steps on subqueries; in the fork, `limit.slt` and `order.slt` |
+| A join claims only the order of the input that it keeps, not that order followed by the other input's (`join_equivalence_properties` in `physical-expr/src/equivalence/properties/joins.rs`, `calculate_join_output_ordering` in `physical-plan/src/joins/utils.rs`; backport of apache/datafusion#25053, spiceai/datafusion#349) | `ORDER BY` columns of both sides of a join of two sorted inputs returns the rows of duplicate keys out of order, and with a `LIMIT` the wrong rows (#17861) | silent (wrong data) | `test/spicescript/nested-order-by-semantics.yaml`, steps on joins of sorted inputs; in the fork, `joins.slt` |
+| A comparison between a time column and a literal of finer precision rounds the literal to the column's unit by operator, up for `<` and `>=`, down for `<=` and `>`, and keeps the cast for the others when no value of that unit fits (`try_cast_comparison_literal_to_type` in `expr-common/src/casts.rs`, used by `simplify_expressions/unwrap_cast.rs` in `optimizer` and `simplifier/unwrap_cast.rs` in `physical-expr`; a fix of our own, spiceai/datafusion#350, which apache/datafusion#22906 replaces in DataFusion 56) | `ts < TIMESTAMP '… 00:00:01.0016'` on a millisecond column drops the rows at `00:00:01.001`; `>=`, `=`, `<>` and `IN` return wrong rows too (#17873) | silent (wrong data) | `test/spicescript/timestamp-literal-precision.yaml`; in the fork, `datetime/timestamps.slt` |
 
 ## arrow-rs
 
@@ -1103,7 +1118,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**80 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1266,7 +1281,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism and OnPair `LIKE` on the codes; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
