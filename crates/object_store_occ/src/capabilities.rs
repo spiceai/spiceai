@@ -726,6 +726,23 @@ mod tests {
         }
     }
 
+    /// A stale write that landed is caught even when its answer and the first read of
+    /// what refused its resend are both lost.
+    #[tokio::test]
+    async fn an_accepted_write_is_caught_after_a_cut_read_back() {
+        let store = FaultyStore {
+            ignores_condition_of: Some(4),
+            cuts: vec![(4, Cut::Answered)],
+            // The refused create is read back first.
+            failing_read: Some((2, cut_connection)),
+            ..FaultyStore::default()
+        };
+        let support = probe_conditional_writes(&store, &prefix()).await;
+        assert_eq!(support.create, Enforcement::Enforced, "{support:?}");
+        assert_eq!(support.update, Enforcement::Ignored, "{support:?}");
+        assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+    }
+
     /// A store that refuses to create the probe object at all is reported with its
     /// refusal, not with the missing object the probe then fails to read back.
     #[tokio::test]
