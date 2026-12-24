@@ -65,7 +65,7 @@ fn make_dataset(metric: &str, dir: &Path) -> Dataset {
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Append),
         primary_key: Some("time_unix_nano".to_string()),
         params: Some(Params::from_string_map(HashMap::from([
