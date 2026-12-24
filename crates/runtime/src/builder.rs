@@ -2574,7 +2574,7 @@ mod test {
             cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
         };
 
-        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
             let unset = workload_for(from, None);
             assert!(
                 !unset.uses_cdc_tier() && unset.needs_compaction(),

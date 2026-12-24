@@ -19,9 +19,11 @@ description: >
   the columns it lists. An export that declares another development version,
   or a version that is not one, is refused with 400 before it is decoded, and
   the first refusal is logged, since senders do not retry it. The rows are
-  served after a restart, before any new export. A profiles dataset with its
-  acceleration disabled fails to load with a message naming the fix, and so
-  does one whose `time_column` is no column of the store. A dataset named
+  served after a restart, before any new export, whether the acceleration
+  names `mode: file` or, as the second dataset's, names no mode. A profiles
+  dataset with its acceleration disabled fails to load with a message naming
+  the fix, and so does one whose `time_column` is no column of the store. A
+  dataset named
   `"Mixed"` stores an export, and `mixed`, another table without write
   access, stores none of it; a dataset named `"Staged"` is written on the
   path its own acceleration takes, whatever a table `staged` takes. The
@@ -59,7 +61,9 @@ spicepod:
       time_column: timestamp
       time_format: timestamptz
       columns: [{ name: function }, { name: timestamp }, { name: value }]
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+      # No mode: the acceleration is the only copy of the samples, so it is stored in a
+      # file. Stored in memory, its rows would be gone after the restart below.
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: append }
     - &traces
       from: otlp:traces
       name: traces
@@ -383,6 +387,12 @@ steps:
     expect: { rows: [[runtime.mallocgc, '120000000']] }
   - query: SELECT count(*) FROM hot_functions
     expect: { rows: [['10']] }
+  - query: SELECT DISTINCT function, CAST(timestamp AS BIGINT) AS ts, value FROM hot_functions ORDER BY ts
+    expect: { rows: *hot }
+  - query: >-
+      SELECT CAST(timestamp AS BIGINT) AS ts, value, count(*) AS copies FROM hot_functions
+      GROUP BY 1, 2 ORDER BY 1
+    expect: { rows: *copies }
 
   # Only Cayenne stores profiles: a profiles dataset with acceleration disabled
   # fails to load, naming the fix, while the others serve.

@@ -446,23 +446,11 @@ pub(crate) fn routes(
         // OTLP/HTTP receivers; same handlers as the gRPC receivers on the Flight port. An
         // export is bounded by the request body limit of the authenticated routes
         // (`DEFAULT_REQUEST_BODY_LIMIT`), which is the bound the receiver states for an
-        // OTLP/HTTP body, and not by the 2 MiB a body extractor buffers by default.
-        .route(
-            v1::otlp::METRICS_PATH,
-            post(v1::otlp::post_metrics).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            v1::otlp::LOGS_PATH,
-            post(v1::otlp::post_logs).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            v1::otlp::TRACES_PATH,
-            post(v1::otlp::post_traces).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            v1::otlp::PROFILES_PATH,
-            post(v1::otlp::post_profiles).layer(DefaultBodyLimit::disable()),
-        )
+        // OTLP/HTTP body.
+        .route(v1::otlp::METRICS_PATH, post(v1::otlp::post_metrics))
+        .route(v1::otlp::LOGS_PATH, post(v1::otlp::post_logs))
+        .route(v1::otlp::TRACES_PATH, post(v1::otlp::post_traces))
+        .route(v1::otlp::PROFILES_PATH, post(v1::otlp::post_profiles))
         .route(
             "/v1/datasets/{name}/acceleration/refresh",
             post(v1::datasets::refresh),

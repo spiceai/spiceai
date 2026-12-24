@@ -1151,9 +1151,14 @@ impl Lane {
             }
             Outcome::StageAgainAsFiles(cause) => {
                 tracing::debug!(
-                    "Staging the OpenTelemetry log exports of batch {number} of staged slice '{}' of dataset '{}' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: {cause}",
-                    self.slice(),
-                    self.dataset
+                    "{}",
+                    staged_again_as_files(
+                        self.signal,
+                        number,
+                        &self.slice(),
+                        &self.dataset,
+                        &cause
+                    )
                 );
                 // Nothing of the batch committed, and no later batch of the
                 // slice commits after it: none of them is sent again.
@@ -1204,6 +1209,21 @@ const fn exports_noun(signal: OtlpSignal) -> &'static str {
         OtlpSignal::Traces => "trace exports",
         OtlpSignal::Profiles => "profile exports",
     }
+}
+
+/// The line for a batch of `signal`'s exports whose writer did not take the rows it carried:
+/// what is staged again, and why.
+fn staged_again_as_files(
+    signal: OtlpSignal,
+    number: u64,
+    slice: &str,
+    dataset: &DatasetName,
+    cause: &str,
+) -> String {
+    format!(
+        "Staging the OpenTelemetry {} of batch {number} of staged slice '{slice}' of dataset '{dataset}' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: {cause}",
+        exports_noun(signal)
+    )
 }
 
 /// A staged batch: batch `number` of `slice`, encoded for its writer, in the
@@ -1429,6 +1449,24 @@ mod tests {
     /// The rows of each export a take answered.
     fn taken(exports: &[Export]) -> Vec<usize> {
         exports.iter().map(|export| export.rows).collect()
+    }
+
+    /// A batch staged again as data files is logged as its own signal's exports.
+    #[test]
+    fn a_batch_staged_again_as_files_is_logged_as_its_signals_exports() {
+        let dataset = DatasetName::new(&TableReference::bare("p"));
+        for (signal, exports) in [
+            (OtlpSignal::Logs, "log exports"),
+            (OtlpSignal::Traces, "trace exports"),
+            (OtlpSignal::Profiles, "profile exports"),
+        ] {
+            assert_eq!(
+                staged_again_as_files(signal, 3, "otlp-0-1", &dataset, "no"),
+                format!(
+                    "Staging the OpenTelemetry {exports} of batch 3 of staged slice 'otlp-0-1' of dataset 'p' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: no"
+                )
+            );
+        }
     }
 
     /// Staged ingest reads the name it is given as SQL. The name a table is given by

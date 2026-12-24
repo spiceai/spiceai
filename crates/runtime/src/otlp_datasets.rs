@@ -1390,7 +1390,7 @@ mod tests {
                 .expect("the dataset keeps its acceleration")
                 .mode
         };
-        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
             assert_eq!(built(from, None), Mode::File, "from: {from}");
             assert_eq!(
                 built(from, Some(SpecMode::Memory)),
