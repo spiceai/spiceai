@@ -554,6 +554,12 @@ impl CayenneContext {
             && self.config.sort_columns_origin == crate::metadata::SortColumnsOrigin::User
     }
 
+    /// Whether the operator set one of the table's inline flush caps.
+    #[must_use]
+    pub(crate) fn inline_flush_caps_are_set(&self) -> bool {
+        self.config.pinned_tuning_actuators.inline_flush
+    }
+
     /// Whether the operator asked for a file layout: explicit `cluster_by`
     /// columns or a user-configured sort order. An inferred sort order is not a
     /// request, since observed filter columns outrank it.
@@ -622,6 +628,12 @@ impl CayenneContext {
     #[must_use]
     pub(crate) fn inline_max_rows(&self) -> usize {
         self.config.inline_max_rows
+    }
+
+    /// Whether the operator set [`Self::inline_max_rows`].
+    #[must_use]
+    pub(crate) fn inline_max_rows_is_set(&self) -> bool {
+        self.config.pinned_tuning_actuators.inline_max_rows
     }
 
     /// Maximum serialized IPC bytes in one inlined metastore entry.

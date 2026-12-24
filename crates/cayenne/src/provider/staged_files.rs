@@ -945,8 +945,20 @@ impl StagedCommitQueue {
         );
     }
 
-    fn push(&self, batch: QueuedBatch) {
-        self.waiting.lock().push(batch);
+    /// Queues `batch`, and says whether no other waits. The round of the batch that
+    /// finds none waiting carries every batch queued until it takes the write lock, so
+    /// only that one needs a task that waits for the lock.
+    #[must_use]
+    fn push(&self, batch: QueuedBatch) -> bool {
+        let mut waiting = self.waiting.lock();
+        waiting.push(batch);
+        waiting.len() == 1
+    }
+
+    /// For tests: how many batches wait for their round.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.waiting.lock().len()
     }
 
     /// How long a round gives the write lock up for earlier inline writes.
@@ -964,6 +976,26 @@ impl StagedCommitQueue {
 
     fn take(&self) -> Vec<QueuedBatch> {
         std::mem::take(&mut *self.waiting.lock())
+    }
+}
+
+/// The batches queued for the next round, held by the task that waits for the write
+/// lock to commit them. Dropped before it takes them, it drops them too: each is
+/// answered as one whose commit stopped, and the next batch queued gets a task of its
+/// own.
+struct NextRound(Option<Arc<StagedCommitQueue>>);
+
+impl NextRound {
+    fn take(mut self) -> Vec<QueuedBatch> {
+        self.0.take().map_or_default(|queue| queue.take())
+    }
+}
+
+impl Drop for NextRound {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.take() {
+            drop(queue.take());
+        }
     }
 }
 
@@ -1619,7 +1651,8 @@ impl CayenneTableProvider {
     ///
     /// A batch is staged as its rows ([`StagedRows`]) when all of this holds:
     /// the dataset keeps an append's rows in its inline tier
-    /// ([`Self::append_inline_policy`]); the batch is within the limits that
+    /// ([`Self::append_inline_policy`]), where the rows that wait for a slice
+    /// do not fill two already; the batch is within the limits that
     /// tier puts on an append, the ones an append written where it commits is
     /// judged by; its rows are in the dataset's schema; its stored payload is
     /// at most `max_rows_bytes`, what its sender can carry to the dataset's
@@ -1661,22 +1694,34 @@ impl CayenneTableProvider {
     }
 
     /// The largest batch [`Self::stage_append`] stages carrying its rows: the
-    /// inline tier's limits on an append. `None` for a table none of whose
+    /// inline tier's limits on a staged batch. `None` for a table none of whose
     /// batches carries its rows: one that stages no batch, keeps no rows
-    /// inline, or writes every append as data files
-    /// ([`Self::append_inline_policy`]). A stager that keeps several batches
+    /// inline, writes every append as data files
+    /// ([`Self::append_inline_policy`]), or waits for a flush to make room
+    /// inline. A stager that keeps several batches
     /// in flight reads it to tell the batches that are staged as files
     /// whatever happens.
     #[must_use]
     pub fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
-        if !self.stages_files() || !self.append_inline_policy().can_inline() {
+        if !self.stages_files()
+            || !self.append_inline_policy().can_inline()
+            || self.inline_rows_fill_all_slices()
+        {
             return None;
         }
-        self.inline_append_bound()
+        self.staged_inline_bound()
             .map(|(max_rows, max_bytes)| StagedRowsBound {
                 max_rows,
                 max_bytes,
             })
+    }
+
+    /// Whether the rows that wait inline leave a write no room there, so that its rows
+    /// are written as data files.
+    pub(super) fn inline_rows_fill_all_slices(&self) -> bool {
+        self.inline_tail
+            .as_ref()
+            .is_some_and(|tail| tail.tables_hold_all_slices())
     }
 
     /// Stage `data` as batch `id` carrying its rows, when it can
@@ -1693,6 +1738,19 @@ impl CayenneTableProvider {
             return Ok(Err(NotStagedAsRows {
                 data,
                 reason: "the dataset writes every append as data files",
+            }));
+        }
+        if let Some(tail) = &self.inline_tail {
+            tail.staging();
+        }
+        if self.inline_rows_fill_all_slices() {
+            telemetry::cayenne::track_inline_fallback(&[
+                telemetry::KeyValue::new("table", self.table_name().to_string()),
+                telemetry::KeyValue::new("reason", "slices_held"),
+            ]);
+            return Ok(Err(NotStagedAsRows {
+                data,
+                reason: "the rows that wait inline already fill two slices",
             }));
         }
         // A batch that carries its rows names no file whose time the store
@@ -1715,7 +1773,7 @@ impl CayenneTableProvider {
                 reason: "the rows are not in the dataset's schema",
             }));
         };
-        let mut buffer = self.inline_admission_buffer(Arc::clone(&schema));
+        let mut buffer = self.staged_inline_buffer(Arc::clone(&schema));
         while let Some(batch) = data.next().await {
             buffer.push(batch.map_err(|source| Error::DataFusion { source })?);
             if !buffer.should_continue_buffering() {
@@ -1765,6 +1823,9 @@ impl CayenneTableProvider {
                 }));
             }
         };
+        if let Some(tail) = &self.inline_tail {
+            tail.staged(rows as u64, ipc_len);
+        }
         if payload.bytes.len() > max_rows_bytes {
             return Ok(Err(NotStagedAsRows {
                 data: buffer.into_chained_stream(data),
@@ -1825,7 +1886,7 @@ impl CayenneTableProvider {
     /// ([`Self::try_inline_batches_with_inlined_deletions`]): one record
     /// batch, compressed where the table stores compressed entries. `None`
     /// when the inline tier does not take them as one entry: they are over
-    /// its limits ([`Self::inline_tier_admits`]), or the dataset's partition
+    /// its limits ([`Self::stages_inline`]), or the dataset's partition
     /// key cannot be computed for one of them, which a flush of the tier
     /// needs.
     ///
@@ -1841,7 +1902,7 @@ impl CayenneTableProvider {
             .iter()
             .map(arrow::record_batch::RecordBatch::num_rows)
             .sum::<usize>();
-        if !self.inline_tier_admits(rows, 0) || !self.partition_keys_compute(batches, rows).await {
+        if !self.stages_inline(rows, 0) || !self.partition_keys_compute(batches, rows).await {
             return Ok(None);
         }
         // Concatenating, encoding and compressing the rows is CPU-bound: on
@@ -1890,9 +1951,7 @@ impl CayenneTableProvider {
             });
         };
         let encoded = encoded.map_err(|source| Error::Arrow { source })?;
-        Ok(self
-            .inline_tier_admits(rows, encoded.ipc_len)
-            .then_some(encoded))
+        Ok(self.stages_inline(rows, encoded.ipc_len).then_some(encoded))
     }
 
     /// Write `data` at its final keys in the table's directory, for
@@ -2173,12 +2232,13 @@ impl CayenneTableProvider {
                 let _held = held;
                 table.commit_staged_round(vec![queued]).await;
             });
-        } else {
-            // Queued first, then the lock: whichever commit takes the lock
-            // next carries every batch queued by then in one record, this one
-            // included, so batches sent while a commit is in flight share the
-            // next commit instead of each taking one.
-            self.staged_commits.push(queued);
+        } else if self.staged_commits.push(queued) {
+            // Queued first, then the lock: the round that takes the lock next
+            // carries every batch queued by then in one record, so batches sent
+            // while a commit is in flight share the next commit. One task waits
+            // for the lock for all of them: with one each, a write behind them
+            // would wait for a round of every task.
+            let next = NextRound(Some(Arc::clone(&self.staged_commits)));
             let write_lock = self.write_lock_arc();
             tokio::spawn(async move {
                 let waited = Instant::now();
@@ -2204,17 +2264,11 @@ impl CayenneTableProvider {
                         .await;
                     write_guard = Arc::clone(&write_lock).lock_owned().await;
                 }
-                let round = table.staged_commits.take();
-                if !round.is_empty() {
-                    // The wait of the task that carries the round: how long
-                    // it queued behind earlier rounds and other writes.
-                    record_cayenne_write_phase(
-                        table.table_name(),
-                        "staged_round_lock_wait",
-                        waited,
-                    );
-                    table.commit_staged_round(round).await;
-                }
+                let round = next.take();
+                // How long the round queued behind earlier rounds and other
+                // writes.
+                record_cayenne_write_phase(table.table_name(), "staged_round_lock_wait", waited);
+                table.commit_staged_round(round).await;
                 drop(write_guard);
             });
         }
@@ -2523,8 +2577,8 @@ impl CayenneTableProvider {
 
     /// Decode the rows a batch carries ([`StagedRows`]) and check them, when
     /// the batch arrives and before it queues for the write lock: they are
-    /// within the limits this dataset's inline tier puts on an append
-    /// ([`Self::inline_tier_admits`]), judged from the batch's declaration
+    /// within the limits this dataset's inline tier puts on a staged batch
+    /// ([`Self::commits_inline`]), judged from the batch's declaration
     /// before anything is decompressed; the payload holds a stream of the
     /// length declared; the dataset's schema is the one they were encoded
     /// under; they decode, as a reader of the inline tier decodes an entry, to
@@ -2581,7 +2635,7 @@ impl CayenneTableProvider {
             return Err(refused("it carries rows and declares none".to_string()));
         }
         ensure!(
-            self.inline_tier_admits(row_count, declared_len),
+            self.commits_inline(row_count, declared_len),
             StagedBatchConflictSnafu {
                 table,
                 rows,
@@ -2736,7 +2790,7 @@ impl CayenneTableProvider {
         // are written as data files takes none as rows.
         ensure!(
             self.append_inline_policy().can_inline()
-                && self.inline_tier_admits(usize::try_from(rows).unwrap_or(usize::MAX), ipc_len),
+                && self.commits_inline(usize::try_from(rows).unwrap_or(usize::MAX), ipc_len),
             StagedBatchConflictSnafu {
                 table,
                 rows,
@@ -3255,8 +3309,9 @@ impl CayenneTableProvider {
         if retention {
             self.clear_cached_pk_keyset();
         }
-        if appended_rows {
-            // As an inline append does once its rows are visible.
+        if appended_rows || self.inline_rows_fill_all_slices() {
+            // As an inline append does once its rows are visible. While the rows inline
+            // fill all slices no write is one, and a flush that failed is retried here.
             self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
         }
         recorded

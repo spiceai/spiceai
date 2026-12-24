@@ -695,6 +695,9 @@ impl DeletionSink for InlineAwareDeletionSink {
         _context: Arc<TaskContext>,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let position_based = self.table.pk_deletion_strategy.is_position_based();
+        self.table
+            .drain_inline_tail_before_delete(&self.filters)
+            .await;
         // A key delete of an upserting table is ordered after the appends staged
         // before it (`key_tombstones_wait_for_staged_appends`).
         let _write_guard = if super::write_lock_held::is_held() {

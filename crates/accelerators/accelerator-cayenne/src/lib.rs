@@ -3523,6 +3523,10 @@ impl CayenneAccelerator {
                         "inline_memtable_max_segments",
                     ],
                 ),
+                inline_max_rows: autotune::is_pinned(
+                    acceleration,
+                    &["cayenne_inline_max_rows", "inline_max_rows"],
+                ),
                 compaction_interval: autotune::is_pinned(
                     acceleration,
                     &["cayenne_compaction_background_interval_ms"],
@@ -12430,6 +12434,10 @@ mod tests {
                 config.inline_max_rows, STREAM_APPEND_INLINE_MAX_ROWS,
                 "{table_name}"
             );
+            assert!(
+                !config.pinned_tuning_actuators.inline_max_rows,
+                "{table_name}"
+            );
             assert_eq!(
                 config.inline_max_bytes, STREAM_APPEND_INLINE_MAX_BYTES,
                 "{table_name}"
@@ -13467,6 +13475,7 @@ mod tests {
                 .expect("config should be valid");
 
         assert_eq!(small_write_config.inline_max_rows, 321);
+        assert!(small_write_config.pinned_tuning_actuators.inline_max_rows);
         assert_eq!(
             small_write_config.inline_max_bytes,
             SMALL_WRITE_INLINE_MAX_BYTES
