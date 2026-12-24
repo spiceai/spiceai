@@ -552,8 +552,11 @@ async fn run_test_before_held_commit(table: &CayenneTableProvider) {
 /// its scan fences, for the next attempt that takes them.
 #[cfg(test)]
 pub(crate) static ON_HELD_FENCES_RELEASE: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, Box<dyn FnOnce() + Send>>>,
+    parking_lot::Mutex<std::collections::HashMap<String, FenceReleaseWork>>,
 > = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) type FenceReleaseWork = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 fn attach_test_fence_release(

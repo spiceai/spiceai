@@ -7036,9 +7036,10 @@ pub(crate) struct DeletePublishFences {
     _fence: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     _view: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     /// Test-only work run right after the fences are released
-    /// ([`DeletePublishFences::on_release`]).
+    /// ([`DeletePublishFences::on_release`]). Declared last: fields drop in
+    /// declaration order, so it runs after the three guards above.
     #[cfg(test)]
-    on_release: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_release: ReleaseHook,
 }
 
 #[cfg(test)]
@@ -7046,18 +7047,19 @@ impl DeletePublishFences {
     /// Run `work` right after these fences are released, before anything
     /// dropped after them.
     pub(crate) fn on_release(&self, work: Box<dyn FnOnce() + Send>) {
-        *self.on_release.lock() = Some(work);
+        *self.on_release.0.lock() = Some(work);
     }
 }
 
+/// Work run when dropped ([`DeletePublishFences::on_release`]).
 #[cfg(test)]
-impl Drop for DeletePublishFences {
+#[derive(Default)]
+pub(crate) struct ReleaseHook(parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl Drop for ReleaseHook {
     fn drop(&mut self) {
-        // Released in field order, as a build without this hook drops them.
-        drop(self._visibility.take());
-        drop(self._fence.take());
-        drop(self._view.take());
-        if let Some(work) = self.on_release.lock().take() {
+        if let Some(work) = self.0.lock().take() {
             work();
         }
     }
@@ -27253,7 +27255,7 @@ impl CayenneTableProvider {
             _fence: self.listing_fence_for_publish().await,
             _view: self.scan_state_for_publish().await,
             #[cfg(test)]
-            on_release: parking_lot::Mutex::new(None),
+            on_release: ReleaseHook::default(),
         }
     }
 

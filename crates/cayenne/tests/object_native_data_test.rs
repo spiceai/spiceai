@@ -8312,16 +8312,16 @@ async fn a_keyless_update_that_removes_a_file_survives_a_crash_after_its_record_
     let mut unique = files_after.clone();
     unique.dedup();
     assert_eq!(unique, files_after, "no data file is live twice");
-    let added: Vec<&String> = files_after
+    let added = files_after
         .iter()
         .filter(|file| !files_before.contains(file))
-        .collect();
+        .count();
     let removed: Vec<&String> = files_before
         .iter()
         .filter(|file| !files_after.contains(file))
         .collect();
     assert_eq!(
-        (removed, added.len()),
+        (removed, added),
         (vec![&emptied], 1),
         "the UPDATE took out exactly the file it emptied and added one replacement: before {files_before:?}, after {files_after:?}"
     );
