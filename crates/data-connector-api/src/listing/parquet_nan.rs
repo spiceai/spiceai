@@ -69,51 +69,14 @@ use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_proto::physical_plan::{
     AsExecutionPlan, PhysicalExtensionCodec, PhysicalPlanNodeExt, PhysicalProtoConverterExtension,
 };
-use datafusion_proto::protobuf::{
-    PhysicalExtensionNode, PhysicalPlanNode, physical_plan_node::PhysicalPlanType,
-};
+use datafusion_proto::protobuf::PhysicalPlanNode;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::{ObjectMeta, ObjectStore};
 
-/// Prefix that keeps this payload from decoding as a bare `ParquetScan` or a
-/// `SpicePhysicalPlanNode`. Decode must restore [`NanSafeParquetSource`].
-const NAN_SAFE_LISTING_PARQUET_MAGIC: &[u8] = b"spice.nan_safe_listing_parquet.v1\0";
-
-/// Cluster physical-plan codec that restores [`NanSafeParquetSource`] after
-/// decode. [`NanSafeParquetSource::try_to_proto`] emits an `Extension` so
-/// `DataFusion` does not rebuild a bare `ParquetSource` from `ParquetScan`.
-#[derive(Debug, Default)]
-pub struct NanSafeListingPhysicalCodec;
-
-impl PhysicalExtensionCodec for NanSafeListingPhysicalCodec {
-    fn try_decode(
-        &self,
-        buf: &[u8],
-        inputs: &[Arc<dyn ExecutionPlan>],
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        if !inputs.is_empty() {
-            return Err(internal_datafusion_err!(
-                "NaN-safe listing parquet scan is a leaf and must not have inputs"
-            ));
-        }
-        decode_nan_safe_listing_parquet_scan(buf, ctx, self, proto_converter)
-    }
-
-    fn try_encode(
-        &self,
-        _node: Arc<dyn ExecutionPlan>,
-        _buf: &mut Vec<u8>,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<()> {
-        // Encode is `FileSource::try_to_proto` on [`NanSafeParquetSource`].
-        Err(internal_datafusion_err!(
-            "NaN-safe listing parquet scans serialize via FileSource::try_to_proto"
-        ))
-    }
-}
+/// Prefix of the payload that a v2.5.0-rc.1 scheduler sends for a listing
+/// parquet scan: an extension node with a `ParquetScan` in it.
+pub(crate) const NAN_SAFE_LISTING_PARQUET_MAGIC: &[u8] = b"spice.nan_safe_listing_parquet.v1\0";
 
 /// Whether `buf` is a tagged NaN-safe listing parquet payload.
 #[must_use]
@@ -121,7 +84,7 @@ pub fn is_nan_safe_listing_parquet_payload(buf: &[u8]) -> bool {
     buf.starts_with(NAN_SAFE_LISTING_PARQUET_MAGIC)
 }
 
-/// Decode an extension payload produced by [`NanSafeParquetSource::try_to_proto`].
+/// Decode the payload with [`NAN_SAFE_LISTING_PARQUET_MAGIC`].
 ///
 /// The inner `ParquetScan` is rebuilt with `codec` so a pushed Spice UDF
 /// resolves through [`PhysicalExtensionCodec::try_decode_udf`]. Cluster
@@ -278,14 +241,20 @@ fn wrap_parquet_scan(
     if config.file_source().is::<NanSafeParquetSource>() {
         return Ok(plan);
     }
-    let source = match (
-        scan_options,
-        config.file_source().downcast_ref::<ParquetSource>(),
-    ) {
-        (Some(options), Some(source)) => {
-            Arc::new(source.clone().with_table_parquet_options(options.clone()))
+    let source = match config.file_source().downcast_ref::<ParquetSource>() {
+        Some(source) => {
+            let mut source = source.clone();
+            if let Some(options) = scan_options {
+                source = source.with_table_parquet_options(options.clone());
+            }
+            // A decoded source has the hint only in its options. Ballista moves
+            // it for a bare `ParquetSource`, but does not see it in the wrapper.
+            if let Some(hint) = source.table_parquet_options().global.metadata_size_hint {
+                source = source.with_metadata_size_hint(hint);
+            }
+            Arc::new(source)
         }
-        _ => Arc::clone(config.file_source()),
+        None => Arc::clone(config.file_source()),
     };
     let wrapped = Arc::new(NanSafeParquetSource::new(source));
     let config = FileScanConfigBuilder::from(config.clone())
@@ -712,28 +681,16 @@ impl FileSource for NanSafeParquetSource {
         self.inner.apply_expressions(f)
     }
 
-    /// Encode as a tagged `Extension` around the inner `ParquetScan`.
-    ///
-    /// Emitting `ParquetScan` directly would serialize, but decode rebuilds a
-    /// bare `ParquetSource` and loses float-filter refusal. The tag is what
-    /// [`NanSafeListingPhysicalCodec`] and the Spice cluster codec match on
-    /// so they can wrap the rebuilt scan.
+    /// Encode as `DataFusion`'s own `ParquetScan`, the only form that executors
+    /// of every version read. Decoding it gives a bare `ParquetSource`, so the
+    /// Spice cluster codec wraps it again with
+    /// [`wrap_listing_parquet_scans_to_refuse_untrusted_float_filters`].
     fn try_to_proto(
         &self,
         base: &FileScanConfig,
         ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<PhysicalPlanNode>> {
-        let Some(inner) = self.inner.try_to_proto(base, ctx)? else {
-            return Ok(None);
-        };
-        let mut payload = Vec::from(NAN_SAFE_LISTING_PARQUET_MAGIC);
-        inner.try_encode(&mut payload)?;
-        Ok(Some(PhysicalPlanNode {
-            physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
-                node: payload,
-                inputs: Vec::new(),
-            })),
-        }))
+        self.inner.try_to_proto(base, ctx)
     }
 }
 
