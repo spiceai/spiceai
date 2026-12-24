@@ -85,6 +85,8 @@ pub struct Spiced {
     container: Option<ContainerRun>,
     /// The `binary` last copied into `dir` for a container to run.
     staged_from: Option<PathBuf>,
+    /// Frozen by [`Self::pause`] and not resumed since.
+    paused: bool,
     /// Where the latest start's output begins in `spiced.log`, which keeps the
     /// output of every start.
     log_start: u64,
@@ -137,6 +139,17 @@ fn node_bind_port(args: &[String]) -> Option<u16> {
         .and_then(|i| args.get(i + 1))
         .and_then(|address| address.rsplit_once(':'))
         .and_then(|(_, port)| port.parse().ok())
+}
+
+/// Runs `docker pause` or `docker unpause` on a container.
+async fn docker_pause(name: &str, verb: &str) -> Result<()> {
+    let out = Command::new("docker").args([verb, name]).output().await?;
+    ensure!(
+        out.status.success(),
+        "docker {verb} {name} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }
 
 /// The `docker run --user` a container runs as, so that it may write in, and
@@ -219,6 +232,7 @@ impl Spiced {
             sessions: std::collections::HashMap::new(),
             container: None,
             staged_from: None,
+            paused: false,
             log_start: 0,
         })
     }
@@ -328,6 +342,11 @@ impl Spiced {
     /// Passes `args` to `spiced` on every start.
     pub fn set_extra_args(&mut self, args: Vec<String>) {
         self.extra_args = args;
+    }
+
+    /// The `SPICE_INSTANCE_ID` the process runs with, if the runner set one.
+    pub fn instance_id(&self) -> Option<&str> {
+        self.env.get("SPICE_INSTANCE_ID").map(String::as_str)
     }
 
     /// The arguments `spiced` is given on every start.
@@ -684,7 +703,18 @@ impl Spiced {
     /// therefore waits for its `Retry-After` and scrapes again, for up to
     /// [`METRICS_THROTTLE_WAIT`]; any other failure status is an error.
     pub async fn metrics(&self) -> Result<String> {
-        let url = format!("{}://127.0.0.1:{}/metrics", self.scheme(), self.metrics);
+        self.scrape("/metrics").await
+    }
+
+    /// A scheduler's `/metrics?scope=cluster`: its own series and each
+    /// executor's, every one labelled with the node's `node_id` (its
+    /// `SPICE_INSTANCE_ID`) and `node_role`.
+    pub async fn cluster_metrics(&self) -> Result<String> {
+        self.scrape("/metrics?scope=cluster").await
+    }
+
+    async fn scrape(&self, path: &str) -> Result<String> {
+        let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.metrics);
         let deadline = tokio::time::Instant::now() + METRICS_THROTTLE_WAIT;
         loop {
             let response = self.http_client.get(&url).send().await?;
@@ -865,6 +895,8 @@ impl Spiced {
     /// not exit within `timeout` (it is then killed) or exits unsuccessfully,
     /// since either is a shutdown that was not graceful.
     pub async fn stop(&mut self, timeout: Duration) -> Result<()> {
+        // A paused `spiced` could not act on SIGTERM.
+        self.resume_if_paused().await?;
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
@@ -899,6 +931,13 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
+        // A paused process dies of SIGKILL where it stopped, never running
+        // again. `docker kill` refuses a paused container, which is unpaused
+        // first and so may run briefly before it dies.
+        if self.container.is_some() {
+            self.resume_if_paused().await?;
+        }
+        self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
         };
@@ -912,6 +951,54 @@ impl Spiced {
         child.kill().await?;
         self.flight_client = None;
         Ok(())
+    }
+
+    /// Freezes `spiced` where it is, as a long pause in the process would:
+    /// `docker pause` for a container, SIGSTOP for a process. It keeps its
+    /// connections and leases but answers nothing until [`Self::resume`].
+    pub async fn pause(&mut self) -> Result<()> {
+        ensure!(!self.paused, "spiced is already paused");
+        if let Some(run) = &self.container {
+            docker_pause(&run.name, "pause").await?;
+        } else {
+            let pid = self
+                .child
+                .as_ref()
+                .and_then(Child::id)
+                .context("spiced is not running")?;
+            nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
+        }
+        self.paused = true;
+        Ok(())
+    }
+
+    /// Lets a [`Self::pause`]d `spiced` run again.
+    pub async fn resume(&mut self) -> Result<()> {
+        ensure!(self.paused, "spiced is not paused");
+        if let Some(run) = &self.container {
+            docker_pause(&run.name, "unpause").await?;
+        } else if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+            nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGCONT)?;
+        }
+        self.paused = false;
+        Ok(())
+    }
+
+    async fn resume_if_paused(&mut self) -> Result<()> {
+        if self.paused {
+            self.resume().await?;
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::pause`] froze it and nothing resumed it since.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether this `spiced` was started and not killed or stopped since.
+    pub fn has_process(&self) -> bool {
+        self.child.is_some()
     }
 
     async fn flight(&mut self) -> Result<&FlightClient> {

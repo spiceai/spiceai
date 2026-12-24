@@ -600,8 +600,22 @@ pub enum Action {
         expect_error: bool,
         error_contains: Option<String>,
     },
-    /// Kill one cluster executor (by its position, from 0).
-    KillExecutor(usize),
+    /// Kill one cluster executor.
+    KillExecutor(ExecutorTarget),
+    /// Freeze one cluster executor where it is (SIGSTOP, or `docker pause`
+    /// for a container), keeping its connections and leases, until
+    /// `resume-executors`.
+    PauseExecutor(ExecutorTarget),
+    /// Let every paused executor run again.
+    ResumeExecutors,
+    /// Wait until a running executor that is not paused holds the writer
+    /// lease of a dataset in the object-native metastore, and, with `not`,
+    /// is not that executor.
+    WaitWriter {
+        dataset: String,
+        not: Option<ExecutorRef>,
+        timeout: Duration,
+    },
     /// Start every cluster executor that is not running, and wait for the
     /// scheduler to see them.
     StartExecutors,
@@ -763,6 +777,105 @@ pub enum Action {
     Sleep(Duration),
 }
 
+/// Which cluster executor a step acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutorRef {
+    /// By position, from 0.
+    Index(usize),
+    /// The executor that holds a dataset's writer lease in the object-native
+    /// metastore.
+    Writer(String),
+    /// A running executor, not paused, that does not hold the dataset's
+    /// writer lease.
+    Replica(String),
+    /// The executor an earlier step named with `as:`.
+    Named(String),
+}
+
+impl std::fmt::Display for ExecutorRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Index(n) => write!(f, "{n}"),
+            Self::Writer(d) => write!(f, "writer of {d}"),
+            Self::Replica(d) => write!(f, "replica of {d}"),
+            Self::Named(n) => write!(f, "'{n}'"),
+        }
+    }
+}
+
+impl ExecutorRef {
+    /// `<n>`, or a mapping with one of `index`, `writer`, `replica` or
+    /// `named`; other keys are left in `map` for the caller.
+    fn parse(arg: Value, what: &str) -> Result<(Self, Map<String, Value>)> {
+        const USAGE: &str = "an executor's position from 0, or one of `writer: <dataset>`, `replica: <dataset>`, `named: <name>`";
+        let mut map = match arg {
+            Value::Number(n) => {
+                let n = n
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .with_context(|| format!("{what} takes {USAGE}"))?;
+                return Ok((Self::Index(n), Map::new()));
+            }
+            Value::Object(map) => map,
+            other => bail!("{what} takes {USAGE}, not {other}"),
+        };
+        let mut found = Vec::new();
+        for key in ["index", "writer", "replica", "named"] {
+            if let Some(v) = map.remove(key) {
+                found.push((key, v));
+            }
+        }
+        let [(key, value)] = <[_; 1]>::try_from(found)
+            .map_err(|_| anyhow!("{what} takes exactly one of {USAGE}"))?;
+        let r = match (key, value) {
+            ("index", v) => Self::Index(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .with_context(|| format!("{what}: `index` is a position from 0"))?,
+            ),
+            (key, Value::String(name)) => match key {
+                "writer" => Self::Writer(name),
+                "replica" => Self::Replica(name),
+                _ => Self::Named(name),
+            },
+            (key, other) => bail!("{what}: `{key}` takes a name, not {other}"),
+        };
+        Ok((r, map))
+    }
+}
+
+/// An executor a step acts on, and the name `as:` gives it for later steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorTarget {
+    pub executor: ExecutorRef,
+    pub name: Option<String>,
+}
+
+impl ExecutorTarget {
+    fn parse(arg: Value, what: &str) -> Result<Self> {
+        let (executor, rest) = ExecutorRef::parse(arg, what)?;
+        let mut rest = Opts(rest);
+        let name = rest.string("as")?;
+        rest.finish().with_context(|| what.to_string())?;
+        Ok(Self { executor, name })
+    }
+}
+
+/// Which logs an `assert-log` reads besides the instance's own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ExecutorLogs {
+    /// Only the instance's `spiced.log`.
+    #[default]
+    None,
+    /// Also each executor's log, every one of which must pass on its own.
+    Each,
+    /// The executors' logs taken together, instead of the instance's: a
+    /// `count` counts the lines of all of them.
+    Sum,
+    /// One executor's log, instead of the instance's.
+    One(ExecutorRef),
+}
+
 #[derive(Debug, Clone)]
 pub enum SourceQueryExpectation {
     Rows(Vec<Vec<Value>>),
@@ -792,6 +905,9 @@ impl Action {
                 | Self::Restart { .. }
                 | Self::WaitReady { .. }
                 | Self::KillExecutor(_)
+                | Self::PauseExecutor(_)
+                | Self::ResumeExecutors
+                | Self::WaitWriter { .. }
                 | Self::StartExecutors
                 | Self::AddExecutor
                 | Self::EditSpicepod(_)
@@ -894,6 +1010,9 @@ pub struct MetricWait {
     pub name: String,
     /// Label values the series must have; the matching series are summed.
     pub labels: BTreeMap<String, String>,
+    /// Only the series of this cluster executor, which the scheduler's
+    /// `/metrics` labels with its `node_id`.
+    pub executor: Option<ExecutorRef>,
     pub condition: MetricCondition,
     pub timeout: Duration,
     /// Keep writing new data while waiting, so a condition that needs new
@@ -1130,9 +1249,6 @@ pub struct HttpStep {
 /// Checks the instance's `spiced.log`, or one cluster executor's, across every start.
 #[derive(Debug, Clone)]
 pub struct LogStep {
-    /// The cluster executor whose log is checked, by its index from 0
-    /// (`executor: 1`); `None` checks the scheduler's or single process's.
-    pub executor: Option<usize>,
     /// No line reports an error or a failure (`error` or `failed`, in any
     /// case) unless an `allow` pattern matches it.
     pub clean: bool,
@@ -1143,6 +1259,7 @@ pub struct LogStep {
     pub lacks: Vec<regex::Regex>,
     /// The number of lines matching each pattern.
     pub count: Vec<(regex::Regex, LineCount)>,
+    pub executors: ExecutorLogs,
     pub timing: Timing,
 }
 
@@ -2120,6 +2237,9 @@ const ACTIONS: &[&str] = &[
     "flight-put",
     "flight-exec",
     "kill-executor",
+    "pause-executor",
+    "resume-executors",
+    "wait-writer",
     "start-executors",
     "add-executor",
     "start-source",
@@ -2188,6 +2308,9 @@ const UPSTREAM_ONLY: &[&str] = &[
     "upgrade",
     "downgrade",
     "kill-executor",
+    "pause-executor",
+    "resume-executors",
+    "wait-writer",
     "start-executors",
     "add-executor",
     "edit-spicepod",
@@ -2204,6 +2327,8 @@ const FAULT_ACTIONS: &[&str] = &[
     "downgrade",
     "wait-ready",
     "kill-executor",
+    "pause-executor",
+    "resume-executors",
     "start-executors",
     "add-executor",
     "start-source",
@@ -2324,10 +2449,33 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             upgrade: name == "upgrade",
             downgrade: name == "downgrade",
         },
-        "kill-executor" => Action::KillExecutor(
-            serde_json::from_value(arg.clone())
-                .context("`kill-executor` takes the executor's position, from 0")?,
-        ),
+        "kill-executor" => Action::KillExecutor(ExecutorTarget::parse(arg, "`kill-executor`")?),
+        "pause-executor" => Action::PauseExecutor(ExecutorTarget::parse(arg, "`pause-executor`")?),
+        "resume-executors" => Action::ResumeExecutors,
+        "wait-writer" => {
+            let mut inner = Opts::of_mapping(
+                arg,
+                "`wait-writer` takes a mapping: dataset, and optionally not and timeout",
+            )?;
+            let dataset = inner
+                .string("dataset")?
+                .context("`wait-writer` needs a `dataset`")?;
+            let not = inner
+                .take("not")
+                .map(|v| {
+                    let (r, rest) = ExecutorRef::parse(v, "`wait-writer`'s `not`")?;
+                    ensure!(rest.is_empty(), "`wait-writer`'s `not` names one executor");
+                    Ok(r)
+                })
+                .transpose()?;
+            let timeout = inner.duration("timeout")?.unwrap_or(Duration::from_mins(2));
+            inner.finish()?;
+            Action::WaitWriter {
+                dataset,
+                not,
+                timeout,
+            }
+        }
         "start-executors" => Action::StartExecutors,
         "add-executor" => Action::AddExecutor,
         "flight-put" => {
@@ -3043,17 +3191,30 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         }
         "assert-log" => {
             let mut inner = Opts::of_mapping(arg, "`assert-log` takes a mapping")?;
-            let executor = inner
-                .take("executor")
-                .map(|v| {
-                    serde_json::from_value::<usize>(v)
-                        .context("`executor` is an executor's index, a whole number from 0")
-                })
-                .transpose()?;
             let clean = inner.bool("clean")?;
             let allow = inner.patterns("allow")?;
             let contains = inner.patterns("contains")?;
             let lacks = inner.patterns("lacks")?;
+            let mut executors = match inner.take("executors") {
+                None | Some(Value::Bool(false)) => ExecutorLogs::None,
+                Some(Value::Bool(true)) => ExecutorLogs::Each,
+                Some(Value::String(s)) if s == "sum" => ExecutorLogs::Sum,
+                Some(v) => bail!(
+                    "`executors` is true (each executor's log too) or sum (the executors' logs together), not {v}"
+                ),
+            };
+            if let Some(v) = inner.take("executor") {
+                ensure!(
+                    executors == ExecutorLogs::None,
+                    "`assert-log` takes `executors` or `executor`, not both"
+                );
+                let (r, rest) = ExecutorRef::parse(v, "`assert-log`'s `executor`")?;
+                ensure!(
+                    rest.is_empty(),
+                    "`assert-log`'s `executor` names one executor"
+                );
+                executors = ExecutorLogs::One(r);
+            }
             let count = match inner.take("count") {
                 None => Vec::new(),
                 Some(Value::Object(m)) => m
@@ -3075,12 +3236,12 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             );
             let timing = opts.timing("a check")?;
             Action::AssertLog(LogStep {
-                executor,
                 clean,
                 allow,
                 contains,
                 lacks,
                 count,
+                executors,
                 timing,
             })
         }
@@ -3220,6 +3381,17 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let labels = inner
                 .parse("labels", "`labels` must map label names to values")?
                 .unwrap_or_default();
+            let executor = inner
+                .take("executor")
+                .map(|v| {
+                    let (r, rest) = ExecutorRef::parse(v, "`wait-metric`'s `executor`")?;
+                    ensure!(
+                        rest.is_empty(),
+                        "`wait-metric`'s `executor` names one executor"
+                    );
+                    Ok(r)
+                })
+                .transpose()?;
             let number = |v: Value, key: &str| {
                 v.as_f64()
                     .ok_or_else(|| anyhow!("`{key}` must be a number"))
@@ -3314,6 +3486,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::WaitMetric(MetricWait {
                 name: metric,
                 labels,
+                executor,
                 condition,
                 timeout,
                 drive,
@@ -4181,17 +4354,20 @@ mod tests {
             let Action::AssertLog(log) = &parsed.steps[0].action else {
                 panic!("expected assert-log");
             };
-            log.executor
+            log.executors.clone()
         };
-        assert_eq!(executor_of("{ contains: loaded }"), None);
-        assert_eq!(executor_of("{ contains: loaded, executor: 1 }"), Some(1));
+        assert_eq!(executor_of("{ contains: loaded }"), ExecutorLogs::None);
+        assert_eq!(
+            executor_of("{ contains: loaded, executor: 1 }"),
+            ExecutorLogs::One(ExecutorRef::Index(1))
+        );
         let refused = format!(
             "{:#}",
             script("{ contains: loaded, executor: first }")
-                .expect_err("an executor is named by its index")
+                .expect_err("an executor is named by its position or a mapping")
         );
         assert!(
-            refused.contains("`executor` is an executor's index"),
+            refused.contains("`assert-log`'s `executor` takes an executor's position from 0"),
             "{refused}"
         );
     }
@@ -4813,6 +4989,88 @@ steps:
         }
     }
 
+    /// Executor steps take a position, a role for a dataset or an earlier
+    /// step's name, and refuse anything else.
+    #[test]
+    fn executor_steps_name_an_executor_by_position_role_or_name() {
+        let script = Script::parse(
+            "name: s\nspicepod: {}\nsteps:\n  - kill-executor: 1\n  - pause-executor: { writer: acct, as: old }\n  - wait-writer: { dataset: acct, not: { named: old }, timeout: 30s }\n  - resume-executors: {}\n  - kill-executor: { replica: acct }\n  - assert-log: { executor: { named: old }, lacks: x }\n  - assert-log: { executors: sum, count: { x: 1 } }\n  - wait-metric: { name: m, executor: { writer: acct }, absent: true }\n",
+        )
+        .expect("script parses");
+        let actions: Vec<String> = script
+            .steps
+            .iter()
+            .map(|s| format!("{:?}", s.action))
+            .collect();
+        let target = |executor: ExecutorRef, name: Option<&str>| ExecutorTarget {
+            executor,
+            name: name.map(str::to_string),
+        };
+        assert!(
+            matches!(&script.steps[0].action, Action::KillExecutor(t) if *t == target(ExecutorRef::Index(1), None)),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(&script.steps[1].action, Action::PauseExecutor(t) if *t == target(ExecutorRef::Writer("acct".into()), Some("old"))),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(&script.steps[2].action, Action::WaitWriter { dataset, not, timeout }
+                if dataset == "acct"
+                    && *not == Some(ExecutorRef::Named("old".into()))
+                    && *timeout == Duration::from_secs(30)),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(script.steps[3].action, Action::ResumeExecutors),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(&script.steps[4].action, Action::KillExecutor(t) if *t == target(ExecutorRef::Replica("acct".into()), None)),
+            "{actions:?}"
+        );
+        let Action::AssertLog(one) = &script.steps[5].action else {
+            panic!("step 5 is an assert-log: {actions:?}");
+        };
+        assert_eq!(
+            one.executors,
+            ExecutorLogs::One(ExecutorRef::Named("old".into()))
+        );
+        let Action::AssertLog(sum) = &script.steps[6].action else {
+            panic!("step 6 is an assert-log: {actions:?}");
+        };
+        assert_eq!(sum.executors, ExecutorLogs::Sum);
+        let Action::WaitMetric(metric) = &script.steps[7].action else {
+            panic!("step 7 is a wait-metric: {actions:?}");
+        };
+        assert_eq!(metric.executor, Some(ExecutorRef::Writer("acct".into())));
+        for (text, message) in [
+            (
+                "kill-executor: { writer: a, replica: a }",
+                "takes exactly one of",
+            ),
+            ("kill-executor: { leader: a }", "takes exactly one of"),
+            ("kill-executor: { writer: a, at: 1 }", "unknown option `at`"),
+            (
+                "pause-executor: first",
+                "takes an executor's position from 0",
+            ),
+            ("wait-writer: { not: 0 }", "`wait-writer` needs a `dataset`"),
+            (
+                "assert-log: { executors: true, executor: 0, lacks: x }",
+                "takes `executors` or `executor`, not both",
+            ),
+            (
+                "assert-log: { executors: all, lacks: x }",
+                "`executors` is true",
+            ),
+        ] {
+            let err = Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n  - {text}\n"))
+                .expect_err("an invalid step is refused");
+            assert!(format!("{err:#}").contains(message), "{text}: {err:#}");
+        }
+    }
+
     /// A variant may run as a cluster and behind a sidecar of its own, so one
     /// script reaches a single node directly and a cluster through each kind
     /// of front; a spicepod patch, which has a variant's shape, may not.
@@ -5141,7 +5399,7 @@ steps:
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, query: SELECT 1 }] }",
-                "a fault runs one of start, stop, kill-spiced, restart, upgrade, downgrade, wait-ready, kill-executor, start-executors, add-executor, start-source, stop-source, pause-source, unpause-source, not `query`",
+                "a fault runs one of start, stop, kill-spiced, restart, upgrade, downgrade, wait-ready, kill-executor, pause-executor, resume-executors, start-executors, add-executor, start-source, stop-source, pause-source, unpause-source, not `query`",
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ kill-executor: 0 }] }",

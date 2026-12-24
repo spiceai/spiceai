@@ -109,8 +109,8 @@ steps:
               acceleration: { enabled: false, refresh_mode: snapshot, snapshots: enabled }
   - assert-log:
       count:
-        "Failed to load dataset 'reader': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. Cluster mode is not supported yet\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
-        "Failed to load dataset 'snapshot_files': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. Cluster mode is not supported yet\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'reader': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'snapshot_files': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
     eventually: 30s
   - query: SELECT id, v FROM items ORDER BY id
     expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
@@ -144,7 +144,7 @@ steps:
         federated: { acceleration: { enabled: true, engine: cayenne, mode: file } }
   - assert-log:
       count:
-        "Failed to load dataset 'federated': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. Cluster mode is not supported yet\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'federated': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
     eventually: 30s
   - query: SELECT id, v FROM items ORDER BY id
     expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
@@ -159,7 +159,7 @@ steps:
         federated: { params: { file_format: snapshot } }
   - assert-log:
       count:
-        "Failed to load dataset 'federated': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. Cluster mode is not supported yet\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'federated': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
     eventually: 30s
   - query: SELECT id, v FROM items ORDER BY id
     expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }

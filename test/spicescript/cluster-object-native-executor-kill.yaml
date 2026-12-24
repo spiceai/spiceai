@@ -1,0 +1,125 @@
+name: cluster-object-native-executor-kill
+duration: 175s
+description: >
+  On a cluster of two executors whose CDC Cayenne dataset is in the
+  object-native metastore, the executors share one copy in the state
+  location: one of them holds the dataset's writer lease and consumes its
+  one replication slot, the other serves it as a replica. An executor is
+  killed while the source keeps changing, and stays down while the cluster
+  answers exactly as the source does: the survivor serves every partition
+  from the shared copy, takes the writer lease and the slot over when the
+  killed executor held them, and no change is lost or applied twice. Then
+  it rejoins. The kills go by role, read from the dataset's writer lease:
+  the writer, a replica, the new writer, a replica. Before the kills, while
+  the source changes, only the writer ingests (the replica writes no rows)
+  and both executors serve scans of the cluster's queries. At the end the
+  executors attached to the replication slot once per writer: three times.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-object-native-executor-kill
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          # Commit each change burst at once, so the replica sees it soon.
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+
+defaults:
+  cluster: { executors: 2 }
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id serial PRIMARY KEY, bal int NOT NULL); INSERT INTO acct (bal) SELECT 1000 FROM generate_series(1, 1000)" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['1000', '1000']] }
+    eventually: 90s
+
+  # Only the writer ingests, and the cluster's queries read both executors.
+  - mark-metrics: quiet
+  - background: { id: inserts0, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - sleep: 5s
+  - stop-background: { id: inserts0 }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 60s
+  - wait-metric: { name: dataset_acceleration_cdc_apply_burst_rows_total, labels: { dataset: acct }, executor: { writer: acct }, increases: true, since: quiet, timeout: 30s }
+  - wait-metric: { name: dataset_acceleration_cdc_apply_burst_rows_total, labels: { dataset: acct }, executor: { replica: acct }, increased-at-most: 0, since: quiet }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_query }, executor: 0, increases: true, since: quiet, timeout: 30s }
+  - wait-metric: { name: flight_requests, labels: { method: do_get, command: statement_query }, executor: 1, increases: true, since: quiet, timeout: 30s }
+
+  # Each phase kills one executor while the source changes, checks the
+  # cluster against the source while it is down, and brings it back.
+  - background: { id: inserts1, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - background: { id: updates1, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }
+  - sleep: 3s
+  - kill-executor: { writer: acct }
+  - sleep: 5s
+  - stop-background: { id: inserts1 }
+  - stop-background: { id: updates1 }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 120s
+  - query: SELECT id, bal FROM acct
+    eventually: 30s
+  - start-executors: {}
+  - sleep: 10s
+  - background: { id: inserts2, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - background: { id: updates2, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }
+  - sleep: 3s
+  - kill-executor: { replica: acct }
+  - sleep: 5s
+  - stop-background: { id: inserts2 }
+  - stop-background: { id: updates2 }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 120s
+  - query: SELECT id, bal FROM acct
+    eventually: 30s
+  - start-executors: {}
+  - sleep: 10s
+  - background: { id: inserts3, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - background: { id: updates3, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }
+  - sleep: 3s
+  - kill-executor: { writer: acct }
+  - sleep: 5s
+  - stop-background: { id: inserts3 }
+  - stop-background: { id: updates3 }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 120s
+  - query: SELECT id, bal FROM acct
+    eventually: 30s
+  - start-executors: {}
+  - sleep: 10s
+  - background: { id: inserts4, source-exec: { src: "INSERT INTO acct (bal) VALUES (${round})" }, every: 50ms }
+  - background: { id: updates4, source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 1000)" }, every: 50ms }
+  - sleep: 3s
+  - kill-executor: { replica: acct }
+  - sleep: 5s
+  - stop-background: { id: inserts4 }
+  - stop-background: { id: updates4 }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(bal) AS total FROM acct
+    eventually: 120s
+  - query: SELECT id, bal FROM acct
+    eventually: 30s
+  - start-executors: {}
+  - sleep: 10s
+
+  - source-query: { src: "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+  - assert-log: { lacks: 'SQLite Cayenne metastore|does not support cluster mode', executors: true }
+  # One slot attach per writer: the first writer, and one for each writer killed.
+  - assert-log: { executors: sum, count: { 'Created new replication slot|Resuming from existing replication slot': 3 } }

@@ -80,20 +80,84 @@ pub fn partition_predicate(
             let Some(value) = value else {
                 return Ok(expression.is_null());
             };
-            let mut value = parse(value)?;
-            let expression_type = expression.get_type(df_schema)?;
-            if value.get_type(df_schema)? != expression_type {
-                value = value.cast_to(&expression_type, df_schema)?;
-            }
+            let value = typed_value(&expression, value, df_schema, &parse)?;
             Ok(expression.eq(value))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(predicates.into_iter().reduce(Expr::and))
 }
 
+/// The SQL `value` as an expression of `expression`'s type, cast when it is a literal of
+/// another type.
+fn typed_value(
+    expression: &Expr,
+    value: &str,
+    df_schema: &DFSchema,
+    parse: &impl Fn(&str) -> Result<Expr>,
+) -> Result<Expr> {
+    let mut value = parse(value)?;
+    let expression_type = expression.get_type(df_schema)?;
+    if value.get_type(df_schema)? != expression_type {
+        value = value.cast_to(&expression_type, df_schema)?;
+    }
+    Ok(value)
+}
+
+/// The filter that selects the rows of no partition in `partition_values`: those whose
+/// partition expressions match none of the values, including a NULL a value does not list.
+/// With one partition expression it is `<expression> NOT IN (<values>) OR <expression> IS
+/// NULL`, which file statistics can prune; with several, `(<partition> OR ...) IS NOT TRUE`.
+/// `None` when there are no values.
+///
+/// # Errors
+///
+/// As [`partition_predicate`].
+pub fn unlisted_partitions_predicate(
+    partition_values: &[&PartitionValue],
+    df_schema: &DFSchema,
+    parse: impl Fn(&str) -> Result<Expr>,
+) -> Result<Option<Expr>> {
+    let Some(first) = partition_values.first() else {
+        return Ok(None);
+    };
+    let single = (first.len() == 1)
+        .then(|| first.keys().next())
+        .flatten()
+        .filter(|key| {
+            partition_values
+                .iter()
+                .all(|value| value.len() == 1 && value.contains_key(*key))
+        });
+    if let Some(key) = single {
+        let expression = parse(key)?;
+        let mut listed_null = false;
+        let mut values = Vec::with_capacity(partition_values.len());
+        for value in partition_values {
+            match value.get(key).and_then(Option::as_deref) {
+                Some(value) => values.push(typed_value(&expression, value, df_schema, &parse)?),
+                None => listed_null = true,
+            }
+        }
+        let unlisted = match (values.is_empty(), listed_null) {
+            (true, _) => expression.is_not_null(),
+            (false, true) => expression.in_list(values, true),
+            (false, false) => expression
+                .clone()
+                .in_list(values, true)
+                .or(expression.is_null()),
+        };
+        return Ok(Some(unlisted));
+    }
+    let listed = partition_values
+        .iter()
+        .filter_map(|value| partition_predicate(value, df_schema, &parse).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    Ok(util::expr::combine_exprs_balanced(listed, Expr::or).map(Expr::is_not_true))
+}
+
 /// Define how to get partitions for a given table, and how they are partitioned.
 pub trait TablePartitionProvider: Send + Sync + Debug {
-    /// Get partitions for a given [`TableReference`].
+    /// Get partitions for the table `scan` reads.
     ///
     /// `schema`: The schema of the table locally. Expect all returned [`TableProvider`] to conform to this schema.
     /// Returns pairs of [`TableProvider`] and the partition values (as string key-value maps) that
@@ -104,14 +168,20 @@ pub trait TablePartitionProvider: Send + Sync + Debug {
     ///
     /// Returns an error when the partitions cannot be resolved, for example when no source
     /// is available for one of them.
-    fn get_partitions(
-        &self,
-        table: &TableReference,
-        schema: &SchemaRef,
-    ) -> Result<PartitionProviders>;
+    fn get_partitions(&self, scan: &TableScan, schema: &SchemaRef) -> Result<PartitionProviders>;
 
     /// Whether partitioning should be applied to the given table.
     fn should_partition(&self, tbl: &TableScan) -> bool;
+
+    /// Whether the table's sources can hold rows of partition values the providers do
+    /// not list, which a scan must still read: the first provider that serves listed
+    /// partitions then also reads the rows that match none of them
+    /// ([`unlisted_partitions_predicate`]). True where every source holds every row and
+    /// the listed values come from a discovery that can lag the rows, such as executors
+    /// sharing one copy whose partitions were discovered from its source.
+    ///
+    /// No default, so every provider states which it is.
+    fn reads_unlisted_partitions(&self, tbl: &TableScan) -> bool;
 }
 
 /// An [`AnalyzerRule`] that rewrites table scans on a single locally registered table as the
@@ -198,9 +268,7 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
             }
 
             let schema = scan.source.schema();
-            let providers = self
-                .partition_provider
-                .get_partitions(&scan.table_name, &schema)?;
+            let providers = self.partition_provider.get_partitions(scan, &schema)?;
 
             tracing::debug!(
                 "PartitionedTableScanRewrite: {} partitions for '{}' table.",
@@ -211,20 +279,21 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
             // Pre-compute DFSchema for partition expression parsing
             let df_schema = schema.to_dfschema()?;
 
-            let mut sub_scans = Vec::with_capacity(providers.len());
-            for (provider, partition_values) in providers {
-                let filters = scan.filters.clone();
-
-                // Each partition the provider serves becomes a filter; the filters are ORed.
+            let parse_with_state = || {
+                self.session_state.upgrade().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "SessionState has been dropped, cannot parse partition expression"
+                            .to_string(),
+                    )
+                })
+            };
+            // Each partition a provider serves becomes a filter; the filters are ORed.
+            let mut legs = Vec::with_capacity(providers.len());
+            for (provider, partition_values) in &providers {
                 let partition_exprs: Vec<Expr> = if partition_values.is_empty() {
                     Vec::new()
                 } else {
-                    let state = self.session_state.upgrade().ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "SessionState has been dropped, cannot parse partition expression"
-                                .to_string(),
-                        )
-                    })?;
+                    let state = parse_with_state()?;
                     let state = state.read();
                     partition_values
                         .iter()
@@ -236,6 +305,27 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
                         })
                         .collect::<Result<Vec<_>, _>>()?
                 };
+                legs.push((Arc::clone(provider), partition_exprs));
+            }
+            // Rows of a partition value no provider lists are read once, by the first
+            // provider that filters, so none is lost to a discovery that lags the rows.
+            if self.partition_provider.reads_unlisted_partitions(scan)
+                && let Some((_, first)) = legs.iter_mut().find(|(_, exprs)| !exprs.is_empty())
+            {
+                let listed: Vec<&PartitionValue> =
+                    providers.iter().flat_map(|(_, values)| values).collect();
+                let state = parse_with_state()?;
+                let state = state.read();
+                if let Some(unlisted) = unlisted_partitions_predicate(&listed, &df_schema, |sql| {
+                    state.create_logical_expr(sql, &df_schema)
+                })? {
+                    first.push(unlisted);
+                }
+            }
+
+            let mut sub_scans = Vec::with_capacity(legs.len());
+            for (provider, partition_exprs) in legs {
+                let filters = scan.filters.clone();
 
                 let source = Arc::new(DefaultTableSource::new(Arc::clone(&provider)));
                 let plan = match util::expr::combine_exprs_balanced(partition_exprs, Expr::or) {
@@ -463,7 +553,7 @@ mod tests {
     impl TablePartitionProvider for TwoPartitionProvider {
         fn get_partitions(
             &self,
-            _table: &TableReference,
+            _scan: &TableScan,
             _schema: &SchemaRef,
         ) -> Result<PartitionProviders> {
             let p1: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(Arc::clone(&self.schema)));
@@ -489,6 +579,10 @@ mod tests {
         fn should_partition(&self, _tbl: &TableScan) -> bool {
             true
         }
+
+        fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
+            false
+        }
     }
 
     /// A test partition provider that cannot resolve any table's partitions.
@@ -498,16 +592,21 @@ mod tests {
     impl TablePartitionProvider for UnavailablePartitionProvider {
         fn get_partitions(
             &self,
-            table: &TableReference,
+            scan: &TableScan,
             _schema: &SchemaRef,
         ) -> Result<PartitionProviders> {
             Err(DataFusionError::Plan(format!(
-                "no source is available for {table}"
+                "no source is available for {}",
+                scan.table_name
             )))
         }
 
         fn should_partition(&self, _tbl: &TableScan) -> bool {
             true
+        }
+
+        fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
+            false
         }
     }
 
@@ -904,16 +1003,18 @@ mod tests {
         insta::assert_snapshot!("limit_without_sort_no_pushdown", result.display_indent());
     }
 
-    /// Two sources that each hold every row, each serving one region.
+    /// Sources that each hold every row, each serving one region: `east`, `it's`, and
+    /// NULL. With `unlisted`, rows of any other region are read too.
     #[derive(Debug)]
     struct WholeTableSources {
         table: Arc<dyn TableProvider>,
+        unlisted: bool,
     }
 
     impl TablePartitionProvider for WholeTableSources {
         fn get_partitions(
             &self,
-            _table: &TableReference,
+            _scan: &TableScan,
             _schema: &SchemaRef,
         ) -> Result<PartitionProviders> {
             let serving = |region: Option<&str>| {
@@ -931,6 +1032,10 @@ mod tests {
 
         fn should_partition(&self, _tbl: &TableScan) -> bool {
             true
+        }
+
+        fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
+            self.unlisted
         }
     }
 
@@ -965,7 +1070,10 @@ mod tests {
         ctx.register_table("t", Arc::clone(&table))
             .expect("register");
         ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
-            Arc::new(WholeTableSources { table }),
+            Arc::new(WholeTableSources {
+                table,
+                unlisted: false,
+            }),
             &ctx,
         )));
 
@@ -990,6 +1098,108 @@ mod tests {
         +--------+---+
         "
         );
+    }
+
+    /// Rows of a region no source serves, such as one the partitions were discovered
+    /// before, are read exactly once when the sources hold every row; and not at all when
+    /// they hold only the regions they serve.
+    #[tokio::test]
+    async fn rows_of_an_unlisted_partition_are_read_once() {
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(StringArray::from(vec![
+                    Some("east"),
+                    Some("west"),
+                    Some("it's"),
+                    None,
+                    Some("west"),
+                    Some("north"),
+                ])),
+            ],
+        )
+        .expect("batch");
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]]).expect("mem table"));
+        let counts = |unlisted: bool| {
+            let table = Arc::clone(&table);
+            async move {
+                let ctx = SessionContext::new();
+                ctx.register_table("t", Arc::clone(&table))
+                    .expect("register");
+                ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
+                    Arc::new(WholeTableSources { table, unlisted }),
+                    &ctx,
+                )));
+                let rows = ctx
+                    .sql("SELECT region, COUNT(*) AS n FROM t GROUP BY region ORDER BY region")
+                    .await
+                    .expect("plan")
+                    .collect()
+                    .await
+                    .expect("execute");
+                datafusion::arrow::util::pretty::pretty_format_batches(&rows)
+                    .expect("format")
+                    .to_string()
+            }
+        };
+        insta::assert_snapshot!(counts(true).await, @r"
+        +--------+---+
+        | region | n |
+        +--------+---+
+        | east   | 1 |
+        | it's   | 1 |
+        | north  | 1 |
+        | west   | 2 |
+        |        | 1 |
+        +--------+---+
+        ");
+        insta::assert_snapshot!(counts(false).await, @r"
+        +--------+---+
+        | region | n |
+        +--------+---+
+        | east   | 1 |
+        | it's   | 1 |
+        |        | 1 |
+        +--------+---+
+        ");
+    }
+
+    /// One partition expression: the rows of no listed value, a NULL included unless a
+    /// value lists it.
+    #[test]
+    fn unlisted_partitions_predicate_with_one_expression() {
+        let schema = Schema::new(vec![Field::new("region", DataType::Utf8, true)]);
+        let df_schema = schema.to_dfschema().expect("schema");
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let parse = |sql: &str| state.create_logical_expr(sql, &df_schema);
+        let value =
+            |v: Option<&str>| HashMap::from([("region".to_string(), v.map(str::to_string))]);
+        let (east, west, null) = (value(Some("'east'")), value(Some("'west'")), value(None));
+        let predicate = |values: &[&PartitionValue]| {
+            unlisted_partitions_predicate(values, &df_schema, parse)
+                .expect("predicate")
+                .map(|expr| expr.to_string())
+        };
+        assert_eq!(
+            predicate(&[&east, &west]).as_deref(),
+            Some("region NOT IN ([Utf8(\"east\"), Utf8(\"west\")]) OR region IS NULL")
+        );
+        assert_eq!(
+            predicate(&[&east, &null]).as_deref(),
+            Some("region NOT IN ([Utf8(\"east\")])")
+        );
+        assert_eq!(predicate(&[&null]).as_deref(), Some("region IS NOT NULL"));
+        assert_eq!(predicate(&[]), None);
     }
 
     /// A value that is not a literal of the expression's type is cast to it.

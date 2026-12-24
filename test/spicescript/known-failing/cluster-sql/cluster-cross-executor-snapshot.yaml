@@ -1,0 +1,72 @@
+name: cluster-cross-executor-snapshot
+duration: 71s
+description: >
+  On a cluster of two executors whose CDC Cayenne dataset is in the
+  object-native metastore and partitioned by a non-key column, the source
+  moves rows between partitions while the scheduler counts every row, reading
+  each partition from a different executor. Every count should be the row
+  count, 200. Each executor reads the commit it has followed, so a count that
+  reads the two partitions at different commits sees a moved row twice or not
+  at all (#17904).
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  # The object-native metastore, each scan reading the newest followed commit
+  # rather than a cached view.
+  object-native:
+    env: { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '0' }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-cross-executor-snapshot
+  runtime:
+    scheduler:
+      max_partitions_per_executor: 2
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        partition_by: [region]
+        params:
+          # Commit each change burst at once, so the replica sees it soon.
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - source-exec: { src: "CREATE TABLE acct (id int PRIMARY KEY, region text NOT NULL); INSERT INTO acct SELECT i, CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END FROM generate_series(1, 200) i" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM acct
+    expect: { rows: [['200']] }
+    eventually: 120s
+  - explain: SELECT count(*) AS n FROM acct
+    contains: [FlightSqlExec]
+  - background:
+      id: mover
+      every: 20ms
+      source-exec: { src: "UPDATE acct SET region = CASE WHEN region = 'a' THEN 'b' ELSE 'a' END WHERE id % 10 = ${round} % 10" }
+  - background:
+      id: counter
+      every: 10ms
+      query: SELECT count(*) AS n FROM acct
+      expect: { n: '200' }
+  - sleep: 60s
+  - stop-background: counter
+  - stop-background: mover
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
+    expect: { rows: [['200', '200']] }
+    eventually: 60s

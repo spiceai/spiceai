@@ -4830,7 +4830,10 @@ impl DataAccelerator for CayenneAccelerator {
         // Waiting here keeps a copied dataset off the writer load path even
         // when its state-location check has not finished yet.
         if !Self::can_share_catalog(source)
-            || self.cluster_role.is_some()
+            || matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            )
             || !matches!(Self::vnext_enabled(source), Ok(true))
         {
             return Ok(StoredReplicaTable::NotReplicated);
@@ -5454,6 +5457,23 @@ impl DataAccelerator for CayenneAccelerator {
             .contains(&source.name().to_string())
     }
 
+    fn executors_share(&self, source: &dyn AccelerationSource) -> bool {
+        self.cluster_role.is_some() && metastore::executors_share(source)
+    }
+
+    async fn location_state(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Vec<runtime_state_location::StateFeature> {
+        match self.keeps_state_in_location(source).await {
+            Ok(true) => vec![
+                runtime_state_location::StateFeature::CayenneMetastore,
+                runtime_state_location::StateFeature::CayenneData,
+            ],
+            Ok(false) | Err(_) => Vec::new(),
+        }
+    }
+
     async fn release_writer_leases(&self) {
         let catalogs: Vec<_> = self
             .native_catalogs
@@ -5683,10 +5703,15 @@ impl DataAccelerator for CayenneAccelerator {
         }
 
         Self::ensure_data_path_supported(source)?;
-        // Under `runtime.params.cayenne_vnext` (outside a cluster, which stays on
-        // SQLite), a setting the object-native metastore does not support refuses the
-        // dataset here, before `init` acts on it (an S3 Express bucket, a snapshot).
-        if Self::vnext_enabled(source)? && self.cluster_role.is_none() {
+        // Under `runtime.params.cayenne_vnext`, a setting the object-native metastore
+        // does not support refuses the dataset here, before `init` acts on it (an S3
+        // Express bucket, a snapshot). A cluster scheduler opens no acceleration.
+        if Self::vnext_enabled(source)?
+            && !matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            )
+        {
             ensure_setting_supported(
                 &source.name().to_string(),
                 object_native_data_unsupported(source),
@@ -9534,22 +9559,37 @@ mod tests {
             .await
             .expect("partition_by loads under the flag");
 
-        let executor =
+        let in_role = |role| {
             CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
-                cluster_role: Some(runtime_component::ClusterRole::Executor),
+                cluster_role: Some(role),
                 ..data_accelerator_api::CayenneRuntimeConfig::default()
-            });
+            })
+        };
+        let executor = in_role(runtime_component::ClusterRole::Executor);
         executor
             .validate_init(&source)
             .await
             .expect("a cluster executor loads it");
+        assert!(
+            executor.executors_share(&source),
+            "a cluster's executors share it through the state location"
+        );
+
+        // The scheduler decides the same from the configuration, and opens
+        // nothing in the state location (the location here does not exist).
+        let scheduler = in_role(runtime_component::ClusterRole::Scheduler);
+        assert!(scheduler.executors_share(&source));
         assert_eq!(
-            executor
+            scheduler
                 .metastore_type_for(&source, "/nonexistent/metadata")
                 .await
-                .expect("a cluster executor keeps a partitioned dataset"),
+                .expect("a cluster scheduler opens nothing in the state location"),
             crate::metastore::Metastore::Sqlite
         );
+
+        // Outside a cluster, and with the flag off, there are no executors.
+        assert!(!CayenneAccelerator::new().executors_share(&source));
+        assert!(!executor.executors_share(&data_path_source("disabled", &[])));
     }
 
     /// Under `runtime.params.cayenne_vnext`, a standard S3 data path is accepted so

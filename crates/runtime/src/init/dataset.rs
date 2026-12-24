@@ -683,6 +683,45 @@ impl Runtime {
         let _ = join_all(view_tasks).await;
     }
 
+    /// Declares to the startup check of `runtime.state.location` what the
+    /// Spicepod's accelerated datasets and views keep in the location, so the
+    /// check's log line names it. Each records its state itself only once it
+    /// opens the location, after the check has passed; this runs before any of
+    /// them loads, and before catalogs, whose loads can retry indefinitely.
+    /// Does nothing until the Spicepod and the check exist.
+    pub(crate) async fn declare_location_state(self: &Arc<Self>) {
+        let Some(check) = self.state_location_check() else {
+            return;
+        };
+        let Some(app) = self.read_app().await else {
+            return;
+        };
+        let datasets = Arc::clone(self).get_valid_datasets(&app, LogErrors(false));
+        let views = Arc::clone(self).get_valid_views(&app, LogErrors(false));
+        let sources = datasets
+            .iter()
+            .map(|ds| ds.as_ref() as &dyn AccelerationSource)
+            .chain(
+                views
+                    .iter()
+                    .map(|validated| validated.view.as_ref() as &dyn AccelerationSource),
+            );
+        let mut features = Vec::new();
+        for source in sources {
+            let Some(acceleration) = source.acceleration().filter(|acc| acc.enabled) else {
+                continue;
+            };
+            if let Some(accelerator) = self
+                .accelerator_engine_registry
+                .get_accelerator_engine(acceleration.engine)
+                .await
+            {
+                features.extend(accelerator.location_state(source).await);
+            }
+        }
+        check.declare(features);
+    }
+
     /// Returns a list of valid datasets from the given App, skipping any that fail to parse and logging an error for them.
     #[must_use]
     pub fn get_valid_datasets(
@@ -2741,26 +2780,42 @@ impl Runtime {
     /// Resolve executor partition scoping for `ds` before creating its accelerated table.
     ///
     /// On an executor node (partition assignments present) with a `partition_by`
-    /// configured dataset, returns the dataset with `partition_by` cleared and its
-    /// engine converted to unpartitioned, plus `Some` partition expressions, one
-    /// per partition assigned to this executor; `combine_partition_exprs` turns
-    /// them into the load's filter. `Some(empty)` — no partition assigned —
-    /// resolves downstream to a `false` predicate (load no rows) rather than an
-    /// unfiltered full-table load. Otherwise returns `ds` unchanged with `None`
-    /// (not partition-scoped; retrieve everything).
+    /// configured dataset, returns `Some` partition expressions, one per partition
+    /// assigned to this executor, which its load acknowledges to the scheduler.
+    ///
+    /// When the cluster's executors share the acceleration through one location
+    /// (`DataAccelerator::executors_share`), `ds` keeps its `partition_by` and
+    /// the expressions filter nothing: the executor holding the dataset's writer
+    /// lease loads all of it, and every executor serves any partition from the
+    /// shared copy. The second value is then `false`.
+    ///
+    /// Otherwise the dataset comes back with `partition_by` cleared, and the
+    /// second value is `true`: `combine_partition_exprs` turns the expressions
+    /// into the load's filter. `Some(empty)` — no partition assigned — resolves
+    /// downstream to a `false` predicate (load no rows) rather than an unfiltered
+    /// full-table load. Off an executor, or without `partition_by`, `ds` comes
+    /// back unchanged with `None` (not partition-scoped; retrieve everything).
     async fn resolve_executor_partition_scoping(
         &self,
         ds: Arc<Dataset>,
-    ) -> (Arc<Dataset>, Option<Vec<datafusion_expr::Expr>>) {
-        if ds
+    ) -> (Arc<Dataset>, Option<Vec<datafusion_expr::Expr>>, bool) {
+        let Some(acceleration) = ds
             .acceleration
             .as_ref()
-            .is_none_or(|acc| acc.partition_by.is_empty())
-        {
-            return (ds, None);
-        }
+            .filter(|acc| !acc.partition_by.is_empty())
+        else {
+            return (ds, None, false);
+        };
         let Some(assignments) = self.partition_assignments() else {
-            return (ds, None);
+            return (ds, None, false);
+        };
+        let shared = match self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration.engine)
+            .await
+        {
+            Some(accelerator) => accelerator.executors_share(ds.as_ref()),
+            None => false,
         };
 
         let assignments = assignments.read().await;
@@ -2775,12 +2830,16 @@ impl Runtime {
             assigned.len(),
         );
 
+        if shared {
+            return (ds, Some(assigned), false);
+        }
+
         // Clear partition_by: this executor serves its assigned partitions as one table.
         let mut ds_mod = (*ds).clone();
         if let Some(acc) = ds_mod.acceleration.as_mut() {
             acc.partition_by = vec![];
         }
-        (Arc::new(ds_mod), Some(assigned))
+        (Arc::new(ds_mod), Some(assigned), true)
     }
 
     async fn reload_accelerated_dataset(
@@ -2815,8 +2874,10 @@ impl Runtime {
         // Mirror the initial-load path: on an executor, scope the recreated table
         // to this node's assigned partitions so a hot reload doesn't load the full
         // source table (or duplicate it across executors).
-        let (ds, assigned) = self.resolve_executor_partition_scoping(ds).await;
-        let initial_partition_filters = assigned.map(combine_partition_exprs);
+        let (ds, assigned, filters_load) = self.resolve_executor_partition_scoping(ds).await;
+        let initial_partition_filters = assigned
+            .filter(|_| filters_load)
+            .map(combine_partition_exprs);
 
         // A change of writer replaces a table that may still write: this
         // instance may hold the dataset's writer lease again by now, having
@@ -3073,7 +3134,7 @@ impl Runtime {
         // Cayenne's native index needs no wrapper: the acceleration writes and
         // reads it, and it requires no primary key. It keeps its runs in the
         // state location, so the Tantivy storage settings do not apply.
-        if ds.has_full_text_column() && ds.uses_native_full_text(self.cayenne_vnext) {
+        if ds.has_full_text_column() && ds.uses_native_full_text(self.cayenne_vnext()) {
             for column in &ds.columns {
                 let Some(config) = column.full_text_search.as_ref().filter(|c| c.enabled) else {
                     continue;
@@ -3087,7 +3148,7 @@ impl Runtime {
                 }
             }
         }
-        if ds.has_full_text_column() && !ds.uses_native_full_text(self.cayenne_vnext) {
+        if ds.has_full_text_column() && !ds.uses_native_full_text(self.cayenne_vnext()) {
             #[cfg(feature = "elasticsearch")]
             if ds.fts_engine() == Some("elasticsearch") {
                 use crate::search::full_text::elasticsearch::ElasticsearchFullTextConnector;
@@ -3171,17 +3232,19 @@ impl Runtime {
         // partitioned mode this is `Some`, so an executor with no assigned
         // partition gets `Some(empty)` — a `false` predicate that loads no rows —
         // rather than an unfiltered full load.
-        let (ds, assigned) = self.resolve_executor_partition_scoping(ds).await;
-        // The partitions the initial load reads, one expression each, and the
-        // sequence its ack carries, taken before any later reload of the table
-        // takes one.
+        let (ds, assigned, filters_load) = self.resolve_executor_partition_scoping(ds).await;
+        // The partitions the initial load reads (or, on a copy the executors
+        // share, serves), one expression each, and the sequence its ack
+        // carries, taken before any later reload of the table takes one.
         let initial_load = assigned.clone().map(|assigned| {
             let load_sequence = self
                 .executor_outbound_broadcaster()
                 .map_or(0, |b| b.next_load_sequence());
             (load_sequence, assigned)
         });
-        let initial_partition_filters = assigned.map(combine_partition_exprs);
+        let initial_partition_filters = assigned
+            .filter(|_| filters_load)
+            .map(combine_partition_exprs);
 
         // ACCELERATED TABLE
         let acceleration_settings =
@@ -7987,6 +8050,17 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             _source: &dyn data_accelerator_api::AccelerationSource,
         ) -> bool {
             false
+        }
+
+        fn executors_share(&self, _source: &dyn AccelerationSource) -> bool {
+            false
+        }
+
+        async fn location_state(
+            &self,
+            _source: &dyn AccelerationSource,
+        ) -> Vec<runtime_state_location::StateFeature> {
+            Vec::new()
         }
 
         async fn shared_location_id(

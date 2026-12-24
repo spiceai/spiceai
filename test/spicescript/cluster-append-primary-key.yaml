@@ -1,0 +1,31 @@
+name: cluster-append-primary-key
+duration: 22s
+description: >
+  An append Cayenne acceleration keyed by its primary key alone (no time
+  column) loads and answers every source row on a cluster of two executors,
+  with the per-executor acceleration and in the object-native metastore.
+sources:
+  src: { kind: postgres }
+variants:
+  as-written: federated
+  object-native: object-native
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-append-primary-key
+  datasets:
+    - from: postgres:public.a
+      name: a
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: id }
+defaults:
+  cluster: { executors: 2 }
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+  compare-variants: false
+steps:
+  - source-exec: { src: "CREATE TABLE a (id int PRIMARY KEY, v int NOT NULL); INSERT INTO a SELECT i, i FROM generate_series(1, 100) i" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n, sum(v) AS s FROM a
+    expect: { rows: [['100', '5050']] }
+    eventually: 90s

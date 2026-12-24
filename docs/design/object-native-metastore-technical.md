@@ -573,9 +573,28 @@ A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
 and rebuilds derived sidecar indexes, such as full-text search, from the
 committed state it follows. A write on a replica is refused with an error that
-names the writer. A cluster scheduler or executor keeps the SQLite metastore:
-executors share the location, and one writer per dataset log would make each
-fence the others.
+names the writer.
+
+**Clusters.** A cluster's executors share the location as the instances
+above do, one log per dataset (decision L3): the executor holding a dataset's
+writer lease runs its refresh or change stream for all of it, and every other
+executor follows the dataset as a replica. Write units spread across the
+executors and move on takeover and handoff as they do between instances, so
+a cluster adds no lease, record or object. The scheduler's partition
+assignment only routes reads: a scheduler reads each partition from a ready
+executor with a filter for that partition, preferring the executor assigned
+it, and from any ready executor when none is, so an executor that leaves
+costs no reload from the source. A scan's filter on a partition expression
+skips the other keys' files by their recorded key. The scheduler opens no
+dataset's acceleration, in the location or in its own directory, and writes
+nothing to the location.
+
+**One query reads each executor's own commit.** Each executor follows a
+dataset's head on its own, so a query that reads a dataset's partitions from
+several executors can read them at different commits: a change that moves a
+row between partitions can show it twice or not at all (#17904). A snapshot
+token the scheduler sends with each executor scan closes this; it is an open
+question below.
 
 **PostgreSQL consumer identity.** A dataset's generated slot is named for the
 dataset and the identity recorded in its state location, so instances sharing
@@ -2638,7 +2657,7 @@ The direction document links here; this is the one list.
 | An exact-key PK index on by default for caching datasets | The caching workload of [Small writes](#small-writes); a behavior change, so an Enhancement |
 | Versioned buckets: GC removes noncurrent versions by version id once replicated (preferred), or the docs require a lifecycle rule | Design review |
 | The backfill rule alongside live CDC | Specification, before parallel loaders exist |
-| Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
+| One snapshot for a cluster query that reads a dataset's partitions from several executors (#17904) | Specified as a snapshot token the scheduler chooses from the head; implementation follows |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
 | Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |

@@ -429,6 +429,19 @@ enum SourceRows {
     None,
 }
 
+/// Which rows of a table each node of a cluster holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ClusterRows {
+    /// Each executor holds the partitions assigned to it.
+    #[default]
+    Assigned,
+    /// Only this node's own data, such as its task history. See [`Builder::node_local`].
+    NodeLocal,
+    /// One copy every executor shares through one location. See
+    /// [`Builder::executors_share`].
+    Shared,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -499,8 +512,10 @@ pub struct AcceleratedTable {
     /// Inverse of configured retention predicates, applied to
     /// `on_zero_results: use_source` fallback scans.
     fallback_retention_keep: Option<fallback_retention::FallbackRetentionKeep>,
-    /// See [`Builder::node_local`].
-    node_local: bool,
+    /// Which rows of the table each node of a cluster holds.
+    cluster_rows: ClusterRows,
+    /// Whether the table accelerates a dataset or a view.
+    kind: ComponentKind,
     /// See [`Builder::groups_appends_by`].
     append_grouping: Option<Arc<AppendGrouping>>,
     /// See [`Builder::orders_concurrent_direct_writes`].
@@ -926,7 +941,7 @@ pub struct Builder {
     fallback_retention_keep: Option<fallback_retention::FallbackRetentionKeep>,
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<refresh_task::append_cursor::AppendCursorStore>,
-    node_local: bool,
+    cluster_rows: ClusterRows,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
     source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -1001,7 +1016,7 @@ impl Builder {
             data_update_publisher: None,
             fallback_retention_keep: None,
             append_cursor_store: None,
-            node_local: false,
+            cluster_rows: ClusterRows::Assigned,
             append_grouping: None,
             concurrent_direct_writes: false,
             source_contract: None,
@@ -1157,7 +1172,17 @@ impl Builder {
     /// Marks the table as holding only this node's own data, such as its task history.
     /// A cluster scheduler reads such a table itself; executors do not have its rows.
     pub fn node_local(&mut self) -> &mut Self {
-        self.node_local = true;
+        self.cluster_rows = ClusterRows::NodeLocal;
+        self
+    }
+
+    /// Marks the acceleration as one a cluster's executors share through one
+    /// location (`DataAccelerator::executors_share`): each executor serves any
+    /// of its partitions from the shared copy, so a scheduler reads each
+    /// partition with a filter for it, and an executor's assigned partitions
+    /// only route reads to it rather than decide what it loads.
+    pub fn executors_share(&mut self) -> &mut Self {
+        self.cluster_rows = ClusterRows::Shared;
         self
     }
 
@@ -2113,7 +2138,8 @@ impl Builder {
             cluster_role: self.cluster_role,
             user_facing_schema: self.user_facing_schema,
             fallback_retention_keep,
-            node_local: self.node_local,
+            cluster_rows: self.cluster_rows,
+            kind,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
             source_contract: self.source_contract,
@@ -2198,7 +2224,21 @@ impl AcceleratedTable {
     /// Whether the table holds only this node's own data. See [`Builder::node_local`].
     #[must_use]
     pub fn is_node_local(&self) -> bool {
-        self.node_local
+        self.cluster_rows == ClusterRows::NodeLocal
+    }
+
+    /// Whether a cluster's executors share this acceleration. See
+    /// [`Builder::executors_share`].
+    #[must_use]
+    pub fn executors_share(&self) -> bool {
+        self.cluster_rows == ClusterRows::Shared
+    }
+
+    /// Whether the table accelerates a view rather than a dataset, so its
+    /// status is reported as the view's.
+    #[must_use]
+    pub fn serves_view(&self) -> bool {
+        self.kind == ComponentKind::View
     }
 
     /// Fence new cache work, stop producers, and drain accepted work before
@@ -2676,7 +2716,7 @@ impl AcceleratedTable {
     #[must_use]
     pub fn scheduler_write_refusal(&self, operation: &str) -> Option<String> {
         (self.is_accelerator_only()
-            && !self.node_local
+            && !self.is_node_local()
             && matches!(self.cluster_role, Some(ClusterRole::Scheduler)))
         .then(|| {
             format!(

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-use crate::script::{LogStep, MetricCondition, MetricWait, StatusStep};
+use crate::script::{ExecutorLogs, LogStep, MetricCondition, MetricWait, StatusStep};
 
 use super::{Instance, POLL, Sources, namespace, one_line, settled};
 
@@ -141,30 +141,69 @@ pub(super) fn assert_files(
     Ok(format!("{} files", files.len()))
 }
 
-/// Checks `spiced.log`, or the log of the executor `step` names, against `step`, retrying as
-/// its timing asks.
+/// Checks `spiced.log` against `step`, retrying as its timing asks; with
+/// `executors`, the executors' logs as well or instead.
 pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<String> {
-    let log = match step.executor {
-        None => instance.spiced.log_path(),
-        Some(index) => instance
+    let executor_logs = || -> Result<Vec<std::path::PathBuf>> {
+        ensure!(
+            !instance.executors.is_empty(),
+            "`assert-log` on executors' logs needs a cluster (`defaults.cluster`)"
+        );
+        Ok(instance
             .executors
-            .get(index)
-            .with_context(|| {
-                format!(
-                    "`assert-log` names executor {index}, and the instance has {} executors",
-                    instance.executors.len()
-                )
-            })?
-            .log_path(),
+            .iter()
+            .map(crate::spiced::Spiced::log_path)
+            .collect())
+    };
+    let (paths, together) = match &step.executors {
+        ExecutorLogs::None => (vec![instance.spiced.log_path()], false),
+        ExecutorLogs::Each => {
+            let mut paths = vec![instance.spiced.log_path()];
+            paths.extend(executor_logs()?);
+            (paths, false)
+        }
+        ExecutorLogs::Sum => (executor_logs()?, true),
+        ExecutorLogs::One(r) => {
+            let n = super::executors::resolve(instance, r)?;
+            (vec![instance.executors[n].log_path()], false)
+        }
     };
     let started = Instant::now();
     loop {
-        let result = check_log(&log, step);
+        let result = if together {
+            check_logs_together(&paths, step)
+        } else {
+            paths
+                .iter()
+                .map(|path| check_log(path, step))
+                .collect::<Result<Vec<_>>>()
+                .map(|shown| shown.join(", "))
+        };
         if let Some(outcome) = settled(step.timing, started, result) {
             return outcome;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Checks the lines of every log in `paths` as one log.
+fn check_logs_together(paths: &[std::path::PathBuf], step: &LogStep) -> Result<String> {
+    let mut text = String::new();
+    for path in paths {
+        text.push_str(
+            &std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read {}", path.display()))?,
+        );
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    check_text(
+        &text,
+        &format!("the executors' logs ({})", shown.join(", ")),
+        step,
+    )
 }
 
 /// The most matched lines a failed log check lists.
@@ -193,8 +232,13 @@ fn with_listed(problem: String, matched: &[&str]) -> String {
 pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
+    check_text(&raw, &path.display().to_string(), step)
+}
+
+/// Checks a log's text, `raw`, named `name` in a failure.
+fn check_text(raw: &str, name: &str, step: &LogStep) -> Result<String> {
     // `spiced` colors its log; patterns are written against the plain text.
-    let text = strip_ansi(&raw);
+    let text = strip_ansi(raw);
     let lines: Vec<&str> = text.lines().collect();
     let mut problems = Vec::new();
     if step.clean {
@@ -244,7 +288,7 @@ pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String
         } else {
             format!("{} log problems", problems.len())
         },
-        path.display(),
+        name,
         problems.join("\n")
     );
     Ok(format!("{} lines", lines.len()))
@@ -345,6 +389,15 @@ fn parse_sample(line: &str) -> Option<(&str, BTreeMap<String, String>, &str)> {
     Some((name, labels, value))
 }
 
+/// The scheduler's cluster scrape when the step names an executor, else `/metrics`.
+async fn scrape(instance: &Instance, cluster: bool) -> Result<String> {
+    if cluster {
+        instance.spiced.cluster_metrics().await
+    } else {
+        instance.spiced.metrics().await
+    }
+}
+
 /// Polls `/metrics` until the condition holds. With `drive`, writes new data
 /// to the source each round, and gives up after the rounds rather than a time.
 pub(super) async fn wait_metric(
@@ -353,11 +406,35 @@ pub(super) async fn wait_metric(
     sources: &Sources,
 ) -> Result<String> {
     let started = Instant::now();
-    let read = |text: &str, name: &str| metric_value(text, name, &w.labels);
+    let mut labels = w.labels.clone();
+    // Executor series are only in the scheduler's cluster scrape, labelled
+    // with the executor's instance identity.
+    let cluster = match &w.executor {
+        Some(r) => {
+            let n = super::executors::resolve(instance, r)?;
+            let node = instance.executors[n]
+                .instance_id()
+                .with_context(|| format!("executor {n} has no `SPICE_INSTANCE_ID`"))?
+                .to_string();
+            labels.insert("node_id".into(), node);
+            labels.insert("node_role".into(), "executor".into());
+            true
+        }
+        None => false,
+    };
+    let labels = labels;
+    let read = |text: &str, name: &str| metric_value(text, name, &labels);
     let (rise, since) = rise_since(&w.condition);
     let baseline = match since {
-        Some(mark) => mark_baseline(&instance.metric_marks, mark, &w.name, &w.labels)?,
-        None => read(&instance.spiced.metrics().await?, &w.name).unwrap_or(0.0),
+        Some(mark) if cluster => mark_baseline(
+            &instance.metric_marks,
+            &super::steps::cluster_mark(mark),
+            &w.name,
+            &labels,
+        )
+        .with_context(|| format!("no `mark-metrics: {mark}` with executors before this step"))?,
+        Some(mark) => mark_baseline(&instance.metric_marks, mark, &w.name, &labels)?,
+        None => read(&scrape(instance, cluster).await?, &w.name).unwrap_or(0.0),
     };
     let mut round = 0u32;
     let mut last_drive = Instant::now();
@@ -379,7 +456,7 @@ pub(super) async fn wait_metric(
             sources.get(&drive.source)?.exec(&namespace, &sql).await?;
             last_drive = Instant::now();
         }
-        let text = instance.spiced.metrics().await?;
+        let text = scrape(instance, cluster).await?;
         let value = read(&text, &w.name);
         let met = match (&w.condition, value) {
             (MetricCondition::IncreasedAtMost { amount, since }, v) => {
@@ -577,7 +654,7 @@ mod tests {
     use super::{
         check_log, mark_baseline, metric_value, rise_since, rise_text, rose_at_most, status_failure,
     };
-    use crate::script::{Action, LineCount, LogStep, Script, Timing};
+    use crate::script::{Action, ExecutorLogs, LineCount, LogStep, Script, Timing};
 
     /// The rename known failure's ledger entry, judged against what its script's `assert-status`
     /// step reports: its cause, with the dataset in error and the runtime not ready, is expected;
@@ -722,12 +799,12 @@ mod tests {
         std::fs::write(&path, log).expect("write the log");
         let regex = |p: &str| regex::Regex::new(p).expect("regex");
         let step = |lacks: Vec<regex::Regex>, count: Vec<(regex::Regex, LineCount)>| LogStep {
-            executor: None,
             clean: false,
             allow: Vec::new(),
             contains: Vec::new(),
             lacks,
             count,
+            executors: ExecutorLogs::None,
             timing: Timing::Once,
         };
         let rebuild = check_log(

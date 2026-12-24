@@ -1,4 +1,15 @@
 {
+  "cluster-cross-executor-snapshot": [
+    {
+      "run": "cluster-cross-executor-snapshot",
+      "who": "object-native",
+      "key": "stop-background: counter",
+      "kind": "other",
+      "signature": "<n> of <m> iterations failed; first: invariant broken: n = below expected Some(\"200\")",
+      "group": "cluster-sql",
+      "pattern": "<n> of <m> iterations failed; first: invariant broken: n = (below|above) expected Some\\(\"200\"\\)"
+    }
+  ],
   "cluster-ice-ddl": [
     {
       "run": "cluster-ice-ddl",
