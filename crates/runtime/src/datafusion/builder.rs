@@ -1896,6 +1896,9 @@ enum Keep {
 ///   value to truncate, so `date_trunc(<unit>, <date>)` stops planning, and a
 ///   federated filter comparing a timestamp against one is pushed down as a
 ///   pair `BigQuery` refuses (#13882).
+/// - `encode`: another function of the same name. The built-in writes bytes as
+///   `'hex'` or `'base64'` text and is the inverse of `decode`; Spark's turns a
+///   string into the bytes of a character set such as `'UTF-16'`.
 /// - `factorial`: Spark's signature is `Exact(Int32)`, so `factorial(5)` — an
 ///   `Int64` literal — does not plan at all (#14361).
 /// - `length` (also `character_length`, `char_length`, `len`) is **Spark's on
@@ -1929,6 +1932,7 @@ const SPARK_SCALAR_COLLISIONS: &[(&str, &[&str], Keep)] = &[
     ("concat_ws", &["concat_ws"], Keep::BuiltIn),
     ("date_part", &["date_part", "datepart"], Keep::BuiltIn),
     ("date_trunc", &["date_trunc"], Keep::BuiltIn),
+    ("encode", &["encode"], Keep::BuiltIn),
     ("factorial", &["factorial"], Keep::BuiltIn),
     ("floor", &["floor"], Keep::BuiltIn),
     (
