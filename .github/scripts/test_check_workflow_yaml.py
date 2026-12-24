@@ -1087,7 +1087,10 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         run = "      - name: Run\n        run: cargo nextest run --archive-file ./x.tar.zst\n"
         self.assertIn(run, self.DOC)
         prepare = "      - name: Prepare\n        run: mkdir -p out\n"
-        for condition in ("always()", "${{ !cancelled() }}", "failure() || success()", "inputs.mode == 'caller' && !cancelled()", "Always()", "${{ !Cancelled() }}"):
+        for condition in (
+            "always()", "${{ !cancelled() }}", "failure() || success()", "inputs.mode == 'caller' && !cancelled()",
+            "Always()", "${{ !Cancelled() }}", "${{ !success() }}", "${{ success() || inputs.force }}",
+        ):
             # Right after the verification, and with a step between them.
             for before in ("", prepare):
                 with self.subTest(run_if=condition, before=before):
@@ -1104,6 +1107,13 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
             ("${{ !cancelled() || steps.verify.outcome == 'success' }}", 1),
             ("${{ !cancelled() && steps.verify.outcome != 'failure' }}", 1),
             ("${{ !cancelled() && (steps.verify.outcome == 'success' || inputs.force) }}", 1),
+            # Text around the braces makes the whole a string, which is true whatever the expression gives.
+            ("${{ !cancelled() }} && steps.verify.outcome == 'success'", 1),
+            ("${{ always() }} && ${{ steps.verify.outcome == 'success' }}", 1),
+            # `success()` required is what every `if:` implies, and a function's name in a string is no call.
+            ("${{ success() && inputs.mode == 'caller' }}", 0),
+            ("success()", 0),
+            ("env.MODE == 'Always()'", 0),
         ):
             with self.subTest(run_if=condition):
                 gated = self.DOC.replace(run, run.replace("        run:", f"        if: {condition}\n        run:"))
@@ -1121,6 +1131,33 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         report = "      - name: Report\n        if: always()\n        uses: actions/upload-artifact@v7\n"
         self.assertEqual(self.problems(text=self.DOC + report, verify=self.verify()), [])
         self.assertEqual(self.problems(text=self.DOC.replace(run, run.replace("        run:", "        if: inputs.mode == 'caller'\n        run:")), verify=self.verify()), [])
+
+    def test_a_condition_with_text_around_its_braces_requires_nothing(self):
+        self.assertEqual(check_workflow_yaml._conjuncts("${{ a && b }}"), ["a", "b"])
+        self.assertIsNone(check_workflow_yaml._conjuncts("${{ a }} && b"))
+        self.assertIsNone(check_workflow_yaml._conjuncts("a && ${{ b }}"))
+        # So such an `if:` keeps no download off trunk.
+        for condition, expected in (
+            ("${{ inputs.fast && github.ref != 'refs/heads/trunk' }}", 0),
+            ("${{ inputs.fast }} && github.ref != 'refs/heads/trunk'", 1),
+        ):
+            with self.subTest(download_if=condition):
+                self.assertEqual(len(self.problems(download_if=f"        if: {condition}\n")), expected)
+
+    def test_a_download_after_a_line_that_ends_in_a_backslash_and_continues_nothing_is_a_download(self):
+        one_line = '        run: bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst\n'
+        for before in ("# the mirror of C:\\ci\\bin\\", "cd C:\\tools\\"):
+            after_a_backslash = (
+                f"        run: |\n          {before}\n"
+                '          mc cp "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst\n'
+            )
+            with self.subTest(before=before):
+                text = self.DOC.replace(one_line, after_a_backslash)
+                self.assertIn(before.replace("\\\\", "\\") + "\n", text)
+                found = self.problems(text=text)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("step `Download` downloads from the CI object store", found[0])
+                self.assertEqual(self.problems(text=text, verify=self.verify()), [])
 
     def test_a_download_written_over_continued_lines_is_a_download(self):
         one_line = '        run: bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst\n'

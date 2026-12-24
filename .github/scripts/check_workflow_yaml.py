@@ -357,7 +357,7 @@ def check_ci_role_jobs(document: dict) -> list[str]:
         downloaded_if: list[str] = []
         for position, step in enumerate(steps, start=1):
             label = step.get("name") or f"step {position}"
-            if STORE_DOWNLOAD.search(_script(step)):
+            if _names_a_store_key(step):
                 downloaded_if = _conjuncts(step.get("if", "")) or []
                 if _step_after_downloads(steps, position).get("uses") != VERIFY_ACTION:
                     problems.append(
@@ -415,6 +415,12 @@ LINE_CONTINUATION = re.compile(r"\\\n")
 def _script(step: dict) -> str:
     """A step's `run:` as the shell reads it: a line that ends in a backslash goes on in the next."""
     return LINE_CONTINUATION.sub("", str(step.get("run", "")))
+
+
+def _names_a_store_key(step: dict) -> bool:
+    """Whether a step's script names one of the store's keys, read with continued lines joined or
+    as written: a backslash at the end of a comment, or in another shell, continues nothing."""
+    return bool(STORE_DOWNLOAD.search(_script(step)) or STORE_DOWNLOAD.search(str(step.get("run", ""))))
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
 
@@ -445,11 +451,13 @@ def _split_top_level(condition: str, operator: str) -> list[str]:
 
 
 def _conjuncts(condition: object) -> list[str] | None:
-    """The top-level `&&` operands of an `if:`, or None when a top-level `||` could make it true alone."""
+    """The top-level `&&` operands of an `if:`, or None when it requires none of them: a top-level
+    `||` could make it true alone, or text stands around a `${{ }}`, which makes the whole a string
+    that is not empty, and so true."""
     text = str(condition or "").strip()
     match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.S)
     text = (match.group(1) if match else text).strip()
-    if len(_split_top_level(text, "||")) > 1:
+    if "${{" in text or len(_split_top_level(text, "||")) > 1:
         return None
     return [re.sub(r"\s+", " ", part) for part in _split_top_level(text, "&&")]
 
@@ -493,7 +501,7 @@ STORE_TOOL_ACTIONS = tuple(
     f"$/.github/actions/{name}"
     for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator", "build-tool", "setup-spicescript")
 )
-STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure)\s*\(", re.I)
+STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.I)
 
 
 def _local_action(uses: object) -> str:
@@ -506,7 +514,7 @@ def _step_after_downloads(steps: list[dict], position: int) -> dict:
     same file: the store's again, or the run's own artifact. Empty when the job ends there."""
     rest = steps[position:]
     while rest and (
-        "actions/download-artifact" in str(rest[0].get("uses", "")) or STORE_DOWNLOAD.search(_script(rest[0]))
+        "actions/download-artifact" in str(rest[0].get("uses", "")) or _names_a_store_key(rest[0])
     ):
         rest = rest[1:]
     return rest[0] if rest else {}
@@ -589,7 +597,7 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     f"`{REF_IS_NOT_TRUNK}` in its `if:`, or take the tool in a job whose token cannot write the repository"
                 )
             script = _script(step)
-            if not STORE_DOWNLOAD.search(script) or off_trunk:
+            if not _names_a_store_key(step) or off_trunk:
                 continue
             verify = _step_after_downloads(steps, position)
             if verify.get("uses") != VERIFY_ACTION:
@@ -611,18 +619,21 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
             file = str((verify.get("with") or {}).get("file") or "").strip()
             if not file or not re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", script):
                 problems.append(
-                    f"{verifies}, but its `file:` (`{file}`) is not a file that step `{label}` names, so what the "
-                    "store download wrote would run unverified"
+                    f"{verifies}, but its `file:` (`{file}`) is not a file that step `{label}` names, spelled as "
+                    "that step spells it, so what the store download wrote would run unverified"
                 )
             if verify.get("continue-on-error") not in (None, False):
                 problems.append(f"{verifies} with `continue-on-error`, so the job goes on when the verification fails")
             after = next(index for index, other in enumerate(steps) if other is verify) + 1
             verified = f"steps.{verify.get('id')}.outcome == 'success'"
             for later in steps[after:]:
-                regardless = "run" in later and STATUS_FUNCTION.search(str(later.get("if", "")))
-                if regardless and not (verify.get("id") and _requires(later.get("if", ""), verified)):
+                # A status function replaces the `success()` every `if:` implies, unless it is `success()` required.
+                condition = later.get("if", "")
+                regardless = "run" in later and STATUS_FUNCTION.search(STRING_LITERAL.sub("''", str(condition)))
+                on_success = _requires(condition, "success()") or (verify.get("id") and _requires(condition, verified))
+                if regardless and not on_success:
                     problems.append(
-                        f"{verifies}, and step `{later.get('name') or 'a later step'}` runs `if: {later.get('if')}`, "
+                        f"{verifies}, and step `{later.get('name') or 'a later step'}` runs `if: {condition}`, "
                         "also when that verification failed; a `run:` step after it runs only on success, or "
                         "requires the verification step's own (`steps.<its id>.outcome == 'success'`)"
                     )
