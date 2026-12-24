@@ -19,6 +19,7 @@ limitations under the License.
 //! This dialect configures the `DataFusion` unparser to generate Databricks/Spark SQL-compatible
 //! syntax, including function translations like `array_has` -> `array_contains`.
 
+use datafusion::common::tree_node::TreeNode;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::utils::is_volatile_over;
 use datafusion::prelude::Expr;
@@ -72,9 +73,14 @@ impl Dialect for DatabricksDialect {
         Some(backslash_escaped_string_literal(s, QuoteEscape::Unicode))
     }
 
-    /// Spark keeps the NULLs of `array_distinct` and `array_intersect` as `DataFusion` does,
-    /// and has no `array_concat` or `array_resize`.
-    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
+    /// Measured with Spark 4.0.1, over integers, floats, text and nested arrays with NULLs.
+    /// Spark sorts a NULL last, leaves it out of `array_agg`, and keeps both `0.0` and `-0.0`
+    /// in `array_distinct`. Measure a function before adding it.
+    fn array_function_is_equivalent(&self, func_name: &str, _args: &[Expr]) -> bool {
+        matches!(func_name, "array_eq_any" | "coalesce")
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
         true
     }
 
@@ -139,13 +145,23 @@ fn array_eq_any_to_sql(
         )));
     };
 
+    // The federation looks for the start of these texts to run the plan in Spice.
+    if array
+        .exists(|e| Ok(matches!(e, Expr::Literal(value, _) if value.data_type().is_nested())))?
+    {
+        return Err(DataFusionError::NotImplemented(
+            "= ANY or <> ALL over an array that is written as a literal, which Spark SQL does not have"
+                .to_string(),
+        ));
+    }
+
     let contains = function_call(unparser, "array_contains", args)?;
     if matches!(element, Expr::Literal(value, _) if !value.is_null()) {
         return Ok(contains);
     }
     if is_volatile_over(array, &[])? {
         return Err(DataFusionError::NotImplemented(
-            "= ANY over a volatile array in Databricks, which would read the array more than once"
+            "= ANY or <> ALL over an array that is volatile, which the SQL for Databricks would read more than once"
                 .to_string(),
         ));
     }
@@ -350,8 +366,9 @@ mod tests {
     /// the Spark SQL reference of `array_contains` and `size`.
     #[test]
     fn eq_any_keeps_the_sql_null_rule() {
+        use datafusion::arrow::datatypes::DataType;
         use datafusion::functions_nested::expr_fn::array_eq_any;
-        use datafusion::prelude::{col, random};
+        use datafusion::prelude::{coalesce, col, random, when};
 
         let dialect = create_dialect();
         let unparser = Unparser::new(&dialect);
@@ -366,12 +383,26 @@ mod tests {
             "NOT (size(`tags`) <> 0 AND array_contains(`tags`, `tag`))"
         );
 
-        let volatile = datafusion::functions_nested::expr_fn::make_array(vec![random()]);
-        let err = sql(&array_eq_any(volatile, col("x"))).expect_err("volatile array");
-        assert!(
-            matches!(&err, DataFusionError::NotImplemented(message) if message.contains("volatile array")),
-            "{err}"
-        );
+        // `[1, NULL]` is a syntax error in Spark SQL.
+        let literal = ScalarValue::List(ScalarValue::new_list_nullable(
+            &[ScalarValue::Int64(Some(1)), ScalarValue::Int64(None)],
+            &DataType::Int64,
+        ));
+        let volatile = when(random().lt(lit(0.5)), col("tags"))
+            .end()
+            .expect("a volatile array of a column");
+        for (array, reason) in [
+            (lit(literal.clone()), "literal"),
+            (coalesce(vec![col("tags"), lit(literal)]), "literal"),
+            (volatile, "more than once"),
+        ] {
+            let err = sql(&array_eq_any(array, col("x"))).expect_err(reason);
+            assert!(
+                matches!(&err, DataFusionError::NotImplemented(message)
+                    if message.starts_with("= ANY or <> ALL over an array") && message.contains(reason)),
+                "{reason}: {err}"
+            );
+        }
     }
 
     #[test]

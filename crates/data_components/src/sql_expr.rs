@@ -17,61 +17,61 @@ limitations under the License.
 use datafusion::{
     error::Result,
     logical_expr::Expr,
-    sql::unparser::{Unparser, dialect::DefaultDialect},
+    sql::unparser::{
+        Unparser,
+        dialect::{DefaultDialect, Dialect},
+    },
 };
+use datafusion_table_providers::sql::sql_provider_datafusion::UnknownEngineDialect;
 
-pub fn to_sql_preserving_precedence(expr_value: &Expr) -> Result<String> {
+/// SQL for a server that can be any engine. An array comparison only `DataFusion` is known
+/// to have is an error.
+pub fn to_sql_preserving_precedence(expr: &Expr) -> Result<String> {
+    write_sql(expr, &UnknownEngineDialect {})
+}
+
+/// SQL for a server that is `DataFusion`.
+pub(crate) fn to_datafusion_sql(expr: &Expr) -> Result<String> {
+    write_sql(expr, &DefaultDialect {})
+}
+
+fn write_sql(expr_value: &Expr, dialect: &dyn Dialect) -> Result<String> {
     match expr_value {
         Expr::BinaryExpr(binary_expr) => {
-            let left = to_sql_preserving_precedence(binary_expr.left.as_ref())?;
-            let right = to_sql_preserving_precedence(binary_expr.right.as_ref())?;
+            let left = write_sql(binary_expr.left.as_ref(), dialect)?;
+            let right = write_sql(binary_expr.right.as_ref(), dialect)?;
             Ok(format!("({left} {} {right})", binary_expr.op))
         }
-        Expr::Not(inner) => Ok(format!(
-            "(NOT ({}))",
-            to_sql_preserving_precedence(inner.as_ref())?
-        )),
-        Expr::IsNull(inner) => Ok(format!(
-            "({} IS NULL)",
-            to_sql_preserving_precedence(inner.as_ref())?
-        )),
+        Expr::Not(inner) => Ok(format!("(NOT ({}))", write_sql(inner.as_ref(), dialect)?)),
+        Expr::IsNull(inner) => Ok(format!("({} IS NULL)", write_sql(inner.as_ref(), dialect)?)),
         Expr::IsNotNull(inner) => Ok(format!(
             "({} IS NOT NULL)",
-            to_sql_preserving_precedence(inner.as_ref())?
+            write_sql(inner.as_ref(), dialect)?
         )),
-        Expr::IsTrue(inner) => Ok(format!(
-            "({} IS TRUE)",
-            to_sql_preserving_precedence(inner.as_ref())?
-        )),
+        Expr::IsTrue(inner) => Ok(format!("({} IS TRUE)", write_sql(inner.as_ref(), dialect)?)),
         Expr::IsFalse(inner) => Ok(format!(
             "({} IS FALSE)",
-            to_sql_preserving_precedence(inner.as_ref())?
+            write_sql(inner.as_ref(), dialect)?
         )),
         Expr::IsUnknown(inner) => Ok(format!(
             "({} IS UNKNOWN)",
-            to_sql_preserving_precedence(inner.as_ref())?
+            write_sql(inner.as_ref(), dialect)?
         )),
         Expr::IsNotTrue(inner) => Ok(format!(
             "({} IS NOT TRUE)",
-            to_sql_preserving_precedence(inner.as_ref())?
+            write_sql(inner.as_ref(), dialect)?
         )),
         Expr::IsNotFalse(inner) => Ok(format!(
             "({} IS NOT FALSE)",
-            to_sql_preserving_precedence(inner.as_ref())?
+            write_sql(inner.as_ref(), dialect)?
         )),
         Expr::IsNotUnknown(inner) => Ok(format!(
             "({} IS NOT UNKNOWN)",
-            to_sql_preserving_precedence(inner.as_ref())?
+            write_sql(inner.as_ref(), dialect)?
         )),
         // The space keeps a negative operand from forming `--`, which starts a comment.
-        Expr::Negative(inner) => Ok(format!(
-            "(- {})",
-            to_sql_preserving_precedence(inner.as_ref())?
-        )),
-        _ => {
-            let dialect = DefaultDialect {};
-            Ok(Unparser::new(&dialect).expr_to_sql(expr_value)?.to_string())
-        }
+        Expr::Negative(inner) => Ok(format!("(- {})", write_sql(inner.as_ref(), dialect)?)),
+        _ => Ok(Unparser::new(dialect).expr_to_sql(expr_value)?.to_string()),
     }
 }
 
@@ -111,7 +111,7 @@ pub fn to_spice_sql(expr: &Expr) -> Result<String> {
             })
         })?
         .data;
-    to_sql_preserving_precedence(&typed)
+    to_datafusion_sql(&typed)
 }
 
 /// Render an exact numeric literal for a Spice executor, or `None` for other types.
@@ -119,7 +119,7 @@ pub fn numeric_literal_to_spice_sql(
     value: &datafusion::scalar::ScalarValue,
 ) -> Result<Option<String>> {
     typed_numeric_literal(value)?
-        .map(|expr| to_sql_preserving_precedence(&expr))
+        .map(|expr| to_datafusion_sql(&expr))
         .transpose()
 }
 
@@ -308,5 +308,39 @@ mod tests {
         to_spice_sql(&lit(value)).expect_err("noncanonical NaN must remain local");
         let generic = to_sql_preserving_precedence(&lit(0.1_f32)).expect("generic SQL");
         assert!(!generic.contains("arrow_cast"), "{generic}");
+    }
+}
+
+/// Plans that the tests of each executor share.
+#[cfg(test)]
+pub(crate) mod test_plans {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::functions_nested::expr_fn::array_eq_any;
+    use datafusion::logical_expr::builder::LogicalTableSource;
+    use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
+
+    pub(crate) fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("a", DataType::new_list(DataType::Int64, true), true),
+        ]))
+    }
+
+    /// `x = ANY (a)`.
+    pub(crate) fn eq_any() -> Expr {
+        array_eq_any(col("a"), col("x"))
+    }
+
+    pub(crate) fn plain() -> Expr {
+        col("x").gt(lit(1_i64))
+    }
+
+    pub(crate) fn filtered(predicate: Expr) -> LogicalPlan {
+        LogicalPlanBuilder::scan("t", Arc::new(LogicalTableSource::new(schema())), None)
+            .and_then(|scan| scan.filter(predicate))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("plan")
     }
 }

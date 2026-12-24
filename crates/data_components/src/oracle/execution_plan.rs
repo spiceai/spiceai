@@ -85,7 +85,7 @@ impl OracleExecPlan {
         })
     }
 
-    fn dialect() -> CustomDialect {
+    pub(super) fn dialect() -> CustomDialect {
         CustomDialectBuilder::new()
             .with_identifier_quote_style('"')
             // There is no 'DOUBLE' SQL type in Oracle: it can use 'FLOAT' for both single and double precision float values

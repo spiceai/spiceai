@@ -35,9 +35,10 @@ use data_connector_api::{
 };
 use datafusion::datasource::TableProvider;
 use datafusion::sql::unparser::dialect::{
-    CustomDialect, CustomDialectBuilder, DateFieldExtractStyle, DefaultDialect, Dialect,
-    IntervalStyle, MySqlDialect, PostgreSqlDialect, SqliteDialect,
+    CustomDialect, CustomDialectBuilder, DateFieldExtractStyle, Dialect, IntervalStyle,
+    MySqlDialect, PostgreSqlDialect, SqliteDialect,
 };
+use datafusion_table_providers::sql::sql_provider_datafusion::UnknownEngineDialect;
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use runtime_component::dataset::DatasetSpec;
 use runtime_datafusion::function_support::expression_support_for_engine;
@@ -192,7 +193,7 @@ impl From<ODBCProfile> for Option<Arc<dyn Dialect + Send + Sync>> {
             ODBCProfile::Sqlite => Some(Arc::new(SqliteDialect {})),
             ODBCProfile::Databricks => Some(Arc::new(databricks_dialect())),
             ODBCProfile::Athena => Some(Arc::new(athena_dialect())),
-            ODBCProfile::Unknown => Some(Arc::new(DefaultDialect {})),
+            ODBCProfile::Unknown => Some(Arc::new(UnknownEngineDialect {})),
         }
     }
 }
@@ -508,6 +509,20 @@ mod test {
             }
             send(&literal).expect("a string literal that holds ${ is sent");
         }
+    }
+
+    /// The driver of an unknown profile can be for any engine, so its dialect does not say
+    /// that the engine is `DataFusion`, which has every `= ANY` over an array.
+    #[test]
+    fn an_unknown_profile_is_not_taken_for_datafusion() {
+        let dialect: Option<Arc<dyn Dialect + Send + Sync>> =
+            ODBCProfile::from("driver={some engine}").into();
+        let dialect = dialect.expect("dialect");
+        assert!(!dialect.is_datafusion());
+        let sql = Unparser::new(dialect.as_ref())
+            .expr_to_sql(&col("a").gt(col("order")))
+            .expect("unparse");
+        assert_eq!(sql.to_string(), r#"(a > "order")"#);
     }
 
     #[test]

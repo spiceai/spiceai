@@ -1668,6 +1668,41 @@ mod tests {
         );
     }
 
+    /// A Flight SQL server can be any engine, so only a Spice executor is sent `x = ANY (a)`.
+    #[tokio::test]
+    async fn array_comparison_is_sent_only_to_a_spice_executor() {
+        use crate::sql_expr::test_plans;
+        use datafusion::catalog::TableProvider;
+        use datafusion::logical_expr::TableProviderFilterPushDown::{Exact, Unsupported};
+        use datafusion_federation::sql::SQLExecutor;
+
+        for (spice_sql, any) in [(false, Unsupported), (true, Exact)] {
+            let table = super::FlightSQLTable::create_with_schema(
+                "flightsql",
+                "http://127.0.0.1:1",
+                lazy_client(),
+                TableReference::bare("t"),
+                test_plans::schema(),
+                Arc::new(CookieStore::new()),
+            )
+            .with_spice_sql(spice_sql);
+
+            assert_eq!(
+                table.can_execute_plan(&test_plans::filtered(test_plans::eq_any())),
+                spice_sql
+            );
+            assert!(table.can_execute_plan(&test_plans::filtered(test_plans::plain())));
+            assert_eq!(
+                TableProvider::supports_filters_pushdown(
+                    &table,
+                    &[&test_plans::eq_any(), &test_plans::plain()]
+                )
+                .expect("asked"),
+                [any, Exact]
+            );
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum DoGetMode {
         Empty,

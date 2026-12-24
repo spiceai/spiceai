@@ -2,6 +2,7 @@ use crate::function_support::contains_unsupported_functions;
 use async_trait::async_trait;
 use datafusion_federation::sql::{SQLExecutor, SQLFederationProvider, SQLTableSource};
 use datafusion_federation::{FederatedTableProviderAdaptor, FederatedTableSource};
+use datafusion_table_providers::sql::sql_provider_datafusion::federation::holds_refused_array;
 use std::sync::Arc;
 
 use datafusion::{
@@ -57,7 +58,7 @@ impl SQLExecutor for FlightTable {
         // evaluate those locally instead. See issue #10703.
         self.function_support.as_ref().is_none_or(|func_supp| {
             !contains_unsupported_functions(plan, func_supp).unwrap_or(false)
-        })
+        }) && !holds_refused_array(plan, self.dialect.as_ref())
     }
 
     fn execute(

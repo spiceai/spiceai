@@ -267,6 +267,10 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
         self.inner.string_concat_to_sql(lhs, rhs)
     }
 
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
     fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
         self.inner.array_function_is_equivalent(func_name, args)
     }

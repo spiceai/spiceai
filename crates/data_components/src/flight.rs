@@ -1076,4 +1076,53 @@ mod tests {
 
         server.shutdown().await;
     }
+
+    /// A Flight server that is not Spice need not have `x = ANY (a)`, so Spice evaluates it.
+    #[tokio::test]
+    async fn array_comparison_is_sent_only_to_datafusion() {
+        use crate::sql_expr::test_plans;
+        use datafusion::logical_expr::TableProviderFilterPushDown::{Inexact, Unsupported};
+        use datafusion::sql::unparser::dialect::{CustomDialectBuilder, Dialect};
+        use datafusion_federation::sql::SQLExecutor;
+
+        let server = TestServer::start().await;
+        let dialects: [(Arc<dyn Dialect>, bool); 2] = [
+            (Arc::new(CustomDialectBuilder::new().build()), false),
+            (Arc::new(DefaultDialect {}), true),
+        ];
+        for (dialect, is_datafusion) in dialects {
+            let client = FlightClient::try_new(
+                Arc::from(format!("http://{}", server.addr)),
+                Credentials::anonymous(),
+                None,
+                None,
+            )
+            .await
+            .expect("client should connect");
+            let table = FlightTable::create_with_schema(
+                "flight",
+                client,
+                TableReference::bare("t"),
+                test_plans::schema(),
+                dialect,
+                None,
+            );
+
+            assert_eq!(
+                table.can_execute_plan(&test_plans::filtered(test_plans::eq_any())),
+                is_datafusion
+            );
+            assert!(table.can_execute_plan(&test_plans::filtered(test_plans::plain())));
+            // A scan writes its filters for an unknown engine.
+            assert_eq!(
+                TableProvider::supports_filters_pushdown(
+                    &table,
+                    &[&test_plans::eq_any(), &test_plans::plain()]
+                )
+                .expect("asked"),
+                [Unsupported, Inexact]
+            );
+        }
+        server.shutdown().await;
+    }
 }

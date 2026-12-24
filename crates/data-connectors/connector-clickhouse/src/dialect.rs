@@ -26,19 +26,21 @@ use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
-    CharacterLengthStyle, DateFieldExtractStyle, DefaultDialect, Dialect, DistinctFromStyle,
-    FloatLiteralStyle, IntervalStyle, ScalarFnToSqlHandler,
+    CharacterLengthStyle, DateFieldExtractStyle, Dialect, DistinctFromStyle, FloatLiteralStyle,
+    IntervalStyle, ScalarFnToSqlHandler,
 };
+use datafusion_table_providers::sql::sql_provider_datafusion::UnknownEngineDialect;
 
-/// [`DefaultDialect`] with `ClickHouse`'s integer division.
+/// [`UnknownEngineDialect`] with `ClickHouse`'s integer division. `ClickHouse` 24.8 has no
+/// `= ANY` or `<> ALL` over an array, which that dialect refuses.
 pub(crate) struct ClickHouseDialect {
-    inner: DefaultDialect,
+    inner: UnknownEngineDialect,
 }
 
 impl ClickHouseDialect {
     pub(crate) fn new() -> Self {
         Self {
-            inner: DefaultDialect {},
+            inner: UnknownEngineDialect {},
         }
     }
 }
@@ -46,7 +48,7 @@ impl ClickHouseDialect {
 /// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
 ///
 /// An unlisted method falls back to the *trait default* rather than
-/// [`DefaultDialect`]'s rendering, with no error anywhere. Denying
+/// [`UnknownEngineDialect`]'s rendering, with no error anywhere. Denying
 /// `missing_trait_methods` turns that into a compile failure instead.
 #[deny(clippy::missing_trait_methods)]
 impl Dialect for ClickHouseDialect {
@@ -205,6 +207,10 @@ impl Dialect for ClickHouseDialect {
 
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
         self.inner.string_concat_to_sql(lhs, rhs)
+    }
+
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
     }
 
     fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {

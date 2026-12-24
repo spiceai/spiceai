@@ -107,7 +107,7 @@ own section below — a count here would be one more thing to keep true by hand.
 
 | Fork | Pinned revision | Branch |
 |---|---|---|
-| [arrow-rs](#arrow-rs) | `d978333f37f815e84c6f7aa891c76d0758e25a3a` | `sgrebnov/spiceai-60-patches` (TEMPORARY: spiceai/arrow-rs#42) |
+| [arrow-rs](#arrow-rs) | `491de35f556a3d6516126905c878a7f767689015` | `sgrebnov/spiceai-60-patches` (TEMPORARY: spiceai/arrow-rs#42) |
 | [async-openai](#async-openai) | `652040f216286ae8dff15c128fdcc58388a83ed3` | `spiceai` |
 | [candle](#candle-and-its-kernel-crates) | `829b57522e601ea169b04e2d4a375c3abe3ed58c` | `spiceai` |
 | [candle-cublaslt](#candle-and-its-kernel-crates) | `c41bf9c6e87195749c2262d16ca320af2bbebbfe` | `main` |
@@ -115,10 +115,10 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `901756394184f19c72bb8ba279c27fdb0325be2b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
+| [datafusion](#datafusion) | `30ea086872a2e390e32c6313193965ce41d1587d` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
 | [datafusion-ballista](#datafusion-ballista) | `dcdc45a0a40fa155d51df54e6576616ace0b86fe` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `14b6140000fa29ef76a40ea9fa811231e8fafb3b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `07f67f0eed5efd25134e0a42a1b955c602b3c9e0` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `fc6e28ffd5f71c2c677c9a6aa66fa5781baeb5a9` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `1df339426b4bf81064e2c510b89d33330302ad05` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
@@ -135,7 +135,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `528fe50a8ae8ea9e5212919ae9f750c4eb58e84d` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/vortex#123) |
+| [vortex](#vortex) | `8e76de52f45c1f5752298fa2f19deb12a17e53ec` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/vortex#123) |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -410,7 +410,7 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Eager aggregation keeps the null-aware keys of the join it rebuilds (spiceai/datafusion#357) | An aggregate over a `NOT IN` join fails to plan | query failure | **GAP** — no guard here yet; in the fork, `eager_aggregation.slt` |
 | Optimizer: a correlated subquery over an aggregate is refused when its value for an outer row with no match is not known, when a filter sits above its `HAVING`, when the correlation goes through a cast that can make two keys equal, or when an aggregate without `GROUP BY` is below a join; `LATERAL` drops an outer row when the `HAVING` rejects the aggregate's row over no input (spiceai/datafusion#357) | Outer rows with no match get a wrong value or are lost, a `HAVING` is ignored, or one outer row matches several groups | silent (wrong data) | **GAP** — no guard here yet; in the fork, `subquery.slt` |
 | Optimizer: `ANY`/`ALL` over a correlated aggregate with a `HAVING` keeps the aggregate's row over no input, and `ANY`, `ALL`, `IN` and `NOT IN` over a subquery are refused when either side calls a volatile function, a table function that does not declare `TableFunctionImpl::volatility` included (spiceai/datafusion#357) | The comparison is wrong for outer rows with no match, or combines values from different evaluations | silent (wrong data) | **GAP** — no guard here yet; in the fork, `subquery.slt` |
-| `x = ANY (array)` is a function of its own, `array_eq_any`: NULL when `x` is not found and the array has a NULL, and `-0.0` equals `0.0`. The unparser writes it as `x = ANY(array)`, and as functions for DuckDB, which refuses the operator in an outer, semi or anti join condition. It refuses SQL for `= ANY` in a plan with an array function that the engine answers differently (`Dialect::array_function_is_equivalent`), and `array_has` for PostgreSQL is written with `array_positions` (spiceai/datafusion#357). `DatabricksDialect` and the GitHub label filter match the function by name, and `duckdb_can_translate` keeps those array functions local | The comparison is false instead of NULL, so `NOT (x = ANY (a))` keeps rows it must drop | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::eq_any_over_an_array_with_a_null_is_null_when_the_value_is_not_found`, and `test/spicescript/duckdb-connector.yaml` for DuckDB; **GAP** for `array_has` in PostgreSQL, in the fork `test_postgres_array_has` |
+| `x = ANY (array)` is a function of its own, `array_eq_any`: NULL when `x` is not found and the array has a NULL, and `-0.0` equals `0.0`. The unparser writes it as `x = ANY(array)`, and as functions for DuckDB, which refuses the operator in an outer, semi or anti join condition. It refuses SQL for `= ANY` in a plan with an array function that the engine answers differently (`Dialect::array_function_is_equivalent`), and for `Dialect::is_datafusion` checks that DataFusion can plan the SQL again. A dialect that wraps another one forwards both, and `array_has` for PostgreSQL is written with `array_positions` (spiceai/datafusion#357). `DatabricksDialect` and the GitHub label filter match the function by name, and `duckdb_can_translate` keeps those array functions local | The comparison is false instead of NULL, so `NOT (x = ANY (a))` keeps rows it must drop | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::eq_any_over_an_array_with_a_null_is_null_when_the_value_is_not_found`, and `test/spicescript/duckdb-connector.yaml` for DuckDB; **GAP** for `array_has` in PostgreSQL, in the fork `test_postgres_array_has` |
 | `DISTINCT ON` is refused when a volatile call is in two of its keys, sort and selected values, and when its `ORDER BY` is volatile; `EXECUTE` is refused when it would copy a volatile argument (spiceai/datafusion#357) | The result has the same key twice, or one row with values of several rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::distinct_on_with_a_volatile_sort_is_refused` for the sort; **GAP** for the rest, in the fork `volatility.rs` |
 | Optimizer: a filter that reads no column stays above an aggregate without `GROUP BY` or with grouping sets, and a volatile filter stays above every aggregate (spiceai/datafusion#357) | The aggregate returns a row over no input that the filter rejects, or groups with some of their rows missing | silent (wrong data) | **GAP** — no guard here yet; in the fork, `subquery.slt` |
 | A named-argument call that skips a parameter is refused unless the function resolves names itself (spiceai/datafusion#357) | The next argument is used at the skipped position | silent (wrong data) | **GAP** — no guard here yet; in the fork, `test_missing_required_parameter` and `named_arguments.slt` |
@@ -420,6 +420,8 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Backport from `branch-56`: window expressions keep `FILTER`, `IGNORE NULLS` and their reversal in an encoded physical plan (apache/datafusion#27207) | A window decoded in another process, as on a cluster, ignores them and returns other values | silent (wrong data) | **GAP** — no guard here yet; in the fork, `roundtrip_window_filter` and `roundtrip_window_udf_ignore_nulls_and_reversed` |
 | Backports from `branch-56`, Parquet: a nested binary field is not decoded straight into text (apache/datafusion#27067), and a custom `PhysicalExprAdapter` runs on every file (#28048) | Bytes that are not UTF-8 become an unchecked string, and a projection the adapter should rewrite is read as it is | silent (wrong data / panic) | **GAP** — no guard here yet; in the fork, `parquet.slt` and `test_custom_adapter_rewrites_projection_without_predicate` |
 | Backports from `branch-56`, cost: a struct-valued `get_field` reads only the leaves under it (apache/datafusion#28049), and a hash join reserves a sliced list column's own values (#28231) | A Parquet scan reads the whole struct, and a join build over sliced lists reserves far more memory than it holds and can fail at the limit | silent (perf / memory) | **GAP** — no guard here yet; in the fork, `parquet_nested_schema_pruning.slt` and `concat_build_batches_sliced_list_reserves_copied_values` |
+| Optimizer: a comparison of a timestamp cast to a time zone keeps the cast on the column, unless the zone is UTC (spiceai/datafusion#361) | The cast moves to the literal without the UTC offset, so `ts AT TIME ZONE '+02:00' > …` keeps the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset` |
+| Parquet statistics: a file that stores a column as another type than the table keeps its bounds only if the cast keeps the order, and a null count that an old parquet-rs writer left out is 0 (spiceai/datafusion#360 and #361, apache/datafusion#27546) | `max` leaves such a file out, and `ORDER BY` over sorted files, or a `LIMIT` on it, returns the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::max_reads_a_parquet_file_that_stores_the_column_as_another_type`; **GAP** for the order and the null count, in the fork `parquet_statistics.slt` and `parquet_legacy_null_counts.slt` |
 
 ## arrow-rs
 
@@ -644,7 +646,7 @@ structs that only spiceai/datafusion-federation#92 (still open) can read back. T
 | PostgreSQL scans and DML, also through ADBC: a time in a named zone, `AT TIME ZONE` and text with an offset are sent as the instant DataFusion reads, or stay local, and `AT TIME ZONE` stays local for every other engine (table-providers PRs #145, #147, #148 and #151) | PostgreSQL reads the zone or the text another way, so a scan returns other rows and an `UPDATE` or `DELETE` changes them; SQLite fails with `no such function: timezone` | silent (wrong data) | **GAP** — no guard here yet; in the fork, `zoned_timestamps_match_datafusion`, `at_time_zone_is_sent_as_the_local_time`, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` and `at_time_zone_runs_in_datafusion` |
 | Postgres DML: the writer reports which filters a scan takes (table-providers PR #151) | An `UPDATE` or `DELETE` that repeats an expression fails with `column "__common_expr_1" does not exist` | query failure | **GAP** — no guard here yet; in the fork, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` |
 | ADBC reads the schema of a `SELECT` with `LIMIT 0` at its end, before it tries the CTE wrapper (table-providers PR #146) | A join that returns two columns of one name fails on MySQL, and SQLite and DuckDB rename the second column | silent (query failure) | **GAP** — no guard here yet; in the fork, `a_join_of_two_columns_of_one_name_keeps_both_names_on_sqlite` |
-| `SqlTable::can_execute_plan` asks the unparser about a plan with `= ANY` or `<> ALL` over an array, and keeps the plan local when that is what it refuses (fork PR #151) | The refusal comes from the whole plan, so no check of one call sees it: the plan federates and the query fails with "= ANY or <> ALL over an array that is made with …" | silent (query failure) | `test/spicescript/duckdb-connector.yaml` (the `= ANY` steps over `array_has`, an ordered `array_agg` and `array_slice`) |
+| `SqlTable::can_execute_plan` asks the unparser about a plan with `= ANY` or `<> ALL` over an array, and keeps the plan local when that is what it refuses (fork PR #151). `holds_refused_array` gives the same answer to the Flight, Flight SQL and Spark Connect executors, which do not use `SqlTable` | The refusal comes from the whole plan, so no check of one call sees it: the plan federates and the query fails with "= ANY or <> ALL over an array that is made with …" | silent (query failure) | `test/spicescript/duckdb-connector.yaml` (the `= ANY` steps over `array_has`, an ordered `array_agg` and `array_slice`); for the other executors, the `= ANY` tests in `crates/data_components/src/{flight,flightsql}.rs` and `spark_connect/federation.rs` |
 
 ## ADBC BigQuery driver
 
@@ -1013,7 +1015,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**110 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**111 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1047,8 +1049,8 @@ They are not equal in consequence; this is the order to close them in.
    [#14738](https://github.com/spiceai/spiceai/issues/14738)) have none: each needs
    a federated query whose pushed SQL a real engine answers differently without
    the patch, as the other unparser guards in `crates/data_components/src/federation.rs` do.
-4. `datafusion` fixes that came with the move to `56.0.0`, fifteen rows, covered by the
-   fork's tests only, three of them in part: `TRY_CAST` comparisons (spiceai/datafusion#357),
+4. `datafusion` fixes that came with the move to `56.0.0`, sixteen rows, covered by the
+   fork's tests only, four of them in part: the order and null count of Parquet files (#361), `TRY_CAST` comparisons (spiceai/datafusion#357),
    a mark join passed up (#250), and #357's null-aware joins and parentheses in the unparser,
    null-aware keys in eager aggregation, correlated aggregates, `ANY`/`ALL`, `array_has` in
    PostgreSQL, volatile keys of a `DISTINCT ON`, filters above aggregates, named arguments and

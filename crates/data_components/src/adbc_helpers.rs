@@ -24,10 +24,11 @@ use adbc_core::options::OptionDatabase;
 use arrow::array::{Array, ArrayRef, LargeStringArray, StringArray};
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
-use datafusion::sql::unparser::dialect::{BigQueryDialect, DefaultDialect, Dialect};
+use datafusion::sql::unparser::dialect::{BigQueryDialect, Dialect};
 use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
 use datafusion_table_providers::sql::db_connection_pool::adbcpool::ADBCPool;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::query_arrow;
+use datafusion_table_providers::sql::sql_provider_datafusion::UnknownEngineDialect;
 use futures::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -506,7 +507,7 @@ pub fn dialect_for_driver(driver_name: &str) -> Option<Arc<dyn Dialect + Send + 
             QuoteEscape::Unicode,
         ))),
         "snowflake" => Some(Arc::new(BackslashEscapedStrings::new(
-            DefaultDialect {},
+            UnknownEngineDialect {},
             QuoteEscape::Doubled,
         ))),
         _ => None,
@@ -794,6 +795,23 @@ mod tests {
             assert_string_literals(unparse(snowflake), "c", DOUBLED_QUOTE_LITERALS, |sql| {
                 read_with_tokenizer(&SnowflakeDialect, sql)
             });
+        }
+    }
+
+    /// Neither engine is `DataFusion`, so its dialect refuses `x = ANY (a)`.
+    #[test]
+    fn driver_dialect_refuses_an_array_comparison() {
+        use crate::sql_expr::test_plans;
+        use datafusion::sql::unparser::Unparser;
+
+        for driver in ["bigquery", "snowflake"] {
+            let dialect = super::dialect_for_driver(driver).expect("dialect");
+            let write = |predicate| {
+                Unparser::new(dialect.as_ref()).plan_to_sql(&test_plans::filtered(predicate))
+            };
+            write(test_plans::plain()).expect("a comparison of numbers");
+            let error = write(test_plans::eq_any()).expect_err(driver).to_string();
+            assert!(error.contains("over an array"), "{driver}: {error}");
         }
     }
 

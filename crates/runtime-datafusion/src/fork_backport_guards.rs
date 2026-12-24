@@ -2481,3 +2481,62 @@ async fn a_dropped_join_partition_does_not_strand_the_build_it_shares() {
         .expect("second partition finishes");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
 }
+
+/// Regression test for #17939. The cast to a time zone moved from the column to the
+/// literal without the UTC offset, so the filter compared the local time with the instant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE local_times(id INT, b TIMESTAMP) AS VALUES \
+           (1, TIMESTAMP '2025-01-01T10:00:00'), (2, TIMESTAMP '2025-01-01T12:00:00')"],
+    )
+    .await;
+    // At +02:00 the rows are 08:00Z and 10:00Z.
+    for (filter, expected) in [
+        ("> TIMESTAMPTZ '2025-01-01T09:00:00Z'", &["2"][..]),
+        (">= TIMESTAMPTZ '2025-01-01T10:00:00Z'", &["2"][..]),
+        ("= TIMESTAMPTZ '2025-01-01T08:00:00Z'", &["1"][..]),
+        ("< TIMESTAMPTZ '2025-01-01T08:00:00Z'", &[][..]),
+    ] {
+        let sql = format!("SELECT id FROM local_times WHERE b AT TIME ZONE '+02:00' {filter}");
+        assert_eq!(
+            sorted_answer(&ctx, &sql).await,
+            Ok(sorted(expected)),
+            "{sql}"
+        );
+    }
+}
+
+/// Regression test for #17929. The bounds of a file that stores a column as another type
+/// than the table were left out, so `max` came from the other files alone. `max` is asked
+/// for by itself, because only then do the statistics answer it.
+#[tokio::test(flavor = "multi_thread")]
+async fn max_reads_a_parquet_file_that_stores_the_column_as_another_type() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|_| {});
+    for (file, values, stored) in [
+        ("old", "(5), (200)", "INT"),
+        ("new", "(10), (20)", "BIGINT"),
+    ] {
+        write_parquet(
+            &ctx,
+            &format!("SELECT CAST(b AS {stored}) AS b FROM (VALUES {values}) AS t(b)"),
+            &dir.path().join(format!("{file}.parquet")),
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE mixed_types(b BIGINT) STORED AS PARQUET LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(&ctx, "SELECT max(b) FROM mixed_types").await,
+        Ok(owned(&["200"]))
+    );
+}
