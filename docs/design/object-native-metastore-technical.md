@@ -1589,8 +1589,8 @@ input, and the pass has no delete to check or retire:
 - *It holds neither the writers nor the listing fence through the commit.* The pass
   does not wait for a write in flight to finish, commits beside an append that finished
   during its encode, and takes the fence only to publish, so no scan waits on its storage
-  requests, and a write waits only when it needs a commit while one of the pass's own is
-  in flight. The record's guards refuse it if the snapshot was replaced or an
+  requests, and a write waits for the pass only when it needs a commit while one that the
+  pass began is in flight. The record's guards refuse it if the snapshot was replaced or an
   input is gone. A scan that lists the snapshot between the commit and the publish reads
   the inputs or the outputs, which show the same rows. An overwrite that lands in between
   has replaced the snapshot by then, and the publish only expires its listing.
@@ -1601,11 +1601,13 @@ input, and the pass has no delete to check or retire:
   write beside it, it commits at once. Until then a write whose own
   changes have committed acknowledges without waiting for that record or beginning a
   commit for it, since nothing it acknowledges depends on it; a write still waiting for
-  its own commit carries the record along. A table without a primary key
+  its own commit carries the record along. One that asks in the instant between the
+  buffering and the wait does commit the record, which costs it a round trip. A table without a primary key
   holds its writers, so no such commit can come and the pass commits at once. Model:
   `commit-joining-ordered-3-exhaust` holds; `commit-joining-marks-scope-2-exhaust` (a pass
   run in a write's scope lets that write's change join as well) finds a write acknowledged
-  before its change commits.
+  before its change commits, and `commit-joining-keeps-dependents-2-exhaust` (a failed
+  commit leaves the changes buffered on top of it) finds one committed without what it was applied on.
 
 A table with a primary key that holds position deletes does not compact in place:
 its key tombstones and position deletes cannot be retired apart.

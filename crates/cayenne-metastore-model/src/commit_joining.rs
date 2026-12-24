@@ -18,17 +18,19 @@
 //!   carries, which were applied on top of them.
 //!
 //! The properties: a write is acknowledged only once its change and every change
-//! it was applied on top of have committed; and no change commits over one that
-//! failed.
+//! it was applied on top of have committed; and no change commits without the
+//! changes it was applied on top of.
 //!
 //! Modes: `ordered` is the design. `marks-scope` lets a compaction run inside a
 //! write's scope mark the write's change as joining with its own record, and the
 //! write then acknowledges outside the scope, so that change is not known as its
 //! own; it must find a write acknowledged before its change commits.
+//! `keeps-dependents` has a failed commit leave the changes buffered on top of it;
+//! it must find one of them committed without what it was applied on.
 use stateright::{Model, Property};
 
 const DURABLE: &str = "an acknowledged write and all it was applied on have committed";
-const PREFIX: &str = "no change commits over one that failed";
+const PREFIX: &str = "no change commits without what it was applied on";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Protocol {
@@ -53,6 +55,8 @@ struct Change {
     stage: Stage,
     /// Whether it may join a commit another change begins.
     joining: bool,
+    /// The changes it was applied on top of: those before it that had not failed.
+    on: Vec<usize>,
 }
 
 /// What a write waits for, as positions among the changes, once it asked.
@@ -79,7 +83,7 @@ pub(crate) struct State {
     // Witnesses.
     carried_by_a_write: bool,
     committed_alone: bool,
-    acknowledged_while_joining: bool,
+    asked_past_the_record: bool,
     cancelled_record_committed: bool,
 }
 
@@ -125,7 +129,7 @@ impl Protocol {
                 let open = matches!(change.stage, Stage::Buffered | Stage::Flying);
                 let left_to_its_scope =
                     change.joining && (!state.time_ran_out || change.stage == Stage::Flying);
-                let own = change.write == Some(write) && !self.mode("marks-scope");
+                let own = change.write == Some(write) && !change.joining;
                 own || (open && !left_to_its_scope)
             })
             .map(|(at, _)| at)
@@ -141,12 +145,33 @@ impl Protocol {
     }
 }
 
+/// Buffers a change on top of every change that has not failed.
+fn buffer(state: &mut State, write: Option<usize>) {
+    let on = (0..state.changes.len())
+        .filter(|at| state.changes[*at].stage != Stage::Failed)
+        .collect();
+    state.changes.push(Change {
+        write,
+        stage: Stage::Buffered,
+        joining: write.is_none(),
+        on,
+    });
+}
+
 fn begin(state: &mut State) {
     for change in &mut state.changes {
         if change.stage == Stage::Buffered {
             change.stage = Stage::Flying;
         }
     }
+}
+
+/// Whether every change `change` was applied on top of has committed.
+fn on_committed(state: &State, change: &Change) -> bool {
+    change
+        .on
+        .iter()
+        .all(|at| state.changes[*at].stage == Stage::Committed)
 }
 
 impl Model for Protocol {
@@ -162,7 +187,7 @@ impl Model for Protocol {
             failed: false,
             carried_by_a_write: false,
             committed_alone: false,
-            acknowledged_while_joining: false,
+            asked_past_the_record: false,
             cancelled_record_committed: false,
         }]
     }
@@ -221,11 +246,8 @@ impl Model for Protocol {
         let mut state = last.clone();
         match action {
             Action::Write => {
-                state.changes.push(Change {
-                    write: Some(state.writes.len()),
-                    stage: Stage::Buffered,
-                    joining: false,
-                });
+                let write = state.writes.len();
+                buffer(&mut state, Some(write));
                 state.writes.push(Waiter::NotAsked);
             }
             Action::Compact => {
@@ -234,20 +256,28 @@ impl Model for Protocol {
                         change.joining |= change.stage == Stage::Buffered;
                     }
                 }
-                state.changes.push(Change {
-                    write: None,
-                    stage: Stage::Buffered,
-                    joining: true,
-                });
+                buffer(&mut state, None);
             }
             Action::TimeRunsOut => state.time_ran_out = true,
             Action::Cancel => state.cancelled = true,
-            Action::Ask(write) => state.writes[write] = Waiter::Waiting(self.due(last, write)),
-            Action::BeginForWrite(_) => {
-                state.carried_by_a_write |= last
-                    .changes
-                    .iter()
-                    .any(|c| c.write.is_none() && c.stage == Stage::Buffered);
+            Action::Ask(write) => {
+                let due = self.due(last, write);
+                // Its change has committed, and the record it leaves is buffered.
+                state.asked_past_the_record |= !last.time_ran_out
+                    && last
+                        .changes
+                        .iter()
+                        .any(|c| c.write == Some(write) && c.stage == Stage::Committed)
+                    && Self::record(last).is_some_and(|c| c.stage == Stage::Buffered);
+                state.writes[write] = Waiter::Waiting(due);
+            }
+            Action::BeginForWrite(write) => {
+                let buffered = |by: Option<usize>| {
+                    last.changes
+                        .iter()
+                        .any(|c| c.write == by && c.stage == Stage::Buffered)
+                };
+                state.carried_by_a_write |= buffered(None) && buffered(Some(write));
                 begin(&mut state);
             }
             Action::BeginForRecord => {
@@ -269,7 +299,9 @@ impl Model for Protocol {
             Action::Fail => {
                 state.failed = true;
                 for change in &mut state.changes {
-                    if matches!(change.stage, Stage::Flying | Stage::Buffered) {
+                    if change.stage == Stage::Flying
+                        || (change.stage == Stage::Buffered && !self.mode("keeps-dependents"))
+                    {
                         change.stage = Stage::Failed;
                     }
                 }
@@ -284,8 +316,6 @@ impl Model for Protocol {
                 state.writes[write] = if refused {
                     Waiter::Refused
                 } else {
-                    state.acknowledged_while_joining |= Self::record(last)
-                        .is_some_and(|c| c.stage == Stage::Buffered && !last.time_ran_out);
                     Waiter::Acknowledged
                 };
             }
@@ -296,25 +326,17 @@ impl Model for Protocol {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always(DURABLE, |_: &Self, s: &State| {
-                s.changes.iter().enumerate().all(|(at, change)| {
+                s.changes.iter().all(|change| {
                     change
                         .write
                         .is_none_or(|write| s.writes[write] != Waiter::Acknowledged)
-                        // A change that failed before this one was made is not
-                        // under it: the log went on from what had committed.
-                        || (change.stage == Stage::Committed
-                            && s.changes[..at]
-                                .iter()
-                                .all(|c| matches!(c.stage, Stage::Committed | Stage::Failed)))
+                        || (change.stage == Stage::Committed && on_committed(s, change))
                 })
             }),
             Property::always(PREFIX, |_: &Self, s: &State| {
-                // A change commits only with, or after, every one before it that
-                // did not fail; a buffered or flying one is never left behind.
-                s.changes.windows(2).all(|pair| {
-                    pair[1].stage != Stage::Committed
-                        || matches!(pair[0].stage, Stage::Committed | Stage::Failed)
-                })
+                s.changes
+                    .iter()
+                    .all(|change| change.stage != Stage::Committed || on_committed(s, change))
             }),
             Property::sometimes("a write's commit carries the record", |_, s: &State| {
                 s.carried_by_a_write
@@ -324,8 +346,8 @@ impl Model for Protocol {
                 s.cancelled_record_committed
             }),
             Property::sometimes(
-                "a write acknowledges while the record is still joining",
-                |_, s: &State| s.acknowledged_while_joining,
+                "a committed write asks and leaves the joining record",
+                |_, s: &State| s.asked_past_the_record,
             ),
         ]
     }

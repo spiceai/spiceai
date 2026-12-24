@@ -2468,6 +2468,14 @@ pub fn runs() -> Vec<Run> {
             failure: "an acknowledged write and all it was applied on have committed",
         },
         Run {
+            name: "commit-joining-keeps-dependents-2-exhaust",
+            family: "commit-joining",
+            mode: "keeps-dependents",
+            bound: 2,
+            seed: None,
+            failure: "no change commits without what it was applied on",
+        },
+        Run {
             name: "group-commit-buffered-reads-4-exhaust",
             family: "group-commit",
             mode: "buffered-reads",
@@ -4554,7 +4562,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 "a write's commit carries the record"
                 | "the record commits alone"
                 | "a cancelled pass's record commits"
-                | "a write acknowledges while the record is still joining",
+                | "a committed write asks and leaves the joining record",
             )
             | (
                 "replace-in-place-keyed",
