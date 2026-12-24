@@ -28,8 +28,8 @@ limitations under the License.
 //! * Projection and filter push-down apply only to the default query; a custom
 //!   `query` is run as written and filtered locally. Pushed filters are
 //!   supersets that `DataFusion` filters again (see [`super::filter`]).
-//! * Schema inferred from a sample; raise `schema_infer_max_records` when a
-//!   field is sparse. The dataset's `columns:` do not change it.
+//! * Schema inferred from a sample; pin the schema via the dataset
+//!   `columns:` spicepod property when stability is required.
 //! * Cosmos DB Rust SDK 0.30 has limited cross-partition capabilities; see
 //!   the module-level documentation.
 
@@ -244,7 +244,7 @@ fn apply_unsupported_type_action(
                         container = %container,
                         column = %field.name(),
                         data_type = %format!("{:?}", field.data_type()),
-                        "Dropping column '{}' from Cosmos DB dataset {database}.{container}: Arrow inferred an unsupported data type ({:?}). All sampled documents were null for this field. Raise `schema_infer_max_records` so that the sample holds a value for it, or set `unsupported_type_action: string` to keep it as a string.",
+                        "Dropping column '{}' from Cosmos DB dataset {database}.{container}: Arrow inferred an unsupported data type ({:?}). All sampled documents were null for this field — populate the field or pin a schema via `columns:` to override.",
                         field.name(),
                         field.data_type()
                     );
