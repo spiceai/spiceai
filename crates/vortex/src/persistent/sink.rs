@@ -830,7 +830,7 @@ impl FileSink for VortexSink {
         let dtype = writer_dtype(&self.writer.session, &get_writer_schema(&self.config))?;
         let mut write_tasks: JoinSet<DFResult<(u64, Option<StagedFile>)>> = JoinSet::new();
 
-        while let Some((path, mut rx)) = file_stream_rx.recv().await {
+        while let Some((file, mut rx)) = file_stream_rx.recv().await {
             let writer_config = self.writer.clone();
             let object_store = Arc::clone(&object_store);
             let dtype = dtype.clone();
@@ -838,7 +838,7 @@ impl FileSink for VortexSink {
                 let mut writer = Some(start_file_writer(
                     &writer_config,
                     object_store,
-                    path,
+                    file.path,
                     dtype,
                     None,
                 ));
@@ -850,9 +850,20 @@ impl FileSink for VortexSink {
                             exec_datafusion_err!("Row count overflow in partitioned Vortex write")
                         })?;
                     send_batch_to_active_writer(&mut writer, batch).await?;
+                    if let Some(writer) = &writer {
+                        file.size.store(
+                            writer.observed_compressed_bytes(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                 }
                 let staged = match writer.take() {
-                    Some(writer) => Some(finish_file_writer(writer).await?),
+                    Some(writer) => {
+                        let staged = finish_file_writer(writer).await?;
+                        file.size
+                            .store(staged.summary.size(), std::sync::atomic::Ordering::Relaxed);
+                        Some(staged)
+                    }
                     None => None,
                 };
                 Ok((rows, staged))
