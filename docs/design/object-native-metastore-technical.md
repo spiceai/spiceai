@@ -1553,8 +1553,8 @@ table with a primary key differs in what it holds and checks (*With a primary
 key*, below). It withdraws the sorted-run claim, but not the maintained
 aggregates, since the outputs hold the rows the inputs showed. Then it buffers
 the record and commits it by its own head CAS. Without a primary key it holds
-the writers through the commit, as the snapshot commit did: a delete that planned against an input while the CAS was
-in flight would be refused as lost, and the delete path does not yet plan
+the writers through the commit, as the snapshot commit did: a delete that
+planned against an input while the CAS was in flight would be refused as lost, and the delete path does not yet plan
 again on that error. Accepted, it publishes the change to the in-memory
 listing under the listing fence: the inputs out, the outputs in, a new listing
 generation, the applied vectors retired. Refused as lost, it drops the outputs:

@@ -10820,7 +10820,8 @@ async fn an_aggregate_rebuild_ahead_of_a_retention_pass_installs_no_count_of_the
 }
 
 /// A compaction committed in place writes the rows its inputs showed, without
-/// those a position delete hid, so the table's maintained count still describes it, and queries keep being answered
+/// those a position delete hid, so the
+/// table's maintained count still describes it, and queries keep being answered
 /// from it. Only a rebuild, a scan of the whole table, brings back a count
 /// marked stale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
