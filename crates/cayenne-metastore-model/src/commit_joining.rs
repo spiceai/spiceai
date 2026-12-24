@@ -120,7 +120,7 @@ impl Protocol {
     }
 
     /// The changes write `write` waits for when it asks now.
-    fn due(&self, state: &State, write: usize) -> Vec<usize> {
+    fn due(state: &State, write: usize) -> Vec<usize> {
         state
             .changes
             .iter()
@@ -261,7 +261,7 @@ impl Model for Protocol {
             Action::TimeRunsOut => state.time_ran_out = true,
             Action::Cancel => state.cancelled = true,
             Action::Ask(write) => {
-                let due = self.due(last, write);
+                let due = Self::due(last, write);
                 // Its change has committed, and the record it leaves is buffered.
                 state.asked_past_the_record |= !last.time_ran_out
                     && last
