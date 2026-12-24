@@ -1463,7 +1463,8 @@ pub struct VortexConfig {
     /// by [`Self::settings_change`], the same as a truncated file, instead of
     /// serving silently wrong rows. Queries never re-hash files in this mode.
     ///
-    /// `cayenne_integrity_checksums: false` turns it off; tables whose data is
+    /// `cayenne_integrity_checksums: false` turns it off, along with the `ETag`
+    /// check on an object-native table's data files; tables whose data is
     /// in object storage compute digests only with
     /// [`Self::integrity_checksums`] on, since computing one reads the file
     /// back from the store.
