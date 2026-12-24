@@ -922,6 +922,10 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.unsketched_files(table_id).await
     }
 
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.inner.row_count_misses_rows(table_id).await
+    }
+
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner.clear_table_statistics(table_id).await

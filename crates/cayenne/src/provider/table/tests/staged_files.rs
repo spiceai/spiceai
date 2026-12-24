@@ -10789,3 +10789,163 @@ async fn maintained_aggregates_are_stale_between_a_rounds_commit_and_its_publish
          count was stale there)"
     );
 }
+
+/// A writer that stops after rows committed and before a statistics record
+/// counted them leaves a short row count, or none. No later open serves that
+/// count as exact, not even after a flush took the rows out of the log, and
+/// queries answer from the rows.
+#[rstest::rstest]
+#[case::files("short_count_files", Some(StageAs::Files))]
+#[case::rows("short_count_rows", Some(StageAs::Rows))]
+#[case::insert_before_any_record("short_count_insert", None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_count_a_crash_left_short_is_not_served_as_exact(
+    #[case] name: &'static str,
+    #[case] staged: Option<StageAs>,
+) {
+    let ctx = SessionContext::new();
+    let memory = Arc::new(InMemory::new());
+    let bucket = Arc::clone(&memory) as Arc<dyn ObjectStore>;
+    let fixture =
+        Fixture::keeping_rows_inline(name, &ctx, bucket, NativeCatalogConfig::default()).await;
+    let provider = &fixture.provider;
+    if staged.is_some() {
+        commit_counted_row(provider).await;
+    }
+    let _hold = provider
+        .hold_post_write_maintenance()
+        .expect("hold maintenance");
+    if let Some(form) = staged {
+        let batch = stage_in_form(provider, &[&[10, 11, 12, 13]], "a", 1, form)
+            .await
+            .expect("stage the batch")
+            .encode();
+        assert_eq!(
+            commit_encoded(provider, &batch).await.expect("commit"),
+            StagedCommit::Committed { rows: 4 }
+        );
+    } else {
+        insert_batch(
+            provider,
+            id_value_batch(schema(), &[1, 10, 11, 12], &[10, 100, 110, 120]),
+        )
+        .await;
+    }
+
+    // The store as the crash leaves it.
+    let left = Arc::new(memory.fork()) as Arc<dyn ObjectStore>;
+    let restarted = open_left(&left, &fixture, name).await;
+    if staged.is_none() {
+        // The first record after the restart counts only this row.
+        insert_batch(&restarted, id_value_batch(schema(), &[13], &[130])).await;
+        restarted
+            .flush_pending_maintenance()
+            .await
+            .expect("record the row's statistics");
+    }
+    assert_answers_from_five_rows(&restarted, "after the crash").await;
+    restarted
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the rows the log carries to a file");
+    assert_answers_from_five_rows(&restarted, "after a flush").await;
+    restarted.quiesce().await;
+    let again = open_left(&left, &fixture, name).await;
+    assert_answers_from_five_rows(&again, "after a second restart").await;
+}
+
+/// The count of a table whose log carries rows stays exact across a restart
+/// when a statistics record counted them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_counted_table_with_rows_in_the_log_stays_exact_across_a_restart() {
+    let ctx = SessionContext::new();
+    let bucket = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    let name = "counted_rows";
+    let fixture =
+        Fixture::keeping_rows_inline(name, &ctx, bucket, NativeCatalogConfig::default()).await;
+    let provider = &fixture.provider;
+    commit_counted_row(provider).await;
+    let batch = stage_in_form(provider, &[&[10, 11, 12, 13]], "a", 1, StageAs::Rows)
+        .await
+        .expect("stage the batch")
+        .encode();
+    commit_encoded(provider, &batch).await.expect("commit");
+    provider.quiesce().await;
+
+    let restarted = open_left(&fixture.bucket, &fixture, name).await;
+    restarted
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the rows the log carries to a file");
+    assert_eq!(
+        served_rows(&restarted),
+        Some(datafusion_common::stats::Precision::Exact(5))
+    );
+}
+
+/// Commits a row that a statistics record counts.
+async fn commit_counted_row(provider: &CayenneTableProvider) {
+    let first = stage_in_form(provider, &[&[1]], "first", 1, StageAs::Files)
+        .await
+        .expect("stage the first row")
+        .encode();
+    commit_encoded(provider, &first)
+        .await
+        .expect("commit the first row");
+    let (rows, exact, _, _) = table_statistics(provider).await;
+    assert_eq!((rows, exact), (1, true));
+}
+
+async fn open_left(
+    store: &Arc<dyn ObjectStore>,
+    fixture: &Fixture,
+    name: &str,
+) -> CayenneTableProvider {
+    let ctx = SessionContext::new();
+    CayenneTableProviderBuilder::new(Arc::new(open_catalog(store).await), ctx.runtime_env())
+        .with_object_store(Fixture::store_config(store, &fixture.data_url))
+        .open(name)
+        .await
+        .expect("open the table")
+}
+
+fn served_rows(
+    provider: &CayenneTableProvider,
+) -> Option<datafusion_common::stats::Precision<usize>> {
+    TableProvider::statistics(provider).map(|statistics| statistics.num_rows)
+}
+
+async fn assert_answers_from_five_rows(provider: &CayenneTableProvider, when: &str) {
+    use datafusion_common::stats::Precision;
+
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register");
+    let answers = ctx
+        .sql(
+            "SELECT (SELECT count(*) FROM t) AS n, (SELECT min(id) FROM t) AS lo, \
+             (SELECT max(id) FROM t) AS hi, (SELECT count(*) FROM t a JOIN t b ON a.id = b.id) AS joined",
+        )
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("query");
+    let answers: Vec<i64> = answers[0]
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("an Int64 column")
+                .value(0)
+        })
+        .collect();
+    assert_eq!(answers, [5, 1, 13, 5], "count, min, max and join, {when}");
+    let served = served_rows(provider);
+    assert!(
+        !matches!(served, Some(Precision::Exact(rows)) if rows != 5),
+        "a table of 5 rows is served as {served:?} {when}"
+    );
+}
