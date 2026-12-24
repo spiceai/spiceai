@@ -2929,6 +2929,120 @@ mod tests {
         );
     }
 
+    /// The runtime stores the request column in every Cayenne caching table, so
+    /// eviction always judges whole entries and never returns the dataset's
+    /// retention-period comparison as its delete. An eviction that deleted by
+    /// the period alone would have to run as the time-retention pass
+    /// (`util::session_state::with_time_retention_delete`) for a Cayenne table
+    /// to remove whole expired files; unmarked, it deletes each row it matches.
+    #[tokio::test]
+    async fn eviction_of_a_cayenne_caching_table_never_deletes_by_the_retention_period_alone() {
+        use super::super::caching::{
+            extend_schema_with_cache_namespace, extend_schema_with_cache_request,
+        };
+        use arrow::array::{Int64Array, TimestampNanosecondArray};
+        use data_components::arrow::write::MemTable;
+
+        let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        // A source with none of the HTTP request columns, the one whose eviction
+        // would have no entry key without the request column.
+        let source = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ts", timestamp.clone(), true),
+            Field::new(CACHE_REFRESHED_AT_COLUMN, timestamp, true),
+        ]);
+        // The storage schema as the runtime builds it for `engine: cayenne` with
+        // `refresh_mode: caching`: the namespace column, then the request column.
+        let storage = extend_schema_with_cache_namespace("cache", &source).expect("namespace");
+        let storage =
+            Arc::new(extend_schema_with_cache_request("cache", &storage).expect("request"));
+        assert_eq!(
+            entry_key_columns(&storage),
+            [CACHE_REQUEST_COLUMN, CACHE_NAMESPACE_COLUMN]
+        );
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&storage),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as _,
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    nanos_ago(Duration::from_hours(48)),
+                    nanos_ago(Duration::from_secs(1)),
+                ])) as _,
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    nanos_ago(Duration::from_secs(2)),
+                    nanos_ago(Duration::from_secs(1)),
+                ])) as _,
+                Arc::new(StringArray::from(vec!["public", "public"])) as _,
+                Arc::new(StringArray::from(vec!["first", "second"])) as _,
+            ],
+        )
+        .expect("batch");
+        let accelerator = Arc::new(MemTable::try_new(storage, vec![vec![batch]]).expect("table"))
+            as Arc<dyn TableProvider>;
+        let federated = Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator)));
+
+        // The dataset's retention period on `ts`: only row 1 is past it.
+        let period = col("ts").lt(lit(ScalarValue::TimestampNanosecond(
+            Some(nanos_ago(Duration::from_hours(24))),
+            None,
+        )));
+        let dataset_name = TableReference::bare("cache");
+        let delete = CacheEvictionPredicate::new(
+            dataset_name.clone(),
+            CacheLimits::default(),
+            Handle::current(),
+        )
+        .delete_expr(&accelerator, Some(period.clone()))
+        .await
+        .expect("resolve")
+        .expect("the period matches the first entry");
+
+        assert_ne!(delete, period);
+        let mut columns: Vec<String> = delete
+            .column_refs()
+            .into_iter()
+            .map(|column| column.name.clone())
+            .collect();
+        columns.sort();
+        columns.dedup();
+        assert!(
+            !columns.is_empty() && !columns.iter().any(|column| column == "ts"),
+            "eviction names entries and fetch times, never the time column: {delete}"
+        );
+
+        let deleted = apply_retention_filters_once(
+            &dataset_name,
+            &accelerator,
+            &federated,
+            delete,
+            false,
+            &Handle::current(),
+        )
+        .await
+        .expect("delete");
+        assert_eq!(deleted, 1);
+        let batches = SessionContext::new()
+            .read_table(accelerator)
+            .expect("read")
+            .collect()
+            .await
+            .expect("collect");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("ids")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [2]);
+    }
+
     #[tokio::test]
     async fn a_dataset_retention_rule_that_matches_nothing_deletes_nothing() {
         let (accelerator, federated) = cache_table(&[row("/a", Duration::from_secs(1))]);
