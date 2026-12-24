@@ -2636,12 +2636,12 @@ impl runtime_secrets::ClusterSecretExpander for ClusterSecretExpanderImpl {
 /// A zero executor loads the scheduler's components, which were not checked against zero, and
 /// reports zero for a cluster that runs standard.
 fn executor_data_retention_conflict(
-    scheduler: spicepod::component::runtime::DataRetention,
-    executor: spicepod::component::runtime::DataRetention,
+    scheduler: spicepod::component::runtime::ZeroDataRetention,
+    executor: spicepod::component::runtime::ZeroDataRetention,
 ) -> Option<String> {
     (scheduler != executor).then(|| {
         format!(
-            "The scheduler runs with runtime.data_retention: {scheduler}, and this executor started with {executor}. Start the executor with a Spicepod that sets runtime.data_retention: {scheduler}."
+            "The scheduler runs with runtime.zero_data_retention: {scheduler}, and this executor has runtime.zero_data_retention: {executor}. Start the executor with a Spicepod that sets runtime.zero_data_retention: {scheduler}."
         )
     })
 }
@@ -2665,9 +2665,10 @@ async fn executor_bind_app(
         });
     };
 
-    if let Some(message) =
-        executor_data_retention_conflict(app_def.runtime.data_retention, rt.data_retention())
-    {
+    if let Some(message) = executor_data_retention_conflict(
+        app_def.runtime.zero_data_retention,
+        rt.zero_data_retention(),
+    ) {
         return Err(FailedToStartClusterExecutor {
             source: message.into(),
         });
@@ -2781,10 +2782,10 @@ async fn replay_ddl_statements(rt: &Runtime, statements: &[String]) -> usize {
                 .map(|e| e.to_string()),
         };
         if let Some(e) = error {
-            if rt.data_retention().is_zero() {
+            if rt.zero_data_retention().is_enabled() {
                 // The statement and its error can quote request data.
                 tracing::warn!(
-                    "Failed to replay DDL statement ({}/{}), so the remaining statements are skipped. runtime.data_retention is zero, so the statement and its error are not logged.",
+                    "Failed to replay DDL statement ({}/{}), so the remaining statements are skipped. runtime.zero_data_retention is enabled, so the statement and its error are not logged.",
                     i + 1,
                     statements.len()
                 );
@@ -2906,22 +2907,25 @@ mod tests {
 
     #[test]
     fn an_executor_joins_only_a_scheduler_with_its_retention() {
-        use spicepod::component::runtime::DataRetention::{Standard, Zero};
+        use spicepod::component::runtime::ZeroDataRetention::{Disabled, Enabled};
         assert_eq!(
-            super::executor_data_retention_conflict(Zero, Standard).as_deref(),
+            super::executor_data_retention_conflict(Enabled, Disabled).as_deref(),
             Some(
-                "The scheduler runs with runtime.data_retention: zero, and this executor started with standard. Start the executor with a Spicepod that sets runtime.data_retention: zero."
+                "The scheduler runs with runtime.zero_data_retention: enabled, and this executor has runtime.zero_data_retention: disabled. Start the executor with a Spicepod that sets runtime.zero_data_retention: enabled."
             )
         );
-        assert_eq!(super::executor_data_retention_conflict(Zero, Zero), None);
         assert_eq!(
-            super::executor_data_retention_conflict(Standard, Standard),
+            super::executor_data_retention_conflict(Enabled, Enabled),
             None
         );
         assert_eq!(
-            super::executor_data_retention_conflict(Standard, Zero).as_deref(),
+            super::executor_data_retention_conflict(Disabled, Disabled),
+            None
+        );
+        assert_eq!(
+            super::executor_data_retention_conflict(Disabled, Enabled).as_deref(),
             Some(
-                "The scheduler runs with runtime.data_retention: standard, and this executor started with zero. Start the executor with a Spicepod that sets runtime.data_retention: standard."
+                "The scheduler runs with runtime.zero_data_retention: disabled, and this executor has runtime.zero_data_retention: enabled. Start the executor with a Spicepod that sets runtime.zero_data_retention: disabled."
             ),
             "the scheduler's components were not checked against zero"
         );

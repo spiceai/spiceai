@@ -610,7 +610,7 @@ fn declares_provider_zero_retention(params: &HashMap<String, serde_json::Value>)
     }
 }
 
-/// Under `runtime.data_retention: zero`, the components that would keep or send request content:
+/// Under `runtime.zero_data_retention: enabled`, the components that would keep or send request content:
 /// a model, embedding model or reranker served outside this process, and a tool that calls a
 /// remote MCP server with the model's arguments, each without `params.zero_data_retention: true`;
 /// and a memory store, which keeps model output in a table. One message per component, each
@@ -626,7 +626,7 @@ pub fn zero_data_retention_conflicts(
     let hosted = |kind: &str, name: &str, from: &str| {
         let provider = from.split([':', '/']).next().unwrap_or(from);
         format!(
-            "{kind} '{name}' sends requests to {provider}, and runtime.data_retention is zero. Set params.zero_data_retention: true on '{name}' if your account with {provider} has a zero data retention agreement, or remove the {}.",
+            "{kind} '{name}' sends requests to {provider}, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on '{name}' if your account with {provider} has a zero data retention agreement, or remove the {}.",
             kind.to_lowercase()
         )
     };
@@ -655,13 +655,13 @@ pub fn zero_data_retention_conflicts(
         })
         .map(|t| {
             format!(
-                "Tool '{}' sends the model's tool arguments to a remote MCP server, and runtime.data_retention is zero. Set params.zero_data_retention: true on '{}' if the server keeps no request content, or remove the tool.",
+                "Tool '{}' sends the model's tool arguments to a remote MCP server, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on '{}' if the server keeps no request content, or remove the tool.",
                 t.name, t.name
             )
         });
     let memory = datasets.iter().filter(|d| d.from.starts_with("memory:")).map(|d| {
         format!(
-            "Dataset '{}' is a memory store, and runtime.data_retention is zero. The memory tool keeps model output in this dataset. Remove the dataset.",
+            "Dataset '{}' is a memory store, and runtime.zero_data_retention is enabled. The memory tool keeps model output in this dataset. Remove the dataset.",
             d.name
         )
     });
@@ -1256,7 +1256,7 @@ impl AppBuilder {
         if let Some(datasets) = cayenne_metastore_dir_conflict(&datasets) {
             return InvalidCayenneConfigurationSnafu { datasets }.fail();
         }
-        if runtime.data_retention.is_zero() {
+        if runtime.zero_data_retention.is_enabled() {
             let conflicts =
                 zero_data_retention_conflicts(&models, &embeddings, &rerankers, &datasets, &tools);
             if !conflicts.is_empty() {
@@ -1335,11 +1335,11 @@ mod tests {
         assert_eq!(
             conflicts,
             vec![
-                "Model 'gpt' sends requests to openai, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'gpt' if your account with openai has a zero data retention agreement, or remove the model.",
-                "Embedding model 'titan' sends requests to bedrock, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'titan' if your account with bedrock has a zero data retention agreement, or remove the embedding model.",
-                "Reranker 'rerank' sends requests to cohere, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'rerank' if your account with cohere has a zero data retention agreement, or remove the reranker.",
-                "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'tickets' if the server keeps no request content, or remove the tool.",
-                "Dataset 'notes' is a memory store, and runtime.data_retention is zero. The memory tool keeps model output in this dataset. Remove the dataset.",
+                "Model 'gpt' sends requests to openai, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'gpt' if your account with openai has a zero data retention agreement, or remove the model.",
+                "Embedding model 'titan' sends requests to bedrock, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'titan' if your account with bedrock has a zero data retention agreement, or remove the embedding model.",
+                "Reranker 'rerank' sends requests to cohere, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'rerank' if your account with cohere has a zero data retention agreement, or remove the reranker.",
+                "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'tickets' if the server keeps no request content, or remove the tool.",
+                "Dataset 'notes' is a memory store, and runtime.zero_data_retention is enabled. The memory tool keeps model output in this dataset. Remove the dataset.",
             ]
         );
     }

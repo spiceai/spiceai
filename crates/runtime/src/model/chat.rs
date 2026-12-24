@@ -171,7 +171,7 @@ pub async fn try_to_chat_model(
 
     let tool_embedding_model = extract_secret!(params, TOOL_EMBEDDING_MODEL_PARAM);
 
-    let zero_data_retention = rt.data_retention().is_zero();
+    let zero_data_retention = rt.zero_data_retention().is_enabled();
     let (tool_model, tool_offer, tools) = match spice_tool_opt {
         Some(opts) if opts.can_use_tools() => {
             let table_allowlist = create_table_allowlist(&component.datasets).map_err(|e| {
@@ -199,7 +199,7 @@ pub async fn try_to_chat_model(
     if zero_data_retention && sets_store(&defaults) {
         return Err(LlmError::FailedToLoadModel {
             source: format!(
-                "Model '{}' sets store: true, and runtime.data_retention is zero. Remove the store param, or set it to false.",
+                "Model '{}' sets store: true, and runtime.zero_data_retention is enabled. Remove the store param, or set it to false.",
                 component.name
             )
             .into(),

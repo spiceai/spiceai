@@ -164,7 +164,7 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
                 runtime.model_rate_controllers(),
                 runtime.status(),
             )
-            .with_zero_data_retention(runtime.data_retention().is_zero())
+            .with_zero_data_retention(runtime.zero_data_retention().is_enabled())
             .into_async_udf()
             .into_scalar_udf(),
         );
@@ -1788,7 +1788,7 @@ body: \"{body}\"
 
     /// The SQL results cache keeps a result only when every function in the plan is `Immutable`.
     /// So no function that calls a model may be `Immutable`, or a prompt and its completion could
-    /// be kept in the cache, which `runtime.data_retention: zero` does not allow.
+    /// be kept in the cache, which `runtime.zero_data_retention: enabled` does not allow.
     #[tokio::test]
     async fn no_function_that_calls_a_model_is_immutable() {
         let runtime = crate::Runtime::builder().build().await;

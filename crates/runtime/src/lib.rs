@@ -883,8 +883,8 @@ pub struct Runtime {
     /// an instance that does not write such a dataset stages its writes for
     /// the instance that does.
     cayenne_vnext: bool,
-    /// The `runtime.data_retention` this process started with. A reload does not change it.
-    data_retention: spicepod::component::runtime::DataRetention,
+    /// The `runtime.zero_data_retention` this process started with. A reload does not change it.
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 }
 
 impl Debug for Runtime {
@@ -1116,10 +1116,10 @@ impl Runtime {
     /// [`staged_ingest::serves_publisher`]: only an instance that shares
     /// state through `runtime.state.location` is sent batches. Staging and
     /// committing its own batches does not depend on it.
-    /// The `runtime.data_retention` this process started with.
+    /// The `runtime.zero_data_retention` this process started with.
     #[must_use]
-    pub fn data_retention(&self) -> spicepod::component::runtime::DataRetention {
-        self.data_retention
+    pub fn zero_data_retention(&self) -> spicepod::component::runtime::ZeroDataRetention {
+        self.zero_data_retention
     }
 
     pub(crate) fn serves_publisher(&self) -> bool {

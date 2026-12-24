@@ -675,7 +675,7 @@ pub(crate) fn routes(
         // Handlers that report a model's load state take the status on its own, so they can be
         // exercised without building a `Runtime`.
         .layer(Extension(rt.status()))
-        .layer(Extension(rt.data_retention()))
+        .layer(Extension(rt.zero_data_retention()))
         .layer(Extension(rt.metrics_endpoint()))
         .layer(Extension(v1::status::MetricsTlsEnabled(metrics_tls)))
         .layer(Extension(config));

@@ -669,9 +669,9 @@ pub async fn run(
     )
     .await
     .context(UnableToInitializeTracingSnafu)?;
-    if rt.data_retention().is_zero() {
+    if rt.zero_data_retention().is_enabled() {
         tracing::info!(
-            "Data retention: zero. Task history, traces, logs, and caches keep no request content."
+            "Zero data retention: enabled. Task history, traces, logs, and caches keep no request content."
         );
     }
 
@@ -920,7 +920,11 @@ pub async fn run(
         tokio_handles.push(("main", Handle::current()));
         telemetry::register_tokio_runtime_metrics(tokio_handles);
 
-        telemetry::register_data_retention_metric(rt.data_retention().as_str());
+        telemetry::register_data_retention_metric(if rt.zero_data_retention().is_enabled() {
+            "zero"
+        } else {
+            "standard"
+        });
 
         // The CPU entitlement every one of those pools was sized from.
         // `tokio_runtime_workers` above is the cross-check.
@@ -1473,9 +1477,12 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
         // If a spicepod is explicitly provided, load just the runtime config (e.g. flight rate
         // limits, telemetry) while using a default App for datasets/catalogs (those come from
         // the scheduler via the cluster protocol).
-        if let Some(ref path) = args.spicepod
-            && let Ok(built_app) = AppBuilder::build_from_path(path.clone()).await
-        {
+        if let Some(ref path) = args.spicepod {
+            let built_app = AppBuilder::build_from_path(path.clone())
+                .await
+                .map_err(|source| Error::UnableToConstructSpiceApp {
+                    source: Box::new(source),
+                })?;
             let mut app = App::default();
             // Retain local Flight, telemetry, and CPU config. An executor is the
             // deployment shape most likely to be running under a CPU request, so
@@ -1485,7 +1492,13 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
             app.runtime.telemetry = built_app.runtime.telemetry;
             app.runtime.cpu = built_app.runtime.cpu;
             // Task history, traces and logs are built from it before the scheduler's app arrives.
-            app.runtime.data_retention = built_app.runtime.data_retention;
+            app.runtime.zero_data_retention = built_app.runtime.zero_data_retention;
+            if app.runtime.zero_data_retention.is_enabled() {
+                app.runtime.task_history.captured_context =
+                    built_app.runtime.task_history.captured_context;
+                app.runtime.caching.search_results = built_app.runtime.caching.search_results;
+                app.runtime.caching.embeddings = built_app.runtime.caching.embeddings;
+            }
             apply_app_overrides(&mut app, &args.set_runtime)?;
             tracing::info!("Starting as a cluster executor with runtime config from spicepod.");
             return Ok(AppBundle {
@@ -1952,11 +1965,11 @@ fn should_warn_telemetry_disabled_setting_ignored(
 }
 
 /// Applies `--set-runtime` overrides to `app`. An override can turn on
-/// `runtime.data_retention: zero` after the Spicepod loaded, so the components are checked
+/// `runtime.zero_data_retention: enabled` after the Spicepod loaded, so the components are checked
 /// against it again.
 fn apply_app_overrides(app: &mut App, overrides: &[(String, String)]) -> Result<()> {
     app.runtime = apply_overrides(app.runtime.clone(), overrides)?;
-    if app.runtime.data_retention.is_zero() {
+    if app.runtime.zero_data_retention.is_enabled() {
         let conflicts = app::zero_data_retention_conflicts(
             &app.models,
             &app.embeddings,
@@ -2182,6 +2195,56 @@ mod tests {
         assert!(!tolerates_missing_spicepod(&args, &error, false));
     }
 
+    #[tokio::test]
+    async fn executor_enforces_its_spicepod_without_overrides() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("spicepod.yaml");
+        let args = Args::parse_from([
+            "spiced",
+            "--scheduler-address",
+            "http://127.0.0.1:50051",
+            dir.path().to_str().expect("path"),
+        ]);
+        let spicepod = "version: v1\nkind: Spicepod\nname: executor\nruntime:\n";
+        std::fs::write(&path, format!("{spicepod}  zero_data_retention: enabled\n"))
+            .expect("write");
+        let app = super::build_app(&args)
+            .await
+            .expect("load")
+            .app
+            .expect("executor app");
+        assert!(app.runtime.zero_data_retention.is_enabled());
+        assert_eq!(
+            app.runtime.task_history.captured_context.as_ref(),
+            "redacted"
+        );
+        assert!(
+            app.runtime
+                .caching
+                .search_results
+                .as_ref()
+                .is_some_and(|c| !c.enabled)
+        );
+        assert!(
+            app.runtime
+                .caching
+                .embeddings
+                .as_ref()
+                .is_some_and(|c| !c.enabled)
+        );
+
+        for invalid in ["zero_data_retention: true", "data_retention: zero"] {
+            std::fs::write(&path, format!("{spicepod}  {invalid}\n")).expect("write");
+            assert!(
+                matches!(
+                    super::build_app(&args).await,
+                    Err(super::Error::UnableToConstructSpiceApp { .. })
+                ),
+                "{invalid}"
+            );
+        }
+    }
+
     #[test]
     fn a_zero_retention_override_checks_the_loaded_models() {
         let mut app = AppBuilder::new("zdr").build();
@@ -2191,12 +2254,12 @@ mod tests {
         ));
         let error = apply_app_overrides(
             &mut app,
-            &[("data_retention".to_string(), "zero".to_string())],
+            &[("zero_data_retention".to_string(), "enabled".to_string())],
         )
         .expect_err("the override must not skip the model check");
         assert!(
             error.to_string().contains(
-                "Model 'gpt' sends requests to openai, and runtime.data_retention is zero."
+                "Model 'gpt' sends requests to openai, and runtime.zero_data_retention is enabled."
             ),
             "{error}"
         );
@@ -2204,10 +2267,10 @@ mod tests {
         let mut app = AppBuilder::new("zdr").build();
         apply_app_overrides(
             &mut app,
-            &[("data_retention".to_string(), "zero".to_string())],
+            &[("zero_data_retention".to_string(), "enabled".to_string())],
         )
         .expect("an app with no hosted model takes the override");
-        assert!(app.runtime.data_retention.is_zero());
+        assert!(app.runtime.zero_data_retention.is_enabled());
     }
 
     #[tokio::test]
@@ -2215,7 +2278,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(
             dir.path().join("spicepod.yaml"),
-            "version: v1\nkind: Spicepod\nname: zdr\nruntime:\n  data_retention: zero\nmodels:\n  - from: openai:gpt-5-mini\n    name: gpt\n",
+            "version: v1\nkind: Spicepod\nname: zdr\nruntime:\n  zero_data_retention: enabled\nmodels:\n  - from: openai:gpt-5-mini\n    name: gpt\n",
         )
         .expect("write spicepod");
         let error = AppBuilder::build_from_path(dir.path())
@@ -2223,7 +2286,7 @@ mod tests {
             .expect_err("a hosted model without params.zero_data_retention must fail the load");
         assert!(
             error.to_string().starts_with(
-                "Model 'gpt' sends requests to openai, and runtime.data_retention is zero."
+                "Model 'gpt' sends requests to openai, and runtime.zero_data_retention is enabled."
             ),
             "{error}"
         );

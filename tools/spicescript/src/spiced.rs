@@ -77,7 +77,7 @@ pub struct Spiced {
     /// The datasets the spicepod of the latest start declares.
     declared_datasets: Vec<String>,
     /// For an executor, which reads no Spicepod: the scheduler Spicepod's
-    /// `runtime.data_retention`, passed as an override, as the operator passes it.
+    /// `runtime.zero_data_retention`, passed as an override, as the operator passes it.
     executor_data_retention: Option<String>,
     /// Flight SQL clients kept by session name, for statements that share one.
     sessions: std::collections::HashMap<
@@ -407,16 +407,16 @@ impl Spiced {
         Ok(())
     }
 
-    /// For an executor: start it with the scheduler Spicepod's `runtime.data_retention`, as the
+    /// For an executor: start it with the scheduler Spicepod's `runtime.zero_data_retention`, as the
     /// operator does. An executor reads no Spicepod, and must run with its scheduler's mode.
     pub fn set_executor_data_retention(&mut self, scheduler_spicepod_yaml: &str) {
         self.executor_data_retention = yaml::from_str::<serde_json::Value>(scheduler_spicepod_yaml)
             .ok()
             .and_then(|spicepod| {
                 spicepod
-                    .pointer("/runtime/data_retention")
+                    .pointer("/runtime/zero_data_retention")
                     .and_then(serde_json::Value::as_str)
-                    .map(|mode| format!("data_retention={mode}"))
+                    .map(|mode| format!("zero_data_retention={mode}"))
             });
     }
 

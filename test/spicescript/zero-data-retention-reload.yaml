@@ -1,8 +1,8 @@
 name: zero-data-retention-reload
 duration: 10s
 description: >
-  A process that started with `runtime.data_retention: zero` keeps it through
-  a watched Spicepod change. An edit that sets standard retention is refused
+  A process that started with `runtime.zero_data_retention: enabled` keeps it through
+  a watched Spicepod change. An edit that disables zero data retention is refused
   with an error that names the fix, and the process keeps zero: SQL text stays
   out of task history, and `/metrics` still reports zero. An edit that keeps
   zero but adds a hosted model without `params.zero_data_retention: true`
@@ -16,7 +16,7 @@ spicepod:
   kind: Spicepod
   name: zero-data-retention-reload
   runtime:
-    data_retention: zero
+    zero_data_retention: enabled
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -26,9 +26,9 @@ steps:
   - wait-metric: { name: data_retention_info, labels: { mode: zero }, above: 0, timeout: 30s }
 
   - edit-spicepod:
-      spicepod: { runtime: { data_retention: standard } }
+      spicepod: { runtime: { zero_data_retention: disabled } }
   - assert-log:
-      contains: ['The Spicepod was not reloaded: it sets runtime\.data_retention: standard, and this process started with zero\. Set runtime\.data_retention: zero, or restart the runtime to change the mode\.']
+      contains: ['The Spicepod was not reloaded: it sets runtime\.zero_data_retention: disabled, but this process started with zero data retention enabled\. Set runtime\.zero_data_retention: enabled, or restart the runtime to change the mode\.']
     eventually: 30s
   - spice-exec: SELECT 'zdr-canary-after-edit' AS c
   - query: SELECT count(*) > 0 AS recorded FROM runtime.task_history WHERE task = 'sql_query'
@@ -40,13 +40,13 @@ steps:
 
   - edit-spicepod:
       spicepod:
-        runtime: { data_retention: zero }
+        runtime: { zero_data_retention: enabled }
         models:
           - from: openai:gpt-4o-mini
             name: hosted
             params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
   - assert-log:
-      contains: ["Model 'hosted' sends requests to openai, and runtime\\.data_retention is zero\\."]
+      contains: ["Model 'hosted' sends requests to openai, and runtime\\.zero_data_retention is enabled\\."]
     eventually: 30s
   - http: { method: GET, path: /v1/models }
     expect:

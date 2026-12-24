@@ -132,12 +132,12 @@ pub(crate) async fn post(
     Extension(llms): Extension<Arc<RwLock<LLMChatCompletionsModelStore>>>,
     Extension(capabilities): Extension<Arc<RwLock<CapabilityStore>>>,
     Extension(status): Extension<Arc<RuntimeStatus>>,
-    data_retention: Option<Extension<spicepod::component::runtime::DataRetention>>,
+    zero_data_retention: Option<Extension<spicepod::component::runtime::ZeroDataRetention>>,
     headers: HeaderMap,
     Json(req): Json<CreateChatCompletionRequest>,
 ) -> Response {
-    let data_retention = data_retention.map_or_default(|Extension(mode)| mode);
-    if super::refuses_store(data_retention, req.store) {
+    let zero_data_retention = zero_data_retention.map_or_default(|Extension(mode)| mode);
+    if super::refuses_store(zero_data_retention, req.store) {
         return openai_error_to_response(OpenAIError::ApiError(async_openai::error::ApiError {
             message: super::ZERO_RETENTION_STORE_REFUSAL.to_string(),
             r#type: Some("invalid_request_error".to_string()),
@@ -168,7 +168,7 @@ pub(crate) async fn post(
                 if req.stream.unwrap_or_default() {
                     let include_stream_events = headers.get(SPICE_COMPLETION_PROGRESS_HEADER)
                         .is_some_and(|v| v == HeaderValue::from_static("enabled"));
-                    handle_streaming(&model, req, include_stream_events, data_retention).instrument(span_clone).await
+                    handle_streaming(&model, req, include_stream_events, zero_data_retention).instrument(span_clone).await
                 } else {
                     let cancelled = scopeguard::guard(&span_clone, record_chat_cancellation);
                     let result = model.chat_request(req).await;
@@ -198,7 +198,7 @@ pub(crate) async fn post(
                         }
                         Err(e) => {
                             tracing::error!(target: "task_history", parent: &span_clone, "{e}");
-                            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(data_retention, &e));
+                            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(zero_data_retention, &e));
 
                             openai_error_to_response(e)
                         }
@@ -228,7 +228,7 @@ async fn handle_streaming(
     model: &Arc<dyn Chat>,
     req: CreateChatCompletionRequest,
     include_stream_events: bool,
-    data_retention: spicepod::component::runtime::DataRetention,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 ) -> Response {
     let span = Span::current();
     // Spice always requests usage from the provider; only forward it if the client did.
@@ -274,7 +274,7 @@ async fn handle_streaming(
         Ok(stream) => stream,
         Err(e) => {
             tracing::error!(target: "task_history", parent: &span, "{e}");
-            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(data_retention, &e));
+            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(zero_data_retention, &e));
 
             return openai_error_to_response(e);
         }
@@ -307,7 +307,7 @@ async fn handle_streaming(
         time::Duration::from_secs(KEEP_ALIVE_INTERVAL),
         span,
         include_usage,
-        data_retention,
+        zero_data_retention,
     )
 }
 
@@ -356,7 +356,7 @@ fn create_sse_response(
     keep_alive_interval: Duration,
     span: Span,
     include_usage: bool,
-    data_retention: spicepod::component::runtime::DataRetention,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 ) -> Response {
     Sse::new(Box::pin(stream! {
         let mut chat_output = String::new();
@@ -392,7 +392,7 @@ fn create_sse_response(
                     yield Ok::<Event, Infallible>(event);
                 },
                 Err(e) => {
-                    tracing::error!(target: "runtime::http::v1::chat", "Error encountered in chat completion stream: {}", super::loggable_model_error(data_retention, &e));
+                    tracing::error!(target: "runtime::http::v1::chat", "Error encountered in chat completion stream: {}", super::loggable_model_error(zero_data_retention, &e));
                     yield Ok(to_openai_error_event(e.to_string()));
                     errored = true;
                     break;
@@ -665,7 +665,7 @@ mod tests {
                 &model,
                 req,
                 false,
-                spicepod::component::runtime::DataRetention::Standard,
+                spicepod::component::runtime::ZeroDataRetention::Disabled,
             ))
             .await
             .into_body();
@@ -906,12 +906,24 @@ mod tests {
     /// model sees it.
     #[tokio::test]
     async fn zero_retention_refuses_store_true() {
-        use spicepod::component::runtime::DataRetention;
+        use spicepod::component::runtime::ZeroDataRetention;
         for (mode, store, expected) in [
-            (DataRetention::Zero, Some(true), StatusCode::BAD_REQUEST),
-            (DataRetention::Zero, Some(false), StatusCode::NOT_FOUND),
-            (DataRetention::Zero, None, StatusCode::NOT_FOUND),
-            (DataRetention::Standard, Some(true), StatusCode::NOT_FOUND),
+            (
+                ZeroDataRetention::Enabled,
+                Some(true),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ZeroDataRetention::Enabled,
+                Some(false),
+                StatusCode::NOT_FOUND,
+            ),
+            (ZeroDataRetention::Enabled, None, StatusCode::NOT_FOUND),
+            (
+                ZeroDataRetention::Disabled,
+                Some(true),
+                StatusCode::NOT_FOUND,
+            ),
         ] {
             let mut req: CreateChatCompletionRequest = serde_json::from_value(json!({
                 "model": "absent",
@@ -940,7 +952,7 @@ mod tests {
             if expected == StatusCode::BAD_REQUEST {
                 assert!(
                     body.contains(
-                        "The runtime refuses store: true, because runtime.data_retention is zero."
+                        "The runtime refuses store: true, because runtime.zero_data_retention is enabled."
                     ),
                     "{body}"
                 );
