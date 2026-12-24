@@ -145,6 +145,25 @@ steps:
       json:
         - { pointer: /status, equals: FAILED }
     eventually: 60s
+  # A distributed job computes a materialized CTE where it is read, as the rows are the same each time.
+  - query: >-
+      WITH s AS MATERIALIZED (SELECT v FROM vals WHERE v IS NOT NULL), t AS MATERIALIZED (SELECT v FROM s WHERE v > 100)
+      SELECT count(*) AS n, sum(id) AS s, (SELECT count(*) FROM t) AS values_over_100 FROM probes
+      WHERE k NOT IN (SELECT v FROM s)
+    oracle-sql: >-
+      SELECT count(*) AS n, sum(id) AS s, (SELECT count(*) FROM vals WHERE v > 100) AS values_over_100 FROM probes
+      WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  # One with a volatile function would give each reader other rows.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "WITH s AS MATERIALIZED (SELECT v FROM vals WHERE random() < 0.5) SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM s)"}' }
+    expect: { status: 202 }
+    capture: { volatile_cte: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.volatile_cte}' }
+    expect:
+      status: 200
+      body-matches: ['Running `WITH s AS MATERIALIZED` via async queries API is not currently supported', 'Use the synchronous query API']
+      json:
+        - { pointer: /status, equals: FAILED }
+    eventually: 60s
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)"}' }
     expect: { status: 202 }
     capture: { limited: /query_id }
