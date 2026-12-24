@@ -63,7 +63,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install requests pyyaml
+        run: pip install 'requests==2.34.2' 'pyyaml==6.0.5'
 
       - name: Run tests
         env:
