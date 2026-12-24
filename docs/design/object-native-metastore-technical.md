@@ -1457,6 +1457,17 @@ write, the object-native placement did not show the file. The same test counted
     WHERE clause that calls a volatile function, such as `random()`, could
     choose different rows each time, so the UPDATE is refused before it writes.
     A volatile function in `SET` is computed once and is allowed.
+  - **A file the delete leg empties is taken out in the same record.** As for
+    a position delete that commits on its own (see *Lost races* below), a
+    file of the current snapshot left with no row gets no vector: the held
+    record takes it out of the snapshot and retires it, together with the
+    leg's vectors and the insert leg's new files. A delete in another deferred scope still writes
+    the vector, because the removal must be published under the scan fences
+    held from before the commit, and only the held UPDATE, which takes them
+    before it hands its change over and runs its publishes under them,
+    commits under that hold. A crash after the record lands leaves the
+    removal and the replacements durable together, so a restart lists
+    neither the emptied file nor the rows twice.
   - Not covered: an UPDATE of a partitioned table, memory mode, and a table
     whose data is outside the object-native location. There the insert leg
     renames its files into the snapshot's directory, where a listing finds

@@ -1803,6 +1803,10 @@ pub struct HeldChanges {
     /// In-memory holds the scope's writes took and have not released
     /// ([`Self::count_hold`]).
     outstanding_holds: std::sync::atomic::AtomicUsize,
+    /// Set by an owner that takes the table's delete-publish fences before it
+    /// hands the change over and runs the scope's publishes under them
+    /// ([`Self::publish_under_owner_fences`]).
+    owner_fences: std::sync::atomic::AtomicBool,
 }
 
 /// One in-memory hold of a [`with_one_change_commits`] scope, counted in its
@@ -1910,6 +1914,22 @@ impl HeldChanges {
 
     fn reached_log(&self) -> bool {
         self.reached_log.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Declare that the scope's owner takes the table's delete-publish fences
+    /// before it hands the change over ([`AfterCommit::commit_held`]), holds
+    /// them through the commit and runs the scope's publishes under them. A
+    /// delete in the scope may then take whole files out of the snapshot in
+    /// the held record: no scan lists the snapshot between that record's
+    /// commit and the publish of the delete's vectors.
+    pub(crate) fn publish_under_owner_fences(&self) {
+        self.owner_fences
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the owner declared [`Self::publish_under_owner_fences`].
+    pub(crate) fn publishes_under_owner_fences(&self) -> bool {
+        self.owner_fences.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn outstanding_holds(&self) -> usize {

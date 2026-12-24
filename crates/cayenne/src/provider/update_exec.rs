@@ -355,15 +355,25 @@ async fn apply_held_update(
     // commit one leg without the other, and an UPDATE that fails or is
     // dropped before then leaves nothing in the log. The legs leave what
     // makes their rows visible for after that commit.
-    let (matched, after_commit, held) = crate::catalog::with_one_change_commits(apply_legs(
-        logical_plan,
-        table,
-        session_state,
-        filters,
-        validator,
-        false,
-        context,
-    ))
+    // This statement takes the scan fences before it hands the change over and
+    // runs the legs' publishes under them, so the delete leg may take a file
+    // it empties out of the snapshot in the held record rather than write a
+    // deletion vector that hides every row of it.
+    let (matched, after_commit, held) = crate::catalog::with_one_change_commits(async {
+        if let Some(held) = crate::catalog::held_changes() {
+            held.publish_under_owner_fences();
+        }
+        apply_legs(
+            logical_plan,
+            table,
+            session_state,
+            filters,
+            validator,
+            false,
+            context,
+        )
+        .await
+    })
     .await;
     let matched = matched?;
     #[cfg(test)]
@@ -371,7 +381,12 @@ async fn apply_held_update(
     turn.wait().await;
     // A scan waits from here until the change has committed and both legs are
     // visible, so it sees the table before the UPDATE or after it.
-    let fences = table.lock_delete_publish().await;
+    // `after_commit` is bound after `fences` in this pattern, so it drops
+    // first: if this statement ends before its publishes run (an error, or a
+    // cancel), the steps it never ran are abandoned, and a change that reached
+    // the log marks the table's outcome unknown, before the fences let a scan
+    // list the snapshot.
+    let (fences, after_commit) = (table.lock_delete_publish().await, after_commit);
     let committed = after_commit
         .commit_held(catalog.as_ref(), table.table_id(), base, &held)
         .await
