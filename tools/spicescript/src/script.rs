@@ -4354,17 +4354,20 @@ mod tests {
             let Action::AssertLog(log) = &parsed.steps[0].action else {
                 panic!("expected assert-log");
             };
-            log.executor
+            log.executors.clone()
         };
-        assert_eq!(executor_of("{ contains: loaded }"), None);
-        assert_eq!(executor_of("{ contains: loaded, executor: 1 }"), Some(1));
+        assert_eq!(executor_of("{ contains: loaded }"), ExecutorLogs::None);
+        assert_eq!(
+            executor_of("{ contains: loaded, executor: 1 }"),
+            ExecutorLogs::One(ExecutorRef::Index(1))
+        );
         let refused = format!(
             "{:#}",
             script("{ contains: loaded, executor: first }")
-                .expect_err("an executor is named by its index")
+                .expect_err("an executor is named by its position or a mapping")
         );
         assert!(
-            refused.contains("`executor` is an executor's index"),
+            refused.contains("`assert-log`'s `executor` takes an executor's position from 0"),
             "{refused}"
         );
     }
