@@ -11,7 +11,7 @@ sources:
 
 variants:
   federated: {}
-  cayenne: cayenne-file
+  cayenne: { datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file } } } }
 
 spicepod:
   version: v1
