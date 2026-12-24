@@ -4606,7 +4606,7 @@ dependencies = [
  "globset",
  "linkme",
  "opentelemetry 0.32.0",
- "parking_lot",
+ "parking_lot 0.12.5",
  "regex",
  "reqwest 0.13.4",
  "runtime",
