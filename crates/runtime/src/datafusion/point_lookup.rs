@@ -1348,6 +1348,10 @@ mod tests {
         fn should_partition(&self, _scan: &datafusion::logical_expr::TableScan) -> bool {
             true
         }
+
+        fn reads_unlisted_partitions(&self, _scan: &datafusion::logical_expr::TableScan) -> bool {
+            false
+        }
     }
 
     /// On a cluster an analyzer rule rewrites the lookup's scan into the union of its partitions,
