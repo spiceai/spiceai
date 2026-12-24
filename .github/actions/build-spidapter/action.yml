@@ -133,8 +133,10 @@ runs:
           echo "SCCACHE_SETUP=true" >> $GITHUB_OUTPUT
         fi
 
+    # Not with the full CI roles: what such a job runs is compiled from the checkout alone,
+    # through no cache another run wrote.
     - name: Set up sccache
-      if: (inputs.force_rebuild == 'true' || (steps.minio-download.outputs.found != 'true' && steps.cache-spidapter.outputs.cache-hit != 'true')) && steps.check-sccache.outputs.SCCACHE_SETUP == 'true'
+      if: (inputs.force_rebuild == 'true' || (steps.minio-download.outputs.found != 'true' && steps.cache-spidapter.outputs.cache-hit != 'true')) && steps.check-sccache.outputs.SCCACHE_SETUP == 'true' && env.CI_ROLE_FULL != 'true'
       uses: $/.github/actions/setup-sccache
       with:
         minio_endpoint: ${{ inputs.minio_endpoint }}

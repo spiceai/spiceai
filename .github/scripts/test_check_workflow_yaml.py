@@ -1236,7 +1236,48 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
             )
             self.assertIn("uses: $/.github/actions/setup-sccache\n", texts[name], name)
         self.assertIn("      if: env.CI_ROLE_FULL != 'true'\n", texts["build-tool"])
+
         self.assertRegex(texts["setup-spicescript"], r"uses: \$/\.github/actions/build-tool\n")
+
+    def test_a_full_role_job_compiles_its_tools_from_the_checkout_through_no_shared_cache(self):
+        """The ground on which the rule leaves a CI role job that chooses its role by builds alone."""
+        root = Path(__file__).resolve().parents[1]
+        not_full = "env.CI_ROLE_FULL != 'true'"
+        for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator"):
+            steps = yaml.safe_load((root / "actions" / name / "action.yml").read_text())["runs"]["steps"]
+            # Whatever another run made is not taken with the full roles: the store's copy, the
+            # Actions cache's, and what the compiler cache holds.
+            from_elsewhere = [
+                step for step in steps
+                if "Download" in str(step.get("name"))
+                or str(step.get("uses", "")).startswith("actions/cache/restore@")
+                or check_workflow_yaml._local_action(step.get("uses")) in check_workflow_yaml.SHARED_BUILD_CACHES
+            ]
+            with self.subTest(action=name):
+                self.assertEqual(
+                    [str(step.get("uses", "run")).split("@")[0] for step in from_elsewhere],
+                    ["run", "actions/cache/restore", "$/.github/actions/setup-sccache"],
+                )
+                for step in from_elsewhere:
+                    self.assertTrue(check_workflow_yaml._requires(step.get("if", ""), not_full), (name, step.get("name"), step.get("if")))
+        for name in ("build-tool", "setup-spicescript"):
+            self.assertNotIn("setup-sccache", (root / "actions" / name / "action.yml").read_text(), name)
+        # testoperator_run_schema_aws.yml's job has the full roles and a write token on trunk. The rule
+        # leaves it alone on that ground alone: without it, its two tool builds are what it reports.
+        document = yaml.safe_load((root / "workflows" / "testoperator_run_schema_aws.yml").read_text())
+        job = document["jobs"]["run-schema"]
+        self.assertTrue(check_workflow_yaml._chooses_a_role_for_builds_only(job))
+        self.assertTrue(check_workflow_yaml._token_can_write_the_repository(job, document.get("permissions")))
+        self.assertEqual(check_workflow_yaml.check_store_downloads_with_a_write_token(document), [])
+        chooses = check_workflow_yaml._chooses_a_role_for_builds_only
+        check_workflow_yaml._chooses_a_role_for_builds_only = lambda job: False
+        try:
+            reported = check_workflow_yaml.check_store_downloads_with_a_write_token(document)
+        finally:
+            check_workflow_yaml._chooses_a_role_for_builds_only = chooses
+        self.assertEqual(len(reported), 2, reported)
+        self.assertIn("job `run-schema` step `Build spicepod validator` uses `$/.github/actions/build-spicepod-validator`", reported[0])
+        self.assertIn("job `run-schema` step `Build Testoperator` uses `$/.github/actions/build-testoperator`", reported[1])
 
     def test_a_ci_role_job_that_runs_an_image_is_held_like_any_other(self):
         # Such a job has the read-only role on every ref, so on trunk the build actions give

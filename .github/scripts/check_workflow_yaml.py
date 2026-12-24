@@ -488,6 +488,7 @@ REF_IS_NOT_TRUNK = "github.ref != 'refs/heads/trunk'"
 # use one of those. setup-spiced is not one: it verifies every spiced it reads at trunk's keys.
 # The first three build the tool from the checkout when their inputs say so, with the shared
 # compiler cache when they are given the store's endpoint, so that is no answer on trunk either.
+# With the full CI roles all five build it from the checkout, through no shared cache.
 STORE_TOOL_ACTIONS = tuple(
     f"$/.github/actions/{name}"
     for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator", "build-tool", "setup-spicescript")
@@ -548,8 +549,9 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
 
     A CI role job is left to `check_ci_role_jobs` when it chooses its role by builds alone: on
     trunk such a job has the full roles, verifies what it downloads and builds its tools from
-    the checkout. A role job that runs an image has the read-only role on every ref, so on
-    trunk it takes its tools from the store like any other job, and is held here.
+    the checkout, through no shared compiler cache. A role job that runs an image has the
+    read-only role on every ref, so on trunk it takes its tools from the store like any other
+    job, and is held here.
 
     A download is a step whose script names one of the store's keys (`STORE_DOWNLOAD`), also
     when it only puts a file there or prints the name: the two are not told apart for certain,
