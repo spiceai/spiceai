@@ -236,6 +236,14 @@ pub fn exit_code(outcome: &Result<bool>) -> ExitCode {
 /// When a script or its corpus fails to parse, a `spiced` binary or a source
 /// can't be set up, or a ledger or recording can't be read or written.
 pub async fn run(cli: Args) -> Result<bool> {
+    let outcome = run_scripts(cli).await;
+    // After a signal, a failed check or an error is the teardown's doing (a
+    // killed `spiced`, an interrupted download), not this run's outcome.
+    cleanup::exit_with_teardown().await;
+    outcome
+}
+
+async fn run_scripts(cli: Args) -> Result<bool> {
     validate_repetitions(&cli)?;
     // Retried comparisons would print every intermediate mismatch; the runner
     // reports the last one with both answers.

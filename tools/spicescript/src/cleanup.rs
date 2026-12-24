@@ -61,6 +61,15 @@ pub fn shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::SeqCst)
 }
 
+/// Returns at once unless a signal has started the teardown; then never, since
+/// that teardown ends in the runner's exit (130 or 143). A run awaits this
+/// before it returns, so that exit is not overtaken by the run's own.
+pub async fn exit_with_teardown() {
+    if shutting_down() {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub fn keep_containers() {
     KEEP_CONTAINERS.store(true, Ordering::Relaxed);
 }
