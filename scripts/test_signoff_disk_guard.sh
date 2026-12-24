@@ -1849,6 +1849,23 @@ if [[ ! "$parent_result" =~ ^0\|([0-9]+)\ ([0-9]+)$ || "${BASH_REMATCH[1]}" != "
 else
   echo "  ok: parent_pid_of reports the shell that started the process"
 fi
+# The reading compares the run's parent with the process that started it, so it
+# holds only while the `Sign off` step starts the script directly: the step's own
+# shell is then that process, and it ends when the step does. Anything between
+# the two (timeout, env, a pipeline, a subshell) would be the parent instead and
+# would outlive the step along with the script, and the reading would never find
+# the step ended.
+tests_run=$((tests_run + 1))
+signoff_step_run="$(awk '
+  /^      - name: Sign off$/ { in_step = 1; next }
+  in_step && /^      - name: / { exit }
+  in_step && /^        run:/ { sub(/^        run: */, ""); print; exit }
+' "$lock_repo_root/.github/workflows/signoff.yml")"
+if [[ "$signoff_step_run" == ".trusted-ci/signoff -f" ]]; then
+  echo "  ok: the Sign off step of signoff.yml starts the script directly"
+else
+  fail_test "the Sign off step of signoff.yml must run '.trusted-ci/signoff -f' with nothing around it, or a run that outlives its step is not recognised: found '${signoff_step_run}'"
+fi
 
 echo
 echo "describe_check_failure"

@@ -1574,6 +1574,11 @@ watch_for_signals() {
 # caller would name some other process, and every remote run would then read as
 # cut short and publish nothing. The unit tests name a process through
 # launcher_gone's arguments instead.
+#
+# This holds only while the step starts the script directly, as signoff.yml's
+# `run: .trusted-ci/signoff -f` does: a wrapper between the two would be the
+# parent here and would outlive the step along with the script.
+# scripts/test_signoff_disk_guard.sh pins that line.
 SIGNOFF_LAUNCHER_PID="$PPID"
 
 # Set once the step has been seen to have ended. A step does not come back, so

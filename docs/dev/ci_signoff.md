@@ -726,7 +726,11 @@ verdict in either direction, whatever `make` returned. The first reading that fi
 the step ended is kept for the rest of the run, because the teardown that follows can
 leave the process table unreadable, and a reading that cannot be taken at all leaves
 the verdict to the other readings and says so in the run's debug output. A local run
-has no step to outlive, so the check is inert there.
+has no step to outlive, so the check is inert there. The check depends on the step
+starting the script directly (`run: .trusted-ci/signoff -f`): a wrapper between the two
+would be the script's parent and would outlive the step with it.
+`scripts/test_signoff_disk_guard.sh` stages the cancelled step with real processes and
+pins that line of the workflow.
 
 `make signoff-remote` dispatches on the branch it signs off, so the script a remote run
 executes is that branch's own copy (see the trusted helpers below). A branch cut before
