@@ -256,8 +256,9 @@ jobs:
           mkdir -p ./integration_tests
           bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://build/test_binaries/}" ./integration_tests/github_integration_tests.tar.zst
 
-      # Trunk's runs share their keys in the store, and this job's token can write the
-      # repository, so on trunk the archive runs only if integration.yml attested it for this commit.
+      # Any run on trunk can write another trunk run's objects in the store, and this job's
+      # token can write the repository, so on trunk the archive runs only if integration.yml
+      # attested it for this commit.
       - name: Verify the caller's test archive's build attestation
         if: github.ref == 'refs/heads/trunk' && inputs.integration == 'caller'
         uses: $/.github/actions/verify-attestation

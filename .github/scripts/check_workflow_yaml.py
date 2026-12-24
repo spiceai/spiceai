@@ -262,6 +262,9 @@ STORE_DOWNLOAD = re.compile(
     r"(?:\bmc\s+cp|mc_cp\.sh)\s+(?:-\S+\s+)*[\"']?spice-minio/(?:build|artifacts)/"
     r"|ARCHIVE_S3_URI|TEST_BINARY_OBJECT_KEY"
 )
+# A copy to or from the store, with its arguments, and what names one of the store's keys.
+STORE_COPY = re.compile(r"(?:\bmc\s+cp|mc_cp\.sh)\s+(.*)")
+STORE_KEY = re.compile(r"spice-minio/(?:build|artifacts)/|ARCHIVE_S3_URI|TEST_BINARY_OBJECT_KEY")
 VERIFY_ACTION = "$/.github/actions/verify-attestation"
 SETUP_SPICED = "$/.github/actions/setup-spiced"
 WRITE_GATE = re.compile(r"steps\.ci-role\.outputs\.full\s*==\s*'true'|env\.CI_CACHE_READ_ONLY\s*!=\s*'true'")
@@ -409,6 +412,7 @@ SHARED_BUILD_CACHES = ("$/.github/actions/setup-sccache", "spiceai/spiceio/.gith
 # A step runs an archive when its commands hold both; where in the script does not matter.
 NEXTEST_RUN = re.compile(r"\bnextest\s+run\b")
 ARCHIVE_FILE = re.compile(r"--archive-file\b")
+NEXTEST_ARCHIVE = re.compile(r"\bnextest\s+archive\b")
 LINE_CONTINUATION = re.compile(r"\\\n")
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
@@ -535,15 +539,45 @@ def _reads_no_tool_from_the_store_on_trunk(step: dict) -> bool:
     )
 
 
+def _takes_a_file_from_the_store(script: str) -> bool:
+    """Whether a step's script downloads from the CI object store (`STORE_DOWNLOAD`).
+
+    A line that matches counts, unless it is one `mc cp` or `mc_cp.sh` that only puts a file
+    there: the store's key is its last argument and no other. A line this cannot read as such
+    a copy (another command joined to it, a redirection, a key named with no copy) counts.
+    """
+    for line in _commands(script).splitlines():
+        if not STORE_DOWNLOAD.search(line):
+            continue
+        copy = STORE_COPY.search(line)
+        if copy is None:
+            return True
+        lexer = shlex.shlex(copy.group(1), posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            words = list(lexer)
+        except ValueError:
+            return True
+        if any(set(word) <= set(lexer.punctuation_chars) for word in words):
+            return True
+        arguments = [word for word in words if not word.startswith("-")]
+        stored = len(arguments) >= 2 and STORE_KEY.search(arguments[-1])
+        if not stored or any(STORE_KEY.search(argument) for argument in arguments[:-1]):
+            return True
+    return False
+
+
 def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
     """Report a job whose token can write the repository and that takes a file from the CI
     object store on trunk without verifying it.
 
-    Trunk's runs share their keys in the store, and the store takes writes from more than
-    trunk, so on trunk such a job runs the file only if the build that stored it attested it:
+    Any run on trunk can write another trunk run's objects in the store, and the store takes
+    writes from more than trunk, so on trunk such a job runs the file only if the build that stored it attested it:
     the next step verifies it, as a CI role job's does (`check_ci_role_jobs`, which holds those
-    jobs to it on the role they choose). A download whose `if:` keeps it off trunk reads the
-    run's own prefix, where nothing is attested, and is left alone. An action that takes its
+    jobs to it on the role they choose). A download whose `if:`, or whose job's, keeps it off
+    trunk reads the run's own prefix, where nothing is attested, and is left alone. A step that
+    only puts a file in the store is no download. An action that takes its
     tool from the store (`STORE_TOOL_ACTIONS`) has to build it from the checkout on trunk, or
     stay off trunk.
 
@@ -559,6 +593,8 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
             continue
         if not _token_can_write_the_repository(job, document.get("permissions")):
             continue
+        if _requires(job.get("if", ""), REF_IS_NOT_TRUNK):
+            continue
         steps = _steps(job)
         for position, step in enumerate(steps, start=1):
             label = step.get("name") or f"step {position}"
@@ -573,7 +609,7 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "repository; on trunk that action runs a tool it took from the CI object store without "
                     f"verifying it, so {switch}"
                 )
-            if not STORE_DOWNLOAD.search(str(step.get("run", ""))) or _requires(step.get("if", ""), REF_IS_NOT_TRUNK):
+            if not _takes_a_file_from_the_store(str(step.get("run", ""))) or _requires(step.get("if", ""), REF_IS_NOT_TRUNK):
                 continue
             verify = _step_after_downloads(steps, position)
             if verify.get("uses") != VERIFY_ACTION:
@@ -723,11 +759,16 @@ def _commands(script: str) -> str:
 
 
 def _runs_a_test_archive(job: object) -> bool:
-    """Whether a step of the job runs a nextest archive."""
-    return any(
-        NEXTEST_RUN.search(commands) and ARCHIVE_FILE.search(commands)
-        for commands in (_commands(str(step.get("run", ""))) for step in _steps(job))
-    )
+    """Whether a step of the job runs a nextest archive: its script has a `nextest run`, and
+    names an archive file somewhere other than in a command that only makes one."""
+    for step in _steps(job):
+        commands = _commands(str(step.get("run", "")))
+        if NEXTEST_RUN.search(commands) and any(
+            ARCHIVE_FILE.search(line) and (NEXTEST_RUN.search(line) or not NEXTEST_ARCHIVE.search(line))
+            for line in commands.splitlines()
+        ):
+            return True
+    return False
 
 
 def _needed(jobs: dict, name: str) -> list[str]:

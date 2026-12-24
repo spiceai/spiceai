@@ -851,6 +851,27 @@ class CheckAttestedBuildsTest(unittest.TestCase):
         credentials = [step for step in jobs["build"]["steps"] if step.get("id") == "rustfs"]
         self.assertEqual([step.get("if") for step in credentials], ["github.ref != 'refs/heads/trunk'"])
 
+    def test_a_script_that_makes_an_archive_and_runs_the_workspace_runs_no_archive(self):
+        doc = (
+            "on: push\njobs:\n"
+            "  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - name: Set up sccache\n        uses: $/.github/actions/setup-sccache\n"
+            "      - run: cargo build\n"
+            "  test:\n    needs: build\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: write\n    steps:\n"
+            "      - run: |\n{script}"
+        )
+
+        def problems(*lines):
+            text = doc.replace("{script}", "".join(f"          {line}\n" for line in lines))
+            return [p for p in check_workflow_yaml.check_workflow(text) if "runs a test archive" in p]
+
+        made = "cargo nextest archive --archive-file child.tar.zst"
+        self.assertEqual(problems(made, "cargo nextest run --workspace"), [])
+        # The archive run after it is made, on the same line or the next, is an archive run.
+        self.assertEqual(len(problems(f"{made} && cargo nextest run --archive-file child.tar.zst")), 1)
+        self.assertEqual(len(problems(made, "cargo nextest run --archive-file child.tar.zst")), 1)
+        self.assertEqual(len(problems("args=(--archive-file child.tar.zst)", 'cargo nextest run "${args[@]}"')), 1)
+
     def test_the_archive_integration_yml_hands_to_the_github_tests_is_built_without_the_cache_on_trunk(self):
         # integration.yml's `test-github` calls integration_github.yml with `integration: caller`,
         # and its `integration` job then runs the archive integration.yml's `build` stored. The
@@ -958,6 +979,41 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         ):
             with self.subTest(download_if=can_run_on_trunk):
                 self.assertEqual(len(self.problems(download_if=can_run_on_trunk)), 1)
+
+    def test_a_job_kept_off_trunk_needs_no_verification(self):
+        for condition, expected in (
+            ("github.ref != 'refs/heads/trunk'", 0),
+            ("${{ !cancelled() && github.ref != 'refs/heads/trunk' }}", 0),
+            # Neither keeps the job off trunk.
+            ("github.ref != 'refs/heads/trunk' || inputs.force", 1),
+            ("github.event_name == 'push'", 1),
+        ):
+            with self.subTest(condition=condition):
+                kept = self.DOC.replace("    runs-on: ubuntu-24.04\n", f"    if: {condition}\n    runs-on: ubuntu-24.04\n")
+                self.assertNotEqual(kept, self.DOC)
+                self.assertEqual(len(self.problems(text=kept)), expected)
+
+    def test_a_step_that_only_puts_a_file_in_the_store_is_no_download(self):
+        download = 'bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst'
+        self.assertIn(download, self.DOC)
+        key = '"spice-minio/build/test_binaries/${CI_STORE_PREFIX?}${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://build/test_binaries/}"'
+        for upload in (
+            f"bash .github/scripts/mc_cp.sh ./x.tar.zst {key}",
+            f"mc cp --quiet ./x.tar.zst {key}",
+        ):
+            with self.subTest(upload=upload):
+                self.assertEqual(self.problems(text=self.DOC.replace(download, upload)), [])
+        # Whatever names a key and is not read as such a copy still counts as a download.
+        for command in (
+            'echo "$INTEGRATION_TESTS_ARCHIVE_S3_URI"',
+            'archive_url="${ENDPOINT}/${AI_INTEGRATION_TEST_ARCHIVE_S3_URI#s3://}"',
+            f"mc cp {key} {key}",
+            f"mc cp ./x.tar.zst {key} && mc cp {key} ./y.tar.zst",
+            f"mc cp ./x.tar.zst {key} > ./y.tar.zst",
+            f"mc cp {key}",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(len(self.problems(text=self.DOC.replace(download, command))), 1)
 
     def test_a_verification_an_if_can_skip_on_trunk_is_reported(self):
         download_if = "        if: inputs.mode == 'caller' && env.HAS_STORE == 'true'\n"
@@ -1083,7 +1139,7 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
 
     def test_the_github_tests_verify_the_callers_archive_on_trunk(self):
         # integration.yml's `test-github` hands its build's archive to integration_github.yml
-        # through the store. On trunk that key is one trunk's runs share, and the job that runs
+        # through the store. On trunk that key is one any trunk run can write, and the job that runs
         # the archive holds `contents: write`, the organization App token and an OIDC token.
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         text = (workflows / "integration_github.yml").read_text()
@@ -1116,6 +1172,11 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         self.assertTrue(check_workflow_yaml._requires(attest[0].get("if"), "env.CI_STORE_PREFIX == ''"))
         upload = build[build.index(attest[0]) + 1]
         self.assertIn("mc_cp.sh ./integration_tests.tar.zst ", upload["run"])
+        # It attests the archive whenever it stores it there: the upload's conditions, on trunk's prefix.
+        self.assertEqual(
+            sorted(check_workflow_yaml._conjuncts(attest[0].get("if"))),
+            sorted([*check_workflow_yaml._conjuncts(upload.get("if")), "env.CI_STORE_PREFIX == ''"]),
+        )
         # Without the step the rule reports the download.
         start = text.index("      - name: Verify the caller's test archive's build attestation\n")
         end = text.index("      - name: Download the caller's test archive\n")
