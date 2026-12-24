@@ -3233,23 +3233,23 @@ pub fn slice_memory_size(batch: &RecordBatch) -> usize {
         let data = column.to_data();
         let bytes = data.get_slice_memory_size().map_or_else(
             |_| column.get_array_memory_size(),
-            |bytes| bytes.saturating_sub(unreferenced_view_bytes(&data)),
+            |bytes| bytes.saturating_sub(unreferenced_view_bytes(&data, 0..data.len())),
         );
         total.saturating_add(bytes)
     })
 }
 
 /// The bytes of value buffers that `data`'s views, or those of its children,
-/// keep but do not refer to.
-fn unreferenced_view_bytes(data: &arrow::array::ArrayData) -> usize {
+/// keep but `rows` do not refer to.
+fn unreferenced_view_bytes(data: &arrow::array::ArrayData, rows: std::ops::Range<usize>) -> usize {
     let own = match (data.data_type(), data.buffers()) {
         (DataType::Utf8View | DataType::BinaryView, [views, values @ ..]) => {
             let kept: usize = values.iter().map(Buffer::capacity).sum();
             let referenced = views
                 .typed_data::<u128>()
                 .iter()
-                .skip(data.offset())
-                .take(data.len())
+                .skip(data.offset().saturating_add(rows.start))
+                .take(rows.len())
                 // The low 32 bits of a view are its value's length; a value of up
                 // to 12 bytes is stored in the view itself.
                 .map(|view| (view & u128::from(u32::MAX)) as usize)
@@ -3259,18 +3259,54 @@ fn unreferenced_view_bytes(data: &arrow::array::ArrayData) -> usize {
         }
         _ => 0,
     };
-    data.child_data()
-        .iter()
-        .map(unreferenced_view_bytes)
-        .fold(own, usize::saturating_add)
+    data.child_data().iter().fold(own, |total, child| {
+        let rows = child_rows(data, &rows).unwrap_or(0..child.len());
+        total.saturating_add(unreferenced_view_bytes(child, rows))
+    })
+}
+
+/// The rows of a list's child that `rows` of the list refer to: slicing a list
+/// keeps its whole child. `None` for a type whose slices slice their children, or
+/// refer to all of them.
+fn child_rows(
+    data: &arrow::array::ArrayData,
+    rows: &std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let first = data.offset().saturating_add(rows.start);
+    let last = data.offset().saturating_add(rows.end);
+    let (start, end) = match data.data_type() {
+        DataType::List(_) | DataType::Map(_, _) => {
+            let offsets = data.buffers().first()?.typed_data::<i32>();
+            (
+                usize::try_from(*offsets.get(first)?).ok()?,
+                usize::try_from(*offsets.get(last)?).ok()?,
+            )
+        }
+        DataType::LargeList(_) => {
+            let offsets = data.buffers().first()?.typed_data::<i64>();
+            (
+                usize::try_from(*offsets.get(first)?).ok()?,
+                usize::try_from(*offsets.get(last)?).ok()?,
+            )
+        }
+        DataType::FixedSizeList(_, size) => {
+            let size = usize::try_from(*size).ok()?;
+            (first.checked_mul(size)?, last.checked_mul(size)?)
+        }
+        DataType::Struct(_) => (rows.start, rows.end),
+        _ => return None,
+    };
+    Some(start..end)
 }
 
 #[cfg(test)]
 mod slice_memory_size_tests {
     use super::slice_memory_size;
     use arrow::array::{
-        ArrayRef, Int64Array, RecordBatch, StringArray, StringViewArray, StructArray,
+        Array, ArrayRef, FixedSizeListArray, Int64Array, ListArray, MapArray, RecordBatch,
+        StringArray, StringViewArray, StructArray,
     };
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -3296,6 +3332,67 @@ mod slice_memory_size_tests {
         let schema = Schema::new(vec![field]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![short]).expect("valid batch");
         assert_eq!(slice_memory_size(&batch), 2 * 16);
+    }
+
+    /// A slice of a list keeps the whole child, so its views count only for the
+    /// rows the list's offsets point at: here values 2, 3 and 4 of ten, once in
+    /// a list, a map and a list of structs. The rest is what Arrow counts for a
+    /// slice of each layout: every one of the child's 16-byte views, and offsets.
+    #[test]
+    fn a_slice_of_a_list_counts_only_the_values_its_rows_refer_to() {
+        let value = |i: usize| format!("{i}").repeat(1000 + i);
+        let views: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..10).map(value)));
+        let referenced = 1002 + 1003 + 1004;
+        let offsets = || OffsetBuffer::new(vec![0, 2, 3, 5, 10].into());
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::clone(&item),
+            offsets(),
+            Arc::clone(&views),
+            None,
+        ));
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Int64, false)),
+                Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Utf8View, false)),
+                Arc::clone(&views),
+            ),
+        ]);
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map: ArrayRef = Arc::new(MapArray::new(
+            Arc::clone(&entries_field),
+            offsets(),
+            entries.clone(),
+            None,
+            false,
+        ));
+        let structs: ArrayRef = Arc::new(ListArray::new(
+            entries_field,
+            offsets(),
+            Arc::new(entries),
+            None,
+        ));
+        // Two rows of a list have three 4-byte offsets.
+        for (column, fixed) in [
+            (list, 12 + 10 * 16),
+            (map, 12 + 10 * (16 + 8)),
+            (structs, 12 + 10 * (16 + 8)),
+        ] {
+            let schema = Schema::new(vec![Field::new("c", column.data_type().clone(), false)]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![column]).expect("valid batch");
+            assert_eq!(slice_memory_size(&batch.slice(1, 2)), fixed + referenced);
+        }
+        // Rows 1 and 2 of five pairs are values 2 to 5.
+        let pairs: ArrayRef = Arc::new(FixedSizeListArray::new(item, 2, views, None));
+        let schema = Schema::new(vec![Field::new("c", pairs.data_type().clone(), false)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![pairs]).expect("valid batch");
+        assert_eq!(
+            slice_memory_size(&batch.slice(1, 2)),
+            4 * 16 + referenced + 1005
+        );
     }
 
     fn parent_batch(rows: usize) -> RecordBatch {
