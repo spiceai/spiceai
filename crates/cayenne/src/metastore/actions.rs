@@ -272,6 +272,21 @@ pub(crate) fn add_inlined(table_id: &str, data: &InlinedData, id: &str, seq: i64
     }))
 }
 
+/// [`add_inlined`] of `data` under the id it carries, taking its payload
+/// rather than copying it.
+pub(crate) fn add_inlined_owned(data: InlinedData, seq: i64) -> Action {
+    Action::new(Kind::AddInlinedData(proto::InlinedData {
+        table_id: data.table_id,
+        id: data.inlined_id,
+        partition_key: data.partition_key,
+        payload: data.data_ipc,
+        encoding: data.encoding.to_recorded(),
+        count: data.record_count,
+        seq,
+        created_at: String::new(),
+    }))
+}
+
 pub(crate) fn remove_inlined(table_id: &str, select: Select, ids: &[String]) -> Action {
     Action::new(Kind::RemoveInlinedData(proto::RemoveInlined {
         table_id: table_id.to_string(),

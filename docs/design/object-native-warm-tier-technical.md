@@ -186,7 +186,12 @@ GET. A slow or failing warm tier disk sends the read to the store.
    reads count each block in the frequency sketch.
 3. **Look up.** Claimed blocks are read from the slab store in one batch:
    adjacent entries with one `pread` of only the 64 KiB chunks that cover the
-   range, independent runs on up to 16 blocking threads. Each entry's header,
+   range, independent runs as up to 16 jobs on the warm tier's reader threads.
+   Each warm tier has one reader thread per core of the CPU budget, 16 to 64,
+   which is also the most of its reads a stalled disk holds. They take jobs from their own
+   bounded queue, which takes no lock while the threads are busy, not from
+   Tokio's blocking pool, whose single queue mutex every `spawn_blocking` in
+   the process contends on. Each entry's header,
    key, length and per-chunk CRC32C are checked; a corrupt entry is tombstoned
    and refetched. A lookup the disk does not answer within 1 s is counted in
    `cayenne_tier_errors{operation="read_timeout"}` and those blocks are read from the store,
