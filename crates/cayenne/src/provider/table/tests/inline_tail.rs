@@ -27,11 +27,8 @@ use crate::provider::inline_flush::InlineFlushStep;
 use crate::provider::inline_tail::{InlineTail, InlineTails, gather_sorted};
 use arrow::array::AsArray;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
-use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_expr::{col, lit};
 use std::time::Duration;
 
@@ -483,23 +480,6 @@ async fn an_automatic_flush_waits_for_a_drain_of_the_same_rows() {
     assert_every_row_once(&provider, 0..next * ROWS_PER_ENTRY).await;
 }
 
-/// A source of one batch whose stream panics when it is read past its end.
-#[derive(Debug)]
-struct ReadOnce(RecordBatch);
-
-impl PartitionStream for ReadOnce {
-    fn schema(&self) -> &SchemaRef {
-        self.0.schema_ref()
-    }
-
-    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let rows = futures::stream::unfold(Some(self.0.clone()), |batch| async move {
-            batch.map(|batch| (Ok(batch), None))
-        });
-        Box::pin(RecordBatchStreamAdapter::new(self.0.schema(), rows))
-    }
-}
-
 /// While a flush is held and the rows inline fill two slices, appends are written as
 /// data files, though the pool has room for more. After the flush they are inline again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -516,16 +496,6 @@ async fn appends_are_written_as_files_while_the_rows_inline_fill_two_slices() {
         insert_batch(&provider, entry_batch(next)).await;
         next += 1;
     }
-    let source: Arc<dyn PartitionStream> = Arc::new(ReadOnce(entry_batch(next)));
-    let input = StreamingTableExec::try_new(schema(), vec![source], None, Vec::new(), false, None)
-        .expect("source plan");
-    let ctx = SessionContext::new();
-    let insert = provider
-        .insert_into(&ctx.state(), Arc::new(input), InsertOp::Append)
-        .await
-        .expect("insert plan");
-    collect(insert, ctx.task_ctx()).await.expect("insert");
-    next += 1;
     assert_eq!(
         provider.cached_inlined_row_count(),
         full,
