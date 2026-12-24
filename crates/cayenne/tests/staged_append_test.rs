@@ -1739,8 +1739,13 @@ async fn test_compaction_skips_pending_current_snapshot_finalize_impl(
     let prepared = pending.prepare().await?;
     drop(hold);
 
+    // A pass that did not skip would wait 30 s for the append before it gave up.
+    let compacted =
+        tokio::time::timeout(Duration::from_secs(15), table.maybe_compact_small_files())
+            .await
+            .expect("compaction must not wait for a staged append that is pending finalize")?;
     assert!(
-        !table.maybe_compact_small_files().await?,
+        !compacted,
         "compaction must skip while a current-snapshot staged append is pending finalize"
     );
 
