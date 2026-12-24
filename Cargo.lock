@@ -6606,7 +6606,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6658,7 +6658,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6682,7 +6682,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6707,7 +6707,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -6733,7 +6733,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "futures",
  "log",
@@ -6744,7 +6744,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "async-compression",
@@ -6783,7 +6783,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -6807,7 +6807,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6830,7 +6830,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6853,7 +6853,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6905,12 +6905,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -6935,7 +6935,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6960,7 +6960,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7014,7 +7014,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -7046,7 +7046,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -7068,7 +7068,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7094,7 +7094,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -7118,7 +7118,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7137,7 +7137,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7153,7 +7153,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -7162,7 +7162,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -7172,7 +7172,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "chrono",
@@ -7223,7 +7223,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -7247,7 +7247,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7261,7 +7261,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "chrono",
@@ -7279,7 +7279,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7301,7 +7301,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -7340,7 +7340,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -7367,7 +7367,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7379,7 +7379,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -7391,7 +7391,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7406,7 +7406,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -7421,7 +7421,7 @@ dependencies = [
 [[package]]
 name = "datafusion-spark"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "base64 0.23.1",
@@ -7450,7 +7450,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -7470,7 +7470,7 @@ dependencies = [
 [[package]]
 name = "datafusion-substrait"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=9e762f886cd4d63997d27e2ee470b0220cba3ecf#9e762f886cd4d63997d27e2ee470b0220cba3ecf"
+source = "git+https://github.com/spiceai/datafusion.git?rev=00fa0661de94f553d701d4e6e0a60114dd001db4#00fa0661de94f553d701d4e6e0a60114dd001db4"
 dependencies = [
  "async-recursion",
  "async-trait",

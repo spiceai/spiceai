@@ -554,6 +554,10 @@ impl Debug for FlattenJsonTableFunc {
 }
 
 impl TableFunctionImpl for FlattenJsonTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     /// Flattens the JSON of each row of a `LATERAL` input, as in
     /// `FROM docs d CROSS JOIN LATERAL flatten_json(d.body)`. A NULL document gives no rows.
     fn bind_with_input(

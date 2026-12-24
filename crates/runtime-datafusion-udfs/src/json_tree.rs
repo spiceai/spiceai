@@ -398,6 +398,10 @@ impl Debug for JsonTreeTableFunc {
 }
 
 impl TableFunctionImpl for JsonTreeTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     /// Walks the JSON of each row of a `LATERAL` input, as in
     /// `FROM docs d CROSS JOIN LATERAL json_tree(d.body)`. A NULL document gives no rows.
     fn bind_with_input(

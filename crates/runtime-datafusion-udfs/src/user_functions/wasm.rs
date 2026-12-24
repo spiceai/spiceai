@@ -359,6 +359,7 @@ async fn build_table_func(
 
     Ok(Arc::new(WasmTableFunc {
         name: decl.name.clone(),
+        volatility: map_volatility(decl.volatility),
         arg_schema,
         input_schema,
         output_schema,
@@ -442,6 +443,7 @@ impl ScalarUDFImpl for WasmScalarTableArgUdf {
 
 #[derive(Clone)]
 struct WasmTableFunc {
+    volatility: DfVolatility,
     name: String,
     arg_schema: SchemaRef,
     input_schema: Option<SchemaRef>,
@@ -465,6 +467,10 @@ impl Debug for WasmTableFunc {
 }
 
 impl TableFunctionImpl for WasmTableFunc {
+    fn volatility(&self) -> DfVolatility {
+        self.volatility
+    }
+
     /// Runs the function once for each row of a `LATERAL` input whose arguments read its
     /// columns. A NULL argument is passed as NULL, as in a call with a NULL literal.
     fn bind_with_input(

@@ -267,6 +267,7 @@ fn build_scalar_table_arg_udf(decl: &Function) -> Result<Arc<ScalarUDF>> {
 
     let table_func = Arc::new(RemoteTableFunc {
         name: decl.name.clone(),
+        volatility: map_volatility(decl.volatility),
         arg_schema,
         table_args,
         output_schema,
@@ -320,6 +321,7 @@ pub fn build_table_udtf(decl: &Function) -> Result<Arc<dyn TableFunctionImpl>> {
 
     Ok(Arc::new(RemoteTableFunc {
         name: decl.name.clone(),
+        volatility: map_volatility(decl.volatility),
         arg_schema,
         table_args,
         output_schema,
@@ -347,6 +349,7 @@ impl Debug for RemoteEndpoint {
 
 #[derive(Clone)]
 struct RemoteTableFunc {
+    volatility: DfVolatility,
     name: String,
     arg_schema: SchemaRef,
     table_args: Vec<TableArgSpec>,
@@ -399,6 +402,10 @@ impl Debug for RemoteTableFunc {
 }
 
 impl TableFunctionImpl for RemoteTableFunc {
+    fn volatility(&self) -> DfVolatility {
+        self.volatility
+    }
+
     /// Runs the function once for each row of a `LATERAL` input whose arguments read its
     /// columns. A NULL argument is passed as NULL, as in a call with a NULL literal.
     fn bind_with_input(
@@ -461,8 +468,8 @@ impl TableProvider for RemoteTableProvider {
 
     fn table_type(&self) -> TableType {
         // Remote table functions are never `Immutable` (see
-        // `map_volatility`), and the planned `TableScan` drops the declared
-        // volatility. `Temporary` marks the scan as non-deterministic so the
+        // `map_volatility`), and the planned `TableScan` does not say when one
+        // is `Stable`. `Temporary` marks the scan as non-deterministic so the
         // SQL results cache refuses to store it.
         TableType::Temporary
     }

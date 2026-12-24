@@ -54,7 +54,7 @@ use arrow_schema::SchemaRef;
 use datafusion::catalog::{TableFunctionImpl, TableProvider};
 use datafusion::common::TableReference;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, Volatility};
 use datafusion::scalar::ScalarValue;
 use flight_client::{
     configure_endpoint_for_high_throughput,
@@ -131,6 +131,10 @@ fn build_peer_client(
 }
 
 impl TableFunctionImpl for ExecutorTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         // SAFETY: a table function is called while the SQL that names it is
         // planned, inside the request that SQL arrived in; outside any request

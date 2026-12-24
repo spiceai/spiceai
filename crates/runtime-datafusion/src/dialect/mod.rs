@@ -862,10 +862,34 @@ mod tests {
     use datafusion::functions::expr_fn::{concat, upper};
     use datafusion::functions::regex::expr_fn::{regexp_count, regexp_like, regexp_replace};
     use datafusion::logical_expr::expr::ScalarFunction;
+    use datafusion::logical_expr::{Operator, binary_expr};
     use datafusion::prelude::{Expr, cast, col, lit, try_cast};
     use datafusion::scalar::ScalarValue;
     use datafusion::sql::unparser::Unparser;
     use std::sync::Arc;
+
+    /// `DuckDB` reads `^` as a power and matches `~` against the whole string:
+    /// there `5 ^ 3` is 125 and `'xabcx' ~ 'abc'` is false, where `DataFusion`
+    /// gives 6 and true, as `DuckDB`'s `xor` and `regexp_matches` do.
+    #[test]
+    fn duckdb_writes_xor_and_regex_operators_as_functions() {
+        let dialect = new_duckdb_dialect();
+        for (op, expected) in [
+            (Operator::BitwiseXor, r#"xor("a", "b")"#),
+            (Operator::RegexMatch, r#"regexp_matches("a", "b")"#),
+            (Operator::RegexIMatch, r#"regexp_matches("a", "b", 'i')"#),
+            (Operator::RegexNotMatch, r#"(NOT regexp_matches("a", "b"))"#),
+            (
+                Operator::RegexNotIMatch,
+                r#"(NOT regexp_matches("a", "b", 'i'))"#,
+            ),
+        ] {
+            let sql = Unparser::new(dialect.as_ref())
+                .expr_to_sql(&binary_expr(col("a"), op, col("b")))
+                .expect("the operator unparses");
+            assert_eq!(sql.to_string(), expected);
+        }
+    }
 
     /// One engine's "does it evaluate this node the way `DataFusion` does"
     /// predicate, named so the engine tables below stay readable.

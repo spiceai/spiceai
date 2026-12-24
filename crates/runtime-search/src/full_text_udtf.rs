@@ -439,6 +439,10 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
 }
 
 impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearchTableFunc<E> {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     /// Runs the search once for each row of a `LATERAL` input whose query reads its columns,
     /// as in `FROM q CROSS JOIN LATERAL text_search(docs, q.term)`. A row with a NULL query
     /// finds nothing.

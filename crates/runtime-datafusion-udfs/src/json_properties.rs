@@ -911,6 +911,10 @@ impl Debug for FlattenJsonPropertiesTableFunc {
 }
 
 impl TableFunctionImpl for FlattenJsonPropertiesTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     /// Flattens the JSON Schema of each row of a `LATERAL` input, as in
     /// `FROM docs d CROSS JOIN LATERAL flatten_json_properties(d.body)`. A NULL document gives
     /// no rows.

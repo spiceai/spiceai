@@ -996,6 +996,36 @@ mod tests {
         assert_eq!(effective_user_function_volatility(&function), "volatile");
     }
 
+    /// A table function that declares no volatility counts as volatile, and `IN`,
+    /// `ANY` and `ALL` refuse a subquery over it. Only `rerank` is volatile: a model
+    /// scores its rows.
+    #[tokio::test]
+    async fn only_rerank_is_a_volatile_table_function() {
+        let runtime = crate::Runtime::builder().build().await;
+        let state = runtime.datafusion().ctx.state();
+        let functions = state.table_functions();
+        for name in [
+            TEXT_SEARCH_UDTF_NAME,
+            VECTOR_SEARCH_UDTF_NAME,
+            RRF_UDF_NAME,
+            RERANK_UDTF_NAME,
+            EXECUTOR_TABLE_UDTF_NAME,
+            FLATTEN_JSON_UDTF_NAME,
+            FLATTEN_JSON_PROPERTIES_UDTF_NAME,
+            JSON_TREE_UDTF_NAME,
+        ] {
+            assert!(functions.contains_key(name), "{name} is not registered");
+        }
+        let volatile: Vec<&str> = functions
+            .iter()
+            .filter(|(_, function)| {
+                function.function().volatility() == DataFusionVolatility::Volatile
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(volatile, [RERANK_UDTF_NAME]);
+    }
+
     #[tokio::test]
     async fn resolve_function_params_expands_string_secret_refs() {
         use spicepod::component::secret::Secret;

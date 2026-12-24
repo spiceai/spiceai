@@ -8,7 +8,7 @@ use datafusion::common::Result as DataFusionResult;
 use datafusion::datasource::TableProvider;
 use datafusion::execution::FunctionRegistry;
 use datafusion::execution::context::SessionContext;
-use datafusion::logical_expr::{Expr, TableType};
+use datafusion::logical_expr::{Expr, TableType, Volatility};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
@@ -42,6 +42,10 @@ impl Debug for ListUDFTableFunc {
 }
 
 impl TableFunctionImpl for ListUDFTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     fn call(&self, _exprs: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let mut udf_names = self.context.udfs().into_iter().collect::<Vec<_>>();
         let mut seen = udf_names

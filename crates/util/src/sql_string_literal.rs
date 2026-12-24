@@ -23,7 +23,7 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use chrono::DateTime;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
@@ -98,6 +98,9 @@ impl<D: Dialect> BackslashEscapedStrings<D> {
     }
 }
 
+/// A hook left at its default here would silently drop `inner`'s rendering, so
+/// `missing_trait_methods` makes that a compile failure.
+#[deny(clippy::missing_trait_methods)]
 impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
     fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
         Some(backslash_escaped_string_literal(s, self.quote))
@@ -262,6 +265,13 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
 
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
         self.inner.string_concat_to_sql(lhs, rhs)
+    }
+
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        self.inner.binary_operator_to_sql(op)
     }
 
     fn scalar_function_to_sql_overrides(
