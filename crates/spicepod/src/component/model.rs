@@ -60,6 +60,7 @@ pub struct Model {
 
     /// Makes the model a route over other models of the Spicepod. Set this or `from`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "ModelRoute"))]
     pub route: Option<ModelRoute>,
 }
 

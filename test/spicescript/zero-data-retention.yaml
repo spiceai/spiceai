@@ -1,7 +1,7 @@
 name: zero-data-retention
 duration: 30s
 description: >
-  With `runtime.data_retention: zero`, the runtime keeps no request content. A
+  With `runtime.zero_data_retention: enabled`, the runtime keeps no request content. A
   canary goes in through SQL and through chat, and the provider answers with a
   canary of its own. At `-vv`, neither canary reaches runtime.task_history or
   the log. The request to the provider carries `store: false`, a client that
@@ -25,7 +25,7 @@ spicepod:
   kind: Spicepod
   name: zero-data-retention
   runtime:
-    data_retention: zero
+    zero_data_retention: enabled
   models:
     - from: openai:gpt-4o-mini
       name: m
@@ -67,8 +67,8 @@ steps:
   - start: {}
   - assert-log:
       contains:
-        - 'Data retention: zero\. Task history, traces, logs, and caches keep no request content\.'
-        - 'runtime\.data_retention is zero, so no log line below INFO is written\.'
+        - 'Zero data retention: enabled\. Task history, traces, logs, and caches keep no request content\.'
+        - 'runtime\.zero_data_retention is enabled, so no log line below INFO is written\.'
         - 'Embedding Model dense ready'
         - 'Reranker Model ranker ready'
       lacks:
@@ -136,7 +136,7 @@ steps:
       body: '{"model": "m", "store": true, "messages": [{"role": "user", "content": "zdr-canary-stored"}]}'
     expect:
       status: 400
-      body-contains: 'The runtime refuses store: true, because runtime.data_retention is zero.'
+      body-contains: 'The runtime refuses store: true, because runtime.zero_data_retention is enabled.'
   - source-query: { api: json /v1/chat/completions /messages/0/content last }
     expect: { rows: [['["zdr-canary-prompt"]']] }
 
@@ -216,7 +216,7 @@ steps:
   # Standard mode, keeping output: the same chat, error and SQL steps, and the checks find each canary.
   - restart:
       patch:
-        spicepod: { runtime: { data_retention: standard, task_history: { captured_output: truncated } } }
+        spicepod: { runtime: { zero_data_retention: disabled, task_history: { captured_output: truncated } } }
   - spice-exec: SELECT 'zdr-canary-sql' AS c
   - http:
       method: POST
@@ -275,12 +275,12 @@ steps:
   - start:
       patch:
         spicepod:
-          runtime: { data_retention: zero, task_history: { captured_output: none } }
+          runtime: { zero_data_retention: enabled, task_history: { captured_output: none } }
           models:
             - from: openai:gpt-4o-mini
               name: m
               params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
-      exits: "Model 'm' sends requests to openai, and runtime\\.data_retention is zero\\. Set params\\.zero_data_retention: true on 'm'"
+      exits: "Model 'm' sends requests to openai, and runtime\\.zero_data_retention is enabled\\. Set params\\.zero_data_retention: true on 'm'"
   - start:
       patch:
         spicepod:
@@ -291,16 +291,16 @@ steps:
           datasets:
             - from: memory:store
               name: mem
-      exits: "Dataset 'mem' is a memory store, and runtime\\.data_retention is zero\\. The memory tool keeps model output in this dataset\\. Remove the dataset\\."
+      exits: "Dataset 'mem' is a memory store, and runtime\\.zero_data_retention is enabled\\. The memory tool keeps model output in this dataset\\. Remove the dataset\\."
   - start:
       patch:
         spicepod:
           tools:
             - from: mcp:https://tickets.example.com/mcp
               name: tickets
-      exits: "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime\\.data_retention is zero\\."
+      exits: "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime\\.zero_data_retention is enabled\\."
   - start:
       patch:
         spicepod:
           runtime: { query: { log_errors: execution } }
-      exits: "runtime\\.data_retention is zero, which does not allow runtime\\.query\\.log_errors: execution\\. Remove log_errors, or set it to none\\."
+      exits: "runtime\\.zero_data_retention is enabled, which does not allow runtime\\.query\\.log_errors: execution\\. Remove log_errors, or set it to none\\."

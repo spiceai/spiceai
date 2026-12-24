@@ -85,7 +85,7 @@ pub use runtime::jobs::SubmitQueryRequest;
 
 /// An async query keeps its SQL text, its error and its results in the scheduler's state
 /// location until they expire, and Ballista keeps its plan there and logs it. Under
-/// `runtime.data_retention: zero` the runtime keeps no request content, so it takes none.
+/// `runtime.zero_data_retention: enabled` the runtime keeps no request content, so it takes none.
 fn zero_retention_refusal() -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -96,7 +96,7 @@ fn zero_retention_refusal() -> Response {
         .into_response()
 }
 
-const ZERO_RETENTION_REFUSAL: &str = "runtime.data_retention is zero, and an async query keeps its SQL text and results in the scheduler's state location until they expire. Run the query with /v1/sql, or set runtime.data_retention: standard.";
+const ZERO_RETENTION_REFUSAL: &str = "runtime.zero_data_retention is enabled, and an async query keeps its SQL text and results in the scheduler's state location until they expire. Run the query with /v1/sql, or set runtime.zero_data_retention: disabled.";
 
 /// Response for query submission.
 #[derive(Debug, Serialize)]
@@ -313,7 +313,7 @@ pub struct CancelActiveQueryResponse {
     ),
     responses(
         (status = 202, description = "Query accepted for async execution: `RUNNING`, or `PENDING` while the caller already runs 64 async queries", body = SubmitQueryResponse),
-        (status = 400, description = "Invalid request, such as a `timeout_seconds` above `runtime.query.timeout` or a `maximum_size` above 100 GiB, or `runtime.data_retention` is zero"),
+        (status = 400, description = "Invalid request, such as a `timeout_seconds` above `runtime.query.timeout` or a `maximum_size` above 100 GiB, or `runtime.zero_data_retention` is enabled"),
         (status = 429, description = "The caller's queue of waiting queries (1,000) or its stored results (6.25 TiB) on this scheduler is full; retry after `Retry-After` seconds"),
         (status = 503, description = "Queries API requires cluster mode")
     )
@@ -322,7 +322,7 @@ pub(crate) async fn submit(
     Extension(rt): Extension<Arc<Runtime>>,
     Json(request): Json<SubmitQueryRequest>,
 ) -> Response {
-    if rt.data_retention().is_zero() {
+    if rt.zero_data_retention().is_enabled() {
         return zero_retention_refusal();
     }
     let read_only = super::current_principal_requires_read_only().await;

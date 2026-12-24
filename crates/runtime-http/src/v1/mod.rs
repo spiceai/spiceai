@@ -16,24 +16,24 @@ limitations under the License.
 
 pub mod catalogs;
 
-/// The refusal of a request that sets `store: true` under `runtime.data_retention: zero`.
-pub(crate) const ZERO_RETENTION_STORE_REFUSAL: &str = "The runtime refuses store: true, because runtime.data_retention is zero. Remove store, or set it to false.";
+/// The refusal of a request that sets `store: true` under `runtime.zero_data_retention: enabled`.
+pub(crate) const ZERO_RETENTION_STORE_REFUSAL: &str = "The runtime refuses store: true, because runtime.zero_data_retention is enabled. Remove store, or set it to false.";
 
-/// Whether a request that sets `store` to `store` is refused under `data_retention`.
+/// Whether a request that sets `store` to `store` is refused under `zero_data_retention`.
 pub(crate) fn refuses_store(
-    data_retention: spicepod::component::runtime::DataRetention,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
     store: Option<bool>,
 ) -> bool {
-    data_retention.is_zero() && store == Some(true)
+    zero_data_retention.is_enabled() && store == Some(true)
 }
 
 /// An error as the runtime log shows it: `[redacted]` under zero retention, where an error can
 /// quote a prompt, a model answer or generated SQL. The client still gets the whole error.
 pub(crate) fn loggable_error(
-    data_retention: spicepod::component::runtime::DataRetention,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
     error: &impl std::fmt::Display,
 ) -> String {
-    if data_retention.is_zero() {
+    if zero_data_retention.is_enabled() {
         "[redacted]".to_string()
     } else {
         error.to_string()
@@ -44,16 +44,16 @@ pub(crate) fn loggable_error(
 /// error, and the provider's error type and code, but never a message: a provider can quote the
 /// request in its message. The client still gets the whole error.
 pub(crate) fn loggable_model_error(
-    data_retention: spicepod::component::runtime::DataRetention,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
     error: &async_openai::error::OpenAIError,
 ) -> String {
     use async_openai::error::OpenAIError;
-    if !data_retention.is_zero() {
+    if !zero_data_retention.is_enabled() {
         return error.to_string();
     }
     match error {
         OpenAIError::ApiError(api) => format!(
-            "the provider returned an error (type: {}, code: {}); runtime.data_retention is zero, so the message is not logged",
+            "the provider returned an error (type: {}, code: {}); runtime.zero_data_retention is enabled, so the message is not logged",
             api.r#type.as_deref().unwrap_or("none"),
             api.code.as_deref().unwrap_or("none"),
         ),
@@ -64,7 +64,7 @@ pub(crate) fn loggable_model_error(
         OpenAIError::JSONDeserialize(..) => "the provider response did not parse".to_string(),
         OpenAIError::StreamError(_) => "the response stream failed".to_string(),
         _ => {
-            "the model request failed; runtime.data_retention is zero, so the message is not logged"
+            "the model request failed; runtime.zero_data_retention is enabled, so the message is not logged"
                 .to_string()
         }
     }
@@ -1095,16 +1095,19 @@ mod tests {
 
     #[test]
     fn zero_retention_logs_no_error_text() {
-        use spicepod::component::runtime::DataRetention;
+        use spicepod::component::runtime::ZeroDataRetention;
         let error = "query failed near 'secret-value'";
-        assert_eq!(loggable_error(DataRetention::Zero, &error), "[redacted]");
-        assert_eq!(loggable_error(DataRetention::Standard, &error), error);
+        assert_eq!(
+            loggable_error(ZeroDataRetention::Enabled, &error),
+            "[redacted]"
+        );
+        assert_eq!(loggable_error(ZeroDataRetention::Disabled, &error), error);
     }
 
     #[test]
     fn zero_retention_logs_no_provider_message() {
         use async_openai::error::{ApiError, OpenAIError, StreamError};
-        use spicepod::component::runtime::DataRetention;
+        use spicepod::component::runtime::ZeroDataRetention;
 
         let refusal = OpenAIError::ApiError(ApiError {
             message: "Content not allowed: secret-prompt".to_string(),
@@ -1112,12 +1115,12 @@ mod tests {
             param: Some("messages".to_string()),
             code: Some("content_filter".to_string()),
         });
-        let zero = loggable_model_error(DataRetention::Zero, &refusal);
+        let zero = loggable_model_error(ZeroDataRetention::Enabled, &refusal);
         assert!(!zero.contains("secret-prompt"), "{zero}");
         assert!(zero.contains("invalid_request_error"), "{zero}");
         assert!(zero.contains("content_filter"), "{zero}");
         assert!(
-            loggable_model_error(DataRetention::Standard, &refusal).contains("secret-prompt"),
+            loggable_model_error(ZeroDataRetention::Disabled, &refusal).contains("secret-prompt"),
             "standard retention logs the whole error"
         );
 
@@ -1131,7 +1134,7 @@ mod tests {
                 "secret-prompt".to_string(),
             ),
         ] {
-            let logged = loggable_model_error(DataRetention::Zero, &error);
+            let logged = loggable_model_error(ZeroDataRetention::Enabled, &error);
             assert!(!logged.contains("secret-prompt"), "{logged}");
         }
     }

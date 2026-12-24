@@ -1,7 +1,7 @@
 name: zero-data-retention-cluster
 duration: 20s
 description: >
-  A cluster whose Spicepod sets `runtime.data_retention: zero` starts its
+  A cluster whose Spicepod sets `runtime.zero_data_retention: enabled` starts its
   executor with the same mode, and the executor joins the scheduler. A query
   answers, and its SQL text, which carries a canary, reaches neither
   runtime.task_history nor the scheduler log at `-vv`. The async queries API
@@ -17,7 +17,7 @@ spicepod:
   kind: Spicepod
   name: zero-data-retention-cluster
   runtime:
-    data_retention: zero
+    zero_data_retention: enabled
   datasets:
     - from: 'file://${sources.lake.path}/nums/'
       name: nums
@@ -57,7 +57,7 @@ steps:
       body: '{"sql": "SELECT concat(''zdr-canary-job-'', CAST(id AS VARCHAR)) AS v FROM nums"}'
     expect:
       status: 400
-      body-contains: 'runtime.data_retention is zero, and an async query keeps its SQL text and results'
+      body-contains: 'runtime.zero_data_retention is enabled, and an async query keeps its SQL text and results'
   - assert-files: { lacks: ['^state/cluster/jobs/', '^state/cluster/scheduler/graph/'] }
   - assert-log:
       lacks: ['zdr-canary']

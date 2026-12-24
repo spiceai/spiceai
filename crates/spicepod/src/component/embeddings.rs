@@ -45,6 +45,7 @@ pub struct Embeddings {
     /// target must be the same model, served from another place: vectors from different models
     /// are not comparable. Set this or `from`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "ModelRoute"))]
     pub route: Option<ModelRoute>,
 
     #[serde(skip_serializing_if = "Vec::is_empty")]

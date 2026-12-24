@@ -61,9 +61,9 @@ pub struct Runtime {
     #[serde(default, skip_serializing_if = "is_default")]
     pub adaptive_tuning: AdaptiveTuning,
 
-    /// `zero` keeps no request content after a response ends. See [`DataRetention`].
+    /// Set to `enabled` to keep no request content after a response ends. Defaults to `disabled`.
     #[serde(default, skip_serializing_if = "is_default")]
-    pub data_retention: DataRetention,
+    pub zero_data_retention: ZeroDataRetention,
 
     #[serde(default, skip_serializing_if = "is_default")]
     pub task_history: TaskHistory,
@@ -293,73 +293,73 @@ impl<'de> Deserialize<'de> for AdaptiveTuning {
     }
 }
 
-/// How much request content the runtime keeps once a response ends.
+/// Whether to prevent the runtime from keeping request content after a response ends.
 ///
-/// `standard` (the default) keeps what task history, traces, logs and caches are
-/// configured to keep. `zero` keeps no prompts, completions, embedding inputs, tool
+/// `disabled` (the default) keeps what task history, traces, logs and caches are
+/// configured to keep. `enabled` keeps no prompts, completions, embedding inputs, tool
 /// arguments or results, search queries, or SQL text: task history and traces keep
 /// metadata only, logs stop at INFO, the search and embeddings caches are off, and
 /// a setting that would keep content fails the Spicepod load.
 ///
-/// Only the exact values `standard` and `zero` are accepted.
+/// Only the exact values `disabled` and `enabled` are accepted.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum DataRetention {
+pub enum ZeroDataRetention {
     #[default]
-    Standard,
-    Zero,
+    Disabled,
+    Enabled,
 }
 
-impl DataRetention {
-    /// Resolve a raw value. Only `standard` and `zero` are valid.
+impl ZeroDataRetention {
+    /// Resolve a raw value. Only `disabled` and `enabled` are valid.
     ///
     /// # Errors
     ///
     /// Returns a user-facing error naming the invalid value as written.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
-            "standard" => Ok(Self::Standard),
-            "zero" => Ok(Self::Zero),
+            "disabled" => Ok(Self::Disabled),
+            "enabled" => Ok(Self::Enabled),
             _ => Err(format!(
-                "Invalid `runtime.data_retention` value '{raw}': expected `standard` or `zero`."
+                "Invalid `runtime.zero_data_retention` value '{raw}': expected `disabled` or `enabled`."
             )),
         }
     }
 
     #[must_use]
-    pub fn is_zero(self) -> bool {
-        self == Self::Zero
+    pub fn is_enabled(self) -> bool {
+        self == Self::Enabled
     }
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Standard => "standard",
-            Self::Zero => "zero",
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
         }
     }
 }
 
-impl std::fmt::Display for DataRetention {
+impl std::fmt::Display for ZeroDataRetention {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl<'de> Deserialize<'de> for DataRetention {
+impl<'de> Deserialize<'de> for ZeroDataRetention {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DataRetentionVisitor;
+        struct ZeroDataRetentionVisitor;
 
-        impl serde::de::Visitor<'_> for DataRetentionVisitor {
-            type Value = DataRetention;
+        impl serde::de::Visitor<'_> for ZeroDataRetentionVisitor {
+            type Value = ZeroDataRetention;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("`standard` or `zero`")
+                formatter.write_str("`disabled` or `enabled`")
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                DataRetention::parse(value).map_err(E::custom)
+                ZeroDataRetention::parse(value).map_err(E::custom)
             }
 
             fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
@@ -379,17 +379,19 @@ impl<'de> Deserialize<'de> for DataRetention {
             }
         }
 
-        deserializer.deserialize_any(DataRetentionVisitor)
+        deserializer.deserialize_any(ZeroDataRetentionVisitor)
     }
 }
 
-/// The error for a setting that would keep request content under `runtime.data_retention: zero`.
+/// The error for a setting that would keep request content under `runtime.zero_data_retention: enabled`.
 #[must_use]
 pub fn zero_data_retention_conflict(setting: &str, value: &str, fix: &str) -> String {
-    format!("runtime.data_retention is zero, which does not allow {setting}: {value}. {fix}")
+    format!(
+        "runtime.zero_data_retention is enabled, which does not allow {setting}: {value}. {fix}"
+    )
 }
 
-/// Turn on what `runtime.data_retention: zero` requires, and refuse what it does not allow.
+/// Turn on what `runtime.zero_data_retention: enabled` requires, and refuse what it does not allow.
 ///
 /// `captured_context: truncated` cannot be told apart from the default, so it becomes
 /// `redacted`; `full` fails. The search and embeddings caches are keyed by request text,
@@ -2082,7 +2084,7 @@ pub struct RuntimeDeserializer {
     #[serde(default, skip_serializing_if = "is_default")]
     pub adaptive_tuning: AdaptiveTuning,
     #[serde(default, skip_serializing_if = "is_default")]
-    pub data_retention: DataRetention,
+    pub zero_data_retention: ZeroDataRetention,
     #[serde(default, skip_serializing_if = "is_default")]
     pub task_history: TaskHistory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2213,7 +2215,7 @@ impl TryFrom<RuntimeDeserializer> for Runtime {
         }
 
         let mut task_history = deserializer.task_history;
-        if deserializer.data_retention.is_zero() {
+        if deserializer.zero_data_retention.is_enabled() {
             apply_zero_data_retention(&mut task_history, &mut caching, &explicitly_enabled_caches)?;
             // A failed query's error can quote its SQL literals or the values it read.
             let logged = match query.log_errors {
@@ -2238,7 +2240,7 @@ impl TryFrom<RuntimeDeserializer> for Runtime {
             telemetry: deserializer.telemetry,
             params: deserializer.params,
             adaptive_tuning: deserializer.adaptive_tuning,
-            data_retention: deserializer.data_retention,
+            zero_data_retention: deserializer.zero_data_retention,
             task_history,
             drasi: deserializer.drasi,
             auth: deserializer.auth,
@@ -3261,18 +3263,19 @@ datasets:
     }
 
     #[test]
-    fn test_data_retention_defaults_to_standard_and_changes_nothing() {
+    fn test_zero_data_retention_defaults_to_disabled_and_changes_nothing() {
         let runtime: Runtime = yaml::from_str("params: {}").expect("unset retention must parse");
-        assert_eq!(runtime.data_retention, DataRetention::Standard);
+        assert_eq!(runtime.zero_data_retention, ZeroDataRetention::Disabled);
         assert_eq!(runtime.task_history.captured_context.as_ref(), "truncated");
         assert!(runtime.caching.search_results.is_some_and(|c| c.enabled));
         assert!(runtime.caching.embeddings.is_some_and(|c| c.enabled));
     }
 
     #[test]
-    fn test_data_retention_zero_redacts_task_history_and_turns_off_text_keyed_caches() {
-        let runtime: Runtime = yaml::from_str("data_retention: zero\n").expect("zero must parse");
-        assert_eq!(runtime.data_retention, DataRetention::Zero);
+    fn test_zero_data_retention_enabled_redacts_task_history_and_turns_off_text_keyed_caches() {
+        let runtime: Runtime =
+            yaml::from_str("zero_data_retention: enabled\n").expect("enabled must parse");
+        assert_eq!(runtime.zero_data_retention, ZeroDataRetention::Enabled);
         assert_eq!(runtime.task_history.captured_context.as_ref(), "redacted");
         assert_eq!(runtime.task_history.captured_output.as_ref(), "none");
         assert!(runtime.caching.search_results.is_some_and(|c| !c.enabled));
@@ -3284,9 +3287,9 @@ datasets:
     }
 
     #[test]
-    fn test_data_retention_zero_accepts_settings_that_keep_no_content() {
+    fn test_zero_data_retention_enabled_accepts_settings_that_keep_no_content() {
         let yaml = "
-            data_retention: zero
+            zero_data_retention: enabled
             task_history:
               captured_context: redacted
               captured_output: none
@@ -3300,38 +3303,38 @@ datasets:
     }
 
     #[test]
-    fn test_data_retention_zero_refuses_settings_that_keep_content() {
+    fn test_zero_data_retention_enabled_refuses_settings_that_keep_content() {
         for (setting, expected) in [
             (
                 "task_history:\n  captured_context: full\n",
-                "runtime.data_retention is zero, which does not allow runtime.task_history.captured_context: full. Remove captured_context, or set it to redacted.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.task_history.captured_context: full. Remove captured_context, or set it to redacted.",
             ),
             (
                 "task_history:\n  captured_output: truncated\n",
-                "runtime.data_retention is zero, which does not allow runtime.task_history.captured_output: truncated. Remove captured_output, or set it to none.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.task_history.captured_output: truncated. Remove captured_output, or set it to none.",
             ),
             (
                 "task_history:\n  captured_plan: explain analyze\n",
-                "runtime.data_retention is zero, which does not allow runtime.task_history.captured_plan: explain analyze. Remove captured_plan, or set it to none.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.task_history.captured_plan: explain analyze. Remove captured_plan, or set it to none.",
             ),
             (
                 "caching:\n  search_results:\n    enabled: true\n",
-                "runtime.data_retention is zero, which does not allow runtime.caching.search_results.enabled: true. Remove runtime.caching.search_results, or set enabled to false.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.caching.search_results.enabled: true. Remove runtime.caching.search_results, or set enabled to false.",
             ),
             (
                 "caching:\n  embeddings:\n    max_size: 128mb\n",
-                "runtime.data_retention is zero, which does not allow runtime.caching.embeddings.enabled: true. Remove runtime.caching.embeddings, or set enabled to false.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.caching.embeddings.enabled: true. Remove runtime.caching.embeddings, or set enabled to false.",
             ),
             (
                 "query:\n  log_errors: execution\n",
-                "runtime.data_retention is zero, which does not allow runtime.query.log_errors: execution. Remove log_errors, or set it to none.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.query.log_errors: execution. Remove log_errors, or set it to none.",
             ),
             (
                 "query:\n  log_errors: all\n",
-                "runtime.data_retention is zero, which does not allow runtime.query.log_errors: all. Remove log_errors, or set it to none.",
+                "runtime.zero_data_retention is enabled, which does not allow runtime.query.log_errors: all. Remove log_errors, or set it to none.",
             ),
         ] {
-            let yaml = format!("data_retention: zero\n{setting}");
+            let yaml = format!("zero_data_retention: enabled\n{setting}");
             let error = yaml::from_str::<Runtime>(&yaml)
                 .expect_err("a setting that keeps content must fail the load");
             assert!(
@@ -3342,25 +3345,28 @@ datasets:
     }
 
     #[test]
-    fn test_data_retention_standard_allows_content_settings() {
+    fn test_zero_data_retention_disabled_allows_content_settings() {
         let yaml = "
-            data_retention: standard
+            zero_data_retention: disabled
             task_history:
               captured_context: full
               captured_output: truncated
         ";
-        let runtime: Runtime = yaml::from_str(yaml).expect("standard keeps today's behavior");
+        let runtime: Runtime =
+            yaml::from_str(yaml).expect("disabled permits configured task history");
         assert_eq!(runtime.task_history.captured_context.as_ref(), "full");
     }
 
     #[test]
-    fn test_data_retention_is_matched_exactly() {
-        for value in ["Zero", "ZERO", " zero", "none", "true"] {
-            let error = yaml::from_str::<Runtime>(&format!("data_retention: \"{value}\"\n"))
+    fn test_zero_data_retention_is_matched_exactly() {
+        for value in [
+            "Enabled", "ENABLED", " enabled", "none", "true", "zero", "standard",
+        ] {
+            let error = yaml::from_str::<Runtime>(&format!("zero_data_retention: \"{value}\"\n"))
                 .expect_err("only the exact schema values may load");
             assert!(
                 error.to_string().contains(&format!(
-                    "Invalid `runtime.data_retention` value '{value}': expected `standard` or `zero`."
+                    "Invalid `runtime.zero_data_retention` value '{value}': expected `disabled` or `enabled`."
                 )),
                 "unexpected error for {value:?}: {error}"
             );
@@ -3368,18 +3374,46 @@ datasets:
     }
 
     #[test]
-    fn test_data_retention_round_trips() {
-        let runtime: Runtime = yaml::from_str("data_retention: zero\n").expect("zero must parse");
-        let written = yaml::to_string(&runtime).expect("serialize");
-        assert!(written.contains("data_retention: zero"), "{written}");
-        let read: Runtime = yaml::from_str(&written).expect("the written zero must parse");
-        assert_eq!(read.data_retention, DataRetention::Zero, "{written}");
+    fn test_zero_data_retention_rejects_boolean_and_legacy_settings() {
+        for value in ["true", "false", "1", "null"] {
+            let input = format!("zero_data_retention: {value}\n");
+            assert!(yaml::from_str::<Runtime>(&input).is_err(), "{input}");
+        }
+        for value in ["zero", "standard"] {
+            let input = format!("data_retention: {value}\n");
+            let error = yaml::from_str::<Runtime>(&input).expect_err("unknown field");
+            assert!(
+                error.to_string().contains("unknown field `data_retention`"),
+                "{error}"
+            );
+        }
+    }
 
-        let standard: Runtime = yaml::from_str("params: {}").expect("parse");
-        let written = yaml::to_string(&standard).expect("serialize");
-        assert!(!written.contains("data_retention"), "{written}");
-        let read: Runtime = yaml::from_str(&written).expect("the written standard must parse");
-        assert_eq!(read.data_retention, DataRetention::Standard, "{written}");
+    #[test]
+    fn test_zero_data_retention_round_trips() {
+        let runtime: Runtime =
+            yaml::from_str("zero_data_retention: enabled\n").expect("enabled must parse");
+        let written = yaml::to_string(&runtime).expect("serialize");
+        assert!(
+            written.contains("zero_data_retention: enabled"),
+            "{written}"
+        );
+        let read: Runtime = yaml::from_str(&written).expect("the written enabled must parse");
+        assert_eq!(
+            read.zero_data_retention,
+            ZeroDataRetention::Enabled,
+            "{written}"
+        );
+
+        let disabled: Runtime = yaml::from_str("params: {}").expect("parse");
+        let written = yaml::to_string(&disabled).expect("serialize");
+        assert!(!written.contains("zero_data_retention"), "{written}");
+        let read: Runtime = yaml::from_str(&written).expect("the written disabled must parse");
+        assert_eq!(
+            read.zero_data_retention,
+            ZeroDataRetention::Disabled,
+            "{written}"
+        );
     }
 
     #[test]

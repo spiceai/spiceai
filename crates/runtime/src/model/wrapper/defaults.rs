@@ -51,7 +51,7 @@ pub struct RequestDefaults {
     public_name: String,
     defaults: Vec<(String, serde_json::Value)>,
     tool_offer: ToolOffer,
-    /// Under `runtime.data_retention: zero`, every request asks the provider not to store it.
+    /// Under `runtime.zero_data_retention: enabled`, every request asks the provider not to store it.
     store_off: bool,
 }
 

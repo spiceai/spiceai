@@ -73,6 +73,7 @@ pub struct ModelRoute {
     pub timeout: Option<String>,
 
     /// The models the route sends requests to.
+    #[cfg_attr(feature = "schemars", schemars(extend("minItems" = 1)))]
     pub targets: Vec<RouteTarget>,
 }
 
@@ -82,6 +83,7 @@ pub struct ModelRoute {
 #[serde(deny_unknown_fields)]
 pub struct RouteTarget {
     /// The name of a model in the same Spicepod.
+    #[cfg_attr(feature = "schemars", schemars(extend("pattern" = r"\S")))]
     pub model: String,
 
     /// The target's share of requests under the `weighted` strategy, relative to the weights of

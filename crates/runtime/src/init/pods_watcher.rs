@@ -60,7 +60,7 @@ fn start_time_only_changes(
         adaptive_tuning,
         // The process keeps the mode it started with, so a reload can neither weaken
         // zero retention nor claim it before a restart.
-        data_retention,
+        zero_data_retention,
         task_history,
         auth,
         cors,
@@ -116,9 +116,9 @@ fn start_time_only_changes(
             *adaptive_tuning != current.adaptive_tuning,
         ),
         (
-            "runtime.data_retention",
+            "runtime.zero_data_retention",
             Process,
-            *data_retention != current.data_retention,
+            *zero_data_retention != current.zero_data_retention,
         ),
         (
             "runtime.task_history",
@@ -254,15 +254,15 @@ fn reload_secrets_warning(current: &App, new: &App) -> Option<&'static str> {
     )
 }
 
-/// Why a reload must not apply, if it must not: a process that started with zero retention keeps
+/// Why a reload must not apply, if it must not: a process that started with zero data retention enabled keeps
 /// it, and the new Spicepod's components were not checked against it.
 fn reload_data_retention_refusal(
-    process: spicepod::component::runtime::DataRetention,
-    new: spicepod::component::runtime::DataRetention,
+    process: spicepod::component::runtime::ZeroDataRetention,
+    new: spicepod::component::runtime::ZeroDataRetention,
 ) -> Option<String> {
-    (process.is_zero() && !new.is_zero()).then(|| {
+    (process.is_enabled() && !new.is_enabled()).then(|| {
         format!(
-            "The Spicepod was not reloaded: it sets runtime.data_retention: {new}, and this process started with zero. Set runtime.data_retention: zero, or restart the runtime to change the mode."
+            "The Spicepod was not reloaded: it sets runtime.zero_data_retention: {new}, but this process started with zero data retention enabled. Set runtime.zero_data_retention: enabled, or restart the runtime to change the mode."
         )
     })
 }
@@ -356,9 +356,10 @@ impl Runtime {
                 return false;
             }
 
-            if let Some(message) =
-                reload_data_retention_refusal(self.data_retention(), new_app.runtime.data_retention)
-            {
+            if let Some(message) = reload_data_retention_refusal(
+                self.zero_data_retention(),
+                new_app.runtime.zero_data_retention,
+            ) {
                 tracing::error!("{message}");
                 return false;
             }
@@ -449,20 +450,20 @@ fn changed_function_tools(current_app: &App, new_app: &App) -> HashSet<String> {
 mod tests {
     #[test]
     fn a_zero_retention_process_refuses_a_reload_that_drops_it() {
-        use spicepod::component::runtime::DataRetention::{Standard, Zero};
+        use spicepod::component::runtime::ZeroDataRetention::{Disabled, Enabled};
         assert_eq!(
-            super::reload_data_retention_refusal(Zero, Standard).as_deref(),
+            super::reload_data_retention_refusal(Enabled, Disabled).as_deref(),
             Some(
-                "The Spicepod was not reloaded: it sets runtime.data_retention: standard, and this process started with zero. Set runtime.data_retention: zero, or restart the runtime to change the mode."
+                "The Spicepod was not reloaded: it sets runtime.zero_data_retention: disabled, but this process started with zero data retention enabled. Set runtime.zero_data_retention: enabled, or restart the runtime to change the mode."
             )
         );
-        assert_eq!(super::reload_data_retention_refusal(Zero, Zero), None);
+        assert_eq!(super::reload_data_retention_refusal(Enabled, Enabled), None);
         assert_eq!(
-            super::reload_data_retention_refusal(Standard, Standard),
+            super::reload_data_retention_refusal(Disabled, Disabled),
             None
         );
         assert_eq!(
-            super::reload_data_retention_refusal(Standard, Zero),
+            super::reload_data_retention_refusal(Disabled, Enabled),
             None,
             "the start-time warning covers a change towards zero"
         );

@@ -259,7 +259,7 @@ pub(crate) async fn post(
     Extension(rt): Extension<Arc<Runtime>>,
     Json(mut req): Json<CreateResponse>,
 ) -> Response {
-    if super::refuses_store(rt.data_retention(), req.store) {
+    if super::refuses_store(rt.zero_data_retention(), req.store) {
         return error_envelope(
             StatusCode::BAD_REQUEST,
             super::ZERO_RETENTION_STORE_REFUSAL,
@@ -268,7 +268,7 @@ pub(crate) async fn post(
             Some("invalid_value"),
         );
     }
-    if rt.data_retention().is_zero() {
+    if rt.zero_data_retention().is_enabled() {
         req.store = Some(false);
     }
     let context = RequestContext::current(AsyncMarker::new().await);

@@ -150,7 +150,7 @@ impl Ai {
         }
     }
 
-    /// Log no model error's text, as `runtime.data_retention: zero` requires.
+    /// Log no model error's text, as `runtime.zero_data_retention: enabled` requires.
     #[must_use]
     pub fn with_zero_data_retention(mut self, zero_data_retention: bool) -> Self {
         self.zero_data_retention = zero_data_retention;
@@ -553,7 +553,7 @@ impl Ai {
                             Err(e) => {
                                 if zero_data_retention {
                                     tracing::error!(
-                                        "AI model error for row {row_index}. runtime.data_retention is zero, so the error is returned to the caller and not logged."
+                                        "AI model error for row {row_index}. runtime.zero_data_retention is enabled, so the error is returned to the caller and not logged."
                                     );
                                 } else {
                                     tracing::error!("AI model error for row {}: {}", row_index, e);

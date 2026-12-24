@@ -13,7 +13,7 @@ spicepod:
   version: v1
   kind: Spicepod
   name: model-worker-schedules
-  runtime: { data_retention: zero }
+  runtime: { zero_data_retention: enabled }
   models:
     - name: hosted
       from: openai:gpt-4o-mini
@@ -100,7 +100,7 @@ steps:
     expect: { rows: [['0']] }
   - restart:
       patch:
-        spicepod: { runtime: { data_retention: standard, task_history: { captured_output: truncated } } }
+        spicepod: { runtime: { zero_data_retention: disabled, task_history: { captured_output: truncated } } }
   - query: >
       SELECT count(*) > 0 FROM runtime.task_history
       WHERE task = 'sql_query' AND input LIKE ('%worker-' || 'fixture-sql%') AND error_message IS NULL
