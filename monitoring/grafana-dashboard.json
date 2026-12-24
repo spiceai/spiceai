@@ -7301,6 +7301,115 @@
           ],
           "title": "Worker Panics",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "State of each catalog on each instance. A catalog whose source cannot be reached stays in Error while Spice retries it.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "custom": {
+                "fillOpacity": 70,
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineWidth": 0,
+                "spanNulls": false
+              },
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "blue",
+                      "index": 0,
+                      "text": "Initializing"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "Ready"
+                    },
+                    "2": {
+                      "color": "gray",
+                      "index": 2,
+                      "text": "Disabled"
+                    },
+                    "3": {
+                      "color": "red",
+                      "index": 3,
+                      "text": "Error"
+                    },
+                    "4": {
+                      "color": "yellow",
+                      "index": 4,
+                      "text": "Refreshing"
+                    },
+                    "5": {
+                      "color": "orange",
+                      "index": 5,
+                      "text": "ShuttingDown"
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text"
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 375
+          },
+          "id": 907,
+          "options": {
+            "alignValue": "left",
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "mergeValues": true,
+            "rowHeight": 0.9,
+            "showValue": "auto",
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (catalog, instance) (catalog_load_state{instance=~\"($instances)\"})",
+              "legendFormat": "{{catalog}} ({{instance}})",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Catalog Load State",
+          "type": "state-timeline"
         }
       ],
       "title": "\ud83d\udd04 Resource Loading",
