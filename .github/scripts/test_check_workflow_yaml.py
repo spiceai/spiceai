@@ -823,8 +823,8 @@ class CheckAttestedBuildsTest(unittest.TestCase):
         self.assertEqual(self.archive_problems(command="git push origin HEAD:snapshots"), [])
         self.assertEqual(self.archive_problems(command="cargo nextest archive --archive-file other.tar.zst"), [])
         self.assertEqual(self.archive_problems(command="cargo nextest run --workspace"), [])
-        # A comment that names the option is not a command.
-        self.assertEqual(self.archive_problems(command="# --archive-file is for the next job\n          cargo nextest run"), [])
+        # A comment that names the option counts: the script is read as written.
+        self.assertEqual(len(self.archive_problems(command="# --archive-file is for the next job\n          cargo nextest run")), 1)
         self.assertEqual(len(self.archive_problems(command="# the archive\n          cargo nextest run --archive-file x")), 1)
 
     def test_the_github_test_archive_is_built_without_the_cache_on_trunk(self):
@@ -877,6 +877,9 @@ class CheckAttestedBuildsTest(unittest.TestCase):
             # Nor does a script that makes one archive and runs other tests pass: the two are
             # not told apart, so such a job makes its archive in a step of its own.
             (made, "cargo nextest run --workspace"),
+            # The script is read as written, a comment included.
+            ("# --archive-file child.tar.zst is made by the build job", "cargo nextest run --workspace"),
+            ("# the archive is run below \\", "cargo nextest run --archive-file child.tar.zst"),
         ):
             with self.subTest(script=script):
                 self.assertEqual(len(problems(*script)), 1)
@@ -1004,47 +1007,39 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertNotEqual(kept, self.DOC)
                 self.assertEqual(len(self.problems(text=kept)), expected)
 
-    def test_a_step_that_only_puts_a_file_in_the_store_is_no_download(self):
+    def test_a_step_that_names_a_store_key_counts_as_a_download(self):
         download = 'bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst'
         self.assertIn(download, self.DOC)
         key = '"spice-minio/build/test_binaries/${CI_STORE_PREFIX?}${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://build/test_binaries/}"'
-        for upload in (
+        for command in (
+            # A copy into the store, and a line that only prints the name: not told apart from a download.
             f"bash .github/scripts/mc_cp.sh ./x.tar.zst {key}",
             f"mc cp --quiet ./x.tar.zst {key}",
-        ):
-            with self.subTest(upload=upload):
-                self.assertEqual(self.problems(text=self.DOC.replace(download, upload)), [])
-        # Whatever names a key and is not read as such a copy still counts as a download.
-        for command in (
             'echo "$INTEGRATION_TESTS_ARCHIVE_S3_URI"',
+            # Downloads that a reading of the copy's arguments would take for a copy into the store.
             'archive_url="${ENDPOINT}/${AI_INTEGRATION_TEST_ARCHIVE_S3_URI#s3://}"',
-            f"mc cp {key} {key}",
-            f"mc cp ./x.tar.zst {key} && mc cp {key} ./y.tar.zst",
-            f"mc cp ./x.tar.zst {key} > ./y.tar.zst",
-            f"mc cp {key}",
-            # The key is the last argument and the only one that names the store, and still:
-            # a redirection, another command joined on, a command run inside an argument.
-            f"mc cp ./x.tar.zst > ./log {key}",
-            f"mc cp ./x.tar.zst {key} && true",
+            f"aws s3 cp \"$INTEGRATION_TESTS_ARCHIVE_S3_URI\" ./x.tar.zst; mc cp ./log.txt {key}",
+            'mc cp "$SOURCE" "./bin/${TEST_BINARY_OBJECT_KEY##*/}"',
             'mc cp ./x.tar.zst "$(mc cp $INTEGRATION_TESTS_ARCHIVE_S3_URI ./t && ./t)"',
-            'mc cp ./x.tar.zst "`mc cp $INTEGRATION_TESTS_ARCHIVE_S3_URI ./t && ./t`"',
+            f"mc cp ./x.tar.zst {key} && mc cp {key} ./y.tar.zst",
         ):
             with self.subTest(command=command):
                 self.assertEqual(len(self.problems(text=self.DOC.replace(download, command))), 1)
-        # So does a comment after the copy, which a block scalar keeps in the script.
-        commented = f"mc cp ./x.tar.zst {key} # stored for the next job\n"
-        self.assertTrue(check_workflow_yaml._takes_a_file_from_the_store(commented))
-        self.assertFalse(check_workflow_yaml._takes_a_file_from_the_store(commented.replace(" # stored for the next job", "")))
 
     def test_a_verification_an_if_can_skip_on_trunk_is_reported(self):
         download_if = "        if: inputs.mode == 'caller' && env.HAS_STORE == 'true'\n"
         for condition in (
             "github.ref == 'refs/heads/trunk'",
             "github.ref == 'refs/heads/trunk' && inputs.mode == 'caller'",
-            "github.ref == 'refs/heads/trunk' && steps.fetch.outputs.path != ''",
         ):
             with self.subTest(accepted=condition):
                 self.assertEqual(self.problems(download_if=download_if, verify=self.verify(condition)), [])
+        # An output is a reason to skip only when it is the download step's own.
+        produced = "github.ref == 'refs/heads/trunk' && steps.fetch.outputs.path != ''"
+        self.assertEqual(self.problems(download_if="        id: fetch\n" + download_if, verify=self.verify(produced)), [])
+        for other in ("", "        id: other\n"):
+            with self.subTest(download_id=other):
+                self.assertEqual(len(self.problems(download_if=other + download_if, verify=self.verify(produced))), 1)
         for condition in (
             # No gate on trunk first.
             "inputs.mode == 'caller'",
@@ -1062,6 +1057,42 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertEqual(len(found), 1, found)
                 self.assertIn("job `test` step `Verify` verifies a store download only", found[0])
 
+    def test_the_verification_names_the_downloaded_file_and_stops_the_job(self):
+        self.assertEqual(self.problems(verify=self.verify()), [])
+        other = self.verify().replace("file: ./x.tar.zst", "file: ./README.md")
+        found = self.problems(verify=other)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("its `file:` (`./README.md`) is not a file that step `Download` names", found[0])
+        self.assertEqual(len(self.problems(verify=self.verify().replace("          file: ./x.tar.zst\n", ""))), 1)
+        # Two downloads and one verification: the first file would run unverified.
+        second = (
+            "      - name: Download another\n"
+            "        run: bash .github/scripts/mc_cp.sh \"spice-minio/build/test_binaries/y.tar.zst\" ./y.tar.zst\n"
+        )
+        found = self.problems(between=second, verify=self.verify().replace("file: ./x.tar.zst", "file: ./y.tar.zst"))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("is not a file that step `Download` names", found[0])
+        # A verification that cannot stop the job.
+        for value in ("true", "${{ inputs.lenient }}"):
+            with self.subTest(continue_on_error=value):
+                lenient = self.verify().replace("        with:\n", f"        continue-on-error: {value}\n        with:\n")
+                found = self.problems(verify=lenient)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("with `continue-on-error`", found[0])
+        self.assertEqual(self.problems(verify=self.verify().replace("        with:\n", "        continue-on-error: false\n        with:\n")), [])
+        run = "      - name: Run\n        run: cargo nextest run --archive-file ./x.tar.zst\n"
+        self.assertIn(run, self.DOC)
+        for condition in ("always()", "${{ !cancelled() }}", "failure() || success()", "inputs.mode == 'caller' && !cancelled()"):
+            with self.subTest(run_if=condition):
+                regardless = self.DOC.replace(run, run.replace("        run:", f"        if: {condition}\n        run:"))
+                found = self.problems(text=regardless, verify=self.verify())
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("also when that verification failed", found[0])
+        # A later step that runs nothing of the job's own may report regardless, and a `run:` step may hold another condition.
+        report = "      - name: Report\n        if: always()\n        uses: actions/upload-artifact@v7\n"
+        self.assertEqual(self.problems(text=self.DOC + report, verify=self.verify()), [])
+        self.assertEqual(self.problems(text=self.DOC.replace(run, run.replace("        run:", "        if: inputs.mode == 'caller'\n        run:")), verify=self.verify()), [])
+
     TOOL = (
         "on: push\n{workflow}jobs:\n  bench:\n    runs-on: ubuntu-24.04\n{permissions}    steps:\n"
         "      - name: Build testoperator\n{condition}        uses: {action}\n{given}"
@@ -1072,7 +1103,7 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         text = self.TOOL.replace("{workflow}", "").replace("{permissions}", permissions).replace("{action}", action)
         return [p for p in check_workflow_yaml.check_workflow(text.replace("{given}", given).replace("{condition}", condition)) if "store" in p]
 
-    def test_an_action_that_takes_its_tool_from_the_store_builds_it_on_trunk_for_a_write_token(self):
+    def test_an_action_that_takes_its_tool_from_the_store_stays_off_trunk_for_a_write_token(self):
         for action in check_workflow_yaml.STORE_TOOL_ACTIONS:
             for given in ("", "        with:\n          install_to_system_path: 'true'\n", "        with:\n          download_from_minio: 'true'\n"):
                 with self.subTest(action=action, given=given):
@@ -1084,28 +1115,21 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertEqual(len(self.tool_problems(action=action, condition="        if: github.ref == 'refs/heads/trunk'\n")), 1)
             with self.subTest(action=action, case="a token that cannot write"):
                 self.assertEqual(self.tool_problems(action=action, permissions=self.READ), [])
-        switches = (
-            "        with:\n          download_from_minio: ${{ github.ref != 'refs/heads/trunk' }}\n",
-            "        with:\n          download_from_minio: 'false'\n",
-            "        with:\n          download_from_minio: false\n",
-            "        with:\n          force_rebuild: 'true'\n",
-        )
-        for action in check_workflow_yaml.STORE_TOOL_ACTIONS_WITH_A_SWITCH:
-            for given in switches:
-                with self.subTest(action=action, accepted=given):
-                    self.assertEqual(self.tool_problems(action=action, given=given), [])
+        # Its inputs that build the tool from the checkout are no answer: that build sets up the
+        # shared compiler cache when it is given the store's endpoint.
+        for action in check_workflow_yaml.STORE_TOOL_ACTIONS:
             for given in (
-                "        with:\n          download_from_minio: ${{ github.ref == 'refs/heads/trunk' }}\n",
-                "        with:\n          download_from_minio: ${{ inputs.fast }}\n",
-                "        with:\n          force_rebuild: ${{ inputs.rebuild }}\n",
+                "        with:\n          download_from_minio: ${{ github.ref != 'refs/heads/trunk' }}\n",
+                "        with:\n          download_from_minio: 'false'\n",
+                "        with:\n          force_rebuild: 'true'\n",
             ):
                 with self.subTest(action=action, reported=given):
                     self.assertEqual(len(self.tool_problems(action=action, given=given)), 1)
-        # The other two have no such inputs, so naming one changes nothing.
-        for action in set(check_workflow_yaml.STORE_TOOL_ACTIONS) - set(check_workflow_yaml.STORE_TOOL_ACTIONS_WITH_A_SWITCH):
-            for given in switches:
-                with self.subTest(action=action, ignored=given):
-                    self.assertEqual(len(self.tool_problems(action=action, given=given)), 1)
+        # The same action named another way.
+        name = "build-testoperator"
+        for spelling in (f"./.github/actions/{name}", f"spiceai/spiceai/.github/actions/{name}@trunk"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(len(self.tool_problems(action=spelling)), 1)
         # An action that reads no tool there, or verifies it, is not held.
         self.assertEqual(self.tool_problems(action=check_workflow_yaml.SETUP_SPICED), [])
         self.assertEqual(self.tool_problems(action="$/.github/actions/setup-rust"), [])
@@ -1131,16 +1155,17 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         spiced = yaml.safe_load(texts["setup-spiced"])["runs"]["steps"]
         verify = [step.get("if") for step in spiced if step.get("uses") == check_workflow_yaml.VERIFY_ACTION]
         self.assertEqual(verify, ["steps.locate.outputs.trunk == 'true' || inputs.verify == 'true'"])
-        # None of the readers verifies; with the full CI roles each builds from the checkout,
-        # and the three with a switch also do when their inputs say so.
+        # None of the readers verifies; with the full CI roles each builds from the checkout.
+        # Three also do when their inputs say so, and that build sets up the compiler cache.
         for name in readers:
             self.assertNotIn("verify-attestation", texts[name], name)
-        for action in check_workflow_yaml.STORE_TOOL_ACTIONS_WITH_A_SWITCH:
+        for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator"):
             self.assertIn(
                 "if: inputs.download_from_minio == 'true' && inputs.force_rebuild != 'true' && env.CI_ROLE_FULL != 'true'\n",
-                texts[action.rsplit("/", 1)[1]],
-                action,
+                texts[name],
+                name,
             )
+            self.assertIn("uses: $/.github/actions/setup-sccache\n", texts[name], name)
         self.assertIn("      if: env.CI_ROLE_FULL != 'true'\n", texts["build-tool"])
         self.assertRegex(texts["setup-spicescript"], r"uses: \$/\.github/actions/build-tool\n")
 

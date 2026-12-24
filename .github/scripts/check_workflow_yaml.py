@@ -262,9 +262,6 @@ STORE_DOWNLOAD = re.compile(
     r"(?:\bmc\s+cp|mc_cp\.sh)\s+(?:-\S+\s+)*[\"']?spice-minio/(?:build|artifacts)/"
     r"|ARCHIVE_S3_URI|TEST_BINARY_OBJECT_KEY"
 )
-# A copy to or from the store, with its arguments, and what names one of the store's keys.
-STORE_COPY = re.compile(r"(?:\bmc\s+cp|mc_cp\.sh)\s+(.*)")
-STORE_KEY = re.compile(r"spice-minio/(?:build|artifacts)/|ARCHIVE_S3_URI|TEST_BINARY_OBJECT_KEY")
 VERIFY_ACTION = "$/.github/actions/verify-attestation"
 SETUP_SPICED = "$/.github/actions/setup-spiced"
 WRITE_GATE = re.compile(r"steps\.ci-role\.outputs\.full\s*==\s*'true'|env\.CI_CACHE_READ_ONLY\s*!=\s*'true'")
@@ -484,13 +481,18 @@ REF_IS_NOT_TRUNK = "github.ref != 'refs/heads/trunk'"
 # Actions that take a prebuilt tool from the CI object store, at trunk's keys on trunk, and run
 # it unverified unless the job holds the full CI roles: the ones that read it, and the ones that
 # use one of those. setup-spiced is not one: it verifies every spiced it reads at trunk's keys.
-# The first three build the tool from the checkout when their inputs say so.
-STORE_TOOL_ACTIONS_WITH_A_SWITCH = tuple(
-    f"$/.github/actions/{name}" for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator")
+# The first three build the tool from the checkout when their inputs say so, with the shared
+# compiler cache when they are given the store's endpoint, so that is no answer on trunk either.
+STORE_TOOL_ACTIONS = tuple(
+    f"$/.github/actions/{name}"
+    for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator", "build-tool", "setup-spicescript")
 )
-STORE_TOOL_ACTIONS = STORE_TOOL_ACTIONS_WITH_A_SWITCH + tuple(
-    f"$/.github/actions/{name}" for name in ("build-tool", "setup-spicescript")
-)
+STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure)\s*\(")
+
+
+def _local_action(uses: object) -> str:
+    """A step's `uses` in the `$/` spelling when it names an action of this repository another way."""
+    return re.sub(r"^(?:\./|spiceai/spiceai/)", "$/", str(uses or "")).split("@", 1)[0]
 
 
 def _step_after_downloads(steps: list[dict], position: int) -> dict:
@@ -504,68 +506,30 @@ def _step_after_downloads(steps: list[dict], position: int) -> dict:
     return rest[0] if rest else {}
 
 
-def _verification_can_be_skipped(step: dict, gates: tuple[str, ...], downloaded_if: list[str]) -> bool:
+def _verification_can_be_skipped(
+    step: dict, gates: tuple[str, ...], downloaded_if: list[str], produced_by: set[str] | None = None
+) -> bool:
     """Whether a verification step's `if:` can turn it off where the file still runs.
 
     It may hold one of `gates` first. Past the gate, only a test that a step produced something
-    to verify, or a condition the download it verifies also runs only under. No `env` value
-    anywhere: an earlier step can change one.
+    to verify (a step named in `produced_by`, when that is given), or a condition the download
+    it verifies also runs only under. No `env` value anywhere: an earlier step can change one.
     """
     if step.get("if") is None:
         return False
     condition = str(step.get("if", "")).strip()
     conjuncts = _conjuncts(condition)
+
+    def produced(conjunct: str) -> bool:
+        output = re.fullmatch(r"steps\.([\w-]+)\.outputs\.[\w-]+ != ''", conjunct)
+        return bool(output) and (produced_by is None or output.group(1) in produced_by)
+
     return bool(
         conjuncts is None
         or conjuncts[0] not in gates
-        or not all(re.fullmatch(r"steps\.[\w-]+\.outputs\.[\w-]+ != ''", c) or c in downloaded_if for c in conjuncts[1:])
+        or not all(produced(c) or c in downloaded_if for c in conjuncts[1:])
         or re.search(r"(?<![\w.-])env\s*[.\[]", condition)
     )
-
-
-def _reads_no_tool_from_the_store_on_trunk(step: dict) -> bool:
-    """Whether a step that uses one of `STORE_TOOL_ACTIONS` is kept off trunk, or builds its tool there."""
-    if _requires(step.get("if", ""), REF_IS_NOT_TRUNK):
-        return True
-    if step.get("uses") not in STORE_TOOL_ACTIONS_WITH_A_SWITCH:
-        return False
-    given = step.get("with") or {}
-    download = re.sub(r"\s+", " ", str(given.get("download_from_minio", "")).strip())
-    return (
-        str(given.get("force_rebuild", "")).strip().lower() == "true"
-        or download.lower() == "false"
-        or download == f"${{{{ {REF_IS_NOT_TRUNK} }}}}"
-    )
-
-
-def _takes_a_file_from_the_store(script: str) -> bool:
-    """Whether a step's script downloads from the CI object store (`STORE_DOWNLOAD`).
-
-    A line that matches counts, unless it is one `mc cp` or `mc_cp.sh` that only puts a file
-    there: the store's key is its last argument and no other. A line this cannot read as such
-    a copy (another command joined to it or run inside an argument, a redirection, a trailing
-    comment, a key named with no copy) counts.
-    """
-    for line in _commands(script).splitlines():
-        if not STORE_DOWNLOAD.search(line):
-            continue
-        copy = STORE_COPY.search(line)
-        if copy is None or "$(" in copy.group(1) or "`" in copy.group(1):
-            return True
-        lexer = shlex.shlex(copy.group(1), posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        try:
-            words = list(lexer)
-        except ValueError:
-            return True
-        if any(set(word) <= set(lexer.punctuation_chars) for word in words):
-            return True
-        arguments = [word for word in words if not word.startswith("-")]
-        stored = len(arguments) >= 2 and STORE_KEY.search(arguments[-1])
-        if not stored or any(STORE_KEY.search(argument) for argument in arguments[:-1]):
-            return True
-    return False
 
 
 def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
@@ -576,12 +540,18 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
     writes from more than trunk, so on trunk such a job runs the file only if the build that stored it attested it:
     the next step verifies it, as a CI role job's does (`check_ci_role_jobs`, which holds those
     jobs to it on the role they choose). A download whose `if:`, or whose job's, keeps it off
-    trunk reads the run's own prefix, where nothing is attested, and is left alone. A step that
-    only puts a file in the store is no download. An action that takes its
-    tool from the store (`STORE_TOOL_ACTIONS`) has to build it from the checkout on trunk, or
-    stay off trunk.
+    trunk reads the run's own prefix, where nothing is attested, and is left alone.
 
-    Not followed: a download that a script file makes.
+    A download is a step whose script names one of the store's keys (`STORE_DOWNLOAD`), also
+    when it only puts a file there or prints the name: the two are not told apart for certain,
+    and a step that writes the store belongs in a job whose token cannot write the repository.
+    The verification names a file the download's script names, fails the job when it fails,
+    and no later `run:` step runs regardless of failure. An action that takes its tool from
+    the store (`STORE_TOOL_ACTIONS`) stays off trunk.
+
+    This holds a workflow written in good faith. Not followed: a download that a script file
+    or another action makes, one written so that `STORE_DOWNLOAD` does not match it, and a
+    step after the verification that writes the verified file again.
     """
     jobs = document.get("jobs")
     if not isinstance(jobs, dict):
@@ -598,18 +568,16 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
         steps = _steps(job)
         for position, step in enumerate(steps, start=1):
             label = step.get("name") or f"step {position}"
-            if step.get("uses") in STORE_TOOL_ACTIONS and not _reads_no_tool_from_the_store_on_trunk(step):
-                switch = (
-                    f"have it build the tool there (`download_from_minio: ${{{{ {REF_IS_NOT_TRUNK} }}}}`)"
-                    if step.get("uses") in STORE_TOOL_ACTIONS_WITH_A_SWITCH
-                    else f"keep the step off trunk with `{REF_IS_NOT_TRUNK}` in its `if:`"
-                )
+            off_trunk = _requires(step.get("if", ""), REF_IS_NOT_TRUNK)
+            if _local_action(step.get("uses")) in STORE_TOOL_ACTIONS and not off_trunk:
                 problems.append(
                     f"job `{name}` step `{label}` uses `{step.get('uses')}` with a token that can write the "
                     "repository; on trunk that action runs a tool it took from the CI object store without "
-                    f"verifying it, so {switch}"
+                    "verifying it, or builds it with the shared compiler cache, so keep the step off trunk with "
+                    f"`{REF_IS_NOT_TRUNK}` in its `if:`, or take the tool in a job whose token cannot write the repository"
                 )
-            if not _takes_a_file_from_the_store(str(step.get("run", ""))) or _requires(step.get("if", ""), REF_IS_NOT_TRUNK):
+            script = str(step.get("run", ""))
+            if not STORE_DOWNLOAD.search(script) or off_trunk:
                 continue
             verify = _step_after_downloads(steps, position)
             if verify.get("uses") != VERIFY_ACTION:
@@ -619,12 +587,30 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     f"job would run a file the store took from off trunk; verify it, or keep the download off "
                     f"trunk with `{REF_IS_NOT_TRUNK}` in its `if:`"
                 )
-            elif _verification_can_be_skipped(verify, (REF_IS_TRUNK,), _conjuncts(step.get("if", "")) or []):
+                continue
+            verifies = f"job `{name}` step `{verify.get('name') or 'after ' + label}` verifies a store download"
+            produced_by = {str(step["id"])} if step.get("id") else set()
+            if _verification_can_be_skipped(verify, (REF_IS_TRUNK,), _conjuncts(step.get("if", "")) or [], produced_by):
                 problems.append(
-                    f"job `{name}` step `{verify.get('name') or 'after ' + label}` verifies a store download only "
-                    f"`if: {verify.get('if')}`; gate it on `{REF_IS_TRUNK}` first, then only on conditions of the "
-                    "download, and on no `env` value, which an earlier step can change"
+                    f"{verifies} only `if: {verify.get('if')}`; gate it on `{REF_IS_TRUNK}` first, then only on "
+                    "conditions of the download or an output of the download step, and on no `env` value, which an "
+                    "earlier step can change"
                 )
+            file = str((verify.get("with") or {}).get("file") or "").strip()
+            if not file or file not in script:
+                problems.append(
+                    f"{verifies}, but its `file:` (`{file}`) is not a file that step `{label}` names, so what the "
+                    "store download wrote would run unverified"
+                )
+            if verify.get("continue-on-error") not in (None, False):
+                problems.append(f"{verifies} with `continue-on-error`, so the job goes on when the verification fails")
+            after = next(index for index, other in enumerate(steps) if other is verify) + 1
+            for later in steps[after:]:
+                if "run" in later and STATUS_FUNCTION.search(str(later.get("if", ""))):
+                    problems.append(
+                        f"{verifies}, and step `{later.get('name') or 'a later step'}` runs `if: {later.get('if')}`, "
+                        "also when that verification failed; a `run:` step after it runs only on success"
+                    )
     return problems
 
 
@@ -752,20 +738,14 @@ def _token_can_write_the_repository(job: dict, workflow_permissions: object) -> 
     return isinstance(permissions, dict) and str(permissions.get("contents")) == "write"
 
 
-def _commands(script: str) -> str:
-    """A step's script as the shell reads it: continued lines joined, comment lines left out."""
-    joined = LINE_CONTINUATION.sub("", script)
-    return "\n".join(line for line in joined.splitlines() if not line.lstrip().startswith("#"))
-
-
 def _runs_a_test_archive(job: object) -> bool:
     """Whether a step of the job runs a nextest archive: its script has a `nextest run` and
-    names an archive file, anywhere. A script that only makes an archive and runs other tests
-    counts too, since no reading of the words tells the two apart for certain; such a job
-    makes its archive in a step of its own."""
+    names an archive file, anywhere in it once continued lines are joined, a comment included. A script that only makes an
+    archive and runs other tests counts too, since no reading of the words tells the two apart
+    for certain; such a job makes its archive in a step of its own."""
     return any(
-        NEXTEST_RUN.search(commands) and ARCHIVE_FILE.search(commands)
-        for commands in (_commands(str(step.get("run", ""))) for step in _steps(job))
+        NEXTEST_RUN.search(script) and ARCHIVE_FILE.search(script)
+        for script in (LINE_CONTINUATION.sub("", str(step.get("run", ""))) for step in _steps(job))
     )
 
 
