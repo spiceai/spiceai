@@ -7239,109 +7239,6 @@ fn key_deletion_vector_merge_groups(
         .collect()
 }
 
-#[cfg(test)]
-mod key_deletion_vector_merge_input_tests {
-    use super::{key_deletion_vector_merge_groups, key_deletion_vector_merge_inputs};
-    use crate::metadata::{DeleteFile, DeletionType};
-
-    fn vector(id: &str, delete_count: i64) -> DeleteFile {
-        DeleteFile {
-            delete_file_id: id.to_string(),
-            table_id: "t".to_string(),
-            source_data_file_path: None,
-            path: format!("deletions/{id}.arrow"),
-            path_is_relative: false,
-            format: "arrow_ipc".to_string(),
-            delete_count,
-            file_size_bytes: 1,
-            deletion_type: DeletionType::KeyBased,
-            sequence_number: 1,
-            reinsert_sequence: None,
-            inline: None,
-        }
-    }
-
-    fn ids(files: &[DeleteFile]) -> Vec<&str> {
-        let mut ids: Vec<&str> = files
-            .iter()
-            .map(|file| file.delete_file_id.as_str())
-            .collect();
-        ids.sort_unstable();
-        ids
-    }
-
-    #[test]
-    fn merges_pure_key_deletes_and_keeps_vectors_larger_than_the_rest() {
-        let mut reinsert = vector("reinsert", 1);
-        reinsert.reinsert_sequence = Some(2);
-        let mut position = vector("position", 1);
-        position.source_data_file_path = Some("data.vortex".to_string());
-        // 100 > 11 + 5 + 4 + 1 and 11 > 5 + 4 + 1 stay; 5 is not above 4 + 1.
-        let files = vec![
-            vector("a", 1),
-            vector("b", 100),
-            vector("c", 4),
-            reinsert,
-            vector("d", 11),
-            position,
-            vector("e", 5),
-        ];
-        assert_eq!(
-            ids(&key_deletion_vector_merge_inputs(files)),
-            ["a", "c", "e"]
-        );
-    }
-
-    #[test]
-    fn a_vector_equal_to_the_rest_is_merged() {
-        let files = vec![vector("a", 3), vector("b", 1), vector("c", 2)];
-        assert_eq!(
-            ids(&key_deletion_vector_merge_inputs(files)),
-            ["a", "b", "c"]
-        );
-    }
-
-    fn at(id: &str, lowest: i64, highest: i64) -> (DeleteFile, i64) {
-        let mut file = vector(id, 1);
-        file.sequence_number = highest;
-        (file, lowest)
-    }
-
-    fn group_ids(groups: &[Vec<DeleteFile>]) -> Vec<Vec<&str>> {
-        let mut out: Vec<Vec<&str>> = groups.iter().map(|group| ids(group)).collect();
-        out.sort_unstable();
-        out
-    }
-
-    #[test]
-    fn groups_stop_at_every_boundary() {
-        // Boundaries 3 and 7 split the sequences into ..=2, 4..=6 and 8..; a
-        // vector at 3 or with keys from 6 to 8 spans one and is never merged.
-        let vectors = vec![
-            at("a", 1, 1),
-            at("b", 2, 2),
-            at("c", 3, 3),
-            at("d", 4, 5),
-            at("e", 6, 6),
-            at("f", 6, 8),
-            at("g", 9, 9),
-        ];
-        assert_eq!(
-            group_ids(&key_deletion_vector_merge_groups(vectors, &[3, 7])),
-            [vec!["a", "b"], vec!["d", "e"]]
-        );
-    }
-
-    #[test]
-    fn without_boundaries_one_group_holds_every_vector() {
-        let vectors = vec![at("a", 1, 1), at("b", 2, 5), at("c", 6, 6)];
-        assert_eq!(
-            group_ids(&key_deletion_vector_merge_groups(vectors, &[])),
-            [vec!["a", "b", "c"]]
-        );
-    }
-}
-
 /// Floor on how often a table samples its metastore footprint gauges.
 ///
 /// Matches the default background compaction interval, so at default settings
@@ -117935,5 +117832,108 @@ mod tests {
             stuck.push("write after a compaction");
         }
         assert!(stuck.is_empty(), "{stuck:?} wait forever");
+    }
+}
+
+#[cfg(test)]
+mod key_deletion_vector_merge_input_tests {
+    use super::{key_deletion_vector_merge_groups, key_deletion_vector_merge_inputs};
+    use crate::metadata::{DeleteFile, DeletionType};
+
+    fn vector(id: &str, delete_count: i64) -> DeleteFile {
+        DeleteFile {
+            delete_file_id: id.to_string(),
+            table_id: "t".to_string(),
+            source_data_file_path: None,
+            path: format!("deletions/{id}.arrow"),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count,
+            file_size_bytes: 1,
+            deletion_type: DeletionType::KeyBased,
+            sequence_number: 1,
+            reinsert_sequence: None,
+            inline: None,
+        }
+    }
+
+    fn ids(files: &[DeleteFile]) -> Vec<&str> {
+        let mut ids: Vec<&str> = files
+            .iter()
+            .map(|file| file.delete_file_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn merges_pure_key_deletes_and_keeps_vectors_larger_than_the_rest() {
+        let mut reinsert = vector("reinsert", 1);
+        reinsert.reinsert_sequence = Some(2);
+        let mut position = vector("position", 1);
+        position.source_data_file_path = Some("data.vortex".to_string());
+        // 100 > 11 + 5 + 4 + 1 and 11 > 5 + 4 + 1 stay; 5 is not above 4 + 1.
+        let files = vec![
+            vector("a", 1),
+            vector("b", 100),
+            vector("c", 4),
+            reinsert,
+            vector("d", 11),
+            position,
+            vector("e", 5),
+        ];
+        assert_eq!(
+            ids(&key_deletion_vector_merge_inputs(files)),
+            ["a", "c", "e"]
+        );
+    }
+
+    #[test]
+    fn a_vector_equal_to_the_rest_is_merged() {
+        let files = vec![vector("a", 3), vector("b", 1), vector("c", 2)];
+        assert_eq!(
+            ids(&key_deletion_vector_merge_inputs(files)),
+            ["a", "b", "c"]
+        );
+    }
+
+    fn at(id: &str, lowest: i64, highest: i64) -> (DeleteFile, i64) {
+        let mut file = vector(id, 1);
+        file.sequence_number = highest;
+        (file, lowest)
+    }
+
+    fn group_ids(groups: &[Vec<DeleteFile>]) -> Vec<Vec<&str>> {
+        let mut out: Vec<Vec<&str>> = groups.iter().map(|group| ids(group)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn groups_stop_at_every_boundary() {
+        // Boundaries 3 and 7 split the sequences into ..=2, 4..=6 and 8..; a
+        // vector at 3 or with keys from 6 to 8 spans one and is never merged.
+        let vectors = vec![
+            at("a", 1, 1),
+            at("b", 2, 2),
+            at("c", 3, 3),
+            at("d", 4, 5),
+            at("e", 6, 6),
+            at("f", 6, 8),
+            at("g", 9, 9),
+        ];
+        assert_eq!(
+            group_ids(&key_deletion_vector_merge_groups(vectors, &[3, 7])),
+            [vec!["a", "b"], vec!["d", "e"]]
+        );
+    }
+
+    #[test]
+    fn without_boundaries_one_group_holds_every_vector() {
+        let vectors = vec![at("a", 1, 1), at("b", 2, 5), at("c", 6, 6)];
+        assert_eq!(
+            group_ids(&key_deletion_vector_merge_groups(vectors, &[])),
+            [vec!["a", "b", "c"]]
+        );
     }
 }
