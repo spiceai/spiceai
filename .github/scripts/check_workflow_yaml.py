@@ -357,7 +357,7 @@ def check_ci_role_jobs(document: dict) -> list[str]:
         downloaded_if: list[str] = []
         for position, step in enumerate(steps, start=1):
             label = step.get("name") or f"step {position}"
-            if STORE_DOWNLOAD.search(str(step.get("run", ""))):
+            if STORE_DOWNLOAD.search(_script(step)):
                 downloaded_if = _conjuncts(step.get("if", "")) or []
                 if _step_after_downloads(steps, position).get("uses") != VERIFY_ACTION:
                     problems.append(
@@ -410,6 +410,11 @@ SHARED_BUILD_CACHES = ("$/.github/actions/setup-sccache", "spiceai/spiceio/.gith
 NEXTEST_RUN = re.compile(r"\bnextest\s+run\b")
 ARCHIVE_FILE = re.compile(r"--archive-file\b")
 LINE_CONTINUATION = re.compile(r"\\\n")
+
+
+def _script(step: dict) -> str:
+    """A step's `run:` as the shell reads it: a line that ends in a backslash goes on in the next."""
+    return LINE_CONTINUATION.sub("", str(step.get("run", "")))
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
 
@@ -487,7 +492,7 @@ STORE_TOOL_ACTIONS = tuple(
     f"$/.github/actions/{name}"
     for name in ("build-spicepod-validator", "build-spidapter", "build-testoperator", "build-tool", "setup-spicescript")
 )
-STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure)\s*\(")
+STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure)\s*\(", re.I)
 
 
 def _local_action(uses: object) -> str:
@@ -500,7 +505,7 @@ def _step_after_downloads(steps: list[dict], position: int) -> dict:
     same file: the store's again, or the run's own artifact. Empty when the job ends there."""
     rest = steps[position:]
     while rest and (
-        "actions/download-artifact" in str(rest[0].get("uses", "")) or STORE_DOWNLOAD.search(str(rest[0].get("run", "")))
+        "actions/download-artifact" in str(rest[0].get("uses", "")) or STORE_DOWNLOAD.search(_script(rest[0]))
     ):
         rest = rest[1:]
     return rest[0] if rest else {}
@@ -581,7 +586,7 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "verifying it, or builds it with the shared compiler cache, so keep the step off trunk with "
                     f"`{REF_IS_NOT_TRUNK}` in its `if:`, or take the tool in a job whose token cannot write the repository"
                 )
-            script = str(step.get("run", ""))
+            script = _script(step)
             if not STORE_DOWNLOAD.search(script) or off_trunk:
                 continue
             verify = _step_after_downloads(steps, position)
@@ -753,7 +758,7 @@ def _runs_a_test_archive(job: object) -> bool:
     for certain; such a job makes its archive in a step of its own."""
     return any(
         NEXTEST_RUN.search(script) and ARCHIVE_FILE.search(script)
-        for script in (LINE_CONTINUATION.sub("", str(step.get("run", ""))) for step in _steps(job))
+        for script in (_script(step) for step in _steps(job))
     )
 
 

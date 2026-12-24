@@ -1087,7 +1087,7 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         run = "      - name: Run\n        run: cargo nextest run --archive-file ./x.tar.zst\n"
         self.assertIn(run, self.DOC)
         prepare = "      - name: Prepare\n        run: mkdir -p out\n"
-        for condition in ("always()", "${{ !cancelled() }}", "failure() || success()", "inputs.mode == 'caller' && !cancelled()"):
+        for condition in ("always()", "${{ !cancelled() }}", "failure() || success()", "inputs.mode == 'caller' && !cancelled()", "Always()", "${{ !Cancelled() }}"):
             # Right after the verification, and with a step between them.
             for before in ("", prepare):
                 with self.subTest(run_if=condition, before=before):
@@ -1121,6 +1121,25 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
         report = "      - name: Report\n        if: always()\n        uses: actions/upload-artifact@v7\n"
         self.assertEqual(self.problems(text=self.DOC + report, verify=self.verify()), [])
         self.assertEqual(self.problems(text=self.DOC.replace(run, run.replace("        run:", "        if: inputs.mode == 'caller'\n        run:")), verify=self.verify()), [])
+
+    def test_a_download_written_over_continued_lines_is_a_download(self):
+        one_line = '        run: bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst\n'
+        self.assertIn(one_line, self.DOC)
+        for first in ("mc cp", "bash .github/scripts/mc_cp.sh", "mc cp --quiet"):
+            continued = (
+                f"        run: |\n          {first} \\\n"
+                '            "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" \\\n            ./x.tar.zst\n'
+            )
+            with self.subTest(first=first):
+                text = self.DOC.replace(one_line, continued)
+                found = self.problems(text=text)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("step `Download` downloads from the CI object store", found[0])
+                # The verification after it is found, and its file is still a word of the joined script.
+                self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+                # A second download written that way is passed over like any other, and the verification after it counts.
+                again = "      - name: Again\n" + continued
+                self.assertEqual(self.problems(text=text, between=again, verify=self.verify()), [])
 
     def test_a_scheduled_jobs_second_suite_can_satisfy_this_rule_and_suite_visibility(self):
         """A scheduled job's later suite has to survive an earlier suite's failure, and not the verification's."""
