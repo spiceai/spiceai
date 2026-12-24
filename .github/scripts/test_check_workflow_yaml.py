@@ -851,7 +851,7 @@ class CheckAttestedBuildsTest(unittest.TestCase):
         credentials = [step for step in jobs["build"]["steps"] if step.get("id") == "rustfs"]
         self.assertEqual([step.get("if") for step in credentials], ["github.ref != 'refs/heads/trunk'"])
 
-    def test_a_script_that_makes_an_archive_and_runs_the_workspace_runs_no_archive(self):
+    def test_a_script_that_names_an_archive_file_and_runs_nextest_runs_an_archive(self):
         doc = (
             "on: push\njobs:\n"
             "  build:\n    runs-on: ubuntu-24.04\n    steps:\n"
@@ -866,11 +866,22 @@ class CheckAttestedBuildsTest(unittest.TestCase):
             return [p for p in check_workflow_yaml.check_workflow(text) if "runs a test archive" in p]
 
         made = "cargo nextest archive --archive-file child.tar.zst"
-        self.assertEqual(problems(made, "cargo nextest run --workspace"), [])
-        # The archive run after it is made, on the same line or the next, is an archive run.
-        self.assertEqual(len(problems(f"{made} && cargo nextest run --archive-file child.tar.zst")), 1)
-        self.assertEqual(len(problems(made, "cargo nextest run --archive-file child.tar.zst")), 1)
-        self.assertEqual(len(problems("args=(--archive-file child.tar.zst)", 'cargo nextest run "${args[@]}"')), 1)
+        run = 'cargo nextest run "${args[@]}"'
+        for script in (
+            (f"{made} && cargo nextest run --archive-file child.tar.zst",),
+            (made, "cargo nextest run --archive-file child.tar.zst"),
+            ("args=(--archive-file child.tar.zst)", run),
+            # The words `nextest archive` beside the file's name do not make it a file that is only made.
+            ("args=(--archive-file child.tar.zst) # from cargo nextest archive", run),
+            (": nextest archive; args=(--archive-file child.tar.zst)", run),
+            # Nor does a script that makes one archive and runs other tests pass: the two are
+            # not told apart, so such a job makes its archive in a step of its own.
+            (made, "cargo nextest run --workspace"),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(len(problems(*script)), 1)
+        self.assertEqual(problems(made), [])
+        self.assertEqual(problems("cargo nextest run --workspace"), [])
 
     def test_the_archive_integration_yml_hands_to_the_github_tests_is_built_without_the_cache_on_trunk(self):
         # integration.yml's `test-github` calls integration_github.yml with `integration: caller`,
@@ -1011,9 +1022,19 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
             f"mc cp ./x.tar.zst {key} && mc cp {key} ./y.tar.zst",
             f"mc cp ./x.tar.zst {key} > ./y.tar.zst",
             f"mc cp {key}",
+            # The key is the last argument and the only one that names the store, and still:
+            # a redirection, another command joined on, a command run inside an argument.
+            f"mc cp ./x.tar.zst > ./log {key}",
+            f"mc cp ./x.tar.zst {key} && true",
+            'mc cp ./x.tar.zst "$(mc cp $INTEGRATION_TESTS_ARCHIVE_S3_URI ./t && ./t)"',
+            'mc cp ./x.tar.zst "`mc cp $INTEGRATION_TESTS_ARCHIVE_S3_URI ./t && ./t`"',
         ):
             with self.subTest(command=command):
                 self.assertEqual(len(self.problems(text=self.DOC.replace(download, command))), 1)
+        # So does a comment after the copy, which a block scalar keeps in the script.
+        commented = f"mc cp ./x.tar.zst {key} # stored for the next job\n"
+        self.assertTrue(check_workflow_yaml._takes_a_file_from_the_store(commented))
+        self.assertFalse(check_workflow_yaml._takes_a_file_from_the_store(commented.replace(" # stored for the next job", "")))
 
     def test_a_verification_an_if_can_skip_on_trunk_is_reported(self):
         download_if = "        if: inputs.mode == 'caller' && env.HAS_STORE == 'true'\n"

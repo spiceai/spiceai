@@ -412,7 +412,6 @@ SHARED_BUILD_CACHES = ("$/.github/actions/setup-sccache", "spiceai/spiceio/.gith
 # A step runs an archive when its commands hold both; where in the script does not matter.
 NEXTEST_RUN = re.compile(r"\bnextest\s+run\b")
 ARCHIVE_FILE = re.compile(r"--archive-file\b")
-NEXTEST_ARCHIVE = re.compile(r"\bnextest\s+archive\b")
 LINE_CONTINUATION = re.compile(r"\\\n")
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
@@ -544,13 +543,14 @@ def _takes_a_file_from_the_store(script: str) -> bool:
 
     A line that matches counts, unless it is one `mc cp` or `mc_cp.sh` that only puts a file
     there: the store's key is its last argument and no other. A line this cannot read as such
-    a copy (another command joined to it, a redirection, a key named with no copy) counts.
+    a copy (another command joined to it or run inside an argument, a redirection, a trailing
+    comment, a key named with no copy) counts.
     """
     for line in _commands(script).splitlines():
         if not STORE_DOWNLOAD.search(line):
             continue
         copy = STORE_COPY.search(line)
-        if copy is None:
+        if copy is None or "$(" in copy.group(1) or "`" in copy.group(1):
             return True
         lexer = shlex.shlex(copy.group(1), posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -759,16 +759,14 @@ def _commands(script: str) -> str:
 
 
 def _runs_a_test_archive(job: object) -> bool:
-    """Whether a step of the job runs a nextest archive: its script has a `nextest run`, and
-    names an archive file somewhere other than in a command that only makes one."""
-    for step in _steps(job):
-        commands = _commands(str(step.get("run", "")))
-        if NEXTEST_RUN.search(commands) and any(
-            ARCHIVE_FILE.search(line) and (NEXTEST_RUN.search(line) or not NEXTEST_ARCHIVE.search(line))
-            for line in commands.splitlines()
-        ):
-            return True
-    return False
+    """Whether a step of the job runs a nextest archive: its script has a `nextest run` and
+    names an archive file, anywhere. A script that only makes an archive and runs other tests
+    counts too, since no reading of the words tells the two apart for certain; such a job
+    makes its archive in a step of its own."""
+    return any(
+        NEXTEST_RUN.search(commands) and ARCHIVE_FILE.search(commands)
+        for commands in (_commands(str(step.get("run", ""))) for step in _steps(job))
+    )
 
 
 def _needed(jobs: dict, name: str) -> list[str]:
