@@ -4698,6 +4698,111 @@ async fn a_full_rewrite_commits_while_an_inline_flush_is_open() {
     .await;
 }
 
+/// A query that arrives while a change batch is partly visible reads the table
+/// as it was captured before the batch, until a compaction committed in place
+/// changes the table's files under the same snapshot id. From then on the
+/// capture names files the commit replaced, so a query waits for the batch to
+/// be wholly visible instead of reading it, and then reads every row once from
+/// the files the commit left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_committed_in_place_stops_queries_reading_a_capture_from_before_a_batch() {
+    const NAME: &str = "in_place_commit_beside_a_batch_capture";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let source = provider.get_current_snapshot_id();
+    let files_before = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the current snapshot")
+        .len();
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        (files_before, ids_served(&provider).await),
+        (4, Ok(expected.clone())),
+        "premise: (files the snapshot names, rows served before the batch)"
+    );
+
+    // What the change sink does before the first part of a batch with several
+    // parts becomes visible.
+    let before = provider.capture_before_batch().await;
+    assert!(
+        before.is_some(),
+        "premise: the table was queried, so it is captured before the batch"
+    );
+    let batch = provider.show_batch_whole(before).await;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), ids_served(&provider))
+        .await
+        .map_err(|_| "waited for the batch".to_string());
+    assert_eq!(
+        read,
+        Ok(Ok(expected.clone())),
+        "premise: while the batch is partly visible, a query reads the capture at once"
+    );
+
+    let compacted = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        rewrite_the_first_two_files(&provider),
+    )
+    .await
+    .expect("the pass does not wait for the batch")
+    .map_err(|error| error.to_string());
+    let files_after = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the current snapshot")
+        .len();
+    assert_eq!(
+        (
+            compacted,
+            provider.get_current_snapshot_id() == source,
+            files_after
+        ),
+        (Ok(true), true, 3),
+        "premise: (the pass committed, in place, files the snapshot names: its output and the \
+         two it left)"
+    );
+
+    let mut querying = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move { ids_served(&provider).await }
+    });
+    let read_the_capture =
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut querying).await;
+    assert!(
+        read_the_capture.is_err(),
+        "a query after the in-place commit read the capture from before it: {read_the_capture:?}"
+    );
+    drop(batch);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(30), querying)
+        .await
+        .expect("the query ends once the batch is wholly visible")
+        .expect("the query's task");
+    assert_eq!(
+        after,
+        Ok(expected),
+        "every row once, from the files the in-place commit left"
+    );
+}
+
 /// What follows an inline flush that stops with its file written and
 /// unpublished, after a subset rewrite committed in place in the snapshot it
 /// wrote into.

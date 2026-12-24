@@ -359,7 +359,9 @@ impl NativeTextQuery {
         // The view pins the files it captured until it is dropped, after the
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
-        let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
+        let view = table
+            .scan_view_for_query(state, reuse, confirm_head)
+            .await?;
         table.text_query_gate.pass().await;
         let (live, runs) = self.live_files(&view, store).await?;
         let root = table

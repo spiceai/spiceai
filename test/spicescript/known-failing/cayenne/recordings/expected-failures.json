@@ -1294,5 +1294,39 @@
       "signature": "the query succeeded, but the script expected an error:",
       "group": "cayenne"
     }
+  ],
+  "cayenne-full-refresh-repeated-keys": [
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "default",
+      "key": "query: SELECT id, val FROM items ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"val\", row_number: 2, expected: \"\\\"-1\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "default",
+      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
+      "kind": "other",
+      "signature": "2 log problems in <path>",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "one-cpu",
+      "key": "query: SELECT id, val FROM items ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"val\", row_number: 2, expected: \"\\\"-1\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "one-cpu",
+      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
+      "kind": "other",
+      "signature": "2 log problems in <path>",
+      "group": "cayenne"
+    }
   ]
 }
