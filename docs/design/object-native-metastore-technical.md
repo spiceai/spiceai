@@ -1596,12 +1596,16 @@ input, and the pass has no delete to check or retire:
   has replaced the snapshot by then, and the publish only expires its listing.
 - *It leaves its record for a write's commit to carry.* The log commits one record at a
   time, so a commit of the pass's own makes a write that arrives meanwhile wait for one
-  more round trip. The pass buffers its record and waits up to a second for another
-  commit of the dataset to take it, then commits it itself. Until then a write whose own
+  more round trip. When a write ran beside the pass, it buffers its record and waits up to
+  a second for another commit of the dataset to take it, then commits it itself; with no
+  write beside it, it commits at once. Until then a write whose own
   changes have committed acknowledges without waiting for that record or beginning a
   commit for it, since nothing it acknowledges depends on it; a write still waiting for
   its own commit carries the record along. A table without a primary key
-  holds its writers, so no such commit can come and the pass commits at once.
+  holds its writers, so no such commit can come and the pass commits at once. Model:
+  `commit-joining-ordered-3-exhaust` holds; `commit-joining-marks-scope-2-exhaust` (a pass
+  run in a write's scope lets that write's change join as well) finds a write acknowledged
+  before its change commits.
 
 A table with a primary key that holds position deletes does not compact in place:
 its key tombstones and position deletes cannot be retired apart.

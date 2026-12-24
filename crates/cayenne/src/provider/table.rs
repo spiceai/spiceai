@@ -4287,6 +4287,9 @@ pub struct CayenneTableProvider {
     /// scan in between. Consumed on first fire.
     #[cfg(test)]
     test_in_place_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only: replaces [`IN_PLACE_COMMIT_JOINS_FOR`].
+    #[cfg(test)]
+    test_in_place_commit_joins_for: Arc<ParkingMutex<Option<Duration>>>,
     /// Test-only seam fired after a compaction committed in place passed its
     /// own checks, with writers held on a table with no primary key, and before
     /// it buffers its record, so a test can commit another writer's change the
@@ -7230,6 +7233,9 @@ impl MemTierCheckpointGuards {
 /// ([`CayenneTableProvider::commit_subset_rewrite_in_place`]).
 struct SubsetInPlace<'a> {
     pass_start: Instant,
+    /// The table's write turnover when the pass started
+    /// ([`super::hand_over::WriteAdmission::turnover`]).
+    write_turnover: u64,
     candidate: &'a CompactionCandidate<&'a str>,
     files: &'a [(String, u64)],
     source_snapshot_id: &'a str,
@@ -7739,7 +7745,8 @@ const ORPHAN_DV_SWEEP_MAX_BATCH: usize = 4096;
 /// write's commit to carry before it commits the record itself. The dataset
 /// commits one record at a time, so a commit of its own makes a write that
 /// arrives meanwhile wait for one more round trip to the store. The pass holds
-/// nothing a write or scan needs while it waits.
+/// nothing a write or scan needs while it waits, and waits only when a write ran
+/// beside it.
 const IN_PLACE_COMMIT_JOINS_FOR: Duration = Duration::from_secs(1);
 
 /// State of a coalesced background task — the orphaned-DV sweep
@@ -18357,6 +18364,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_in_place_committed_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_in_place_commit_joins_for: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_in_place_before_buffer_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
@@ -21553,6 +21562,8 @@ impl CayenneTableProvider {
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
             test_in_place_committed_hook: Arc::clone(&self.test_in_place_committed_hook),
+            #[cfg(test)]
+            test_in_place_commit_joins_for: Arc::clone(&self.test_in_place_commit_joins_for),
             #[cfg(test)]
             test_in_place_before_buffer_hook: Arc::clone(&self.test_in_place_before_buffer_hook),
             #[cfg(test)]
@@ -32222,6 +32233,7 @@ impl CayenneTableProvider {
         credits_seen: usize,
     ) -> Result<bool> {
         let pass_start = Instant::now();
+        let write_turnover = self.write_admission.turnover();
         #[cfg(test)]
         if self.test_fail_subset_rewrite.load(Ordering::Acquire) {
             // Shaped like a sort that ran out of memory: DataFusion wraps the
@@ -32679,6 +32691,7 @@ impl CayenneTableProvider {
             return self
                 .commit_subset_rewrite_in_place(SubsetInPlace {
                     pass_start,
+                    write_turnover,
                     candidate,
                     files,
                     source_snapshot_id,
@@ -33194,6 +33207,7 @@ impl CayenneTableProvider {
     async fn commit_subset_rewrite_in_place(&self, pass: SubsetInPlace<'_>) -> Result<bool> {
         let SubsetInPlace {
             pass_start,
+            write_turnover,
             candidate,
             files,
             source_snapshot_id,
@@ -33480,6 +33494,14 @@ impl CayenneTableProvider {
         self.current_sorted_snapshot.store(Arc::new(None));
         let outcome = CommitOutcomeGuard::arm(self);
         let receipts = crate::catalog::CommitReceipts::separate();
+        // Without a write during the pass there is no commit to expect, and the wait
+        // would only hold back the maintenance queued behind this pass.
+        let joins = !append_only
+            && (self.write_admission.turnover() != write_turnover
+                || self.write_admission.writes_running() > 0);
+        let joins_for = IN_PLACE_COMMIT_JOINS_FOR;
+        #[cfg(test)]
+        let joins_for = (*self.test_in_place_commit_joins_for.lock()).unwrap_or(joins_for);
         // The commit runs in the scope that buffered the record, so the catalog
         // can tell the record from the changes of the writes beside it.
         let committed = receipts
@@ -33498,13 +33520,13 @@ impl CayenneTableProvider {
                         },
                     )
                     .await?;
-                if append_only {
-                    // A held writer cannot commit, so there is no commit to join.
-                    self.catalog.commit_pending_for(table_id).await
-                } else {
+                if joins {
                     self.catalog
-                        .commit_pending_for_joining(table_id, IN_PLACE_COMMIT_JOINS_FOR)
+                        .commit_pending_for_joining(table_id, joins_for)
                         .await
+                } else {
+                    // An append-only table's writers are held, so none can commit.
+                    self.catalog.commit_pending_for(table_id).await
                 }
             }))
             .await;

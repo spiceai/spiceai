@@ -545,8 +545,8 @@ other writers and conflict only with commits that touch its inputs. A
 compaction commits this way: `ReplaceFiles` swaps its inputs for its outputs in
 the current snapshot, appends commute with it, and it does not restate the
 table's other files. It holds a table's writers for the commit alone, and on a
-table with a primary key, whose deletes name keys rather than files, only their
-publishes.
+table with a primary key, whose deletes name keys rather than files, it holds
+neither writers nor scans through its commit.
 *Details:* [Compaction in place](object-native-metastore-technical.md#compaction-in-place).
 
 ## Data files

@@ -1806,15 +1806,66 @@ async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
     reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
 }
 
-/// How many commits the log of `provider`'s dataset has made.
-async fn last_commit(provider: &CayenneTableProvider) -> u64 {
+/// `provider`'s object-native catalog.
+fn native(provider: &CayenneTableProvider) -> &ObjectNativeCatalog {
     provider
         .catalog
         .as_any()
         .downcast_ref::<ObjectNativeCatalog>()
         .expect("an object-native catalog")
-        .test_last_commit(provider.table_id())
+}
+
+/// How many commits the log of `provider`'s dataset has made.
+async fn last_commit(provider: &CayenneTableProvider) -> u64 {
+    native(provider).test_last_commit(provider.table_id()).await
+}
+
+/// Runs a pass beside a write that buffers nothing, and `work` once the pass has
+/// left its record to join a commit for up to `joins_for`. Returns whether the
+/// pass committed, and what `work` returned.
+async fn pass_with_a_joining_record<T: Send + 'static>(
+    provider: &CayenneTableProvider,
+    joins_for: Duration,
+    work: impl FnOnce(CayenneTableProvider) -> futures::future::BoxFuture<'static, T> + Send + 'static,
+) -> (bool, T) {
+    *provider.test_in_place_commit_joins_for.lock() = Some(joins_for);
+    let writer = provider.clone_for_write();
+    let work = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !native(&writer).test_joining(writer.table_id()).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
+        .expect("the pass leaves its record to join");
+        work(writer).await
+    });
+    let committed = small_file_pass(provider, |racer| {
+        Box::pin(async move {
+            drop(racer.admit_write().expect("a write beside the pass"));
+        })
+    })
+    .await;
+    (committed, work.await.expect("the work beside the pass"))
+}
+
+/// Longer than any test takes, so a pass that waits this long to join a commit
+/// ends its wait only by joining one.
+const JOINS_UNTIL_CARRIED: Duration = Duration::from_secs(60);
+
+/// A table whose small-file pass merges two of its files in place.
+async fn picks_two(name: &'static str) -> Placed {
+    let shape = Shape {
+        picks_two: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with(name, shape).await;
+    placed
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    placed
 }
 
 /// A keyed table's pass leaves its record for the next write's commit to carry,
@@ -1822,57 +1873,26 @@ async fn last_commit(provider: &CayenneTableProvider) -> u64 {
 /// one commit carries both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
-    let shape = Shape {
-        picks_two: true,
-        ..Shape::default()
-    };
-    let placed = Placed::seeded_with("keyed_commit_joined", shape).await;
+    let placed = picks_two("keyed_commit_joined").await;
     let provider = &placed.provider;
-    provider
-        .flush_pending_maintenance()
-        .await
-        .expect("finish the seed's maintenance");
-    let committed = Arc::new(AtomicBool::new(false));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let racer = provider.clone_for_write();
-    let pass_committed = Arc::clone(&committed);
-    let upsert_tx = tx.clone();
-    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let first = pass_committed.load(Ordering::SeqCst);
-                upsert_row(&racer, 5, -5).await;
-                let _ = upsert_tx.send(("the pass committed before the upsert", u64::from(first)));
-            });
-        })
-    }));
     let before = last_commit(provider).await;
-    let at_commit = provider.clone_for_write();
-    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            committed.store(true, Ordering::SeqCst);
-            let _ = tx.send(("commits", last_commit(&at_commit).await - before));
+    let (committed, before_the_write) =
+        pass_with_a_joining_record(provider, JOINS_UNTIL_CARRIED, |writer| {
+            Box::pin(async move {
+                let commits = last_commit(&writer).await;
+                upsert_row(&writer, 5, -5).await;
+                commits
+            })
         })
-    }));
-    assert!(before > 0, "premise: the log's commits are counted");
-    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
-    let mut seen = Vec::new();
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-        .await
-        .expect("the pass and the upsert finish")
-    {
-        seen.push(event);
-    }
-    seen.sort_unstable();
+        .await;
+    assert!(committed);
     assert_eq!(
-        seen,
-        vec![("commits", 1), ("the pass committed before the upsert", 0)]
-    );
-    assert_eq!(
-        last_commit(provider).await - before,
-        1,
-        "the upsert made no commit beside the one that carried the pass's record"
+        (
+            before_the_write - before,
+            last_commit(provider).await - before
+        ),
+        (0, 1),
+        "(commits before the upsert, commits once both landed)"
     );
     let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     expected[5].1 = -5;
@@ -1881,72 +1901,118 @@ async fn a_keyed_pass_in_place_commits_with_the_write_that_follows_it() {
 
 /// A write whose own changes have committed acknowledges without waiting for the
 /// record a keyed table's pass left to join a commit, and begins no commit for
-/// it: acknowledgements that keep arriving leave the record to its pass, which
-/// commits it once no write has carried it.
+/// it. The pass commits the record itself once no write has carried it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_acknowledgement_does_not_commit_the_record_a_keyed_pass_left_to_join() {
-    let shape = Shape {
-        picks_two: true,
-        ..Shape::default()
-    };
-    let placed = Placed::seeded_with("keyed_commit_not_awaited", shape).await;
+    let placed = picks_two("keyed_commit_not_awaited").await;
     let provider = &placed.provider;
-    provider
-        .flush_pending_maintenance()
-        .await
-        .expect("finish the seed's maintenance");
     let source = provider.get_current_snapshot_id();
-    let committed = Arc::new(AtomicBool::new(false));
-    let acks = Arc::new(AtomicU64::new(0));
-    let buffered_at = Arc::new(parking_lot::Mutex::new(None));
     let before = last_commit(provider).await;
-    let writer = provider.clone_for_write();
-    let (stop, count, began) = (
-        Arc::clone(&committed),
-        Arc::clone(&acks),
-        Arc::clone(&buffered_at),
+    let (committed, acknowledged) =
+        pass_with_a_joining_record(provider, Duration::from_secs(5), |writer| {
+            Box::pin(async move {
+                writer
+                    .catalog
+                    .commit_pending_for(writer.table_id())
+                    .await
+                    .expect("acknowledge");
+                (
+                    last_commit(&writer).await,
+                    native(&writer).test_joining(writer.table_id()).await,
+                )
+            })
+        })
+        .await;
+    assert_eq!(
+        acknowledged,
+        (before, true),
+        "(commits once acknowledged, whether the pass's record was still joining)"
     );
-    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            *began.lock() = Some(std::time::Instant::now());
-            tokio::spawn(async move {
-                // Past the instant between the buffering and the wait to join.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                while !stop.load(Ordering::SeqCst) {
-                    writer
-                        .catalog
-                        .commit_pending_for(writer.table_id())
-                        .await
-                        .expect("acknowledge");
-                    // Counted only while the pass's record is still uncommitted.
-                    if last_commit(&writer).await == before {
-                        count.fetch_add(1, Ordering::SeqCst);
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            });
-        })
-    }));
-    let waited = Arc::new(parking_lot::Mutex::new(None));
-    let (done, pass_waited) = (Arc::clone(&committed), Arc::clone(&waited));
-    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            done.store(true, Ordering::SeqCst);
-            *pass_waited.lock() = buffered_at.lock().map(|at| at.elapsed());
-        })
-    }));
-    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert!(committed);
     assert_eq!(provider.get_current_snapshot_id(), source, "in place");
-    let waited = waited.lock().expect("the pass committed its record");
-    assert!(
-        waited >= super::super::IN_PLACE_COMMIT_JOINS_FOR,
-        "an acknowledgement committed the pass's record after {waited:?}"
-    );
-    assert!(
-        acks.load(Ordering::SeqCst) > 0,
-        "premise: writes acknowledged while the record was left to join"
+    assert_eq!(
+        last_commit(provider).await - before,
+        1,
+        "the pass committed its record itself"
     );
     reads_the_same_until_folded(&placed, &rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)).await;
+}
+
+/// A keyed table's pass with no write beside it commits at once: no commit is
+/// coming for its record to join, and maintenance queued behind it would wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_pass_with_no_write_beside_it_commits_at_once() {
+    let placed = picks_two("keyed_commit_alone").await;
+    let provider = &placed.provider;
+    *provider.test_in_place_commit_joins_for.lock() = Some(JOINS_UNTIL_CARRIED);
+    let before = last_commit(provider).await;
+    let committed = tokio::time::timeout(
+        JOINS_UNTIL_CARRIED / 2,
+        small_file_pass(provider, |_| Box::pin(async {})),
+    )
+    .await;
+    assert_eq!(
+        (committed.ok(), last_commit(provider).await - before),
+        (Some(true), 1)
+    );
+    reads_the_same_until_folded(&placed, &rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE)).await;
+}
+
+/// An overwrite that arrives while a keyed table's pass waits to join a commit
+/// carries the pass's record, which it applies after: the table holds only the
+/// overwrite's rows, there and after a reopen. The files the pass wrote were never
+/// live between two commits, so no commit retires them, and the orphan sweep
+/// deletes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_that_carries_a_keyed_passs_record_serves_only_its_rows() {
+    let placed = picks_two("keyed_overwrite_joining").await;
+    let provider = &placed.provider;
+    let before = last_commit(provider).await;
+    let source = provider.get_current_snapshot_id();
+    let (_, ()) = pass_with_a_joining_record(provider, JOINS_UNTIL_CARRIED, |writer| {
+        Box::pin(async move {
+            try_write(&writer, InsertOp::Overwrite, rows(1_000, 50))
+                .await
+                .expect("the overwrite commits");
+        })
+    })
+    .await;
+    assert_ne!(provider.get_current_snapshot_id(), source, "overwritten");
+    assert!(last_commit(provider).await > before, "premise: committed");
+    let expected = rows_in(1_000..1_050);
+    assert_eq!(sorted_rows(provider).await, expected);
+    let reopened = placed.reopen().await;
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
+    reopened.set_orphan_age_floor(Duration::ZERO);
+    let swept = reopened
+        .sweep_orphan_files_now()
+        .await
+        .expect("sweep the orphans");
+    assert!(
+        !swept.retired.is_empty(),
+        "premise: the pass's files were left to the sweep: {swept:?}"
+    );
+    reopened.reclaim_retired_snapshots_now().await;
+    let live: Vec<String> = reopened
+        .list_snapshot_files_with_sizes(&reopened.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .into_iter()
+        .map(|(name, _)| name.rsplit('/').next().unwrap_or_default().to_string())
+        .collect();
+    let mut stored: Vec<String> =
+        futures::TryStreamExt::try_collect::<Vec<_>>(placed.bucket.list(None))
+            .await
+            .expect("list the bucket")
+            .into_iter()
+            .filter_map(|object| object.location.filename().map(str::to_string))
+            .filter(|name| name.ends_with(".vortex"))
+            .collect();
+    stored.sort_unstable();
+    let mut live = live;
+    live.sort_unstable();
+    assert_eq!(stored, live, "only the overwrite's files are left");
+    assert_eq!(sorted_rows(&reopened).await, expected, "after the sweep");
 }
 
 /// A query that arrives while a change batch is partly visible reads the table as
@@ -4099,20 +4165,12 @@ async fn cancelled_delete_commit_then_writes(
 }
 
 /// A keyed table's pass run inside a caller's deferred scope lets only its own
-/// record join a commit. The caller's change, buffered before the pass's record, is
-/// still what an acknowledgement outside the scope waits for.
+/// record join a commit. The caller's change, buffered before the pass's record,
+/// is still what an acknowledgement outside the scope waits for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
-    let shape = Shape {
-        picks_two: true,
-        ..Shape::default()
-    };
-    let placed = Placed::seeded_with("keyed_commit_nested", shape).await;
+    let placed = picks_two("keyed_commit_nested").await;
     let provider = &placed.provider;
-    provider
-        .flush_pending_maintenance()
-        .await
-        .expect("finish the seed's maintenance");
     let (tx, rx) = tokio::sync::oneshot::channel();
     let writer = provider.clone_for_write();
     *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
@@ -4126,26 +4184,27 @@ async fn a_keyed_pass_in_a_deferred_scope_leaves_the_scopes_change_awaited() {
             let _ = tx.send(last_commit(&writer).await);
         })
     }));
-    let other = provider.clone_for_write();
-    // Spawned, so it acknowledges outside the caller's scope.
-    let acks = tokio::spawn(async move {
-        let before = rx.await.expect("the pass reached its commit");
-        // Past the instant between the buffering and the wait to join.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let buffered = last_commit(&other).await - before;
-        other
-            .catalog
-            .commit_pending_for(other.table_id())
-            .await
-            .expect("acknowledge");
-        (buffered, last_commit(&other).await - before)
-    });
-    assert!(
-        crate::catalog::with_deferred_commits(small_file_pass(provider, |_| Box::pin(async {})))
-            .await
-    );
+    // The work is spawned, so it acknowledges outside the caller's scope.
+    let (committed, commits) = crate::catalog::with_deferred_commits(pass_with_a_joining_record(
+        provider,
+        Duration::from_secs(5),
+        |other| {
+            Box::pin(async move {
+                let before = rx.await.expect("the pass reached its commit");
+                let buffered = last_commit(&other).await - before;
+                other
+                    .catalog
+                    .commit_pending_for(other.table_id())
+                    .await
+                    .expect("acknowledge");
+                (buffered, last_commit(&other).await - before)
+            })
+        },
+    ))
+    .await;
+    assert!(committed);
     assert_eq!(
-        acks.await.expect("the acknowledgement finishes"),
+        commits,
         (0, 1),
         "(commits before the acknowledgement, commits once it returned)"
     );

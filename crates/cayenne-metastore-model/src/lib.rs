@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 mod action_compatibility;
 mod checkpoint_pages;
+mod commit_joining;
 mod commits;
 mod concurrent;
 mod core;
@@ -2451,6 +2452,22 @@ pub fn runs() -> Vec<Run> {
             failure: "a reader sees the key exactly once",
         },
         Run {
+            name: "commit-joining-ordered-3-exhaust",
+            family: "commit-joining",
+            mode: "ordered",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "commit-joining-marks-scope-2-exhaust",
+            family: "commit-joining",
+            mode: "marks-scope",
+            bound: 2,
+            seed: None,
+            failure: "an acknowledged write and all it was applied on have committed",
+        },
+        Run {
             name: "group-commit-buffered-reads-4-exhaust",
             family: "group-commit",
             mode: "buffered-reads",
@@ -4533,6 +4550,13 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "a resent replace is refused after its first copy landed",
             )
             | (
+                "commit-joining",
+                "a write's commit carries the record"
+                | "the record commits alone"
+                | "a cancelled pass's record commits"
+                | "a write acknowledges while the record is still joining",
+            )
+            | (
                 "replace-in-place-keyed",
                 "a pass lands over an append committed after its capture"
                 | "a pass lands over a delete of a row its output holds"
@@ -4950,6 +4974,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
         "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
+        "commit-joining" => v.visit(commit_joining::Protocol::new(r.mode, r.bound), r, None),
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
@@ -5297,9 +5322,10 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 17] = [
+    const TEXT_ONLY: [&str; 18] = [
         "action-compatibility",
         "checkpoint-pages",
+        "commit-joining",
         "group-commit",
         "publisher",
         "publisher-conflicts",

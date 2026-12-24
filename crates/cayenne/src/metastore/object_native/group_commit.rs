@@ -365,6 +365,15 @@ impl Inner {
 }
 
 impl Domain {
+    #[cfg(test)]
+    pub(super) async fn test_joining(&self) -> bool {
+        let inner = self.inner.take().await;
+        inner
+            .joining
+            .keys()
+            .any(|id| inner.outcomes.outcome(*id).is_none())
+    }
+
     /// Commit the changes due for `table` (every change when `None`), joining
     /// the commit in flight or the next one instead of committing alone.
     /// Returns once every change it waits for, of those due when it was called,

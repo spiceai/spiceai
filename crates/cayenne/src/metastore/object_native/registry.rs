@@ -1902,6 +1902,13 @@ impl ObjectNativeCatalog {
             .map_or(0, |(commit, _)| *commit)
     }
 
+    /// Whether a change buffered on `table_id`'s dataset log is waiting to join
+    /// another change's commit.
+    #[cfg(test)]
+    pub(crate) async fn test_joining(&self, table_id: &str) -> bool {
+        self.for_table(table_id).test_joining().await
+    }
+
     /// Status of the copy's served state. The caller holds the publication
     /// read lock through the provider reload so it uses this same revision.
     pub(crate) async fn published_late_arrival_commits(
