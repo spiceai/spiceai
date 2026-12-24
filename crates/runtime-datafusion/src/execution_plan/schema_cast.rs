@@ -546,6 +546,11 @@ impl ExecutionPlan for SchemaCastScanExec {
         }))
     }
 
+    #[expect(deprecated)]
+    fn supports_limit_pushdown(&self) -> bool {
+        self.input.supports_limit_pushdown()
+    }
+
     // Allow optimizer to push limits through to inputs
     fn limit_behavior(&self) -> LimitBehavior {
         util::execution_plan::wrapper_limit_behavior(&self.input)
@@ -698,11 +703,13 @@ mod tests {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::logical_expr::TableProviderFilterPushDown;
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
     use datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::expressions::col as physical_col;
     use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::limit::GlobalLimitExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -2376,5 +2383,71 @@ mod tests {
             ],
             &batches
         );
+    }
+
+    /// Rows a plan returns, in order.
+    async fn ids(plan: Arc<dyn ExecutionPlan>) -> Vec<i64> {
+        let batches = datafusion::physical_plan::collect(plan, SessionContext::new().task_ctx())
+            .await
+            .expect("the plan runs");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an Int64 column")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    /// A limit above the cast and one below it are both applied, whichever is
+    /// tighter and whichever skips rows. The expected rows are slices of the input.
+    #[tokio::test]
+    async fn limits_on_both_sides_of_the_cast_are_both_applied() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let values: Vec<i64> = (0..20).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(values.clone()))],
+        )
+        .expect("a valid batch");
+
+        for (outer, inner) in [
+            ((0, Some(2)), (0, Some(10))),
+            ((0, Some(10)), (0, Some(2))),
+            ((3, Some(4)), (0, Some(5))),
+            ((1, Some(2)), (4, Some(10))),
+            ((2, None), (3, Some(6))),
+        ] {
+            let source: Arc<dyn ExecutionPlan> =
+                MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], Arc::clone(&schema), None)
+                    .expect("a memory scan");
+            let below = Arc::new(GlobalLimitExec::new(source, inner.0, inner.1));
+            let cast = Arc::new(SchemaCastScanExec::new(below, Arc::clone(&schema)));
+            let plan: Arc<dyn ExecutionPlan> =
+                Arc::new(GlobalLimitExec::new(cast, outer.0, outer.1));
+
+            let expected: Vec<i64> = values
+                .iter()
+                .skip(inner.0)
+                .take(inner.1.unwrap_or(usize::MAX))
+                .skip(outer.0)
+                .take(outer.1.unwrap_or(usize::MAX))
+                .copied()
+                .collect();
+            let optimized = LimitPushdown::new()
+                .optimize(plan, &datafusion::config::ConfigOptions::new())
+                .expect("the rule runs");
+            assert_eq!(
+                ids(Arc::clone(&optimized)).await,
+                expected,
+                "outer {outer:?} over inner {inner:?}:\n{}",
+                displayable(optimized.as_ref()).indent(true)
+            );
+        }
     }
 }

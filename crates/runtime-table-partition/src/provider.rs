@@ -358,6 +358,11 @@ impl TableProvider for PartitionTableProvider {
         TableType::Base
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -1021,6 +1026,11 @@ impl ExecutionPlan for PartitionedUnionExec {
         args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>, DataFusionError> {
         self.inner_union.statistics_from_inputs(input_stats, args)
+    }
+
+    #[expect(deprecated)]
+    fn supports_limit_pushdown(&self) -> bool {
+        self.inner_union.supports_limit_pushdown()
     }
 
     fn limit_behavior(&self) -> LimitBehavior {

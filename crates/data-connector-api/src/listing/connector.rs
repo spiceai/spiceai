@@ -640,6 +640,11 @@ impl TableProvider for LocationPruningListingTable {
         self.inner.get_table_definition()
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&datafusion_expr::Expr],

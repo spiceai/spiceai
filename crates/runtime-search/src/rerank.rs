@@ -654,6 +654,11 @@ impl RerankTableFunc {
 }
 
 impl TableFunctionImpl for RerankTableFunc {
+    /// A model scores the rows, so two calls can order them differently.
+    fn volatility(&self) -> Volatility {
+        Volatility::Volatile
+    }
+
     /// Reranks once for each row of a `LATERAL` input whose arguments read its columns, as in
     /// `rerank(docs, query => q.term, ...)`. A nested search call takes literal arguments only.
     /// A row with a NULL argument gives no rows.
@@ -881,6 +886,11 @@ impl TableProvider for RerankUDTFProvider {
 
     fn table_type(&self) -> TableType {
         TableType::Temporary
+    }
+
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
     }
 
     fn supports_filters_pushdown(

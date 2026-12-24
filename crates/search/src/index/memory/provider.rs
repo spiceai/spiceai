@@ -98,6 +98,11 @@ impl TableProvider for MemoryVectorListTable {
         None
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -328,6 +333,11 @@ impl TableProvider for MemoryVectorQueryTable {
 
     fn get_column_default(&self, _column: &str) -> Option<&Expr> {
         None
+    }
+
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
     }
 
     fn supports_filters_pushdown(

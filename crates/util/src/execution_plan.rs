@@ -25,15 +25,15 @@ use datafusion::physical_plan::execution_plan::LimitBehavior;
 /// partition for partition.
 ///
 /// A limit moves past the wrapper when `input` takes one in turn, and stays above the wrapper when
-/// it would stop at `input` anyway.
+/// it would stop at `input` anyway. Over a limit node it always moves: the wrapper reports that
+/// node's fetch as its own but cannot tighten it, so a limit that stopped here would be dropped.
 #[must_use]
 pub fn wrapper_limit_behavior(input: &Arc<dyn ExecutionPlan>) -> LimitBehavior {
     match input.limit_behavior() {
-        LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput | LimitBehavior::Merge => {
-            LimitBehavior::MoveToInput
-        }
-        LimitBehavior::Stops | LimitBehavior::Limit { .. } | LimitBehavior::Window(_) => {
-            LimitBehavior::Stops
-        }
+        LimitBehavior::CopyToChildren
+        | LimitBehavior::MoveToInput
+        | LimitBehavior::Merge
+        | LimitBehavior::Limit { .. } => LimitBehavior::MoveToInput,
+        LimitBehavior::Stops | LimitBehavior::Window(_) => LimitBehavior::Stops,
     }
 }

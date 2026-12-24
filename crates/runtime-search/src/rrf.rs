@@ -1302,6 +1302,10 @@ impl ScalarUDFImpl for ReciprocalRankFusion {
 }
 
 impl TableFunctionImpl for ReciprocalRankFusion {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     /// Runs the fusion once for each row of a `LATERAL` input whose options read its
     /// columns. The nested search calls take literal arguments only: `DataFusion` evaluates
     /// an input-dependent argument for each row, and a search call is not an expression it
@@ -1348,6 +1352,11 @@ impl TableProvider for ReciprocalRankFusion {
 
     fn table_type(&self) -> TableType {
         TableType::Temporary
+    }
+
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
     }
 
     fn supports_filters_pushdown(

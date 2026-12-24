@@ -32,7 +32,8 @@ use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortE
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execute_stream;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, check_default_invariants,
+    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, LimitBehavior,
+    check_default_invariants,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -888,6 +889,10 @@ impl ExecutionPlan for StreamingExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::Stops
     }
 
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

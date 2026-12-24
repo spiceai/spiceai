@@ -513,6 +513,10 @@ impl ExecutionPlan for IndexerExec {
         self.with_children(children)
     }
 
+    fn supports_limit_pushdown(&self) -> bool {
+        true
+    }
+
     // Allow optimizer to push limits through to inputs
     fn limit_behavior(&self) -> LimitBehavior {
         LimitBehavior::MoveToInput

@@ -296,6 +296,11 @@ impl TableProvider for S3SingleFileCached {
         self.inner.table_type()
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],

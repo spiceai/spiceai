@@ -380,6 +380,11 @@ impl ExecutionPlan for BytesProcessedExec {
         })
     }
 
+    #[expect(deprecated)]
+    fn supports_limit_pushdown(&self) -> bool {
+        self.input_exec.supports_limit_pushdown()
+    }
+
     // Allow optimizer to push limits through to inputs
     fn limit_behavior(&self) -> LimitBehavior {
         util::execution_plan::wrapper_limit_behavior(&self.input_exec)
