@@ -6276,10 +6276,21 @@ impl DataFusion {
         // under `refresh_mode: full` (`allow_recreate`). Anything the in-place policy did
         // not evolve falls back to snapshot + drop + recreate with the new schema (under
         // `block`, this is `file_update`'s today's-behavior-verbatim contract).
-        if allow_recreate
-            && let Some(diff) =
-                arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
-        {
+        //
+        // A changed type parameter (a vector's length, a decimal's scale) counts only when a
+        // full refresh reloads every row. The other modes can hold rows the source no longer
+        // has, or resume a change stream from a saved position the drop does not clear, so a
+        // rebuild would lose rows the table can still serve.
+        let difference = if refresh_mode == RefreshMode::Full {
+            arrow_tools::schema::stored_schema_difference(
+                &comparison_schema,
+                refresh_schema,
+                accelerator.type_rewrite_rules(),
+            )
+        } else {
+            arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
+        };
+        if allow_recreate && let Some(diff) = difference {
             refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
             let trigger = if is_file_update {
@@ -9284,7 +9295,9 @@ pub(crate) const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 /// it too. The task belongs to the table: while the table still serves the
 /// wrong role or still needs reopening, because a reload failed (its source
 /// could not be reached, say), it asks again, and a reload that replaces the
-/// table ends it.
+/// table ends it. A reload also ends it when it stops the table's tasks and then
+/// cannot open the replacement; the handler of these requests then tries again
+/// itself ([`crate::Runtime::reload_on_writer_changes`]).
 async fn watch_writer_role<T: Clone>(
     mut role: data_accelerator_api::WriterRole,
     built_as_writer: bool,

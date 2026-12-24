@@ -904,6 +904,7 @@ fn chat_completion_errors_keep_their_kind() {
         api_error("not_found_error"),
         api_error("rate_limit_exceeded"),
         api_error("insufficient_quota"),
+        api_error("service_unavailable"),
         api_error("server_is_on_fire"),
         gemini_error(OpenAIError::InvalidArgument("bad".to_string())),
         gemini_error(OpenAIError::StreamError(Box::new(
@@ -923,6 +924,7 @@ fn chat_completion_errors_keep_their_kind() {
             (404, "NOT_FOUND"),
             (429, "RESOURCE_EXHAUSTED"),
             (429, "RESOURCE_EXHAUSTED"),
+            (503, "UNAVAILABLE"),
             (500, "INTERNAL"),
             (400, "INVALID_ARGUMENT"),
             (503, "UNAVAILABLE"),
