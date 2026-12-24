@@ -1062,7 +1062,6 @@ impl Inner {
                 runs = upload.runs,
                 index_reads = upload.index_reads,
                 cached_index_pages = upload.cached_index_pages,
-                floor_object_bytes = upload.floor_object_bytes,
                 checkpoint_bytes = upload.checkpoint_bytes,
                 encode_us = upload.encode_us,
                 floor_us = upload.floor_us,

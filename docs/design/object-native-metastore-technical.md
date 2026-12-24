@@ -787,10 +787,8 @@ local directory syncs each file) never queues one write per page.
   given without bytes that the floor does not use fails the upload. The writer
   reads the index of each object the floor lists, checked against its digest,
   to match pages. It keeps the indexes of the objects its last checkpoint
-  lists, and the checkpoint it last landed, so in the steady state it reads
-  no checkpoint object but the pages it writes again; a writer that takes a
-  log over reads the floor's object whole once, to check it against the
-  head's digest, and each other index once, with one ranged read.
+  lists, so in the steady state it reads only the floor's object; a writer
+  that takes a log over reads each other index once, with one ranged read.
 - **Sparse objects are written again.** A checkpoint that would use fewer than
   half of an older object's pages (the bitmap's cardinality against the
   index's length) or pages holding fewer than half its page bytes, so a reader
