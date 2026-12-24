@@ -15,7 +15,7 @@ limitations under the License.
 */
 #![allow(clippy::missing_errors_doc)]
 use async_openai::config::Config;
-use async_openai::error::{ApiError, OpenAIError};
+use async_openai::error::{ApiError, OpenAIError, WrappedError};
 use bytes::Bytes;
 use cache::CacheProvider;
 use cache::result::embeddings::CachedEmbeddingResult;
@@ -55,6 +55,9 @@ pub const DEFAULT_EMBEDDING_MODEL: &str = TEXT_EMBED_3_SMALL;
 /// with HTTP 429, but with the code `insufficient_quota`, and waiting does not clear that.
 const RATE_LIMIT_EXCEEDED: &str = "rate_limit_exceeded";
 
+/// The error type of a request that is itself at fault.
+const INVALID_REQUEST: &str = "invalid_request_error";
+
 fn default_retry_strategy() -> FibonacciBackoff {
     FibonacciBackoffBuilder::new().max_retries(Some(10)).build()
 }
@@ -89,7 +92,7 @@ impl<C: Config + Clone> OpenaiEmbed<C> {
     ///
     /// The retry policy ([`is_retriable_error`]) retries a refusal that `async-openai` cannot read or
     /// that has no error code, and not one with a code it does not list. So [`read_invalid_request`]
-    /// gives a code to a request the endpoint will never accept, and this leaves every other error
+    /// gives a code to a refusal of the texts themselves, and this leaves every other error
     /// body to `async-openai` instead of reading it as a chat model does.
     #[must_use]
     pub fn new(mut inner: Openai<C>, rate_controller: Option<Arc<RateController>>) -> Self {
@@ -327,17 +330,21 @@ fn vectors_in_input_order(data: Vec<Embedding>) -> EmbedResult<Vec<Vec<f32>>> {
     Ok(ordered.into_iter().flatten().collect())
 }
 
-/// Reads the refusal of a request for what it asks, with the HTTP status as its `code` when it has
-/// none. `OpenAI` sends no `code` for a text over the model's context length.
+/// Reads the refusal of the texts themselves, with the HTTP status as its `code` when it has none.
+/// `OpenAI` sends no `code` for a text over the model's context length.
 ///
-/// Sending the same texts again cannot succeed. A 401, 403 or 404 is about the key or the route
-/// instead: a model loads only once its endpoint has answered, so those can be a key being rotated
-/// or a server being replaced, and are left to the retry policy.
+/// The endpoint refuses the same texts every time, so the retry policy must not send them again. Any
+/// other refusal is left to it, because a key being rotated or a server being replaced can clear.
+/// A 400 can be one of those: some servers with the `OpenAI` API answer 400 for a key they do not
+/// accept, so a 400 is about the texts only when the endpoint names it an invalid request.
 fn read_invalid_request(status: StatusCode, body: &[u8]) -> Option<ApiError> {
-    if !matches!(
-        status,
-        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
-    ) {
+    let about_the_texts = match status {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY => true,
+        StatusCode::BAD_REQUEST => serde_json::from_slice::<WrappedError>(body)
+            .is_ok_and(|wrapped| wrapped.error.r#type.as_deref() == Some(INVALID_REQUEST)),
+        _ => false,
+    };
+    if !about_the_texts {
         return None;
     }
     let mut error = crate::error_body::read_refusal(status, body)?;

@@ -256,8 +256,8 @@ async fn embed_after(status: u16, body: &str, requests: u64) -> Result<Vec<Vec<f
         .map_err(|error| error.to_string())
 }
 
-/// An endpoint that refuses the texts themselves is asked once, whatever shape the refusal has. The
-/// first body is how `OpenAI` refuses a text over the model's context length, without a `code`.
+/// An endpoint that refuses the texts themselves is asked once. The first body is how `OpenAI`
+/// refuses a text over the model's context length, without a `code`.
 #[tokio::test]
 async fn an_embedding_does_not_retry_an_invalid_request() {
     for (status, body, message) in [
@@ -271,7 +271,6 @@ async fn an_embedding_does_not_retry_an_invalid_request() {
             r#"{"error":{"message":"too long","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
             "(code: context_length_exceeded)",
         ),
-        (400, r#"{"message":"empty text"}"#, "empty text"),
         (413, "<html>Request Entity Too Large</html>", "Too Large"),
         (422, "", "HTTP 422"),
     ] {
@@ -283,7 +282,7 @@ async fn an_embedding_does_not_retry_an_invalid_request() {
 }
 
 /// An endpoint that may accept the same texts later is asked again. That includes a key it does not
-/// accept yet and a route it does not serve yet.
+/// accept yet, which some servers answer with a 400, and a route it does not serve yet.
 #[tokio::test]
 async fn an_embedding_retries_a_refusal_that_can_clear() {
     for (status, body) in [
@@ -299,6 +298,11 @@ async fn an_embedding_retries_a_refusal_that_can_clear() {
             401,
             r#"{"error":{"message":"bad key","type":"invalid_request_error","code":null}}"#,
         ),
+        (
+            400,
+            r#"{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}"#,
+        ),
+        (400, r#"{"error":{"message":"bad key"}}"#),
         (403, "Forbidden"),
         (404, "<html>404 Not Found</html>"),
         (408, "timed out"),
