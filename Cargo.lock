@@ -4460,6 +4460,7 @@ dependencies = [
  "snafu",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]

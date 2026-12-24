@@ -87,7 +87,8 @@ pub enum Error {
 
     #[snafu(display(
         "Azure Cosmos DB container '{container}' in database '{database}' returned no documents to infer schema from. \
-        Ensure the container is populated, or pin a schema explicitly via the dataset `columns` configuration."
+        Add a document to the container, or change the dataset's `query` so that it returns at least one. \
+        For details, visit: https://spiceai.org/docs/components/data-connectors/cosmosdb#schema-inference"
     ))]
     EmptyContainer { database: String, container: String },
 
