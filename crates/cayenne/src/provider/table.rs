@@ -18023,6 +18023,8 @@ impl CayenneTableProvider {
 
         let data_in_object_native_location =
             crate::metastore_layout::is_object_native_data_path(&table_metadata.path);
+        // A copy's ETags can differ from the writer's: replication can change them
+        // while it preserves every byte.
         let check_file_etags = data_in_object_native_location
             && context.config().verifies_data_file_digests()
             && !table_writes.is_read_only();
@@ -34649,11 +34651,13 @@ impl CayenneTableProvider {
         // A fresh listing would accept a replacement as the file whose rows we counted.
         let current = self.get_current_snapshot_id();
         let snapshot_dir_url = Self::snapshot_dir_url(self.data_root(), self.table_id(), &current);
-        let mut rows = self.snapshot_rows_by_name(&current).await?;
-        let protected = self.protected_snapshots.load_full();
-        for id in protected.keys() {
-            rows.extend(self.snapshot_rows_by_name(id).await?);
-        }
+        let mut e_tags: HashMap<String, Option<String>> = self
+            .catalog
+            .get_all_snapshot_files(&self.table_metadata.table_id)
+            .await?
+            .into_iter()
+            .map(|file| (file.file_path, file.e_tag))
+            .collect();
         let ctx = SessionContext::new_with_config_rt(
             util::session_state::session_config().with_collect_statistics(false),
             Arc::clone(self.context.runtime_env()),
@@ -34672,11 +34676,11 @@ impl CayenneTableProvider {
             // Quiesce waits for both passes. Drop the whole accumulator on
             // close so a partial file is never published as sketched.
             // A concurrent rewrite can retire a file between the two catalog reads.
-            let Some(row) = rows.remove(&key) else {
+            let Some(e_tag) = e_tags.remove(&key) else {
                 continue;
             };
             let url = format!("{snapshot_dir_url}{key}");
-            let e_tag = row.e_tag.filter(|_| self.check_file_etags);
+            let e_tag = e_tag.filter(|_| self.check_file_etags);
             let result = tokio::select! {
                 biased;
                 _ = closed.wait_for(|closed| *closed) => return Ok(0),
@@ -37194,11 +37198,7 @@ impl CayenneTableProvider {
         }
         self.data_file_digest_reads.fetch_add(1, Ordering::Relaxed);
         let digest = if self.data_in_store() {
-            let e_tag = self
-                .uncommitted_files
-                .written_record(file_name)
-                .and_then(|record| record.e_tag);
-            self.read_data_file_bytes(snapshot_id, file_name, e_tag)
+            self.read_data_file_bytes(snapshot_id, file_name)
                 .await
                 .map(|bytes| super::file_digest::compute(&bytes))
         } else {
@@ -37336,12 +37336,7 @@ impl CayenneTableProvider {
     /// the snapshot-relative name as returned by
     /// [`Self::list_snapshot_files_with_sizes`]. This is a whole-file read, so
     /// it runs only when `integrity_checksums` is enabled.
-    async fn read_data_file_bytes(
-        &self,
-        snapshot_id: &str,
-        file_name: &str,
-        e_tag: Option<String>,
-    ) -> Result<Vec<u8>> {
+    async fn read_data_file_bytes(&self, snapshot_id: &str, file_name: &str) -> Result<Vec<u8>> {
         if self.data_in_store() {
             let Some(prefix) = self.data_files_prefix(snapshot_id)? else {
                 return Err(Error::Internal {
@@ -37355,7 +37350,7 @@ impl CayenneTableProvider {
             let path = crate::object_child(&prefix, file_name);
             let result = config
                 .store
-                .get_opts(&path, object_store::GetOptions::new().with_if_match(e_tag))
+                .get(&path)
                 .await
                 .map_err(|e| Error::ObjectStore {
                     operation: "read data file for integrity check",
@@ -37427,22 +37422,10 @@ impl CayenneTableProvider {
             }
 
             let bytes = match self
-                .read_data_file_bytes(&file.snapshot_id, &file.file_path, file.e_tag)
+                .read_data_file_bytes(&file.snapshot_id, &file.file_path)
                 .await
             {
                 Ok(bytes) => bytes,
-                Err(error)
-                    if matches!(&error, Error::ObjectStore {
-                        source: object_store::Error::Generic { source, .. }, ..
-                    } if source.is::<crate::dataset_storage::DataFileError>())
-                        && (file.snapshot_id == self.get_current_snapshot_id()
-                            || self
-                                .protected_snapshots
-                                .load()
-                                .contains_key(&file.snapshot_id)) =>
-                {
-                    return Err(DataFusionError::External(Box::new(error)));
-                }
                 // The manifest can transiently list a file the scan will not
                 // actually read (e.g. a retired snapshot's row not yet pruned).
                 // A file we cannot read is not proof of corruption — skip it. If

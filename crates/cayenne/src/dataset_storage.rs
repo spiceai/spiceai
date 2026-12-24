@@ -1229,15 +1229,9 @@ impl ObjectStore for DatasetScopedStore {
     async fn get_opts(
         &self,
         location: &Path,
-        mut options: GetOptions,
+        options: GetOptions,
     ) -> Result<GetResult, ObjectStoreError> {
         self.check(location)?;
-        // Replication can change the ETag even when it preserves every byte.
-        if self.writes.is_read_only()
-            && DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
-        {
-            options.if_match = None;
-        }
         let needed_until = match &options.range {
             Some(object_store::GetRange::Bounded(range)) => Some(range.end),
             Some(object_store::GetRange::Offset(start)) => Some(start.saturating_add(1)),
@@ -1528,36 +1522,6 @@ mod tests {
         assert_eq!(DataFileKind::of("p/t/_staging_s/a.vortex"), None);
         assert_eq!(DataFileKind::of("p/t/_staging_s/_wal.json"), None);
         assert_eq!(DataFileKind::of("p/t/s/other.arrow"), None);
-    }
-
-    #[tokio::test]
-    async fn only_a_read_only_copy_ignores_the_writers_etag() {
-        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let file = Path::from("p/a/t/s/x.vortex");
-        inner.put(&file, "replicated".into()).await.expect("write");
-        for copy in [false, true] {
-            let storage = DatasetStorage::new(
-                "orders",
-                "s3://bucket/p/a",
-                "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
-                Arc::clone(&inner),
-                crate::catalog::DataWriteGate::closed().with_read_only(copy),
-            )
-            .expect("dataset storage");
-            let read = storage
-                .store()
-                .get_opts(&file, GetOptions::new().with_if_match(Some("writer")))
-                .await;
-            if copy {
-                let bytes = read.expect("copy read").bytes().await.expect("copy bytes");
-                assert_eq!(bytes, "replicated");
-            } else {
-                assert!(
-                    matches!(&read, Err(ObjectStoreError::Generic { source, .. }) if source.is::<DataFileError>()),
-                    "{read:?}"
-                );
-            }
-        }
     }
 
     #[tokio::test]
