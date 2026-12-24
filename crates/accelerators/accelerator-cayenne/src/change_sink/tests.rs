@@ -2573,7 +2573,7 @@ async fn assert_queries_read_whole_transactions(
     ))
     .expect("native backend");
     let sink = ChangeSink::new(backend, SessionContext::new(), &Handle::current(), 2);
-    let seed: Vec<(&str, i64, i64)> = (0..19)
+    let first_rows: Vec<(&str, i64, i64)> = (0..19)
         .map(|id| ("c", id, 0))
         .chain([("c", 1_000, 0)])
         .collect();
@@ -2597,7 +2597,7 @@ async fn assert_queries_read_whole_transactions(
             .await
             .expect("publish");
     };
-    apply(&seed, 0).await;
+    apply(&first_rows, 0).await;
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let table = Arc::clone(&target.table);
