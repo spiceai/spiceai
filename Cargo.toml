@@ -551,6 +551,7 @@ flatbuffers = "25.2.10"
 vortex = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
 vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
 vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
+vortex-compressor = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
 vortex-datafusion = { path = "crates/vortex" }
 vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec", features = ["tokio"] } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
 vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "8e76de52f45c1f5752298fa2f19deb12a17e53ec" } # branch: sgrebnov/spiceai-56-patches (vortex 0.93.0) TEMPORARY: spiceai/vortex#123
