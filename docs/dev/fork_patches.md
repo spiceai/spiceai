@@ -1009,7 +1009,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**110 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**113 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1043,12 +1043,13 @@ They are not equal in consequence; this is the order to close them in.
    [#14738](https://github.com/spiceai/spiceai/issues/14738)) have none: each needs
    a federated query whose pushed SQL a real engine answers differently without
    the patch, as the other unparser guards in `crates/data_components/src/federation.rs` do.
-4. `datafusion` fixes that came with the move to `56.0.0`, sixteen rows, all covered by the
-   fork's tests only: limits and windows (spiceai/datafusion#351, #352),
+4. `datafusion` fixes that came with the move to `56.0.0`, eighteen rows, covered by the
+   fork's tests only, two of them in part: limits and windows (spiceai/datafusion#351, #352),
    the sort key of a `UNION ALL` arm (#353), TopK aggregation (#354), `TRY_CAST` filters (#355),
    a mark join passed up (#250), and #357's null-aware joins and parentheses in the unparser,
-   null-aware keys in eager aggregation, correlated aggregates, `ANY`/`ALL`, filters above
-   aggregates, named arguments and encoded scans, with three rows of `branch-56` backports. A guard
+   null-aware keys in eager aggregation, correlated aggregates, `ANY`/`ALL`, `array_has` in
+   PostgreSQL, volatile keys of a `DISTINCT ON`, filters above aggregates, named arguments and
+   encoded scans, with three rows of `branch-56` backports. A guard
    runs the query against an oracle, as `fork_backport_guards.rs` does for the fixes before them;
    the unparser rows need a federated query, and the encoded-plan rows a round trip through the
    codec in `crates/runtime/src/cluster/datafusion/codec/`.
