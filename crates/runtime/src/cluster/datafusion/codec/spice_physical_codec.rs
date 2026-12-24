@@ -23,6 +23,7 @@ use cayenne::provider::CayenneAccelerationExec;
 use data_components::http::provider::{HttpExec, HttpTableProvider};
 use data_connector_api::listing::{
     decode_nan_safe_listing_parquet_scan, is_nan_safe_listing_parquet_payload,
+    wrap_listing_parquet_scans_to_refuse_untrusted_float_filters,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::{DataFusionError, Result, TableReference, exec_err};
@@ -106,6 +107,16 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
             }
             return decode_nan_safe_listing_parquet_scan(buf, ctx, self, proto_converter);
         }
+
+        // `ParquetScan` decodes to a reader that trusts every bound in the
+        // footer. The root of each stage is an extension node, its shuffle
+        // writer, so every scan of the stage is in some node's inputs.
+        let inputs = &inputs
+            .iter()
+            .map(|input| {
+                wrap_listing_parquet_scans_to_refuse_untrusted_float_filters(Arc::clone(input))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         if let Ok(plan) = self.inner.try_decode(buf, inputs, ctx, proto_converter) {
             return Ok(plan);
@@ -1308,6 +1319,15 @@ mod tests {
         assert_name_bound_sums(&batch);
     }
 
+    /// `plan` below a shuffle writer, the root of each stage.
+    fn stage_of(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        use ballista_core::execution_plans::ShuffleWriterExec;
+        let writer = ShuffleWriterExec::try_new("job".into(), 1, plan, String::new());
+        Arc::new(writer.expect("shuffle writer"))
+    }
+
+    /// A scan reaches the executor as a `ParquetScan`, which executors of every
+    /// version read, or tagged, from a v2.5.0-rc.1 scheduler.
     #[tokio::test]
     async fn listing_parquet_nan_safe_scan_round_trips_through_spice_codec() {
         use data_connector_api::listing::{
@@ -1318,8 +1338,8 @@ mod tests {
         use datafusion::arrow::record_batch::RecordBatch;
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::prelude::{ParquetReadOptions, SessionContext};
-        use datafusion_proto::physical_plan::AsExecutionPlan;
-        use datafusion_proto::protobuf::PhysicalPlanNode;
+        use datafusion_proto::protobuf::PhysicalExtensionNode;
+        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("multi_rg.parquet");
@@ -1383,16 +1403,36 @@ mod tests {
 
         let runtime = Arc::new(Runtime::builder().build().await);
         let codec = SpicePhysicalCodec::new(Arc::clone(&runtime)).expect("codec");
-        let proto = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&wrapped), codec.as_ref())
-            .expect("NaN-safe listing parquet must serialize through SpicePhysicalCodec");
-        let task_ctx = runtime.datafusion().ctx.state().task_ctx();
-        let decoded = proto
-            .try_into_physical_plan(task_ctx.as_ref(), codec.as_ref())
-            .expect("NaN-safe listing parquet must decode through SpicePhysicalCodec");
+        let encode = |plan| {
+            PhysicalPlanNode::try_from_physical_plan(plan, codec.as_ref())
+                .expect("NaN-safe listing parquet must serialize through SpicePhysicalCodec")
+        };
+        let scan = encode(Arc::clone(&wrapped));
         assert!(
-            is_nan_safe_listing_parquet_scan(&decoded),
-            "SpicePhysicalCodec decode must restore the NaN-safe source"
+            matches!(
+                scan.physical_plan_type,
+                Some(PhysicalPlanType::ParquetScan(_))
+            ),
+            "an executor of another version must read the scan: {scan:?}"
         );
+        let mut tagged = b"spice.nan_safe_listing_parquet.v1\0".to_vec();
+        scan.try_encode(&mut tagged).expect("encode the scan");
+        let tagged = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
+                node: tagged,
+                inputs: Vec::new(),
+            })),
+        };
+        let task_ctx = runtime.datafusion().ctx.state().task_ctx();
+        for proto in [encode(stage_of(wrapped)), tagged] {
+            let decoded = proto
+                .try_into_physical_plan(task_ctx.as_ref(), codec.as_ref())
+                .expect("NaN-safe listing parquet must decode through SpicePhysicalCodec");
+            assert!(
+                is_nan_safe_listing_parquet_scan(&decoded),
+                "SpicePhysicalCodec decode must restore the NaN-safe source: {proto:?}"
+            );
+        }
     }
 
     /// Cluster executors use `BallistaFunctionRegistry::default()`, so Spice
@@ -1466,7 +1506,7 @@ mod tests {
         );
 
         let codec = SpicePhysicalCodec::new(Arc::clone(&runtime)).expect("codec");
-        let proto = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&wrapped), codec.as_ref())
+        let proto = PhysicalPlanNode::try_from_physical_plan(stage_of(wrapped), codec.as_ref())
             .expect("NaN-safe listing parquet must serialize");
 
         let executor = SessionContext::new();
@@ -1494,7 +1534,7 @@ mod tests {
         let expected_text = pretty_format_batches(&expected)
             .expect("format scheduler rows")
             .to_string();
-        let got = collect(decoded, executor_task_ctx)
+        let got = collect(Arc::clone(decoded.children()[0]), executor_task_ctx)
             .await
             .expect("execute decoded plan");
         let got_text = pretty_format_batches(&got)

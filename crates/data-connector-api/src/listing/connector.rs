@@ -5480,12 +5480,9 @@ mod tests {
     /// scan is decoded on a cluster executor.
     #[tokio::test]
     async fn listing_parquet_keeps_the_nan_of_a_file_with_another_column_type() {
-        use crate::listing::NanSafeListingPhysicalCodec;
         use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array};
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::file::properties::WriterProperties;
-        use datafusion_proto::physical_plan::AsExecutionPlan;
-        use datafusion_proto::protobuf::PhysicalPlanNode;
 
         let write = |path: std::path::PathBuf, ids: std::ops::Range<i64>, column: ArrayRef| {
             let ids = Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef;
@@ -5526,7 +5523,6 @@ mod tests {
             ))),
         );
 
-        let codec = NanSafeListingPhysicalCodec;
         for (sql, ids, metric, value) in [
             (
                 "SELECT id FROM (SELECT id, b FROM t ORDER BY b DESC NULLS LAST LIMIT 3) ORDER BY id",
@@ -5554,10 +5550,7 @@ mod tests {
             ),
         ] {
             let plan = plan_of(&ctx, sql).await;
-            let decoded = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
-                .expect("encode")
-                .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-                .expect("decode");
+            let decoded = decoded_on_an_executor(Arc::clone(&plan), &ctx);
             for plan in [plan, decoded] {
                 let (rows, got) = rows_and_scan_metric(plan, &ctx, metric).await;
                 assert_eq!(cells(&rows), ids, "{sql}");
@@ -5569,34 +5562,46 @@ mod tests {
     /// A cluster executor must prune like the scheduler's plan does.
     #[tokio::test]
     async fn listing_parquet_scan_still_prunes_after_decode() {
-        use crate::listing::NanSafeListingPhysicalCodec;
-        use datafusion_proto::physical_plan::AsExecutionPlan;
-        use datafusion_proto::protobuf::PhysicalPlanNode;
-
         let dir = tempfile::tempdir().expect("tempdir");
         write_mixed_parquet(&dir.path().join("mixed.parquet"));
         let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
-        let codec = NanSafeListingPhysicalCodec;
         let plan = plan_of(&ctx, "SELECT f FROM t WHERE id = 35").await;
-        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
-            .expect("encode")
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("decode");
+        let decoded = decoded_on_an_executor(plan, &ctx);
         let (rows, metric) =
             rows_and_scan_metric(decoded, &ctx, "row_groups_pruned_statistics").await;
         assert_eq!(cells(&rows), ["NaN"]);
         assert_eq!(metric, "4 total → 1 matched");
     }
 
-    /// Cluster executors must serialize listing parquet and restore the
-    /// NaN-safe `FileSource` on decode. Emitting a bare `ParquetScan` would
-    /// encode, then lose float-filter refusal when `DataFusion` rebuilds
-    /// `ParquetSource`.
-    #[tokio::test]
-    async fn listing_parquet_scan_round_trips_through_physical_plan_proto() {
-        use crate::listing::{NanSafeListingPhysicalCodec, is_nan_safe_listing_parquet_scan};
+    /// `plan` as it is after its way to a cluster executor. The scan is a
+    /// `ParquetScan`, which the default codec reads, like an executor of any version.
+    fn decoded_on_an_executor(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ctx: &SessionContext,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        use crate::listing::{
+            is_nan_safe_listing_parquet_scan,
+            wrap_listing_parquet_scans_to_refuse_untrusted_float_filters,
+        };
         use datafusion_proto::physical_plan::{AsExecutionPlan, DefaultPhysicalExtensionCodec};
         use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let codec = DefaultPhysicalExtensionCodec {};
+        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+            .expect("encode")
+            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+            .expect("the default codec must read the scan");
+        let wrapped = wrap_listing_parquet_scans_to_refuse_untrusted_float_filters(decoded)
+            .expect("wrap the decoded scan");
+        assert!(is_nan_safe_listing_parquet_scan(&wrapped));
+        wrapped
+    }
+
+    /// A decoded scan must refuse float filters like the scheduler's does, and
+    /// read every row.
+    #[tokio::test]
+    async fn listing_parquet_scan_round_trips_through_physical_plan_proto() {
+        use crate::listing::is_nan_safe_listing_parquet_scan;
 
         let dir = tempfile::tempdir().expect("tempdir");
         write_multi_rg_nan_after_inf_parquet(&dir.path().join("multi_rg.parquet"));
@@ -5616,27 +5621,8 @@ mod tests {
         // Encode before any collect. TopK mutates its DynamicFilter as it
         // runs; serializing after that would snapshot `f > NaN` and the
         // decoded heap would drop every row.
-        let default_codec = DefaultPhysicalExtensionCodec {};
-        let proto = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&planned), &default_codec)
-            .expect("listing parquet scan must serialize for distributed execution");
-        assert!(
-            listing_scan_is_extension(&proto),
-            "encode must tag the scan so decode can restore the NaN-safe source:\n{proto:?}"
-        );
-        let default_decode = proto.try_into_physical_plan(ctx.task_ctx().as_ref(), &default_codec);
-        assert!(
-            default_decode.is_err(),
-            "DefaultPhysicalExtensionCodec must not decode the tagged scan as a bare ParquetSource"
-        );
-
-        let codec = NanSafeListingPhysicalCodec;
-        let decoded = proto
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("tagged listing parquet scan must decode");
-        assert!(
-            is_nan_safe_listing_parquet_scan(&decoded),
-            "decode must restore the NaN-safe source"
-        );
+        let decoded = decoded_on_an_executor(Arc::clone(&planned), &ctx);
+        let scan_tree = decoded_on_an_executor(Arc::clone(&planned), &ctx);
         let decoded_plan = datafusion::physical_plan::displayable(decoded.as_ref())
             .indent(true)
             .to_string();
@@ -5659,9 +5645,6 @@ mod tests {
             "the restored plan must return NaN; got {decoded_top}"
         );
 
-        let scan_tree = proto
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("second decode of the tagged scan");
         let scan = scan_tree
             .children()
             .into_iter()
@@ -5681,34 +5664,15 @@ mod tests {
             scan_n, 6,
             "freshly decoded scan must read every row; batches={scan_rows:?}"
         );
-
-        let int_plan = ctx
-            .sql("SELECT k FROM t ORDER BY k DESC LIMIT 1")
-            .await
-            .expect("plan int sql")
-            .create_physical_plan()
-            .await
-            .expect("int physical plan");
-        let int_proto = PhysicalPlanNode::try_from_physical_plan(int_plan, &codec)
-            .expect("integer listing parquet scan must serialize");
-        assert!(
-            listing_scan_is_extension(&int_proto),
-            "integer-only TopK must still tag the scan so decode keeps the wrapper:\n{int_proto:?}"
-        );
-        let int_decoded = int_proto
-            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
-            .expect("integer listing parquet scan must decode");
-        assert!(
-            is_nan_safe_listing_parquet_scan(&int_decoded),
-            "integer listing parquet decode must restore the NaN-safe source"
-        );
     }
 
-    /// Cluster executors use a default function registry. A pushed Spice UDF
-    /// on the parquet scan must still decode via the active codec's
-    /// `try_decode_udf`, not `DefaultPhysicalExtensionCodec`.
+    /// The scan as a v2.5.0-rc.1 scheduler sends it. Cluster executors use a
+    /// default function registry. A pushed Spice UDF on the parquet scan must
+    /// still decode via the active codec's `try_decode_udf`, not
+    /// `DefaultPhysicalExtensionCodec`.
     #[tokio::test]
-    async fn listing_parquet_spice_udf_predicate_round_trips_on_executor_task_ctx() {
+    async fn tagged_listing_parquet_scan_with_a_spice_udf_decodes_on_executor_task_ctx() {
+        use crate::listing::parquet_nan::NAN_SAFE_LISTING_PARQUET_MAGIC;
         use crate::listing::{
             decode_nan_safe_listing_parquet_scan, is_nan_safe_listing_parquet_scan,
         };
@@ -5720,7 +5684,8 @@ mod tests {
             AsExecutionPlan, DefaultPhysicalExtensionCodec, PhysicalExtensionCodec,
             PhysicalProtoConverterExtension,
         };
-        use datafusion_proto::protobuf::PhysicalPlanNode;
+        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
+        use datafusion_proto::protobuf::{PhysicalExtensionNode, PhysicalPlanNode};
         use runtime_datafusion::udf::register_core_scalar_udfs;
 
         struct SchedulerUdfCodec {
@@ -5799,10 +5764,14 @@ mod tests {
             &DefaultPhysicalExtensionCodec {},
         )
         .expect("listing parquet scan must serialize");
-        assert!(
-            listing_scan_is_extension(&proto),
-            "encode must tag the scan:\n{proto:?}"
-        );
+        let mut payload = NAN_SAFE_LISTING_PARQUET_MAGIC.to_vec();
+        proto.try_encode(&mut payload).expect("encode");
+        let proto = PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
+                node: payload,
+                inputs: Vec::new(),
+            })),
+        };
 
         let executor = SessionContext::new();
         let executor_task_ctx = executor.task_ctx();
@@ -5860,42 +5829,6 @@ mod tests {
             .downcast_ref::<Float64Array>()
             .expect("float column")
             .value(0)
-    }
-
-    fn listing_scan_is_extension(proto: &datafusion_proto::protobuf::PhysicalPlanNode) -> bool {
-        use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
-        match proto.physical_plan_type.as_ref() {
-            Some(PhysicalPlanType::Extension(_)) => true,
-            Some(PhysicalPlanType::Sort(sort)) => sort
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::Projection(projection)) => projection
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::Merge(coalesce)) => coalesce
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::CoalesceBatches(coalesce)) => coalesce
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::GlobalLimit(limit)) => limit
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::LocalLimit(limit)) => limit
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            Some(PhysicalPlanType::Filter(filter)) => filter
-                .input
-                .as_ref()
-                .is_some_and(|input| listing_scan_is_extension(input)),
-            _ => false,
-        }
     }
 
     /// Regression test for Glue TPC-H plans that switched every `HashJoinExec`
