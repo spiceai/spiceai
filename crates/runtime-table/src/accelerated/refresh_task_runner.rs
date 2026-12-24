@@ -523,7 +523,7 @@ impl RefreshTaskRunner {
         Box::pin(AssertUnwindSafe(async move { refresh_task.run(request).await }).catch_unwind())
     }
 
-    fn panic_to_message(panic: Box<dyn Any + Send>) -> String {
+    pub(super) fn panic_to_message(panic: Box<dyn Any + Send>) -> String {
         match panic.downcast::<String>() {
             Ok(message) => *message,
             Err(panic) => match panic.downcast::<&'static str>() {

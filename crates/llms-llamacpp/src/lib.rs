@@ -110,8 +110,25 @@ llms::register_local_chat_engine!(
         distributed: Some(llama_cpp::rpc::splits_by_tensor),
         load: load_weights,
         free_memory,
+        gpus,
     }
 );
+
+/// This node's GPUs, as llama.cpp's backend registry lists them: another node's GPU this node
+/// has reached over RPC is not one of them.
+fn gpus() -> Vec<llms::chat::engine::Gpu> {
+    llama_cpp::rpc::Device::local_gpus(Backend::get())
+        .iter()
+        .map(|device| {
+            let (free, total) = device.memory();
+            llms::chat::engine::Gpu {
+                description: device.description(),
+                total_bytes: u64::try_from(total).unwrap_or(u64::MAX),
+                free_bytes: u64::try_from(free).unwrap_or(u64::MAX),
+            }
+        })
+        .collect()
+}
 
 /// The memory free for a model, for choosing a quantization: on llama.cpp's GPUs, or on a
 /// machine without one, the memory this process can still use.
@@ -135,7 +152,7 @@ fn load_weights<'a>(
 ) -> futures::future::BoxFuture<'a, Result<std::sync::Arc<dyn Chat>>> {
     Box::pin(async move {
         if let Some(cfg) = options.distributed {
-            distributed::ensure_insecure_allowed(cfg, options.reasoning.model_name)?;
+            llms::chat::ensure_insecure_allowed(cfg, options.reasoning.model_name)?;
             // A rank other than 0 lends its GPU and never reads the weights: the head sends each
             // rank its share.
             if cfg.node_rank > 0 {
@@ -172,9 +189,6 @@ const MIN_FREE_AFTER_CONTEXT: u64 = 2 << 30;
 /// keep within half the memory the process can still use when each is saved: on a machine whose
 /// GPU shares its memory, what the cache takes the model's own buffers no longer have.
 const HOST_CACHE_BYTES: u64 = 8 << 30;
-
-/// The context size when the model sets no `context_length`.
-const DEFAULT_CONTEXT: u32 = 8192;
 
 /// How many tokens before a prompt's end a model with a recurrent state saves a checkpoint of
 /// it, as llama.cpp's server does. A chat's next prompt usually differs from this one only from
@@ -273,6 +287,9 @@ pub struct LlamaCpp {
     /// How many requests read their prompt's end in a step beside other requests, which the
     /// decode thread counts.
     prompt_ends_in_steps: Arc<AtomicUsize>,
+    /// The ranks of a model split across nodes, which fails every request once it loses one.
+    /// `None` for a model on this node only.
+    ranks: Option<distributed::Ranks>,
 }
 
 /// A model's chat template: one, or named ones from a `tokenizer_config.json`, which a request
@@ -403,7 +420,7 @@ impl LlamaCpp {
             .context_length
             .and_then(|length| u32::try_from(length).ok())
             .and_then(NonZeroU32::new)
-            .or(NonZeroU32::new(DEFAULT_CONTEXT));
+            .or(NonZeroU32::new(llms::chat::DEFAULT_CONTEXT_LENGTH));
 
         if options.paged_attention == PagedAttentionMode::Disabled {
             tracing::info!("{}", paged_attention_note(options.reasoning.model_name));
@@ -416,9 +433,13 @@ impl LlamaCpp {
         };
         // A distributed model: the head reaches every rank's GPU and splits the model across
         // them.
-        let devices = match options.distributed {
-            None => Vec::new(),
-            Some(cfg) => distributed::reach_ranks(cfg, options.reasoning.model_name).await?,
+        let (devices, ranks) = match options.distributed {
+            None => (Vec::new(), None),
+            Some(cfg) => {
+                let (devices, ranks) =
+                    distributed::reach_ranks(cfg, options.reasoning.model_name).await?;
+                (devices, Some(ranks))
+            }
         };
         let (ready_tx, ready_rx) = oneshot::channel();
         let name = options.reasoning.model_name.to_string();
@@ -548,7 +569,14 @@ impl LlamaCpp {
             context_window: loaded.context_window,
             reused_prompt_tokens: loaded.reused_prompt_tokens,
             prompt_ends_in_steps: loaded.prompt_ends_in_steps,
+            ranks,
         })
+    }
+
+    /// The error of every request while the model, split across nodes, has lost one of them.
+    fn lost_rank(&self) -> Option<String> {
+        let (rank, endpoint) = self.ranks.as_ref()?.lost()?;
+        Some(distributed::lost(&self.model_name, rank, endpoint))
     }
 
     /// How many prompt tokens the last request read from the KV cache the request before it
@@ -653,6 +681,9 @@ impl LlamaCpp {
         req: &CreateChatCompletionRequest,
         namespace: &CacheNamespace,
     ) -> std::result::Result<Vec<mpsc::Receiver<Event>>, OpenAIError> {
+        if let Some(message) = self.lost_rank() {
+            return Err(api_error(&message));
+        }
         let choices = choice_count(req)?;
         let reasoning = reasoning_controls(
             req.reasoning_effort.as_ref(),
@@ -817,8 +848,14 @@ impl Chat for LlamaCpp {
     }
 
     async fn health(&self) -> Result<()> {
-        // A model that loaded is healthy; the decode thread lives as long as `self`.
-        Ok(())
+        // A model that loaded is healthy until it loses a node it is split across; the decode
+        // thread lives as long as `self`.
+        match self.lost_rank() {
+            Some(message) => Err(ChatError::HealthCheckError {
+                source: message.into(),
+            }),
+            None => Ok(()),
+        }
     }
 
     async fn chat_stream(
@@ -4698,6 +4735,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         };
         (llama, queued)
     }
@@ -6073,6 +6111,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         };
         let mut req = serde_json::json!({
             "model": "inkling",
@@ -6312,6 +6351,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         }
     }
 

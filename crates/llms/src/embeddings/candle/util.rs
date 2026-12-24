@@ -34,7 +34,7 @@ use tei_core::{
 };
 
 use tempfile::tempdir;
-use tokenizers::Tokenizer;
+use tokenizers::{PostProcessor, Tokenizer};
 
 pub(crate) fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     tracing::trace!(
@@ -54,32 +54,17 @@ pub(crate) fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     Ok(tokenizer)
 }
 
-pub(crate) fn load_config(model_root: &Path) -> Result<ModelConfig> {
-    tracing::trace!(
-        "Loading model config from {:?}",
-        model_root.join("config.json")
-    );
-    let config_str = fs::read_to_string(model_root.join("config.json"))
-        .boxed()
-        .context(FailedToInstantiateEmbeddingModelSnafu)?;
-
-    tracing::trace!("Model config loaded.");
-
-    let config: ModelConfig = serde_json::from_str(&config_str)
-        .boxed()
-        .context(FailedToInstantiateEmbeddingModelSnafu)?;
-
-    tracing::trace!("Model config parsed: {:?}", config);
-
-    Ok(config)
-}
-
-/// Result of [`load_tokenization`]: the parsed tokenizer, the model config, and
-/// the derived [`Tokenization`] settings needed to build a TEI `Infer` pipeline.
-pub(crate) struct LoadedTokenization {
-    pub tokenizer: Tokenizer,
-    pub config: ModelConfig,
-    pub tokenization: Tokenization,
+pub(crate) enum LoadedTokenization {
+    Tei {
+        tokenizer: Tokenizer,
+        config: ModelConfig,
+        tokenization: Tokenization,
+    },
+    Gemma {
+        tokenizer: Tokenizer,
+        config: Box<super::gemma2::Config>,
+        max_tokens: usize,
+    },
 }
 
 /// Loads the tokenizer, config, and derives the [`Tokenization`] settings needed to build a TEI
@@ -99,14 +84,58 @@ pub(crate) async fn load_tokenization(
 ) -> Result<LoadedTokenization> {
     let root = root.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let tokenizer = load_tokenizer(&root)?;
-        let config = load_config(&root)?;
-        let position_offset = position_offset(&config);
+        #[derive(Deserialize)]
+        struct Kind {
+            model_type: String,
+        }
 
+        let tokenizer = load_tokenizer(&root)?;
+        tracing::trace!("Loading model config from {:?}", root.join("config.json"));
+        let config_str = fs::read_to_string(root.join("config.json"))
+            .boxed()
+            .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        tracing::trace!("Model config loaded.");
+        let kind: Kind = serde_json::from_str(&config_str)
+            .boxed()
+            .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        if kind.model_type == "embedding_gemma2" {
+            let config: Box<super::gemma2::Config> = serde_json::from_str(&config_str)
+                .boxed()
+                .context(FailedToInstantiateEmbeddingModelSnafu)?;
+            let max = config.max_tokens();
+            let limit = match max_seq_length_overwrite {
+                Some(limit) => limit,
+                None => max_seq_length_from_st_config(&root)
+                    .boxed()
+                    .context(FailedToInstantiateEmbeddingModelSnafu)?
+                    .unwrap_or(max),
+            };
+            // Leave room for content after the tokenizer adds BOS/EOS.
+            let min = 1 + tokenizer
+                .get_post_processor()
+                .map_or(0, |p| p.added_tokens(false));
+            if !(min..=max).contains(&limit) {
+                return Err(Error::FailedToInstantiateEmbeddingModel {
+                    source: format!(
+                        "Set `max_seq_length` between {min} and {max} for EmbeddingGemma 2."
+                    )
+                    .into(),
+                });
+            }
+            return Ok(LoadedTokenization::Gemma {
+                tokenizer,
+                config,
+                max_tokens: limit,
+            });
+        }
+        let config: ModelConfig = serde_json::from_str(&config_str)
+            .boxed()
+            .context(FailedToInstantiateEmbeddingModelSnafu)?;
+        tracing::trace!("Model config parsed: {:?}", config);
+        let position_offset = position_offset(&config);
         let max_input_length = if let Some(max_seq_length) = max_seq_length_overwrite {
             max_seq_length
         } else {
-            // Some models will have `sentence_*_config.json` file defining a specific `max_seq_length`.
             match max_seq_length_from_st_config(&root) {
                 Ok(max_seq_length_opt) => {
                     max_seq_length_opt.unwrap_or(config.max_position_embeddings - position_offset)
@@ -117,7 +146,6 @@ pub(crate) async fn load_tokenization(
                 }
             }
         };
-
         let tokenization = Tokenization::new(
             1,
             tokenizer.clone(),
@@ -127,7 +155,7 @@ pub(crate) async fn load_tokenization(
             None,
         );
 
-        Ok(LoadedTokenization {
+        Ok(LoadedTokenization::Tei {
             tokenizer,
             config,
             tokenization,
@@ -246,20 +274,22 @@ fn tei_files(has: impl Fn(&str) -> bool) -> Result<(Vec<&'static str>, TeiWeight
 
 /// For a local repo of model artifacts, attempt to find a relevant `sentence_transformers` config file, and extract the `max_seq_length` from it.
 ///
-/// If no config file is found, or config files don't containt `max_seq_length`, return `None`.
+/// If no config file is found, or config files don't contain `max_seq_length`, return `None`.
 pub(crate) fn max_seq_length_from_st_config(
     model_root: &Path,
 ) -> Result<Option<usize>, serde_json::Error> {
     #[derive(Debug, Deserialize)]
-    pub struct STConfig {
-        max_seq_length: usize,
+    struct STConfig {
+        max_seq_length: Option<usize>,
     }
     for name in ST_CONFIG_NAMES {
-        let config_path = model_root.join(name);
-        if let Ok(config) = fs::read_to_string(config_path) {
-            let st_config: STConfig = serde_json::from_str(config.as_str())?;
-            return Ok(Some(st_config.max_seq_length));
-        }
+        let config = match fs::read_to_string(model_root.join(name)) {
+            Ok(config) => config,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(serde_json::Error::io(e)),
+        };
+        let st_config: STConfig = serde_json::from_str(&config)?;
+        return Ok(st_config.max_seq_length);
     }
     Ok(None)
 }

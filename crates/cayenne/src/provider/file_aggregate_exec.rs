@@ -53,8 +53,6 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use arrow_schema::SchemaRef;
-use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::{Operator, Volatility};
@@ -95,11 +93,13 @@ use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
 use super::file_aggregate_cache::{
-    FileAggregateCache, Fill, Lookup, Part, RowCount, ShapeKey, Tracked, Unprovable, file_name,
+    FileAggregateCache, Fill, Lookup, Part, Reducer, RowCount, ShapeKey, Tracked, Unprovable,
+    file_name,
 };
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
 use super::scan::CayenneAccelerationExec;
+use crate::json_shred::reads_memory;
 
 /// Aggregate functions whose partial states the final aggregate merges the
 /// same way however the input rows were split, by name. Only an immutable
@@ -227,11 +227,15 @@ impl Admission {
     }
 
     /// The shape this run's files are cached under when it consults the
-    /// cache, for a plan whose output schema is `schema` (see
+    /// cache, for the partial aggregate `aggregate` (see
     /// [`FileAggregateCache::consult`]).
-    fn consult(&self, schema: &SchemaRef) -> Option<Tracked> {
-        self.cache
-            .consult(&self.shape, schema, &self.ranges, |unprovable| {
+    fn consult(&self, aggregate: &Arc<dyn ExecutionPlan>) -> Option<Tracked> {
+        self.cache.consult(
+            &self.shape,
+            &aggregate.schema(),
+            || Reducer::of(aggregate),
+            &self.ranges,
+            |unprovable| {
                 vortex_scan(&self.scan).is_some_and(|(config, _)| {
                     config
                         .file_groups
@@ -244,7 +248,8 @@ impl Admission {
                             )
                         })
                 })
-            })
+            },
+        )
     }
 }
 
@@ -355,7 +360,7 @@ impl ExecutionPlan for CayenneFileAggregateExec {
             .get_or_init(|| {
                 self.admission
                     .as_ref()
-                    .and_then(|admission| admission.consult(&self.input.schema()))
+                    .and_then(|admission| admission.consult(&self.input))
             })
             .clone()
         else {
@@ -883,11 +888,9 @@ fn is_memory_only(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<RepartitionExec>()
         || plan.is::<UnionExec>()
         || plan.is::<EmptyExec>()
-        || plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| {
-            scan.data_source()
-                .downcast_ref::<MemorySourceConfig>()
-                .is_some()
-        });
+        || plan
+            .downcast_ref::<DataSourceExec>()
+            .is_some_and(|scan| reads_memory(scan.data_source().as_ref()));
     known && plan.children().into_iter().all(is_memory_only)
 }
 
