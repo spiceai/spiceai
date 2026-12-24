@@ -1,5 +1,5 @@
 name: embeddings-invalid-request
-duration: 10s
+duration: 3s
 description: >
   An `openai:` embedding model asks its endpoint once when the endpoint refuses
   the texts themselves, so a query or a refresh fails with the endpoint's reason
@@ -94,11 +94,12 @@ steps:
           body: '{"error":{"message":"The server had an error","type":"server_error","param":null,"code":null}}'
 
   # The query's text reaches the endpoint once, after the requests made at load,
-  # and the answer has the endpoint's reason.
-  - query: SELECT embed('a query text', 'too_long')
+  # and the answer has the endpoint's reason. It comes from a column, because the
+  # planner tries to evaluate a constant call more than once when it fails.
+  - query: SELECT embed(body, 'too_long') FROM docs WHERE id = 1
     expect-error: maximum context length is 8192 tokens
   - source-query: { api: json /too_long/v1/embeddings /input }
-    expect: { rows: [['["health"]'], ['["infer_size"]'], ['[["one","two"]]'], ['["a query text"]']] }
+    expect: { rows: [['["health"]'], ['["infer_size"]'], ['[["one","two"]]'], ['[["one"]]']] }
 
   # The controls: a refusal that can clear is retried, and the query is answered.
   - query: SELECT array_element(embed('a query text', 'no_route'), 1) AS e0
