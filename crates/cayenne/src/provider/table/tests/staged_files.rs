@@ -6436,6 +6436,11 @@ async fn a_rows_batch_commits_once_and_is_read_back() {
         rows_of([1, 10, 11]),
         "the committed batch's rows join the table's"
     );
+    assert_eq!(
+        provider.inline_appended.0.load(Ordering::Relaxed),
+        3,
+        "the writer sizes its inline tier by the rows it commits, wherever they were encoded"
+    );
     let (rows, sequence) = inline_entries(provider).await[&a1_entry];
     assert_eq!(rows, 2, "the batch's rows are one inline entry");
     assert!(
