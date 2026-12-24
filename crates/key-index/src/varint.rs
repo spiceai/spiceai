@@ -51,20 +51,81 @@ pub fn get(bytes: &[u8], at: &mut usize) -> Option<u64> {
     }
 }
 
-/// Append a posting list: the number of `postings`, then each of them,
-/// ascending and distinct, as its gap from the one before (the first as its
-/// gap from zero), all varints.
-pub fn put_postings(out: &mut Vec<u8>, postings: &[u64]) {
-    debug_assert!(postings.windows(2).all(|w| w[0] < w[1]));
-    put(out, postings.len() as u64);
-    let mut previous = 0;
-    for &posting in postings {
-        put(out, posting - previous);
-        previous = posting;
+/// Bytes `value` takes as an LEB128 varint.
+#[must_use]
+pub const fn len(value: u64) -> usize {
+    // Seven bits to a byte, and zero still takes one.
+    (value | 1).bit_width().div_ceil(7) as usize
+}
+
+/// Where varints are put: into bytes, or into only a count of them
+/// ([`Length`]), so one encoder both sizes a list and writes it.
+pub trait Out {
+    /// Append `value` as an LEB128 varint.
+    fn put(&mut self, value: u64);
+
+    /// Bytes put so far.
+    fn bytes(&self) -> usize;
+}
+
+impl Out for Vec<u8> {
+    #[inline]
+    fn put(&mut self, value: u64) {
+        put(self, value);
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.len()
     }
 }
 
-/// A gap that does not decode, or postings that overflow a `u64`.
+/// Counts the bytes varints take and stores none of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Length(pub usize);
+
+impl Out for Length {
+    #[inline]
+    fn put(&mut self, value: u64) {
+        self.0 += len(value);
+    }
+
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.0
+    }
+}
+
+/// Append a posting list: `count`, then each of the `count` `postings`,
+/// ascending and distinct, as its gap from the one before (the first as its
+/// gap from zero), all varints.
+///
+/// # Errors
+///
+/// [`Malformed`] when `postings` are not ascending and distinct, or not
+/// `count` of them; `out` then ends in part of a list.
+pub fn put_postings(
+    out: &mut impl Out,
+    count: u64,
+    postings: impl Iterator<Item = u64>,
+) -> Result<(), Malformed> {
+    out.put(count);
+    let mut put = 0_u64;
+    let mut previous = 0;
+    for posting in postings {
+        let gap = posting.checked_sub(previous).ok_or(Malformed)?;
+        if gap == 0 && put > 0 {
+            return Err(Malformed);
+        }
+        out.put(gap);
+        previous = posting;
+        put += 1;
+    }
+    if put == count { Ok(()) } else { Err(Malformed) }
+}
+
+/// A gap that does not decode, postings that overflow a `u64`, or postings to
+/// write that are not ascending, distinct and as many as their count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
 
@@ -165,10 +226,41 @@ mod tests {
     }
 
     #[test]
+    fn a_varint_length_is_the_bytes_it_is_put_in() {
+        for shift in 0..64 {
+            for value in [(1_u64 << shift) - 1, 1 << shift, (1 << shift) + 1, u64::MAX] {
+                let mut out = Vec::new();
+                put(&mut out, value);
+                assert_eq!(len(value), out.len(), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_posting_list_that_is_not_what_its_count_says_is_refused() {
+        let refused = |count: u64, postings: &[u64]| {
+            put_postings(&mut Vec::new(), count, postings.iter().copied())
+        };
+        assert_eq!(refused(3, &[4, 9, 9]), Err(Malformed), "a posting twice");
+        assert_eq!(refused(3, &[4, 9, 8]), Err(Malformed), "descending");
+        assert_eq!(refused(3, &[4, 9]), Err(Malformed), "one short");
+        assert_eq!(refused(1, &[4, 9]), Err(Malformed), "one over");
+        // Zero is a posting like any other, once.
+        assert_eq!(refused(2, &[0, 1]), Ok(()));
+        assert_eq!(refused(2, &[0, 0]), Err(Malformed), "zero twice");
+    }
+
+    #[test]
     fn posting_lists_round_trip() {
         let postings = [0, 1, 2, 300, 70_000, 1 << 40, (1 << 62) + 5];
         let mut bytes = vec![0xff];
-        put_postings(&mut bytes, &postings);
+        put_postings(&mut bytes, postings.len() as u64, postings.iter().copied())
+            .expect("ascending, distinct, and as many as the count");
+        // Counting the list takes the bytes that writing it does.
+        let mut length = Length::default();
+        put_postings(&mut length, postings.len() as u64, postings.iter().copied())
+            .expect("the same list");
+        assert_eq!(length.bytes(), bytes.len() - 1);
         let mut list = PostingList::at(&bytes, 1).expect("count");
         assert_eq!(list.postings(), postings.len() as u64);
         let got: Vec<u64> = list.by_ref().map(|p| p.expect("posting")).collect();
