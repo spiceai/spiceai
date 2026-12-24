@@ -13,6 +13,7 @@ version.workspace = true
 app = { path = "../app" }
 arrow = { workspace = true }
 arrow-schema = { workspace = true, features = ["serde"] }
+bytes.workspace = true
 arrow_tools = { path = "../arrow_tools" }
 async-trait.workspace = true
 aws-config.workspace = true
@@ -63,7 +64,6 @@ vortex-datafusion.workspace = true
 # with `duplicate #[distributed_slice]`. Tests build a `DatasetSpec` rather than a
 # `runtime::component::dataset::Dataset` for exactly this reason.
 [dev-dependencies]
-bytes.workspace = true
 chrono.workspace = true
 orc-rust.workspace = true
 paste.workspace = true
