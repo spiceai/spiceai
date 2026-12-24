@@ -326,7 +326,7 @@ datafusion-proto-common = "56.0.0"
 datafusion-pruning = "56.0.0"
 datafusion-spark = "56.0.0"
 datafusion-substrait = "56.0.0"
-datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "e1457fa8cfae7e52c82d725546485ee31b0e72c5" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-table-providers#151
+datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "07f67f0eed5efd25134e0a42a1b955c602b3c9e0" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-table-providers#151
 delta_kernel = { version = "0.30.1", features = ["arrow-60", "internal-api"] }
 delta_kernel_default_engine = { version = "0.30.1", default-features = false, features = [
     "arrow-60",

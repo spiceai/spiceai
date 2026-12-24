@@ -118,7 +118,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `901756394184f19c72bb8ba279c27fdb0325be2b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
 | [datafusion-ballista](#datafusion-ballista) | `4f5ba7354fdcc50e199a79d1a55f75841eb53222` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `14b6140000fa29ef76a40ea9fa811231e8fafb3b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `e1457fa8cfae7e52c82d725546485ee31b0e72c5` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `07f67f0eed5efd25134e0a42a1b955c602b3c9e0` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `1df339426b4bf81064e2c510b89d33330302ad05` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
@@ -586,6 +586,7 @@ and moves its own federation pin to match this workspace's.
 Between `d16a4c8` and `e1457fa` (spiceai/datafusion-table-providers#139, #140 and #144 to #148 on `spiceai-55`, and
 #151 for DataFusion 56), it adds the PostgreSQL and ADBC rows at the end of the table, drops its ADBC patch lines for
 the 0.25 crates on crates.io, and does not build its `duckdb` features, for lack of an Arrow 60 `duckdb-rs`.
+Between `e1457fa` and `07f67f0` (also #151), it adds the `= ANY` row at the end of the table.
 Between `1f12127` and `14b6140` (spiceai/datafusion-federation#98), `datafusion-federation` moves to DataFusion 56 and
 adds the federation rows at the end of the table. Both forks now carry an audit, `SPICE_PATCHES.md`.
 
@@ -642,6 +643,7 @@ structs that only spiceai/datafusion-federation#92 (still open) can read back. T
 | PostgreSQL scans and DML, also through ADBC: a time in a named zone, `AT TIME ZONE` and text with an offset are sent as the instant DataFusion reads, or stay local, and `AT TIME ZONE` stays local for every other engine (table-providers PRs #145, #147, #148 and #151) | PostgreSQL reads the zone or the text another way, so a scan returns other rows and an `UPDATE` or `DELETE` changes them; SQLite fails with `no such function: timezone` | silent (wrong data) | **GAP** — no guard here yet; in the fork, `zoned_timestamps_match_datafusion`, `at_time_zone_is_sent_as_the_local_time`, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` and `at_time_zone_runs_in_datafusion` |
 | Postgres DML: the writer reports which filters a scan takes (table-providers PR #151) | An `UPDATE` or `DELETE` that repeats an expression fails with `column "__common_expr_1" does not exist` | query failure | **GAP** — no guard here yet; in the fork, `an_update_or_delete_in_a_named_zone_changes_the_rows_postgres_names` |
 | ADBC reads the schema of a `SELECT` with `LIMIT 0` at its end, before it tries the CTE wrapper (table-providers PR #146) | A join that returns two columns of one name fails on MySQL, and SQLite and DuckDB rename the second column | silent (query failure) | **GAP** — no guard here yet; in the fork, `a_join_of_two_columns_of_one_name_keeps_both_names_on_sqlite` |
+| `SqlTable::can_execute_plan` asks the unparser about a plan with `= ANY` or `<> ALL` over an array, and keeps the plan local when that is what it refuses (fork PR #151) | The refusal comes from the whole plan, so no check of one call sees it: the plan federates and the query fails with "= ANY or <> ALL over an array that is made with …" | silent (query failure) | `test/spicescript/duckdb-connector.yaml` (the `= ANY` steps over `array_has`, an ordered `array_agg` and `array_slice`) |
 
 ## ADBC BigQuery driver
 

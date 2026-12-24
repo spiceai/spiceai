@@ -7491,7 +7491,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=e1457fa8cfae7e52c82d725546485ee31b0e72c5#e1457fa8cfae7e52c82d725546485ee31b0e72c5"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=07f67f0eed5efd25134e0a42a1b955c602b3c9e0#07f67f0eed5efd25134e0a42a1b955c602b3c9e0"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",

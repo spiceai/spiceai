@@ -160,6 +160,31 @@ steps:
   - explain: SELECT id, x = ANY (a) AS r, array_length(array_distinct(b)) AS n FROM arrs
     contains: [VirtualExecutionPlan, array_eq_any]
     only: federated
+  # Each call here can run in DuckDB, but `= ANY` over an array that depends on `array_has` or on
+  # the order of a text has no SQL for it, so the query runs in Spice above the scan. The rows are
+  # worked out by hand.
+  - query: SELECT id, x = ANY (a) AS r FROM arrs WHERE array_has(a, 1) ORDER BY id
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[1, null], [2, true], [3, false]] }
+  - query: >-
+      SELECT 1 = ANY (array_agg(id ORDER BY CAST(id AS VARCHAR))) AS found,
+        9 = ANY (array_agg(id ORDER BY CAST(id AS VARCHAR))) AS missing FROM arrs
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[true, false]] }
+  - query: >-
+      SELECT x, x = ANY (ids) AS r FROM (SELECT x, array_agg(id ORDER BY CAST(id AS VARCHAR)) AS ids
+        FROM arrs GROUP BY x) q ORDER BY x NULLS LAST
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[1, false], [2, true], [3, false], [5, false], [null, null]] }
+  - query: >-
+      SELECT 6 = ANY (array_slice(array_agg(id ORDER BY CAST(id AS VARCHAR) DESC), 1, 1)) AS last,
+        1 = ANY (array_slice(array_agg(id ORDER BY CAST(id AS VARCHAR) DESC), 1, 1)) AS first FROM arrs
+    sent: [{ place: [federated], fragment: array_position, sent: false }]
+    expect: { rows: [[true, false]] }
+  # The subquery alone could run in DuckDB, whose array_distinct drops the NULL that makes this NULL.
+  - query: SELECT 3 = ANY (d) AS r FROM (SELECT array_distinct(a) AS d FROM arrs ORDER BY id LIMIT 1) q
+    sent: [{ place: [federated], fragment: array_distinct, sent: false }]
+    expect: { rows: [[null]] }
   - corpus: corpus/duckdb-connector-unions.sql
   # The identities can vary at the random / unspecified cutoff, but every
   # chosen row is distinct, from the fixture, and the limit is exactly five.
