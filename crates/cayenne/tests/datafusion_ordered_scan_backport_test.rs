@@ -14,15 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Guard for the `DataFusion` fix the `spiceai-55` fork carries as a backport of
-//! apache/datafusion#26434 (see `docs/dev/fork_patches.md`): a file scan that
-//! advertises an output ordering reads each partition's own files in order, even
-//! after `LimitPushdown` pushes a `SortPreservingMergeExec`'s fetch into it.
+//! A file scan that advertises an output ordering reads each partition's own
+//! files in order, even after `LimitPushdown` pushes a
+//! `SortPreservingMergeExec`'s fetch into it (apache/datafusion#26434).
 //!
-//! Without the fix, pushing the fetch cleared the scan's `preserve_order`, so
-//! its partitions took files from one shared queue (file work stealing) while
-//! still advertising their order. A partition could then read another
-//! partition's sorted run after its own, and the merge above it returned an
+//! A scan whose partitions take files from one shared queue (file work
+//! stealing) while still advertising their order can read another partition's
+//! sorted run after its own, and the merge above it then returns an
 //! `ORDER BY ... LIMIT` query's rows out of order (#17530).
 
 use crate::common;
@@ -170,12 +168,8 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
         partitions >= 2,
         "the overlapping runs are read by separate partitions:\n{shown}"
     );
-    // The conditions the old fork needed to return rows out of order: file
-    // work stealing on, and an ordered scan whose `preserve_order` the pushed
-    // fetch cleared. With either missing, the test could not fail without the
-    // backport. `DataFusion` 56 carries apache/datafusion#26434, whose
-    // `LimitPushdown` no longer clears the flag; once the fork is on it, this
-    // guard and its `docs/dev/fork_patches.md` row retire with the patch.
+    // What the rows below depend on: with file work stealing on, only the
+    // scan's `preserve_order` keeps a partition to its own files.
     assert!(
         ctx.state()
             .config()
@@ -192,11 +186,9 @@ async fn an_ordered_scan_keeps_each_partitions_files_under_a_limit(
         "the merge's fetch is pushed into the scan:\n{shown}"
     );
     assert!(
-        !file_scan.output_ordering.is_empty() && !file_scan.preserve_order,
-        "the scan advertises the runs' order, and the pushed fetch cleared its \
-         `preserve_order` (preserve_order={}, output orderings={}). If `DataFusion` \
-         no longer clears it (apache/datafusion#26434), retire this guard with the \
-         fork patch rather than loosening it:\n{shown}",
+        !file_scan.output_ordering.is_empty() && file_scan.preserve_order,
+        "the scan advertises the runs' order and keeps `preserve_order` with the fetch \
+         pushed into it (preserve_order={}, output orderings={}):\n{shown}",
         file_scan.preserve_order,
         file_scan.output_ordering.len()
     );

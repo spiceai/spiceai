@@ -35,7 +35,7 @@ limitations under the License.
 //! - `true`, `false` and `null`.
 //!
 //! What each function returns for each form, from `datafusion-functions-json`
-//! 0.55.6 over `jiter` 0.17.0 (`common.rs` `jiter_json_find`, then the function's
+//! 0.56.0 over `jiter` 0.17.0 (`common.rs` `jiter_json_find`, then the function's
 //! own file):
 //!
 //! | function         | string `s`            | integer `i`  | decimal `d`         | `true`/`false` | `null` |

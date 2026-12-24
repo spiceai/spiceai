@@ -647,7 +647,14 @@ mod tests {
             Err(error) => error.to_string(),
         };
         // The reader asked for `stream_len` bytes of message and found fewer.
-        assert_eq!(error, "Io error: failed to fill whole buffer");
+        assert_eq!(
+            error,
+            format!(
+                "Parser error: Unexpected end of stream: expected {stream_len} metadata bytes, \
+                 got {}",
+                stored.bytes.len() - size_of::<u32>()
+            )
+        );
         assert!(stored.bytes.len() < stream_len);
     }
 
