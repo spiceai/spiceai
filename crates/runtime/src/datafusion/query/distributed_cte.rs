@@ -30,8 +30,9 @@ use super::{Error, Result, find_datafusion_root};
 
 /// Puts the body of each materialized CTE where the query reads it.
 ///
-/// Computing the body again gives the same rows unless it calls a volatile function, so a
-/// CTE that does is refused.
+/// Each reader then computes the body itself, as for a CTE without `MATERIALIZED`. A volatile
+/// function would give each reader other rows, so a CTE that calls one is refused. Rows that
+/// depend on arrival order, such as those of a `LIMIT` without `ORDER BY`, can still differ.
 pub(super) fn inline_materialized_ctes(plan: LogicalPlan) -> Result<LogicalPlan> {
     let mut volatile = None;
     let inlined = plan
