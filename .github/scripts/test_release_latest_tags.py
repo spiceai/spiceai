@@ -41,16 +41,23 @@ from test_publish_release import REPO, SHA, FakeApi  # noqa: E402
 
 RELEASE_WORKFLOW = "publish_release.yml"
 IMAGE_WORKFLOW = "spiced_docker.yml"
+# Where a release's images are published.
+REPOSITORIES = ("ghcr.io/spiceai/spiceai", "spiceai/spiceai")
 
-# Recorder for `docker`, `gh` and push_release_image.sh: logs its argv. `gh
-# release view TAG --json isDraft -q .isDraft` answers from the releases the
-# test has published, as GitHub's CLI would.
+# Recorder for `docker`, `gh` and push_release_image.sh: logs its argv and
+# whether it succeeded. A push to $REPLAY_FAIL_TARGET fails, as a registry
+# error would. `gh release view TAG --json isDraft -q .isDraft` answers from the
+# releases the test has published, as GitHub's CLI would.
 STUB = r"""
 import json, os, sys
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
+ok = not (name == "push_release_image.sh" and args[2:3] == [os.environ.get("REPLAY_FAIL_TARGET")])
 with open(os.environ["REPLAY_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps([name, *args]) + "\n")
+    log.write(json.dumps({"argv": [name, *args], "ok": ok}) + "\n")
+if not ok:
+    print(f"failed to push {args[2]}", file=sys.stderr)
+    sys.exit(1)
 if name == "gh" and args[:2] == ["release", "view"]:
     with open(os.environ["REPLAY_RELEASES"], encoding="utf-8") as f:
         found = [r for r in json.load(f) if r["tag_name"] == args[2]]
@@ -250,8 +257,9 @@ def github_outputs(text):
 class Runner:
     """Runs workflow steps under bash, recording what they call."""
 
-    def __init__(self, tmp):
+    def __init__(self, tmp, fail_target=""):
         root = Path(tmp)
+        self.fail_target = fail_target
         self.bin = root / "bin"
         self.work = root / "work"
         self.fakepy = root / "fakepy"
@@ -304,6 +312,7 @@ class Runner:
                     "PYTHONPATH": str(self.fakepy),
                     "REPLAY_LOG": str(self.log),
                     "REPLAY_RELEASES": str(self.releases),
+                    "REPLAY_FAIL_TARGET": self.fail_target,
                     "GITHUB_OUTPUT": str(self.output),
                     "GITHUB_REPOSITORY": REPO,
                     **env,
@@ -385,24 +394,42 @@ class Releases:
             inputs[name] = value
         return inputs
 
-    def push(self, version, inputs):
-        """spiced_docker.yml's `setup` job, then its `publish` job, for version.
+    def context(self, inputs):
+        return {"inputs": inputs, "github": {"token": "token", "repository": REPO}, "vars": {}}
 
-        Returns the push job's failed step, or None. Each tag pushed then points
-        to version's images."""
+    def setup(self, version, inputs):
+        """spiced_docker.yml's `setup` job for version; returns its job outputs."""
         with tempfile.TemporaryDirectory() as tmp:
             runner = Runner(tmp)
             runner.releases.write_text(json.dumps(self.api.releases), encoding="utf-8")
-            context = {"inputs": inputs, "github": {"token": "token", "repository": REPO}, "vars": {}}
+            context = self.context(inputs)
             failed, steps = runner.run_job(self.image_workflow, "setup", context)
-            self.test.assertIsNone(failed, "the setup job failed")
-            setup = self.image_workflow["jobs"]["setup"]
-            outputs = {n: value_of(e, {**context, "steps": steps}) for n, e in setup.get("outputs", {}).items()}
-            failed, _ = runner.run_job(self.image_workflow, "publish", {**context, "needs": {"setup": {"outputs": outputs}}})
+        self.test.assertIsNone(failed, f"the setup job failed for {version}")
+        setup = self.image_workflow["jobs"]["setup"]
+        return {n: value_of(e, {**context, "steps": steps}) for n, e in setup.get("outputs", {}).items()}
+
+    def push(self, version, inputs, setup=None, fail_target=""):
+        """spiced_docker.yml's `publish` job for version, after its `setup` job.
+
+        `setup` is the setup job's outputs when only the push job runs, as in a
+        re-run of failed jobs, which keeps the outputs of the jobs that
+        succeeded; without it the setup job runs first. A push to fail_target
+        fails. Returns (the failed step or None, the successful pushes in order
+        as (kind, target)). Each tag pushed then points to version's images."""
+        if setup is None:
+            setup = self.setup(version, inputs)
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Runner(tmp, fail_target)
+            runner.releases.write_text(json.dumps(self.api.releases), encoding="utf-8")
+            context = {**self.context(inputs), "needs": {"setup": {"outputs": setup}}}
+            failed, _ = runner.run_job(self.image_workflow, "publish", context)
+            pushes = []
             for call in runner.calls():
-                if call[0] == "push_release_image.sh":
-                    self.registry[call[3]] = version
-        return failed
+                argv = call["argv"]
+                if argv[0] == "push_release_image.sh" and call["ok"]:
+                    pushes.append((argv[1], argv[3]))
+                    self.registry[argv[3]] = version
+        return failed, pushes
 
     def latest(self):
         """The release each `latest` tag points to, by tag."""
@@ -410,42 +437,89 @@ class Releases:
 
 
 class LatestTagTests(unittest.TestCase):
+    def assert_pushes(self, pushes, version, moves_latest):
+        """The job pushed version's tag to every repository, then, when the
+        release is the latest, moved every `latest`, and pushed nothing else."""
+        versions = [target for kind, target in pushes if kind == "version"]
+        latest = [target for kind, target in pushes if kind == "latest"]
+        self.assertEqual(sorted(versions), sorted(f"{repo}:{version}" for repo in REPOSITORIES), pushes)
+        expected_latest = sorted(f"{repo}:latest" for repo in REPOSITORIES) if moves_latest else []
+        self.assertEqual(sorted(latest), expected_latest, pushes)
+        self.assertEqual(len(pushes), len(versions) + len(latest), pushes)
+        if latest:
+            last_version = max(i for i, (kind, _) in enumerate(pushes) if kind == "version")
+            first_latest = min(i for i, (kind, _) in enumerate(pushes) if kind == "latest")
+            self.assertLess(last_version, first_latest, f"`latest` moved before every version tag was pushed: {pushes}")
+
+    def assert_latest_on(self, r, version):
+        self.assertEqual(r.latest(), {f"{repo}:latest": version for repo in REPOSITORIES})
+
     def test_re_run_after_a_newer_release_leaves_latest_on_it(self):
         """An older release's push job, re-run after a newer release moved
-        `latest`, must not move it back from the inputs its first attempt
-        computed."""
+        `latest`, must not move it back from what its first attempt decided."""
         r = Releases(self, ["v2.4.3"])
-        older = r.publish("2.5.0")
-        # The older release's images job fails before its push job: nothing is pushed.
-        newer = r.publish("2.5.1")
-        self.assertIsNone(r.push("2.5.1", r.image_inputs("2.5.1", newer)))
-        self.assertEqual(set(r.latest().values()), {"2.5.1"})
-        # "Re-run failed jobs" on the older run: its publish job keeps its outputs.
-        self.assertIsNone(r.push("2.5.0", r.image_inputs("2.5.0", older)))
-        latest = r.latest()
-        self.assertEqual(len(latest), 2, latest)
-        self.assertEqual(set(latest.values()), {"2.5.1"}, latest)
-        self.assertEqual(r.registry.get("spiceai/spiceai:2.5.0"), "2.5.0", "the re-run pushes its version tags")
+        older = r.image_inputs("2.5.0", r.publish("2.5.0"))
+        # First attempt: the setup job succeeds and a build job fails, so the
+        # push job never runs. "Re-run failed jobs" keeps the setup job's outputs.
+        older_setup = r.setup("2.5.0", older)
+        failed, pushes = r.push("2.5.1", r.image_inputs("2.5.1", r.publish("2.5.1")))
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.5.1", moves_latest=True)
+        failed, pushes = r.push("2.5.0", older, setup=older_setup)
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.5.0", moves_latest=False)
+        self.assert_latest_on(r, "2.5.1")
+
+    def test_re_run_of_a_failed_push_after_a_newer_release_leaves_latest_on_it(self):
+        """The push job itself fails on its first attempt, before `latest`
+        moves, and is re-run after a newer release moved `latest`."""
+        r = Releases(self, ["v2.4.3"])
+        older = r.image_inputs("2.5.0", r.publish("2.5.0"))
+        older_setup = r.setup("2.5.0", older)
+        failed, pushes = r.push("2.5.0", older, setup=older_setup, fail_target=f"{REPOSITORIES[-1]}:2.5.0")
+        self.assertIsNotNone(failed)
+        self.assertEqual(pushes, [("version", f"{repo}:2.5.0") for repo in REPOSITORIES[:-1]])
+        self.assertEqual(r.latest(), {})
+        failed, pushes = r.push("2.5.1", r.image_inputs("2.5.1", r.publish("2.5.1")))
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.5.1", moves_latest=True)
+        failed, pushes = r.push("2.5.0", older, setup=older_setup)
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.5.0", moves_latest=False)
+        self.assert_latest_on(r, "2.5.1")
 
     def test_newest_release_moves_latest(self):
         r = Releases(self, ["v2.4.3"])
-        self.assertIsNone(r.push("2.5.0", r.image_inputs("2.5.0", r.publish("2.5.0"))))
-        latest = r.latest()
-        self.assertEqual(len(latest), 2, latest)
-        self.assertEqual(set(latest.values()), {"2.5.0"}, latest)
+        failed, pushes = r.push("2.5.0", r.image_inputs("2.5.0", r.publish("2.5.0")))
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.5.0", moves_latest=True)
+        self.assert_latest_on(r, "2.5.0")
+
+    def test_failed_version_push_moves_no_latest(self):
+        for repo in REPOSITORIES:
+            with self.subTest(repo):
+                r = Releases(self, ["v2.4.3"])
+                inputs = r.image_inputs("2.5.0", r.publish("2.5.0"))
+                failed, pushes = r.push("2.5.0", inputs, fail_target=f"{repo}:2.5.0")
+                self.assertIsNotNone(failed)
+                self.assertEqual([kind for kind, _ in pushes], ["version"] * len(pushes), pushes)
+                self.assertEqual(r.latest(), {})
 
     def test_patch_of_an_older_line_leaves_latest(self):
-        before = {"ghcr.io/spiceai/spiceai:latest": "2.5.0", "spiceai/spiceai:latest": "2.5.0"}
+        before = {f"{repo}:latest": "2.5.0" for repo in REPOSITORIES}
         r = Releases(self, ["v2.4.3", "v2.5.0"], registry=before)
-        self.assertIsNone(r.push("2.4.4", r.image_inputs("2.4.4", r.publish("2.4.4"))))
+        failed, pushes = r.push("2.4.4", r.image_inputs("2.4.4", r.publish("2.4.4")))
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.4.4", moves_latest=False)
         self.assertEqual(r.latest(), before)
-        self.assertEqual(r.registry.get("spiceai/spiceai:2.4.4"), "2.4.4")
 
     def test_pre_release_leaves_latest(self):
         r = Releases(self, ["v2.4.3"])
-        self.assertIsNone(r.push("2.5.0-rc.1", r.image_inputs("2.5.0-rc.1", r.publish("2.5.0-rc.1", prerelease=True))))
+        inputs = r.image_inputs("2.5.0-rc.1", r.publish("2.5.0-rc.1", prerelease=True))
+        failed, pushes = r.push("2.5.0-rc.1", inputs)
+        self.assertIsNone(failed)
+        self.assert_pushes(pushes, "2.5.0-rc.1", moves_latest=False)
         self.assertEqual(r.latest(), {})
-        self.assertEqual(r.registry.get("spiceai/spiceai:2.5.0-rc.1"), "2.5.0-rc.1")
 
 
 class LatestTagQueueTests(unittest.TestCase):
