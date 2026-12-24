@@ -27761,7 +27761,7 @@ impl CayenneTableProvider {
         let superseded = on_conflict_deletions.total_superseded();
         let OnConflictDeletions {
             delete_specs,
-            deleted_pk_i64,
+            mut deleted_pk_i64,
             deleted_row_keys,
             mut deleted_inlined_pk_i64,
             mut deleted_inlined_row_keys,
@@ -27769,6 +27769,10 @@ impl CayenneTableProvider {
             reinserted_over_tombstone: _,
         } = on_conflict_deletions;
 
+        self.record_inline_replacements_in_file_deletes(
+            &mut deleted_pk_i64,
+            &deleted_inlined_pk_i64,
+        );
         self.retain_inline_tombstone_keys_in_corpus(
             &mut deleted_inlined_pk_i64,
             &mut deleted_inlined_row_keys,
@@ -28445,7 +28449,7 @@ impl CayenneTableProvider {
     ) -> CatalogResult<OnConflictUpdate> {
         let OnConflictDeletions {
             delete_specs,
-            deleted_pk_i64,
+            mut deleted_pk_i64,
             deleted_row_keys,
             mut deleted_inlined_pk_i64,
             mut deleted_inlined_row_keys,
@@ -28454,6 +28458,10 @@ impl CayenneTableProvider {
             reinserted_over_tombstone: _,
         } = on_conflict_deletions;
 
+        self.record_inline_replacements_in_file_deletes(
+            &mut deleted_pk_i64,
+            &deleted_inlined_pk_i64,
+        );
         self.retain_inline_tombstone_keys_in_corpus(
             &mut deleted_inlined_pk_i64,
             &mut deleted_inlined_row_keys,
@@ -50337,6 +50345,28 @@ impl CayenneTableProvider {
         }
     }
 
+    /// An inline row can itself mask an older file row with a delete-only
+    /// vector. When its replacement goes to a file, pair that key with the
+    /// file write's reinsert sequence so `pk NOT IN` cannot hide the new row.
+    fn record_inline_replacements_in_file_deletes(
+        &self,
+        file_keys: &mut Vec<i64>,
+        inline_keys: &[i64],
+    ) {
+        if !self.catalog().commits_source_positions()
+            || inline_keys.is_empty()
+            || file_keys.as_slice() == inline_keys
+        {
+            return;
+        }
+        // Merge before pruning the inline list so identical Bloom lists need no hash set.
+        if !file_keys.is_empty() {
+            let inline: HashSet<i64> = inline_keys.iter().copied().collect();
+            file_keys.retain(|key| !inline.contains(key));
+        }
+        file_keys.extend_from_slice(inline_keys);
+    }
+
     /// Keep only the conflict keys that are stored inline.
     ///
     /// A key whose location is unknown (a Bloom hit) is on both the file and the
@@ -50475,12 +50505,15 @@ impl CayenneTableProvider {
         }
         let has_file_deletions =
             !file_deleted_pk_i64.is_empty() || !file_deleted_row_keys.is_empty();
-        // Keep inline-only statements on the inline flush path. Stage CDC
-        // replacements and mixed file/inline conflicts before encoding.
+        // With no file conflicts, each inline conflict is an exact match.
+        // Stage pure CDC replacements to avoid rewriting inline entries.
+        // Keep new rows and any inline replacements together in one inline write.
+        let inline_conflicts = deleted_inlined_pk_i64.len() + deleted_inlined_row_keys.len();
         let (deleted_inlined_pk_i64, deleted_inlined_row_keys) =
             if self.catalog().commits_source_positions()
-                && (matches!(kind, WriteKind::ChangeStream) || has_file_deletions)
-                && (!deleted_inlined_pk_i64.is_empty() || !deleted_inlined_row_keys.is_empty())
+                && inline_conflicts > 0
+                && (has_file_deletions
+                    || (matches!(kind, WriteKind::ChangeStream) && inline_conflicts == total_rows))
             {
                 // Only a file conflict can also be a Bloom hit with no inline copy.
                 if !has_file_deletions {
