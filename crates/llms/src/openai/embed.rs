@@ -19,7 +19,6 @@ use async_openai::error::{ApiError, OpenAIError};
 use bytes::Bytes;
 use cache::CacheProvider;
 use cache::result::embeddings::CachedEmbeddingResult;
-use chat_api::ApiErrorKind;
 use reqwest::StatusCode;
 use runtime_rate_control::RateController;
 use std::fmt::Debug;
@@ -88,12 +87,14 @@ impl<C: Config + Debug + Clone> std::fmt::Debug for OpenaiEmbed<C> {
 impl<C: Config + Clone> OpenaiEmbed<C> {
     /// An embedding model that sends its requests as `inner` does.
     ///
-    /// Its client reads a refusal with [`read_refusal`], so that the retry policy
-    /// ([`is_retriable_error`]) can tell a request the endpoint will never accept from one it may
-    /// accept later.
+    /// The retry policy ([`is_retriable_error`]) retries a refusal that `async-openai` cannot read or
+    /// that has no error code, and not one with a code it does not list. So [`read_invalid_request`]
+    /// gives a code to a request the endpoint will never accept, and this leaves every other error
+    /// body to `async-openai` instead of reading it as a chat model does.
     #[must_use]
     pub fn new(mut inner: Openai<C>, rate_controller: Option<Arc<RateController>>) -> Self {
-        inner.client = crate::error_body::client(inner.client.config().clone(), read_refusal);
+        inner.client =
+            crate::error_body::client(inner.client.config().clone(), read_invalid_request);
         Self {
             inner,
             chunk_sizer: None,
@@ -326,44 +327,34 @@ fn vectors_in_input_order(data: Vec<Embedding>) -> EmbedResult<Vec<Vec<f32>>> {
     Ok(ordered.into_iter().flatten().collect())
 }
 
-/// Reads a refusal (HTTP 4xx) as a chat model does, except that a 429 is always a rate limit unless
-/// it reports an exhausted quota, whatever `type` the endpoint gives it.
-fn read_refusal(status: StatusCode, body: &[u8]) -> Option<ApiError> {
-    let mut error = crate::error_body::read_refusal(status, body)?;
-    if status == StatusCode::TOO_MANY_REQUESTS
-        && ApiErrorKind::of(&error) != Some(ApiErrorKind::InsufficientQuota)
-    {
-        error.r#type = Some(ApiErrorKind::RateLimited.error_type().to_string());
+/// Reads the refusal of a request for what it asks, with the HTTP status as its `code` when it has
+/// none. `OpenAI` sends no `code` for a text over the model's context length.
+///
+/// Sending the same texts again cannot succeed. A 401, 403 or 404 is about the key or the route
+/// instead: a model loads only once its endpoint has answered, so those can be a key being rotated
+/// or a server being replaced, and are left to the retry policy.
+fn read_invalid_request(status: StatusCode, body: &[u8]) -> Option<ApiError> {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return None;
     }
+    let mut error = crate::error_body::read_refusal(status, body)?;
+    error
+        .code
+        .get_or_insert_with(|| status.as_str().to_string());
     Some(error)
 }
 
-/// Whether the same request may succeed later.
-///
-/// A refusal often has no `code`: `OpenAI` sends none for a text over the model's context length.
-/// Its `type`, which [`read_refusal`] sets from the HTTP status when the endpoint names none, then
-/// tells whether it is permanent. A server error has neither.
 fn is_retriable_error(err: &OpenAIError) -> bool {
     match err {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
-            if matches!(
+            matches!(
                 api_err.code.as_deref(),
-                Some("429" | "500" | "503" | RATE_LIMIT_EXCEEDED)
-            ) {
-                return true;
-            }
-            match ApiErrorKind::of(api_err) {
-                Some(ApiErrorKind::RateLimited | ApiErrorKind::Unavailable) => true,
-                Some(
-                    ApiErrorKind::InvalidRequest
-                    | ApiErrorKind::Authentication
-                    | ApiErrorKind::PermissionDenied
-                    | ApiErrorKind::NotFound
-                    | ApiErrorKind::InsufficientQuota,
-                ) => false,
-                None => api_err.code.is_none(),
-            }
+                None | Some("429" | "500" | "503" | RATE_LIMIT_EXCEEDED)
+            )
         }
         OpenAIError::JSONDeserialize(..) => true,
         OpenAIError::Reqwest(request) => {
@@ -391,7 +382,6 @@ fn is_throttling_error(err: &OpenAIError) -> bool {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
             matches!(api_err.code.as_deref(), Some("429" | RATE_LIMIT_EXCEEDED))
-                || ApiErrorKind::of(api_err) == Some(ApiErrorKind::RateLimited)
         }
         OpenAIError::Reqwest(request) => {
             matches!(request.status(), Some(StatusCode::TOO_MANY_REQUESTS))

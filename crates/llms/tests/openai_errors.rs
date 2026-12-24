@@ -256,10 +256,10 @@ async fn embed_after(status: u16, body: &str, requests: u64) -> Result<Vec<Vec<f
         .map_err(|error| error.to_string())
 }
 
-/// An endpoint that refuses a request for good is asked once, whatever shape the refusal has. The
+/// An endpoint that refuses the texts themselves is asked once, whatever shape the refusal has. The
 /// first body is how `OpenAI` refuses a text over the model's context length, without a `code`.
 #[tokio::test]
-async fn an_embedding_does_not_retry_a_permanent_refusal() {
+async fn an_embedding_does_not_retry_an_invalid_request() {
     for (status, body, message) in [
         (
             400,
@@ -267,31 +267,23 @@ async fn an_embedding_does_not_retry_a_permanent_refusal() {
             "maximum context length is 8192 tokens",
         ),
         (
-            401,
-            r#"{"error":{"message":"bad key","code":null}}"#,
-            "bad key",
+            400,
+            r#"{"error":{"message":"too long","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+            "(code: context_length_exceeded)",
         ),
-        (403, r#"{"message":"not your model"}"#, "not your model"),
-        (
-            404,
-            "<html>404 Not Found</html>",
-            "<html>404 Not Found</html>",
-        ),
+        (400, r#"{"message":"empty text"}"#, "empty text"),
+        (413, "<html>Request Entity Too Large</html>", "Too Large"),
         (422, "", "HTTP 422"),
-        (
-            429,
-            r#"{"error":{"message":"no credit","type":"insufficient_quota","code":"insufficient_quota"}}"#,
-            "no credit",
-        ),
     ] {
         let error = embed_after(status, body, 1)
             .await
-            .expect_err("a permanent refusal");
+            .expect_err("an invalid request");
         assert!(error.contains(message), "{status}: {error}");
     }
 }
 
-/// An endpoint that may accept the same request later is asked again, whatever the refusal says.
+/// An endpoint that may accept the same texts later is asked again. That includes a key it does not
+/// accept yet and a route it does not serve yet.
 #[tokio::test]
 async fn an_embedding_retries_a_refusal_that_can_clear() {
     for (status, body) in [
@@ -303,11 +295,13 @@ async fn an_embedding_retries_a_refusal_that_can_clear() {
             429,
             r#"{"error":{"message":"slow down","type":"invalid_request_error","code":null}}"#,
         ),
-        (429, r#"{"error":{"message":"slow down","code":"1300"}}"#),
-        (429, "slow down"),
+        (
+            401,
+            r#"{"error":{"message":"bad key","type":"invalid_request_error","code":null}}"#,
+        ),
+        (403, "Forbidden"),
+        (404, "<html>404 Not Found</html>"),
         (408, "timed out"),
-        (409, "conflict"),
-        (425, "too early"),
         (
             500,
             r#"{"error":{"message":"oops","type":"server_error","code":null}}"#,
