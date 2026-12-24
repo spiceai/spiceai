@@ -36286,7 +36286,8 @@ impl CayenneTableProvider {
                             };
                             tracing::error!(
                                 table = self.table_metadata.table_name.as_str(),
-                                "Background retention scan failed (attempt {attempt}): {e}. Retrying in {}s.",
+                                "Background retention scan failed (attempt {attempt}): {}. Retrying in {}s.",
+                                util::single_line(&e.to_string()),
                                 delay.as_secs()
                             );
                             self.schedule_retention_retry(delay, generation);

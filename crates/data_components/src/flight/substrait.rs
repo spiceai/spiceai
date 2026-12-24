@@ -54,7 +54,7 @@ use datafusion_substrait::{
     substrait::{
         proto::{
             Expression, ExtensionLeafRel, Plan, PlanRel, Rel, RelRoot, expression::RexType,
-            plan_rel, read_rel::ReadType, rel::RelType,
+            function_argument::ArgType, plan_rel, read_rel::ReadType, rel::RelType,
         },
         version::version_with_producer,
     },
@@ -113,6 +113,33 @@ pub(super) enum Reads {
 struct SpiceProducer {
     extensions: Extensions,
     reads: Reads,
+}
+
+impl SpiceProducer {
+    /// Names a case-insensitive `like` call `ilike`, which every Spice upstream reads.
+    /// `DataFusion` encodes it as `like` with a `case_sensitivity` option, and an upstream
+    /// that does not read the option would match case-sensitively.
+    fn name_ilike(&mut self, encoded: &mut Expression, negated: bool) -> Result<()> {
+        let call = match &mut encoded.rex_type {
+            Some(RexType::ScalarFunction(not)) if negated => {
+                not.arguments
+                    .first_mut()
+                    .and_then(|argument| match &mut argument.arg_type {
+                        Some(ArgType::Value(value)) => value.rex_type.as_mut(),
+                        _ => None,
+                    })
+            }
+            rex_type => rex_type.as_mut(),
+        };
+        let Some(RexType::ScalarFunction(call)) = call else {
+            return Err(DataFusionError::Internal(
+                "Substrait ILIKE producer returned an unexpected expression".into(),
+            ));
+        };
+        call.options.clear();
+        call.function_reference = self.extensions.register_function("ilike");
+        Ok(())
+    }
 }
 
 impl SubstraitProducer for SpiceProducer {
@@ -233,6 +260,11 @@ impl SubstraitProducer for SpiceProducer {
         let mut encoded = datafusion_substrait::logical_plan::producer::to_substrait_rex(
             self, expression, schema,
         )?;
+        if let Expr::Like(like) = expression
+            && like.case_insensitive
+        {
+            self.name_ilike(&mut encoded, like.negated)?;
+        }
         // Aliases delegate to an already-encoded child. Function calls retain
         // function identity; SQL operators retain operator identity.
         if !matches!(

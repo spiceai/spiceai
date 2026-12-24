@@ -156,7 +156,10 @@ pub(crate) async fn apply_retention_filters_once(
         match pin_string_time_comparisons(accelerator, &ctx.state(), expr).await {
             Ok(predicates) => predicates,
             Err(e) => {
-                tracing::error!("[retention] Error running retention check: {e}");
+                tracing::error!(
+                    "[retention] Error running retention check: {}",
+                    util::single_line(&e.to_string())
+                );
                 return Err(e);
             }
         }
@@ -170,7 +173,10 @@ pub(crate) async fn apply_retention_filters_once(
         {
             Ok(plan) => plan,
             Err(e) => {
-                tracing::error!("[retention] Error running retention check: {e}");
+                tracing::error!(
+                    "[retention] Error running retention check: {}",
+                    util::single_line(&e.to_string())
+                );
                 return Err(e);
             }
         };
@@ -178,7 +184,10 @@ pub(crate) async fn apply_retention_filters_once(
         let deleted = match collect(plan, ctx.task_ctx()).await {
             Ok(deleted) => deleted,
             Err(e) => {
-                tracing::error!("[retention] Error running retention check: {e}");
+                tracing::error!(
+                    "[retention] Error running retention check: {}",
+                    util::single_line(&e.to_string())
+                );
                 return Err(e);
             }
         };
