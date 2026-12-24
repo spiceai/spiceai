@@ -19,7 +19,7 @@ limitations under the License.
 use async_openai::types::embeddings::{CreateEmbeddingRequest, EmbeddingInput, EmbeddingVector};
 use llms::embeddings::{Embed, Error, candle::tei::TeiEmbed};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokenizers::TruncationDirection;
 
 #[derive(Deserialize)]
@@ -29,7 +29,7 @@ struct Sample {
     vector: Vec<f32>,
 }
 
-fn fixture() -> std::path::PathBuf {
+fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/embeddinggemma2")
 }
 
@@ -37,7 +37,14 @@ async fn load(
     max: Option<usize>,
     truncate: Option<TruncationDirection>,
 ) -> Result<TeiEmbed, Error> {
-    let dir = fixture();
+    load_from(&fixture(), max, truncate).await
+}
+
+async fn load_from(
+    dir: &Path,
+    max: Option<usize>,
+    truncate: Option<TruncationDirection>,
+) -> Result<TeiEmbed, Error> {
     TeiEmbed::from_local(
         &dir.join("model.safetensors"),
         &dir.join("config.json"),
@@ -361,4 +368,107 @@ async fn embeddinggemma2_validates_text_tensors_only() {
             .expect_err("invalid text weight");
         assert!(err.to_string().contains(cause), "{err}");
     }
+}
+
+#[cfg(unix)]
+const MODEL_FILES: [&str; 3] = ["model.safetensors", "config.json", "tokenizer.json"];
+
+/// Asserts that the model in `dir` loads and embeds as the reference does.
+#[cfg(unix)]
+async fn assert_loads_and_embeds(dir: &Path) {
+    let samples: [Sample; 3] =
+        serde_json::from_str(include_str!("fixtures/embeddinggemma2/reference.json"))
+            .expect("reference");
+    let model = load_from(dir, None, None).await.expect("load model");
+    let vectors = model
+        .embed(EmbeddingInput::String(samples[0].text.clone()))
+        .await
+        .expect("embed");
+    assert_eq!(vectors.len(), 1);
+    compare(&vectors[0], &samples[0].vector);
+}
+
+/// A model loads when its files and the temp directory are on different
+/// filesystems, which a hard link cannot join. Linux only, because `/dev/shm`
+/// is a second filesystem to use when the checkout and the temp directory share one.
+///
+/// Regression test for #17956.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn embeddinggemma2_loads_from_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+
+    let device = |path: &Path| std::fs::metadata(path).expect("metadata").dev();
+    let temp_device = device(&std::env::temp_dir());
+    let mut dir = fixture();
+    let shm;
+    if device(&dir) == temp_device {
+        shm = tempfile::tempdir_in("/dev/shm").expect("directory in /dev/shm");
+        for file in MODEL_FILES {
+            std::fs::copy(dir.join(file), shm.path().join(file)).expect("copy model file");
+        }
+        dir = shm.path().to_path_buf();
+    }
+    assert_ne!(device(&dir), temp_device, "needs a second filesystem");
+
+    assert_loads_and_embeds(&dir).await;
+
+    // The reranker links its files the same way. It refuses this model only once
+    // it has read the linked config and tokenizer.
+    let Err(error) = llms::rerank::TeiRerank::from_local(
+        "tiny",
+        &dir.join("model.safetensors"),
+        &dir.join("config.json"),
+        &dir.join("tokenizer.json"),
+        None,
+        None,
+    )
+    .await
+    else {
+        panic!("an embedding model is not a reranker");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("EmbeddingGemma 2 produces embeddings"),
+        "{error}"
+    );
+}
+
+/// A model loads when its files are relative symlinks, as in a Hugging Face
+/// cache snapshot. Hard-linking one on Linux links the symlink itself, which
+/// then points nowhere from the temp directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn embeddinggemma2_loads_through_relative_symlinks() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let (blobs, snapshot) = (root.path().join("blobs"), root.path().join("snapshot"));
+    std::fs::create_dir(&blobs).expect("create blobs");
+    std::fs::create_dir(&snapshot).expect("create snapshot");
+    for file in MODEL_FILES {
+        std::fs::copy(fixture().join(file), blobs.join(file)).expect("copy model file");
+        std::os::unix::fs::symlink(Path::new("../blobs").join(file), snapshot.join(file))
+            .expect("symlink model file");
+    }
+
+    assert_loads_and_embeds(&snapshot).await;
+}
+
+/// A missing model file fails the load with the operating system's reason.
+#[tokio::test]
+async fn embeddinggemma2_reports_a_missing_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for file in ["model.safetensors", "config.json"] {
+        std::fs::copy(fixture().join(file), dir.path().join(file)).expect("copy model file");
+    }
+    let error = load_from(dir.path(), None, None)
+        .await
+        .expect_err("tokenizer.json is missing");
+    let Error::FailedToInstantiateEmbeddingModel { source } = &error else {
+        panic!("unexpected error: {error:?}");
+    };
+    let io = source
+        .downcast_ref::<std::io::Error>()
+        .expect("an I/O error");
+    assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
 }

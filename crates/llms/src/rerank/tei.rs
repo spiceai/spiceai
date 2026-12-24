@@ -35,7 +35,7 @@ use tei_core::{infer::Infer, queue::Queue};
 use tokenizers::TruncationDirection;
 
 use crate::embeddings::candle::util::{
-    download_hf_artifacts, link_files_into_tmp_dir, load_tokenization,
+    download_hf_artifacts, link_files_into_tmp_dir_blocking, load_tokenization,
 };
 use crate::hf::HubParams;
 use crate::rerank::{Error, LocalModelLoadFailedSnafu, Rerank, Result};
@@ -125,11 +125,12 @@ impl TeiRerank {
         .into_iter()
         .collect();
 
-        let model_root =
-            link_files_into_tmp_dir(files).map_err(|e| Error::LocalModelLoadFailed {
+        let model_root = link_files_into_tmp_dir_blocking(files).await.map_err(|e| {
+            Error::LocalModelLoadFailed {
                 model: name.clone(),
                 source: Box::new(e),
-            })?;
+            }
+        })?;
         Self::from_dir(name, &model_root, max_seq_length_overwrite, truncation).await
     }
 

@@ -1,5 +1,5 @@
 /*
-Copyright 2024-2025 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ use snafu::ResultExt;
 use std::{
     collections::HashMap,
     fs,
-    path::{self, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 use tei_backend::Pool;
 use tei_core::{
@@ -294,7 +294,9 @@ pub(crate) fn max_seq_length_from_st_config(
     Ok(None)
 }
 
-/// Create a temporary directory with the provided files softlinked into the base folder (i.e not nested). The files are linked with to names defined in the hashmap, as keys.
+/// Create a temporary directory with the provided files linked into the base folder (i.e not nested). The files are linked to the names defined in the hashmap, as keys.
+///
+/// The files can be on any filesystem, whatever the temporary directory is on.
 ///
 /// Example:
 ///
@@ -316,31 +318,52 @@ pub(crate) fn max_seq_length_from_st_config(
 pub fn link_files_into_tmp_dir(files: HashMap<String, PathBuf>) -> Result<PathBuf> {
     let temp_dir = tempdir()
         .boxed()
-        .context(FailedToInstantiateEmbeddingModelSnafu)?
-        .keep();
+        .context(FailedToInstantiateEmbeddingModelSnafu)?;
 
     for (name, file) in files {
-        let Ok(abs_path) = path::absolute(&file) else {
-            return Err(Error::FailedToCreateEmbedding {
-                source: format!(
-                    "Failed to get absolute path of provided file: {}",
-                    file.to_string_lossy()
-                )
-                .into(),
-            });
-        };
-
-        // Hard link so windows can handle it without developer mode.
-        std::fs::hard_link(abs_path, temp_dir.join(name))
+        link_file(&file, &temp_dir.path().join(name))
             .boxed()
             .context(FailedToInstantiateEmbeddingModelSnafu)?;
     }
 
-    Ok(temp_dir)
+    // Kept only once every file is linked, so a failure here leaves nothing behind.
+    Ok(temp_dir.keep())
+}
+
+/// Makes the contents of `file` readable at `link`.
+///
+/// A hard link comes first: it copies nothing, needs no developer mode on Windows, and keeps the
+/// file's contents in place if `file` is replaced while the model loads. It cannot cross
+/// filesystems, and the filesystem or the operating system can refuse it (on Linux, for a file of
+/// another user's), so `link_or_copy` covers for it.
+///
+/// `file` is resolved first, because on Linux a hard link to a symlink links the symlink itself,
+/// and so that a missing file is an error here.
+fn link_file(file: &Path, link: &Path) -> std::io::Result<()> {
+    let file = file.canonicalize()?;
+    fs::hard_link(&file, link).or_else(|error| {
+        tracing::debug!("Cannot hard-link {}: {error}", file.display());
+        link_or_copy(&file, link)
+    })
+}
+
+/// A symlink, which does not duplicate model files that can be gigabytes.
+#[cfg(unix)]
+fn link_or_copy(file: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(file, link)
+}
+
+/// A copy, because a symlink needs developer mode or administrator rights on Windows. It never
+/// writes to an existing `link`, which can be a hard link to one of the user's files.
+#[cfg(not(unix))]
+fn link_or_copy(file: &Path, link: &Path) -> std::io::Result<()> {
+    let mut source = fs::File::open(file)?;
+    let mut copy = fs::File::create_new(link)?;
+    std::io::copy(&mut source, &mut copy).map(|_| ())
 }
 
 /// Async wrapper around [`link_files_into_tmp_dir`] that runs the synchronous
-/// hard-linking filesystem I/O on a blocking thread, so it never stalls a Tokio
+/// filesystem I/O on a blocking thread, so it never stalls a Tokio
 /// worker thread (and `/health`) during model registration.
 pub async fn link_files_into_tmp_dir_blocking(files: HashMap<String, PathBuf>) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || link_files_into_tmp_dir(files))
