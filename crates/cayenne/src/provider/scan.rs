@@ -1995,7 +1995,7 @@ fn scan_memory_refusal(
 /// (from the second batch on), a scan can decode one batch per partition against
 /// this charge rather than its true size. At 1 MiB x 20 partitions that is ~20
 /// MiB of slack, against the tens of GiB this bounds in steady state.
-const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
+pub(super) const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
 
 impl<S> MemoryAccountedScanStream<S> {
     fn new(

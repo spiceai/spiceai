@@ -53,7 +53,9 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::Field;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::{Operator, Volatility};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -89,6 +91,7 @@ use parking_lot::Mutex;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
 use tokio::sync::OnceCell;
+use vortex::layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
@@ -98,7 +101,7 @@ use super::file_aggregate_cache::{
 };
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
-use super::scan::CayenneAccelerationExec;
+use super::scan::{CayenneAccelerationExec, INITIAL_BATCH_ESTIMATE_BYTES};
 use crate::json_shred::reads_memory;
 
 /// Aggregate functions whose partial states the final aggregate merges the
@@ -151,6 +154,17 @@ const TIME_BUCKET_FUNCTIONS: &[&str] = &["date_trunc", "date_bin"];
 /// Files whose footers a run reads at once to prove its filter on them, when
 /// the statistics they were listed with do not decide it.
 const PROOF_CONCURRENCY: usize = 16;
+
+/// Splits of one file range that a filtered aggregate has in flight at once when it
+/// reads what the cache does not hold from a remote store. It waits for the store,
+/// not for cores: with 8, body searches over new files at S3 Standard latency still
+/// queue behind each other's reads, and each split more is charged to query memory.
+const SPLITS_IN_FLIGHT: usize = 16;
+
+/// The part of the free query memory up to which a run raises its splits in flight.
+/// Runs that start together see the same free memory, so eight of them raise theirs
+/// up to a quarter of it.
+const SPLITS_IN_FLIGHT_POOL_SHARE: usize = 32;
 
 /// `plan` wrapped so it may answer data files from the per-file aggregate
 /// cache, when `plan` is a partial aggregate over a Cayenne scan whose shape
@@ -1069,7 +1083,7 @@ async fn plan_cached_run(
     let Some(classified) = classify_files(&matched, context, tracked).await? else {
         return Ok(None);
     };
-    take_from_cache(input, &matched, classified, tracked)
+    take_from_cache(input, &matched, classified, context, tracked)
 }
 
 /// The scan's files and what a run does with each.
@@ -1216,6 +1230,7 @@ fn take_from_cache(
     input: &Arc<dyn ExecutionPlan>,
     matched: &Matched,
     classified: Classified,
+    context: &TaskContext,
     tracked: &Tracked,
 ) -> Result<Option<CachedRun>> {
     let Classified { files, plans } = classified;
@@ -1262,9 +1277,23 @@ fn take_from_cache(
         .filter(|file| !taken.contains(&file.location))
         .map(|file| file.splits.len())
         .sum();
+    let filled = misses
+        .iter()
+        .map(|(file, _)| file.splits.len())
+        .sum::<usize>();
+    // The ordinary scan keeps a stream for every file group, however few files it
+    // reads.
+    let partitions = input.output_partitioning().partition_count();
+    let streams = if planned_reads > filled {
+        matched.config.file_groups.len().max(partitions)
+    } else {
+        filled.min(partitions)
+    };
+    let in_flight = splits_in_flight(matched, context, streams);
     let concurrency = matched
         .source
-        .resolved_scan_concurrency_reading(&matched.config, planned_reads);
+        .resolved_scan_concurrency_reading(&matched.config, planned_reads)
+        .max(in_flight);
     let mut fills: Vec<Item> = Vec::new();
     for (file, fill) in misses {
         let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
@@ -1288,10 +1317,8 @@ fn take_from_cache(
         return Ok(None);
     }
 
-    let ordinary = ordinary_plan(input, matched, &taken)?;
-    if ordinary.schema() != schema
-        || ordinary.output_partitioning().partition_count()
-            != input.output_partitioning().partition_count()
+    let ordinary = ordinary_plan(input, matched, &taken, in_flight)?;
+    if ordinary.schema() != schema || ordinary.output_partitioning().partition_count() != partitions
     {
         return Ok(None);
     }
@@ -1303,6 +1330,55 @@ fn take_from_cache(
         ordinary,
         queue: Mutex::new(queue),
     }))
+}
+
+/// `bytes` and what a value of `field` takes, with a byte for its validity bit;
+/// `None` when it has no fixed width.
+fn add_width(bytes: usize, field: &Field) -> Option<usize> {
+    bytes.checked_add(field.data_type().primitive_width()? + 1)
+}
+
+/// The splits each of `streams` streams may have in flight while it waits for a
+/// remote store, or 0 when the scan's own count stands: without a filter, on a local
+/// store, or with a count the user set. A scan whose output reads columns without a
+/// fixed width is also left out: every split in flight is charged like the largest one
+/// returned so far, and only fixed widths bound that beforehand.
+fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) -> usize {
+    let source = &matched.source;
+    if source.options().scan_concurrency != ScanConcurrency::Auto
+        || source.filter().is_none()
+        || !matched.cache.is_remote()
+    {
+        return 0;
+    }
+    let table = source.table_schema().table_schema();
+    let read = source.projection().and_then(|projection| {
+        projection
+            .column_indices()
+            .into_iter()
+            .try_fold(0, |bytes, column| add_width(bytes, table.field(column)))
+    });
+    let returned = matched
+        .scan
+        .schema()
+        .fields()
+        .iter()
+        .try_fold(0, |bytes, field| add_width(bytes, field));
+    let (Some(read), Some(returned)) = (read, returned) else {
+        return 0;
+    };
+    let split_bytes = usize::try_from(DEFAULT_MAX_SPLIT_ROWS)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(read.max(returned))
+        .max(INITIAL_BATCH_ESTIMATE_BYTES);
+    let pool = &context.runtime_env().memory_pool;
+    let free = match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
+        MemoryLimit::Infinite => usize::MAX,
+        MemoryLimit::Unknown => 0,
+    };
+    let share = free / SPLITS_IN_FLIGHT_POOL_SHARE;
+    (share / split_bytes / streams.max(1)).min(SPLITS_IN_FLIGHT)
 }
 
 /// `input` with its file scan listing only `splits`, one per partition, and its
@@ -1352,6 +1428,7 @@ fn ordinary_plan(
     input: &Arc<dyn ExecutionPlan>,
     matched: &Matched,
     taken: &HashSet<Path>,
+    in_flight: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut config = matched.config.clone();
     config.file_groups = config
@@ -1367,6 +1444,14 @@ fn ordinary_plan(
             )
         })
         .collect();
+    if in_flight > matched.source.resolved_scan_concurrency(&config) {
+        config.file_source = Arc::new(
+            matched
+                .source
+                .clone()
+                .with_scan_concurrency(ScanConcurrency::Explicit(in_flight)),
+        );
+    }
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
     replace_scan(input, &matched.scan, &scan, &[])
 }
@@ -1398,13 +1483,16 @@ fn replace_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Schema};
+    use datafusion::config::ConfigOptions;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::scalar::ScalarValue;
     use datafusion_datasource::TableSchema;
     use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
     use datafusion_execution::object_store::ObjectStoreUrl;
-    use datafusion_physical_expr::expressions::{Column, Literal};
+    use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 
     fn lit(value: i64) -> PhysicalExprRef {
         Arc::new(Literal::new(ScalarValue::Int64(Some(value))))
@@ -1484,6 +1572,32 @@ mod tests {
         let decided = VortexAccessPlan::default().with_decided_conjuncts(vec![lit(1)]);
         assert_eq!(deleted_rows(Some(&decided)), None);
     }
+
+    fn matched(
+        scan: Arc<dyn ExecutionPlan>,
+        config: FileScanConfig,
+        memory: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Matched {
+        let source = config
+            .file_source()
+            .downcast_ref::<VortexSource>()
+            .expect("a Vortex source")
+            .clone();
+        Matched {
+            cache: Arc::default(),
+            scan,
+            config,
+            source,
+            memory,
+            plan: Arc::from(Vec::new()),
+            state: StateForm {
+                small: true,
+                row_count: None,
+            },
+            rows: None,
+        }
+    }
+
     /// The plan of one file of a table that also has in-memory rows: its only
     /// partition decodes the file, and charges every range decoded at once.
     #[test]
@@ -1494,31 +1608,17 @@ mod tests {
             TableSchema::from(Arc::clone(&schema)),
             crate::provider::delta_encoding::write_session(),
         );
-        let config = FileScanConfigBuilder::new(
-            ObjectStoreUrl::local_filesystem(),
-            Arc::new(source.clone()),
-        )
-        .with_file_group(FileGroup::new(vec![file.clone()]))
-        .build();
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file_group(FileGroup::new(vec![file.clone()]))
+                .build();
         let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
         let memory: Arc<dyn ExecutionPlan> =
             MemorySourceConfig::try_new_exec(&[vec![], vec![]], schema, None).expect("memory");
         let union =
             UnionExec::try_new(vec![Arc::clone(&memory), Arc::clone(&scan)]).expect("union");
         let input: Arc<dyn ExecutionPlan> = Arc::new(CayenneAccelerationExec::new(union));
-        let matched = Matched {
-            cache: Arc::default(),
-            scan,
-            config,
-            source,
-            memory: vec![memory],
-            plan: Arc::from(Vec::new()),
-            state: StateForm {
-                small: true,
-                row_count: None,
-            },
-            rows: None,
-        };
+        let matched = matched(scan, config, vec![memory]);
 
         let plan = file_plan(&input, &matched, &[file], 8).expect("the file's plan");
 
@@ -1527,5 +1627,109 @@ mod tests {
             .expect("the Cayenne scan");
         assert_eq!(scan.decode_fan_out(0), Some(8));
         assert_eq!(plan.output_partitioning().partition_count(), 1);
+    }
+    /// A pool that does not say how much it can hold.
+    #[derive(Debug)]
+    struct NoLimitKnown;
+
+    impl fmt::Display for NoLimitKnown {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("no limit known")
+        }
+    }
+
+    impl MemoryPool for NoLimitKnown {
+        fn name(&self) -> &'static str {
+            "no limit known"
+        }
+        fn grow(&self, _: &MemoryReservation, _: usize) {}
+        fn shrink(&self, _: &MemoryReservation, _: usize) {}
+        fn try_grow(&self, _: &MemoryReservation, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            0
+        }
+    }
+
+    /// A filtered read of a remote store has more splits in flight than it
+    /// decodes, within its part of the free query memory; a scan that decodes what
+    /// it reads, or whose batches have no fixed width, has none beyond its share.
+    #[test]
+    fn a_filtered_read_of_a_remote_store_reads_ahead_within_the_pool() {
+        const MIB: usize = 1024 * 1024;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("time", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let in_flight = |remote: bool, setting, filter: bool, output: &[&PhysicalExprRef], pool| {
+            let mut source = VortexSource::new(
+                TableSchema::from(Arc::clone(&schema)),
+                crate::provider::delta_encoding::write_session(),
+            )
+            .with_scan_concurrency(setting);
+            if filter {
+                let id_is: PhysicalExprRef =
+                    Arc::new(BinaryExpr::new(col("id"), Operator::Eq, lit(1)));
+                source = source
+                    .try_pushdown_filters(vec![id_is], &ConfigOptions::default())
+                    .expect("push the filter")
+                    .updated_node
+                    .and_then(|source| source.downcast_ref::<VortexSource>().cloned())
+                    .expect("the filtered source");
+            }
+            let output = output
+                .iter()
+                .enumerate()
+                .map(|(column, expr)| ProjectionExpr::new(Arc::clone(expr), format!("c{column}")));
+            let source = source
+                .try_pushdown_projection(&ProjectionExprs::new(output))
+                .expect("push the projection")
+                .expect("the projected source");
+            let url = ObjectStoreUrl::parse("cayenne://logs").expect("store");
+            let config = FileScanConfigBuilder::new(url, source).build();
+            let matched = matched(
+                DataSourceExec::from_data_source(config.clone()),
+                config,
+                vec![],
+            );
+            matched.cache.set_remote(remote);
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()
+                .expect("runtime");
+            splits_in_flight(&matched, &TaskContext::default().with_runtime(runtime), 4)
+        };
+        let auto = ScanConcurrency::Auto;
+        let pool = |mib: usize| Arc::new(GreedyMemoryPool::new(mib * MIB)) as Arc<dyn MemoryPool>;
+        let column = |name, index| Arc::new(Column::new(name, index)) as PhysicalExprRef;
+        let (id, time, body) = (column("id", 0), column("time", 1), column("body", 2));
+        let number: PhysicalExprRef =
+            Arc::new(CastExpr::new(Arc::clone(&body), DataType::Int64, None));
+        let [large, small, tiny] = [7168, 512, 64];
+
+        for (expected, output, mib) in [
+            (SPLITS_IN_FLIGHT, &[][..], large),
+            (SPLITS_IN_FLIGHT, &[&id], large),
+            (4, &[&id], small),
+            // 18 bytes a row: a split of 100,000 rows is charged 1.8 MB.
+            (2, &[&id, &time], small),
+            (0, &[&id], tiny),
+            // Text that is returned, and text a number is read from.
+            (0, &[&body], large),
+            (0, &[&number], large),
+        ] {
+            assert_eq!(in_flight(true, auto, true, output, pool(mib)), expected);
+        }
+        assert_eq!(in_flight(true, auto, false, &[&id], pool(large)), 0);
+        assert_eq!(in_flight(false, auto, true, &[&id], pool(large)), 0);
+        for set in [ScanConcurrency::Off, ScanConcurrency::Explicit(2)] {
+            assert_eq!(in_flight(true, set, true, &[&id], pool(large)), 0);
+        }
+        assert_eq!(
+            in_flight(true, auto, true, &[&id], Arc::new(NoLimitKnown)),
+            0
+        );
     }
 }

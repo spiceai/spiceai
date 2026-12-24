@@ -99,7 +99,7 @@ impl CountingStore {
     }
 
     /// Holds each ranged GET of `key` from now on until `bytes` of it are asked
-    /// for at once.
+    /// for at once, except those too small to read rows.
     fn hold(&self, key: &str, bytes: u64) {
         *self.held.write() = (key.to_string(), bytes);
         self.most_held_bytes.store(0, Ordering::SeqCst);
@@ -113,7 +113,7 @@ impl CountingStore {
     async fn wait_if_held(&self, location: &Path, bytes: u64) {
         let wanted = {
             let held = self.held.read();
-            if held.0 != location.as_ref() {
+            if held.0 != location.as_ref() || bytes < 1 << 18 {
                 return;
             }
             held.1
@@ -7072,6 +7072,27 @@ async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
 /// file several ranges at a time, not one range after another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
+    a_new_file_is_read_several_ranges_at_a_time(1, false).await;
+}
+
+/// With as many new files as the scan has partitions, each file's share of the
+/// decoding is one range at a time. A filtered aggregate still has several ranges
+/// of each in flight, because it waits for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_many_files_an_aggregate_reads_has_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, false).await;
+}
+
+/// Files at the edge of a filter's range are not cached: the ordinary scan reads
+/// them, with several ranges of each in flight too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_at_the_edge_of_a_range_have_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, true).await;
+}
+
+/// Runs a cached aggregate again after `new_files` more files are written. With
+/// `edge`, its filter keeps every `id` of a new file but the last.
+async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool) {
     const CACHED_FILES: i64 = 12;
     /// Text that does not compress. The file stores it in ranges of 1 MiB, and a
     /// scan split of 8,192 rows lies in at most two of them.
@@ -7139,12 +7160,28 @@ async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
         }
         text
     };
-    let sql = "SELECT count(*), coalesce(sum(id), 0) FROM logs WHERE body LIKE '%a7%'";
+    let bound = if edge {
+        1_000_000 + NEW_ROWS - 1
+    } else {
+        i64::MAX
+    };
+    let edge_filter = if edge {
+        format!(" AND id < {bound}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(id), 0) FROM logs WHERE body LIKE '%a7%'{edge_filter}"
+    );
     let mut expected = (0, 0);
     let mut write = async |ids: Range<i64>| {
-        let bodies: Vec<String> = ids.clone().map(|_| body()).collect();
+        // A row past the filter's bound matches its text, so only the bound keeps it out.
+        let bodies: Vec<String> = ids
+            .clone()
+            .map(|id| if id < bound { body() } else { "a7".to_string() })
+            .collect();
         for (id, body) in ids.clone().zip(&bodies) {
-            if body.contains("a7") {
+            if body.contains("a7") && id < bound {
                 expected = (expected.0 + 1, expected.1 + id);
             }
         }
@@ -7168,27 +7205,27 @@ async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
     }
     // The second run of a shape keeps its files' states whatever their size.
     for _ in 0..2 {
-        assert_eq!(count_and_sum_of(&ctx, sql).await, answer);
+        assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
     }
     let before = objects_under(&setup, &data_prefix, ".vortex").await;
-    answer = write(1_000_000..1_000_000 + NEW_ROWS).await;
+    for _ in 0..new_files {
+        answer = write(1_000_000..1_000_000 + NEW_ROWS).await;
+    }
     let new: Vec<String> = objects_under(&setup, &data_prefix, ".vortex")
         .await
         .into_iter()
         .filter(|key| !before.contains(key))
         .collect();
-    let [new] = new.as_slice() else {
-        panic!("the insert writes one file, not {new:?}");
-    };
+    assert_eq!(new.len() as u64, new_files, "an insert writes one file");
 
-    setup.counting.hold(new, MORE_THAN_ONE_SPLIT);
+    setup.counting.hold(&new[0], MORE_THAN_ONE_SPLIT);
     let counters = table.file_aggregate_cache_counters();
-    assert_eq!(count_and_sum_of(&ctx, sql).await, answer);
+    assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
     let after = table.file_aggregate_cache_counters();
     assert_eq!(
         (after.hits - counters.hits, after.fills - counters.fills),
-        (12, 1),
-        "every file but the new one is answered from the cache"
+        (12, if edge { 0 } else { new_files }),
+        "every file but the new ones is answered from the cache"
     );
     let most = setup.counting.most_held_bytes();
     assert!(

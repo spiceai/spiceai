@@ -17783,6 +17783,11 @@ impl CayenneTableProvider {
             } else {
                 (None, None)
             };
+        context.file_aggregate_cache().set_remote(
+            dataset_storage
+                .as_ref()
+                .is_some_and(|storage| storage.is_remote()),
+        );
         let data_root: Arc<str> = dataset_storage.as_ref().map_or_else(
             || Arc::from(table_metadata.path.as_str()),
             |storage| Arc::from(storage.data_root()),
