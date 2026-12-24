@@ -2519,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "ballista-api-types"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=4f5ba7354fdcc50e199a79d1a55f75841eb53222#4f5ba7354fdcc50e199a79d1a55f75841eb53222"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcdc45a0a40fa155d51df54e6576616ace0b86fe#dcdc45a0a40fa155d51df54e6576616ace0b86fe"
 dependencies = [
  "serde",
  "utoipa 6.0.0",
@@ -2528,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "ballista-core"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=4f5ba7354fdcc50e199a79d1a55f75841eb53222#4f5ba7354fdcc50e199a79d1a55f75841eb53222"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcdc45a0a40fa155d51df54e6576616ace0b86fe#dcdc45a0a40fa155d51df54e6576616ace0b86fe"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -2566,7 +2566,7 @@ dependencies = [
 [[package]]
 name = "ballista-executor"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=4f5ba7354fdcc50e199a79d1a55f75841eb53222#4f5ba7354fdcc50e199a79d1a55f75841eb53222"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcdc45a0a40fa155d51df54e6576616ace0b86fe#dcdc45a0a40fa155d51df54e6576616ace0b86fe"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2602,7 +2602,7 @@ dependencies = [
 [[package]]
 name = "ballista-history"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=4f5ba7354fdcc50e199a79d1a55f75841eb53222#4f5ba7354fdcc50e199a79d1a55f75841eb53222"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcdc45a0a40fa155d51df54e6576616ace0b86fe#dcdc45a0a40fa155d51df54e6576616ace0b86fe"
 dependencies = [
  "ballista-api-types",
  "log",
@@ -2614,7 +2614,7 @@ dependencies = [
 [[package]]
 name = "ballista-scheduler"
 version = "56.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=4f5ba7354fdcc50e199a79d1a55f75841eb53222#4f5ba7354fdcc50e199a79d1a55f75841eb53222"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcdc45a0a40fa155d51df54e6576616ace0b86fe#dcdc45a0a40fa155d51df54e6576616ace0b86fe"
 dependencies = [
  "arrow-flight",
  "async-trait",

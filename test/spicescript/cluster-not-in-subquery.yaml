@@ -134,6 +134,18 @@ steps:
         - { pointer: /status, equals: SUCCEEDED }
     eventually: 60s
 
+  # The sort runs below the null-aware join, so the join's input is merged in that order.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE vals.grp = probes.grp AND v IS NOT NULL) ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { ordered: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.ordered}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware, SortPreservingMergeExec]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+
   # A subquery whose rows can differ between reads is refused, and the error says what to write instead.
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE random() < 0.5)"}' }
     expect: { status: 202 }

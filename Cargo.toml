@@ -273,9 +273,9 @@ aws-smithy-runtime-api = "1.11.6"
 aws-smithy-types = "1.4.5"
 axum = { version = "0.8", features = ["macros"] }
 backoff = { path = "crates/backoff" }
-ballista-core = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "4f5ba7354fdcc50e199a79d1a55f75841eb53222" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-ballista#81
-ballista-executor = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "4f5ba7354fdcc50e199a79d1a55f75841eb53222" }
-ballista-scheduler = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "4f5ba7354fdcc50e199a79d1a55f75841eb53222" }
+ballista-core = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcdc45a0a40fa155d51df54e6576616ace0b86fe" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-ballista#81
+ballista-executor = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcdc45a0a40fa155d51df54e6576616ace0b86fe" }
+ballista-scheduler = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcdc45a0a40fa155d51df54e6576616ace0b86fe" }
 base64 = "0.22.1"
 bb8 = "0.9"
 bb8-postgres = "0.9"
