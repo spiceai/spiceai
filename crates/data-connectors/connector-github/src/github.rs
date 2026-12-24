@@ -22,8 +22,12 @@ use snafu::{ResultExt, Snafu};
 
 use crate::identity::{push_identity_columns, push_identity_fields};
 use arrow::{
-    array::{ArrayRef, Int64Builder, RecordBatch, StringBuilder, TimestampMillisecondBuilder},
+    array::{
+        ArrayRef, Int64Builder, MapArray, MapBuilder, MapFieldNames, RecordBatch, StringBuilder,
+        TimestampMillisecondBuilder,
+    },
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
+    error::ArrowError,
 };
 use connector_graphql::graphql;
 use data_components::arrow::write::MemTable;
@@ -1656,43 +1660,10 @@ impl GithubRestClient {
         ];
 
         if let Some(logs_map) = run_logs {
-            use arrow::array::{MapBuilder, StringBuilder as MapStringBuilder};
-
-            fields.push(Field::new(
-                "logs",
-                DataType::Map(
-                    Arc::new(Field::new(
-                        "entries",
-                        DataType::Struct(
-                            vec![
-                                Field::new("keys", DataType::Utf8, false),
-                                Field::new("values", DataType::Utf8, true),
-                            ]
-                            .into(),
-                        ),
-                        false,
-                    )),
-                    false,
-                ),
-                true,
-            ));
-
-            let mut map_builder =
-                MapBuilder::new(None, MapStringBuilder::new(), MapStringBuilder::new());
-
-            for run in &all_runs {
-                if let Some(logs) = logs_map.get(&run.id) {
-                    for (key, value) in logs {
-                        map_builder.keys().append_value(key);
-                        map_builder.values().append_value(value);
-                    }
-                    map_builder.append(true)?;
-                } else {
-                    map_builder.append(false)?;
-                }
-            }
-
-            columns.push(Arc::new(map_builder.finish()));
+            fields.push(workflow_logs_field());
+            columns.push(Arc::new(workflow_logs_array(
+                all_runs.iter().map(|run| logs_map.get(&run.id)),
+            )?));
         }
 
         push_identity_fields(&mut fields, true);
@@ -2292,6 +2263,48 @@ fn extract_root_logs(
 
 /// Workflow log archives are held to the query memory pool, however far their
 /// entries expand.
+const LOGS_ENTRIES: &str = "entries";
+const LOGS_KEY: &str = "keys";
+const LOGS_VALUE: &str = "values";
+
+/// The `logs` column of a workflow run: log text by file name, or `NULL` when the
+/// run's logs were not fetched.
+pub(crate) fn workflow_logs_field() -> Field {
+    let entries = DataType::Struct(
+        vec![
+            Field::new(LOGS_KEY, DataType::Utf8, false),
+            Field::new(LOGS_VALUE, DataType::Utf8, true),
+        ]
+        .into(),
+    );
+    Field::new(
+        "logs",
+        DataType::Map(Arc::new(Field::new(LOGS_ENTRIES, entries, false)), false),
+        true,
+    )
+}
+
+/// The [`workflow_logs_field`] array with one entry per item of `runs`.
+fn workflow_logs_array<'a>(
+    runs: impl Iterator<Item = Option<&'a HashMap<String, String>>>,
+) -> Result<MapArray, ArrowError> {
+    // Named here because the builder's default names are Arrow's to change.
+    let names = MapFieldNames {
+        entry: LOGS_ENTRIES.to_string(),
+        key: LOGS_KEY.to_string(),
+        value: LOGS_VALUE.to_string(),
+    };
+    let mut builder = MapBuilder::new(Some(names), StringBuilder::new(), StringBuilder::new());
+    for logs in runs {
+        for (file, text) in logs.into_iter().flatten() {
+            builder.keys().append_value(file);
+            builder.values().append_value(text);
+        }
+        builder.append(logs.is_some())?;
+    }
+    Ok(builder.finish())
+}
+
 #[cfg(test)]
 mod log_archive_tests {
     use std::io::Write;
@@ -2419,12 +2432,40 @@ mod tests {
     use super::{
         Error, boxed_github_status_error, format_github_status_error, git_ref_endpoint,
         github_response_message, github_response_message_from_text, ref_from_filter,
-        requested_ref_from_filters,
+        requested_ref_from_filters, workflow_logs_array, workflow_logs_field,
     };
     use datafusion::prelude::{col, lit};
     use datafusion::scalar::ScalarValue;
     use reqwest::StatusCode;
     use serde_json::json;
+
+    /// A run's logs keep their file names, a run without logs is empty, and one whose
+    /// logs were not fetched is NULL, all under the schema the table declares.
+    #[test]
+    fn workflow_logs_match_the_schema_the_table_declares() {
+        use arrow::array::{Array, AsArray, RecordBatch};
+        use arrow::datatypes::Schema;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let logs = HashMap::from([("0_build.txt".to_string(), "ok".to_string())]);
+        let array = workflow_logs_array([Some(&logs), Some(&HashMap::new()), None].into_iter())
+            .expect("logs build");
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![workflow_logs_field()])),
+            vec![Arc::new(array)],
+        )
+        .expect("the array has the declared type");
+
+        let column = batch.column(0).as_map();
+        assert_eq!(
+            column.value(0).column(0).as_string::<i32>().value(0),
+            "0_build.txt"
+        );
+        assert_eq!(column.value(0).column(1).as_string::<i32>().value(0), "ok");
+        assert_eq!((column.value_length(0), column.value_length(1)), (1, 0));
+        assert_eq!((column.is_null(1), column.is_null(2)), (false, true));
+    }
 
     #[test]
     fn test_ref_from_filter_supports_simple_equality() {
