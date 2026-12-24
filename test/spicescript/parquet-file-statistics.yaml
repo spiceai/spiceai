@@ -1,0 +1,67 @@
+name: parquet-file-statistics
+duration: 2s
+description: >
+  A query over Parquet files returns the right rows whatever their footers say
+  or leave out: a file that stores a column as another type than the table,
+  sorted files with NULL, a row group without minimum and maximum, and a column
+  without a null count. A filter that casts a timestamp to a time zone counts
+  the UTC offset. The files are read in place and accelerated into Cayenne.
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: parquet-file-statistics
+  runtime:
+    query: { target_partitions: 4 }
+  datasets:
+    - from: 'file:${script.dir}/seed/parquet-footers/mixed/'
+      name: mixed
+      params:
+        file_format: parquet
+        schema_source_path: 'file:${script.dir}/seed/parquet-footers/mixed/0.parquet'
+    - from: 'file:${script.dir}/seed/parquet-footers/nulls/'
+      name: nulls
+      params: { file_format: parquet }
+    - from: 'file:${script.dir}/seed/parquet-footers/no-bounds.parquet'
+      name: no_bounds
+    - from: 'file:${script.dir}/seed/parquet-footers/no-null-count.parquet'
+      name: no_null_count
+    - from: 'file:${script.dir}/seed/parquet-footers/zones.parquet'
+      name: zones
+
+steps:
+  - start: {}
+
+  # The table is BIGINT. The smallest and largest values are in the INT file.
+  - query: SELECT arrow_typeof(b) AS t FROM mixed LIMIT 1
+    expect: { rows: [['Int64']] }
+  - query: SELECT min(b) AS lo, max(b) AS hi, count(b) AS n FROM mixed
+    expect: { rows: [['5', '200', '4']] }
+
+  # Eight files with a value and NULL each, sorted with NULL last.
+  - query: SELECT b FROM nulls ORDER BY b LIMIT 5
+    expect: { rows: [['0'], ['1'], ['2'], ['3'], ['4']] }
+  - query: SELECT count(*) AS n FROM (SELECT b FROM nulls ORDER BY b LIMIT 8) t WHERE b IS NULL
+    expect: { rows: [['0']] }
+
+  # 10 and 20, then 5 and 200 in the row group without minimum and maximum.
+  - query: SELECT min(b) AS lo, max(b) AS hi FROM no_bounds
+    expect: { rows: [['5', '200']] }
+  - query: SELECT b FROM no_bounds WHERE b > 100
+    expect: { rows: [['200']] }
+
+  # 10, 20 and NULL.
+  - query: SELECT count(b) AS n FROM no_null_count
+    expect: { rows: [['2']] }
+  - query: SELECT count(*) AS n FROM no_null_count WHERE b IS NULL
+    expect: { rows: [['1']] }
+
+  # 10:00 and 12:00 at +02:00, compared with 11:00 at +02:00.
+  - query: SELECT id FROM zones WHERE ts AT TIME ZONE '+02:00' > '2025-01-01T11:00:00+02:00'
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM zones WHERE ts AT TIME ZONE '+02:00' < '2025-01-01T11:00:00+02:00'
+    expect: { rows: [['1']] }
