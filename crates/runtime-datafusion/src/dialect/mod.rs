@@ -420,16 +420,23 @@ fn regex_operator_matches_alike_in_duckdb(expr: &Expr) -> bool {
         return true;
     };
     match binary.op {
-        Operator::RegexMatch | Operator::RegexNotMatch => match literal_value(&binary.right) {
-            Some(
-                ScalarValue::Utf8(Some(pattern))
-                | ScalarValue::LargeUtf8(Some(pattern))
-                | ScalarValue::Utf8View(Some(pattern)),
-            ) => duckdb::regexp_pattern_is_renderable(&pattern),
-            _ => false,
-        },
+        Operator::RegexMatch | Operator::RegexNotMatch => {
+            string_literal(&binary.right).is_some_and(duckdb::regexp_pattern_is_renderable)
+        }
         Operator::RegexIMatch | Operator::RegexNotIMatch => false,
         _ => true,
+    }
+}
+
+/// The string `expr` spells: a string literal, through casts between string
+/// types. A string cast from another type is not one, since `DuckDB` evaluates
+/// that cast itself and can write the value differently (`1e-07` for a `DOUBLE`
+/// `DataFusion` writes as `1e-7`).
+fn string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Literal(value, _) => value.try_as_str().flatten(),
+        Expr::Cast(Cast { expr, field }) if field.data_type().is_string() => string_literal(expr),
+        _ => None,
     }
 }
 
@@ -926,7 +933,13 @@ mod tests {
                 &pattern(lit("^(a|b)+$")),
                 None
             ));
-            for refused in [lit("^\\w+$"), lit("\\d"), col("p")] {
+            assert!(duckdb_can_evaluate_expression(
+                &pattern(cast(lit("^(a|b)+$"), DataType::Utf8View)),
+                None
+            ));
+            // DuckDB writes this DOUBLE as `1e-07`, DataFusion as `1e-7`.
+            let written_by_the_engine = cast(lit(0.000_000_1_f64), DataType::Utf8);
+            for refused in [lit("^\\w+$"), lit("\\d"), col("p"), written_by_the_engine] {
                 assert!(
                     !duckdb_can_evaluate_expression(&pattern(refused.clone()), None),
                     "{op} {refused}"
