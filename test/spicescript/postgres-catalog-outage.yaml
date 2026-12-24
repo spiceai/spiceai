@@ -1,5 +1,5 @@
 name: postgres-catalog-outage
-duration: 200s
+duration: 170s
 tags: [long]
 description: >
   A PostgreSQL catalog whose database is down when Spice starts loads by itself
