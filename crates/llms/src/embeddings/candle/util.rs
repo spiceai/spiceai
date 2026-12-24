@@ -194,21 +194,35 @@ fn adds_no_special_tokens(tokenizer: &Tokenizer) -> bool {
         .is_none_or(|p| p.added_tokens(false) == 0)
 }
 
+/// The characters of text, for each token of its limit, that TEI tokenizes. It rejects a longer
+/// text, or, when truncating, cuts it first.
+const CHARACTERS_PER_TOKEN: usize = 250;
+
 /// Whether [`check_input`] has anything to check in `inputs`.
-pub(crate) fn needs_check(inputs: &[EncodingInput], tokenizer: &Tokenizer) -> bool {
-    inputs
-        .iter()
-        .any(|input| matches!(input, EncodingInput::Ids(_)))
-        || adds_no_special_tokens(tokenizer)
+pub(crate) fn needs_check(
+    inputs: &[EncodingInput],
+    tokenizer: &Tokenizer,
+    max_input_length: usize,
+) -> bool {
+    adds_no_special_tokens(tokenizer)
+        || inputs.iter().any(|input| match input {
+            EncodingInput::Single(text) => text.len() > max_input_length * CHARACTERS_PER_TOKEN,
+            EncodingInput::Dual(..) => false,
+            EncodingInput::Ids(_) => true,
+        })
 }
 
 /// `input`, checked to be one the TEI backend embeds as given.
 ///
 /// TEI decodes token IDs to text and tokenizes that text again. IDs that come back different, such
 /// as a continuation token on its own, would get the embedding of other tokens, and an input left
-/// with no tokens stops the backend's thread, so both are errors here.
+/// with no tokens stops the backend's thread, so both are errors here. IDs to truncate are checked
+/// whole, as TEI truncates them after tokenizing: the part it keeps can start inside a word.
 ///
-/// Tokenizes, so call it from a thread that may block.
+/// TEI keeps the start of a text it cuts, whichever side it truncates, so this cuts the text on
+/// the side `truncation` names, before TEI would.
+///
+/// Tokenizes, so call it from a thread that may block, for one request at a time.
 ///
 /// # Errors
 ///
@@ -220,20 +234,17 @@ pub(crate) fn check_input(
     truncation: Option<TruncationDirection>,
 ) -> Result<EncodingInput, TextEmbeddingsError> {
     match input {
-        EncodingInput::Ids(mut ids) if !ids.is_empty() => {
-            if ids.len() > max_input_length {
-                match truncation {
-                    Some(TruncationDirection::Left) => {
-                        ids.drain(..ids.len() - max_input_length);
-                    }
-                    Some(TruncationDirection::Right) => ids.truncate(max_input_length),
-                    None => {
-                        return Err(TextEmbeddingsError::Validation(format!(
-                            "`inputs` must have less than {max_input_length} tokens. Given: {}",
-                            ids.len()
-                        )));
-                    }
-                }
+        EncodingInput::Ids(ids) if !ids.is_empty() => {
+            // Enough IDs for any text TEI would tokenize.
+            let limit = match truncation {
+                None => max_input_length,
+                Some(_) => max_input_length * CHARACTERS_PER_TOKEN,
+            };
+            if ids.len() > limit {
+                return Err(TextEmbeddingsError::Validation(format!(
+                    "`inputs` must have less than {limit} tokens. Given: {}",
+                    ids.len()
+                )));
             }
             if let Some(id) = ids.iter().find(|id| tokenizer.id_to_token(**id).is_none()) {
                 return Err(TextEmbeddingsError::Validation(format!(
@@ -249,14 +260,28 @@ pub(crate) fn check_input(
             }
             Ok(EncodingInput::Ids(ids))
         }
-        EncodingInput::Single(text)
-            if !text.is_empty()
-                && adds_no_special_tokens(tokenizer)
-                && tokenizer.encode_fast(text.as_str(), true)?.is_empty() =>
-        {
-            Err(TextEmbeddingsError::Empty(
-                "`inputs` has no tokens".to_string(),
-            ))
+        EncodingInput::Single(mut text) if !text.is_empty() => {
+            let limit = max_input_length * CHARACTERS_PER_TOKEN;
+            if text.len() > limit && text.chars().count() > limit {
+                match truncation {
+                    // TEI rejects it without tokenizing it.
+                    None => return Ok(EncodingInput::Single(text)),
+                    Some(TruncationDirection::Right) => {
+                        text.truncate(text.floor_char_boundary(limit));
+                    }
+                    Some(TruncationDirection::Left) => {
+                        text.drain(..text.ceil_char_boundary(text.len() - limit));
+                    }
+                }
+            }
+            if adds_no_special_tokens(tokenizer)
+                && tokenizer.encode_fast(text.as_str(), true)?.is_empty()
+            {
+                return Err(TextEmbeddingsError::Empty(
+                    "`inputs` has no tokens".to_string(),
+                ));
+            }
+            Ok(EncodingInput::Single(text))
         }
         // TEI rejects an empty text or list of IDs.
         input => Ok(input),

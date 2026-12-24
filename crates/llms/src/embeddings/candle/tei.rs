@@ -42,6 +42,7 @@ use tei_core::{
     tokenization::EncodingInput,
 };
 use tokenizers::{Tokenizer, TruncationDirection};
+use tokio::sync::Semaphore;
 
 use super::util::{
     LoadedTokenization, MAX_BATCH_TOKENS, PoolConfig, check_input, download_hf_artifacts,
@@ -68,6 +69,8 @@ pub struct TeiEmbed {
     truncation: Option<TruncationDirection>,
     // The longest input, in tokens. Set for `Encoder::Tei`, whose inputs are checked against it.
     max_input_length: usize,
+    // Allows one input check at a time, as each can hold a large text and its tokens.
+    check_permit: Arc<Semaphore>,
 
     // Shared embeddings cache
     cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
@@ -204,6 +207,7 @@ impl TeiEmbed {
                         tok: Arc::new(tokenizer),
                         truncation,
                         max_input_length: max_tokens,
+                        check_permit: Arc::new(Semaphore::new(1)),
                         cache: None,
                         cache_model_id: None,
                     });
@@ -260,6 +264,7 @@ impl TeiEmbed {
             tok: Arc::new(tokenizer),
             truncation,
             max_input_length,
+            check_permit: Arc::new(Semaphore::new(1)),
             cache: None,
             cache_model_id: None,
         })
@@ -297,10 +302,16 @@ impl TeiEmbed {
         let batch_size = inputs.len();
         tracing::trace!("Embedding {batch_size} batches");
 
-        let inputs = if needs_check(&inputs, &self.tok) {
+        let (max_input_length, truncation) = (self.max_input_length, self.truncation);
+        let inputs = if needs_check(&inputs, &self.tok, max_input_length) {
             let tokenizer = Arc::clone(&self.tok);
-            let (max_input_length, truncation) = (self.max_input_length, self.truncation);
+            let permit = Arc::clone(&self.check_permit)
+                .acquire_owned()
+                .await
+                .map_err(|_| BackendError::Unhealthy)?;
             tokio::task::spawn_blocking(move || {
+                // Held to the end, as the check goes on when its request is cancelled.
+                let _permit = permit;
                 inputs
                     .into_iter()
                     .map(|input| check_input(input, &tokenizer, max_input_length, truncation))

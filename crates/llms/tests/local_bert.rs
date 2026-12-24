@@ -21,6 +21,7 @@ use async_openai::types::embeddings::EmbeddingInput;
 use llms::embeddings::{Embed, candle::tei::TeiEmbed};
 use serde_json::json;
 use std::{path::Path, time::Duration};
+use tokenizers::TruncationDirection;
 
 const WORDS: [[f32; 4]; 4] = [
     [0.1, 0.2, 0.3, 0.4],
@@ -55,7 +56,11 @@ fn safetensors(tensors: &[(&str, &[usize], Vec<f32>)]) -> Vec<u8> {
 }
 
 /// Writes the model to `dir` and loads it. Its tokenizer adds no special tokens.
-async fn load(dir: &Path) -> TeiEmbed {
+async fn load(
+    dir: &Path,
+    max_seq_length: Option<usize>,
+    truncate: Option<TruncationDirection>,
+) -> TeiEmbed {
     let config = json!({
         "architectures": ["BertModel"], "model_type": "bert", "hidden_act": "gelu",
         "vocab_size": 4, "hidden_size": 4, "num_hidden_layers": 0, "num_attention_heads": 1,
@@ -98,8 +103,8 @@ async fn load(dir: &Path) -> TeiEmbed {
         &dir.join("config.json"),
         &dir.join("tokenizer.json"),
         Some("mean".to_string()),
-        None,
-        None,
+        max_seq_length,
+        truncate,
     )
     .await
     .expect("load the model")
@@ -142,7 +147,7 @@ fn assert_embeds(actual: &Result<Vec<f32>, String>, ids: &[usize]) {
 #[tokio::test]
 async fn local_bert_embeds_token_ids_as_given_or_not_at_all() {
     let dir = tempfile::tempdir().expect("model directory");
-    let model = load(dir.path()).await;
+    let model = load(dir.path(), None, None).await;
 
     let text = embed(&model, EmbeddingInput::String("worlds world".into())).await;
     assert_embeds(&text, &[2, 1]);
@@ -160,7 +165,7 @@ async fn local_bert_embeds_token_ids_as_given_or_not_at_all() {
 #[tokio::test]
 async fn local_bert_serves_after_an_input_it_rejects() {
     let dir = tempfile::tempdir().expect("model directory");
-    let model = load(dir.path()).await;
+    let model = load(dir.path(), None, None).await;
 
     for (input, cause) in [
         (
@@ -187,5 +192,47 @@ async fn local_bert_serves_after_an_input_it_rejects() {
         );
         let next = embed(&model, EmbeddingInput::String("world".into())).await;
         assert_embeds(&next, &[1]);
+    }
+}
+
+#[tokio::test]
+async fn local_bert_truncates_token_ids_on_the_side_asked_for() {
+    // "worldss world" is "worlds" "##s" "world", so the last two tokens start inside a word.
+    for (direction, kept) in [
+        (TruncationDirection::Left, [3, 1]),
+        (TruncationDirection::Right, [2, 3]),
+    ] {
+        let dir = tempfile::tempdir().expect("model directory");
+        let model = load(dir.path(), Some(2), Some(direction)).await;
+        for input in [
+            EmbeddingInput::String("worldss world".into()),
+            EmbeddingInput::IntegerArray(vec![2, 3, 1]),
+        ] {
+            assert_embeds(&embed(&model, input).await, &kept);
+        }
+    }
+}
+
+/// The engine tokenizes at most 250 characters for each token of the limit.
+#[tokio::test]
+async fn local_bert_cuts_a_very_long_text_on_the_side_asked_for() {
+    let words = format!("world {}world", "worlds ".repeat(200));
+    let padded = format!("{}world", " ".repeat(500));
+    for (direction, kept, padded_kept) in [
+        (TruncationDirection::Left, [2, 1], Some([1])),
+        (TruncationDirection::Right, [1, 2], None),
+    ] {
+        let dir = tempfile::tempdir().expect("model directory");
+        let model = load(dir.path(), Some(2), Some(direction)).await;
+        let vector = embed(&model, EmbeddingInput::String(words.clone())).await;
+        assert_embeds(&vector, &kept);
+        let vector = embed(&model, EmbeddingInput::String(padded.clone())).await;
+        match padded_kept {
+            Some(ids) => assert_embeds(&vector, &ids),
+            None => assert_eq!(
+                vector.expect_err("a text cut to spaces"),
+                "Failed to create embedding: Input validation error: `inputs` has no tokens"
+            ),
+        }
     }
 }
