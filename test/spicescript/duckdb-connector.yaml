@@ -134,6 +134,21 @@ steps:
   - query: SELECT id, x = ANY (a) AS r FROM arrs ORDER BY id
     sent: [{ place: [federated], fragment: array_position, sent: true }]
     expect: { rows: [[1, null], [2, true], [3, false], [4, false], [5, null], [6, true]] }
+  # DuckDB has these functions and answers some of the rows differently, or lacks them, so Spice
+  # computes them. The rows are worked out by hand: a NULL element matches a NULL, NULLs sort
+  # first, and a NULL looked up in an empty array is NULL.
+  - query: >-
+      SELECT id, array_has(a, x) AS h, array_has_any(a, b) AS y, array_sort(a)[1] AS lo,
+        array_max(a) AS hi FROM arrs ORDER BY id
+    sent: [{ place: [federated], fragment: array_, sent: false }]
+    expect:
+      rows:
+        - [1, false, true, null, 1]
+        - [2, true, true, 1, 2]
+        - [3, false, true, 1, 2]
+        - [4, null, false, null, null]
+        - [5, null, null, null, null]
+        - [6, true, true, 3, 3]
   # DuckDB drops the NULLs of array_distinct and array_intersect. A query with one of them
   # and `= ANY` has no SQL for DuckDB, so it runs in Spice above the scan.
   - query: SELECT id FROM arrs WHERE NOT (3 = ANY (array_intersect(a, b))) ORDER BY id

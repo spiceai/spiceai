@@ -74,7 +74,7 @@ impl Dialect for DatabricksDialect {
 
     /// Spark keeps the NULLs of `array_distinct` and `array_intersect` as `DataFusion` does,
     /// and has no `array_concat` or `array_resize`.
-    fn array_function_has_same_nulls(&self, _func_name: &str) -> bool {
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
         true
     }
 

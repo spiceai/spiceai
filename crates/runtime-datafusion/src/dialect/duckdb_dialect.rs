@@ -199,8 +199,8 @@ impl Dialect for SpiceDuckDBDialect {
         self.inner.string_concat_to_sql(lhs, rhs)
     }
 
-    fn array_function_has_same_nulls(&self, func_name: &str) -> bool {
-        self.inner.array_function_has_same_nulls(func_name)
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
     }
 
     fn binary_operator_to_sql(

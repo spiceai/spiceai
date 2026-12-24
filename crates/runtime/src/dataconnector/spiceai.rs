@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
 use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::logical_expr::Expr;
 use datafusion::sql::unparser::dialect::{Dialect, IntervalStyle, PostgreSqlDialect};
 use datafusion_federation::FederatedTableProviderAdaptor;
 use flight_client::Credentials;
@@ -237,7 +238,7 @@ impl Dialect for SpiceCloudPlatformDialect {
     }
 
     /// The remote is Spice, which runs the same functions.
-    fn array_function_has_same_nulls(&self, _func_name: &str) -> bool {
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
         true
     }
 }

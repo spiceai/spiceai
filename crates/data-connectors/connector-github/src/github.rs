@@ -2261,8 +2261,6 @@ fn extract_root_logs(
     Ok(logs)
 }
 
-/// Workflow log archives are held to the query memory pool, however far their
-/// entries expand.
 const LOGS_ENTRIES: &str = "entries";
 const LOGS_KEY: &str = "keys";
 const LOGS_VALUE: &str = "values";
@@ -2305,6 +2303,8 @@ fn workflow_logs_array<'a>(
     Ok(builder.finish())
 }
 
+/// Workflow log archives are held to the query memory pool, however far their
+/// entries expand.
 #[cfg(test)]
 mod log_archive_tests {
     use std::io::Write;
