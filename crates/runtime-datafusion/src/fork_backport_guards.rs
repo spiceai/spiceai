@@ -207,22 +207,24 @@ async fn nested_projections_keep_every_layer() {
 }
 
 /// apache/datafusion#24958. A sort pushed below a `GlobalLimitExec` ignored its
-/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. The inner limit has no order,
-/// so which four rows it keeps is not fixed; how many it keeps is.
+/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. A sort is pushed there only
+/// when it refines the sort directly below the limit, as `b, a` refines `b`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sort_over_limit_offset_keeps_every_row() {
     let ctx = spice_session(|_| {});
     run_statements(
         &ctx,
-        &["CREATE TABLE t1(a INT) AS VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)"],
+        &["CREATE TABLE t1(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3), (7, 3), (8, 4)"],
     )
     .await;
-    let rows = answer(
-        &ctx,
-        "SELECT * FROM (SELECT a FROM t1 LIMIT 4 OFFSET 3) ORDER BY a",
-    )
-    .await;
-    assert_eq!(rows.map(|rows| rows.len()), Ok(4));
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT * FROM (SELECT a, b FROM t1 ORDER BY b LIMIT 4 OFFSET 3) ORDER BY b, a"
+        )
+        .await,
+        Ok(owned(&["4,2", "5,2", "6,3", "7,3"]))
+    );
 }
 
 /// apache/datafusion#24997. `COUNT` with `ORDER BY` counted only its first
@@ -2001,6 +2003,42 @@ async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
         answer(&ctx, sql).await,
         Ok(owned(&["2", "3", "4"])),
         "the three smallest ids with `passes = 1`, in order"
+    );
+}
+
+/// spiceai/datafusion#355. `TRY_CAST` returns NULL for the year 2500, which
+/// nanoseconds cannot hold, and the filter drops that row. Limit pruning counted
+/// it as a match, read only the first row group and returned one row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT arrow_cast(arrow_cast(s, 'Timestamp(Second, None)'), \
+                 'Timestamp(Microsecond, None)') AS ts FROM (VALUES (1, 946684800), \
+                 (2, 16725225600), (3, 978307200), (4, 978393600)) v(i, s) ORDER BY i) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(TRY_CAST(ts AS TIMESTAMP(9))) FROM (SELECT ts FROM t WHERE \
+             TRY_CAST(ts AS TIMESTAMP(9)) <> TIMESTAMP '1970-01-01 00:00:00.0000001' LIMIT 2)"
+        )
+        .await,
+        Ok(owned(&["2"]))
     );
 }
 

@@ -259,7 +259,7 @@ impl TableSink {
         &self,
         record_batch_stream: Pin<Box<dyn RecordBatchStream + Send>>,
         overwrite: InsertOp,
-        write: &super::RefreshWrite,
+        state: &datafusion::execution::SessionState,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
         let start = std::time::Instant::now();
         tracing::debug!(
@@ -267,8 +267,6 @@ impl TableSink {
             overwrite
         );
 
-        let ctx = util::session_state::session_context();
-        let state = write.state(&ctx.state());
         let target_schema = self.table_provider.schema();
         warn_on_narrowing_schema_cast(
             &self.dataset_name,
@@ -285,7 +283,7 @@ impl TableSink {
         let plan_start = std::time::Instant::now();
         let insertion_plan = match self
             .table_provider
-            .insert_into(&state, cast_plan, overwrite)
+            .insert_into(state, cast_plan, overwrite)
             .await
         {
             Ok(plan) => {
@@ -386,14 +384,13 @@ impl TableSink {
             .map(Arc::clone)
             .collect();
 
-        finalize_indexes(
+        let finalized = finalize_indexes(
             "TableSink",
             provider_indexes_after
                 .iter()
                 .chain(self.sink_indexes.iter()),
         )
-        .await
-        .map_err(retry_from_df_error)?;
+        .await;
 
         super::prepare_tables_for_reads(&providers_after_write).await;
 
@@ -402,7 +399,7 @@ impl TableSink {
             start.elapsed().as_secs_f64(),
             collect_start.elapsed().as_secs_f64()
         );
-        Ok(())
+        finalized.map_err(|error| super::after_commit(retry_from_df_error(error), overwrite))
     }
 }
 
@@ -498,9 +495,13 @@ mod tests {
             ("overwrite", InsertOp::Overwrite, vec![1, 2, 3]),
             ("append", InsertOp::Append, vec![4, 5]),
         ] {
-            sink.insert_into(stream(ids), op, &super::super::RefreshWrite::default())
-                .await
-                .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
+            sink.insert_into(
+                stream(ids),
+                op,
+                &util::session_state::session_context().state(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
             assert!(
                 table.scan_view_is_prepared(),
                 "a completed {write} must leave the table's scan view and listing built"
@@ -666,7 +667,7 @@ mod tests {
             sink.insert_into(
                 table.rows(&rows),
                 op,
-                &super::super::RefreshWrite::default(),
+                &util::session_state::session_context().state(),
             )
             .await
             .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
@@ -683,7 +684,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronized_refresh_write_prepares_every_partition_of_a_layered_cayenne_table() {
         let table = LayeredPartitionedCayenne::new().await;
-        let sink = super::super::multi::MultiSink::new(Arc::clone(&table.layered), vec![]);
+        let copy = LayeredPartitionedCayenne::new().await;
+        let (owner, _, _) = crate::accelerated::drain_tests::table().await;
+        let mut sink =
+            super::super::AccelerationSink::new(Arc::clone(&table.layered), "parent".into());
+        sink.add_synchronized_table(
+            crate::accelerated::synchronized_table::SynchronizedTable::from(
+                &owner,
+                Arc::clone(&copy.layered),
+                datafusion::common::TableReference::bare("copy"),
+            ),
+        );
 
         for (write, op, rows, partitions) in [
             (
@@ -701,6 +712,11 @@ mod tests {
             )
             .await
             .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
+            assert_eq!(
+                copy.partitions_prepared().await,
+                vec![true; partitions],
+                "copy after {write}"
+            );
             assert_eq!(
                 table.partitions_prepared().await,
                 vec![true; partitions],
@@ -778,21 +794,20 @@ mod tests {
                         futures::stream::iter([Ok(batch(vec![100]))]),
                     )),
                     InsertOp::Append,
-                    &super::super::RefreshWrite::default(),
+                    &util::session_state::session_context().state(),
                 )
                 .await
                 .expect("seed");
             tables.push(table);
         }
         let (parent, _, _) = crate::accelerated::drain_tests::table().await;
-        let sink = super::super::multi::MultiSink::new(
-            Arc::clone(&tables[0]),
-            vec![SynchronizedTable::from(
-                &parent,
-                Arc::clone(&tables[1]),
-                datafusion::common::TableReference::bare("events_copy"),
-            )],
-        );
+        let mut sink =
+            super::super::AccelerationSink::new(Arc::clone(&tables[0]), "events".to_string());
+        sink.add_synchronized_table(SynchronizedTable::from(
+            &parent,
+            Arc::clone(&tables[1]),
+            datafusion::common::TableReference::bare("events_copy"),
+        ));
 
         let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
         source.send(Ok(batch(vec![1, 2]))).expect("source open");
@@ -824,9 +839,10 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                RetryError::Permanent(crate::accelerated::Error::FailedToRefreshDataset {
-                    source: DataFusionError::Execution(message),
-                }) if message == "source connection closed"
+                RetryError::Transient {
+                    err: crate::accelerated::Error::UnableToGetDataFromConnector { source },
+                    ..
+                } if source.to_string().contains("source connection closed")
             ),
             "unexpected refresh error: {error:?}"
         );

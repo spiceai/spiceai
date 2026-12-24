@@ -2414,6 +2414,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// not track them.
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
 
+    /// Whether the table's statistics record claims an exact row count that the
+    /// rows of its files, cold files and inlined entries contradict. A table
+    /// without a record claims 0 rows, since its first record counts on from
+    /// there. `false` when the two cannot be compared: while deletions hide
+    /// rows the entries still list, when a file's unknown row count may be the
+    /// difference, and for a metastore that does not compare them.
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let _ = table_id;
+        Ok(false)
+    }
+
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(
         &self,

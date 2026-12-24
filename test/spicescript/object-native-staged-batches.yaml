@@ -4,21 +4,26 @@ tags: []
 description: >
   Two instances share one state location in a RustFS bucket. A writes
   (publishes) a keyless dataset; B serves it as a replica. B stages batches of
-  rows as data files in the shared location, through a test-only hook, and
-  sends each batch's declaration to A in the `Publish` RPC of the
-  internal `PublisherService`, at the internal address A's writer lease names;
-  A commits it. Both instances run with `runtime.params.cayenne_vnext:
-  enabled` and `--allow-insecure-connections` (no cluster mTLS), so A,
-  a server, serves `PublisherService` in plaintext on its
-  internal port (`--node-bind-address`, a loopback port of its own). Both
+  rows through a test-only hook, as data files in the shared location or
+  carried by the batch itself (`form`), and sends each batch to A in the
+  `Publish` RPC of the internal `PublisherService`, at the internal address
+  A's writer lease names; A commits it. Both instances run with
+  `runtime.params.cayenne_vnext: enabled` and `--allow-insecure-connections`
+  (no cluster mTLS), so A, a server, serves `PublisherService` in plaintext on
+  its internal port (`--node-bind-address`, a loopback port of its own). Both
   instances then read the source's rows and each committed batch's rows
   exactly once. A batch whose first answer A loses (a test fault) is reported
   with an unknown outcome, and sent again it is answered as already committed
-  and adds nothing. A batch sent before its slice's predecessor is answered
-  as out of order, with its reason, and adds nothing; an empty batch commits, advancing its
-  slice, so the batch after it commits. With A killed, a batch B sends is not
-  sent; once B takes the dataset over, it answers for the batches A committed
-  from the positions in the log, and commits the next one itself.
+  and adds nothing. A batch sent before its slice's predecessor is answered as
+  out of order, with its reason, and adds nothing; an empty batch commits,
+  advancing its slice, so the batch after it commits. With A killed, a batch B
+  sends is not sent; once B takes the dataset over, it answers for the batches
+  A committed from the positions in the log, and commits the next one itself.
+
+matrix:
+  # How B stages a batch's rows: written as data files that the batch
+  # declares, or carried by the batch.
+  form: [files, rows]
 
 sources:
   src: { kind: postgres, shared: true }
@@ -94,16 +99,20 @@ steps:
       contains: "Serving staged batches from other instances in plaintext on internal port 127\\.0\\.0\\.1:[0-9]+, because `--allow-insecure-connections` is set"
     only: a
 
+  # A batch carries its rows only in the dataset's schema, whose columns are
+  # nullable. The `(NULL, NULL)` each batch's SQL filters out makes its
+  # columns nullable too: literals alone are not.
   # Batch 1 of slice `s`: A commits it and loses its answer, so B cannot tell
   # whether it committed. Sent again, the one batch is already committed.
   - http:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 1, "sends": 3, "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(10 AS BIGINT), CAST(100 AS BIGINT)), (11, 110), (12, 120))"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 1, "sends": 3, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(10 AS BIGINT), CAST(100 AS BIGINT)), (11, 110), (12, 120), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes, length: 3 }
         - { pointer: /outcomes/0/outcome, equals: outcome_unknown }
         # A's answer, dropped by A's test fault: the batch crossed A's
@@ -125,10 +134,11 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 3, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(30 AS BIGINT), CAST(300 AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes, length: 1 }
         - { pointer: /outcomes/0/outcome, equals: out_of_order }
         - { pointer: /outcomes/0/position, equals: 1 }
@@ -137,8 +147,8 @@ steps:
   - <<: *after_batch_1
     only: b
 
-  # Batch 2 holds no rows: it commits, advancing the slice, so batch 3
-  # commits next.
+  # Batch 2 holds no rows, so it is staged with no form asked for: it
+  # commits, advancing the slice, so batch 3 commits next.
   - http:
       path: /v1/test/staged_batches
       method: POST
@@ -153,10 +163,11 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 3, "sends": 2, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "sends": 2, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(30 AS BIGINT), CAST(300 AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0, equals: { outcome: committed, rows: 1 } }
         - { pointer: /outcomes/1, equals: { outcome: already_committed, position: 3 } }
     only: b
@@ -175,10 +186,11 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 4, "sql": "SELECT CAST(40 AS BIGINT) AS id, CAST(400 AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 4, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(40 AS BIGINT), CAST(400 AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0/outcome, equals: not_sent }
         - { pointer: /outcomes/0/cause, matches: "^connecting to its writer '[^']+-0' at 'http://127\\.0\\.0\\.1:[0-9]+' failed: " }
     only: b
@@ -194,10 +206,11 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 3, "sql": "SELECT CAST(30 AS BIGINT) AS id, CAST(300 AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 3, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(30 AS BIGINT), CAST(300 AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0, equals: { outcome: already_committed, position: 3 } }
     eventually: 60s
     only: b
@@ -205,10 +218,11 @@ steps:
       path: /v1/test/staged_batches
       method: POST
       headers: { content-type: application/json }
-      body: '{"dataset": "ev", "slice": "s", "number": 4, "sql": "SELECT CAST(40 AS BIGINT) AS id, CAST(400 AS BIGINT) AS v"}'
+      body: '{"dataset": "ev", "slice": "s", "number": 4, "form": "${matrix.form}", "sql": "SELECT column1 AS id, column2 AS v FROM (VALUES (CAST(40 AS BIGINT), CAST(400 AS BIGINT)), (NULL, NULL)) WHERE column1 IS NOT NULL"}'
     expect:
       status: 200
       json:
+        - { pointer: /form, equals: '${matrix.form}' }
         - { pointer: /outcomes/0, equals: { outcome: committed, rows: 1 } }
     only: b
   - query: SELECT id, v FROM ev ORDER BY id

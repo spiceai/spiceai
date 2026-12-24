@@ -1132,9 +1132,12 @@ pub struct HttpStep {
     pub background: Option<String>,
 }
 
-/// Checks the instance's `spiced.log`, across every start.
+/// Checks the instance's `spiced.log`, or one cluster executor's, across every start.
 #[derive(Debug, Clone)]
 pub struct LogStep {
+    /// The cluster executor whose log is checked, by its index from 0
+    /// (`executor: 1`); `None` checks the scheduler's or single process's.
+    pub executor: Option<usize>,
     /// No line reports an error or a failure (`error` or `failed`, in any
     /// case) unless an `allow` pattern matches it.
     pub clean: bool,
@@ -3061,6 +3064,13 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         }
         "assert-log" => {
             let mut inner = Opts::of_mapping(arg, "`assert-log` takes a mapping")?;
+            let executor = inner
+                .take("executor")
+                .map(|v| {
+                    serde_json::from_value::<usize>(v)
+                        .context("`executor` is an executor's index, a whole number from 0")
+                })
+                .transpose()?;
             let clean = inner.bool("clean")?;
             let allow = inner.patterns("allow")?;
             let contains = inner.patterns("contains")?;
@@ -3086,6 +3096,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             );
             let timing = opts.timing("a check")?;
             Action::AssertLog(LogStep {
+                executor,
                 clean,
                 allow,
                 contains,
@@ -4189,6 +4200,33 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Duplicate tag `long`; list each tag only once"
+        );
+    }
+
+    #[test]
+    fn assert_log_checks_the_log_of_the_executor_it_names() {
+        let script = |step: &str| {
+            Script::parse(&format!(
+                "name: s\nspicepod: {{}}\nsteps:\n  - assert-log: {step}"
+            ))
+        };
+        let executor_of = |step: &str| {
+            let parsed = script(step).expect("an assert-log step");
+            let Action::AssertLog(log) = &parsed.steps[0].action else {
+                panic!("expected assert-log");
+            };
+            log.executor
+        };
+        assert_eq!(executor_of("{ contains: loaded }"), None);
+        assert_eq!(executor_of("{ contains: loaded, executor: 1 }"), Some(1));
+        let refused = format!(
+            "{:#}",
+            script("{ contains: loaded, executor: first }")
+                .expect_err("an executor is named by its index")
+        );
+        assert!(
+            refused.contains("`executor` is an executor's index"),
+            "{refused}"
         );
     }
 
