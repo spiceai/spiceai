@@ -32,6 +32,7 @@ itertools.workspace = true
 object_store.workspace = true
 opentelemetry.workspace = true
 parking_lot.workspace = true
+parking_lot-0_13.workspace = true
 regex-syntax.workspace = true
 runtime-datafusion-index = { path = "../runtime-datafusion-index" }
 runtime-object-store = { path = "../runtime-object-store" }

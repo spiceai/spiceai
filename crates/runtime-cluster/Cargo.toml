@@ -13,7 +13,7 @@ version.workspace = true
 app = { path = "../app" }
 arc-swap.workspace = true
 arrow = { workspace = true }
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow-ipc.workspace = true
 arrow-schema = { workspace = true, features = ["serde"] }
 arrow_tools = { path = "../arrow_tools" }

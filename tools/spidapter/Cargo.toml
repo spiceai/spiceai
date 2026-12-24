@@ -9,7 +9,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

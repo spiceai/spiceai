@@ -20,7 +20,7 @@ adbc_driver_manager = { workspace = true, optional = true }
 app = { path = "../app" }
 arrow.workspace = true
 arrow-csv.workspace = true
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow-ipc.workspace = true
 arrow-json.workspace = true
 arrow-row.workspace = true

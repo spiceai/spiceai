@@ -10,7 +10,7 @@ version.workspace = true
 
 [dependencies]
 arrow-array.workspace = true
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow-schema.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
