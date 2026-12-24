@@ -7070,6 +7070,9 @@ struct SubsetInPlace<'a> {
     rows_deleted_by_filters: u64,
     /// The trigger counter, sampled before the pass listed `files`.
     credits_seen: usize,
+    /// The picked files' aggregate states, merged, for a pass that dropped no
+    /// row ([`super::file_aggregate_cache::FileAggregateCache::merged_states`]).
+    merged_states: Option<super::file_aggregate_cache::MergedStates>,
 }
 
 /// The `write_lock` and `visibility_lock` guards a position-delete full rewrite
@@ -32407,8 +32410,9 @@ impl CayenneTableProvider {
 
         // The aggregate states the per-file cache holds for the picked files,
         // merged into the states of a file holding all their rows. Built here,
-        // before the commit holds writers off, and kept at the flip below only
-        // for a pass whose output is that file. A pass that captured position
+        // before the commit holds writers off, and kept when the commit lands,
+        // in place or at the flip below, only for a pass whose output is that
+        // file. A pass that captured position
         // deletes may have dropped rows to them, and one that ran beside a key
         // deletion may have, so neither has any: a scan offers the cache under the
         // same two rules.
@@ -32449,6 +32453,7 @@ impl CayenneTableProvider {
                     applied_lengths: &applied_lengths,
                     rows_deleted_by_filters,
                     credits_seen,
+                    merged_states,
                 })
                 .await;
         }
@@ -32978,6 +32983,7 @@ impl CayenneTableProvider {
             applied_lengths,
             rows_deleted_by_filters,
             credits_seen,
+            merged_states,
         } = pass;
         let table = self.table_metadata.table_name.as_str();
         let picked: Vec<String> = candidate
@@ -33311,6 +33317,17 @@ impl CayenneTableProvider {
         {
             let _fence = self.listing_fence.write().await;
             self.uncommitted_files.forget(new_snapshot_id);
+            // A pass that built merged states dropped no row, so when it wrote one
+            // file it holds exactly the picked files' rows, and their merged
+            // aggregate states are that file's states. They are kept before the
+            // listing changes, so no scan lists the file without them.
+            if let Some(states) = merged_states
+                && let [(path, size)] = written.as_slice()
+            {
+                self.context
+                    .file_aggregate_cache()
+                    .carry(states, file_name_of(path), *size);
+            }
             self.invalidate_scan_views_before_file_removal();
             // A removal evicts the cached listing rather than adding to it.
             drop(self.last_moved_snapshot_files.lock().take());

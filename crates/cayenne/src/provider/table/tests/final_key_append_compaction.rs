@@ -4594,6 +4594,11 @@ async fn inline_flush_open_over_four_files(
 /// Runs `rewrite` on `provider` while the flush of
 /// [`inline_flush_open_over_four_files`] is open, and requires the pass to
 /// commit rather than yield to the flush. Returns the pass's snapshot.
+///
+/// The table has no primary key and is in the object-native location, so a
+/// subset rewrite commits in place: its snapshot is the one the flush wrote
+/// into, with the picked files replaced by the output. A full rewrite publishes
+/// a new snapshot.
 async fn assert_the_rewrite_commits_over_the_open_flush(
     provider: &CayenneTableProvider,
     source: &str,
@@ -4609,17 +4614,18 @@ async fn assert_the_rewrite_commits_over_the_open_flush(
     }
     .map_err(|error| error.to_string());
     let replacement = provider.get_current_snapshot_id();
+    let replaces_the_snapshot = matches!(rewrite, Rewrite::Full);
     assert_eq!(
         (compacted, replacement != source),
-        (Ok(true), true),
+        (Ok(true), replaces_the_snapshot),
         "(the pass commits while the flush's file is unpublished, it replaced the snapshot)"
     );
     replacement
 }
 
-/// A pass that replaces the snapshot an inline flush wrote its file into
-/// commits rather than yield to the flush, and the flush ends as the pass
-/// leaves it: a subset rewrite leaves the inline rows alone, so the flush
+/// A pass over the snapshot an inline flush wrote its file into commits rather
+/// than yield to the flush, and the flush ends as the pass leaves it: a subset
+/// rewrite, committed in place, leaves the inline rows alone, so the flush
 /// commits its file into the pass's snapshot without encoding the rows again;
 /// a full rewrite flushes the inline rows itself before it reads the snapshot,
 /// so the flush finds its rows already in a file, discards its own, and has
@@ -4693,7 +4699,8 @@ async fn a_full_rewrite_commits_while_an_inline_flush_is_open() {
 }
 
 /// What follows an inline flush that stops with its file written and
-/// unpublished, after a subset rewrite replaced the snapshot it wrote into.
+/// unpublished, after a subset rewrite committed in place in the snapshot it
+/// wrote into.
 #[derive(Clone, Copy)]
 enum AfterTheStoppedFlush {
     /// The table is opened again from its catalog, as after the process ends.

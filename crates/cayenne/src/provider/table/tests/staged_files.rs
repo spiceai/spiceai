@@ -9483,13 +9483,16 @@ enum Racing {
     /// A full compaction that starts while the commit is held.
     FullCompaction,
     /// A small-file pass that has read and encoded its files when the commit
-    /// begins, and commits its snapshot after.
+    /// begins, and commits after it. The table has no primary key and is in
+    /// the object-native location, so the pass commits in place: the snapshot
+    /// keeps its id.
     SmallFilePass,
 }
 
 /// A compaction that meets a held commit waits for it without keeping any
-/// query waiting, then replaces the table's snapshot: every row is read once
-/// before, during and after, also after a restart.
+/// query waiting, then commits: a full compaction replaces the table's
+/// snapshot, and a small-file pass replaces its picked files in place. Every
+/// row is read once before, during and after, also after a restart.
 async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racing, at: HeldAt) {
     let store = StalledStore::new(
         name,
@@ -9525,7 +9528,7 @@ async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racin
     let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT))
         .await
         .encode();
-    let replaced = provider.get_current_snapshot_id();
+    let source = provider.get_current_snapshot_id();
 
     let store = Arc::new(store);
     let (held, compacted) = match racing {
@@ -9572,14 +9575,16 @@ async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racin
         StagedCommit::Committed { rows: 3 }
     );
     ids.extend([10, 11, 12]);
-    let replaced_it = soon("the compaction finishes", compacted)
+    let committed = soon("the compaction finishes", compacted)
         .await
         .expect("the compaction's task")
         .expect("the compaction runs");
     let provider = store.provider();
-    assert!(
-        replaced_it && provider.get_current_snapshot_id() != replaced,
-        "{racing:?}: the compaction replaced the snapshot after the commit"
+    let replaces_the_snapshot = matches!(racing, Racing::FullCompaction);
+    assert_eq!(
+        (committed, provider.get_current_snapshot_id() != source),
+        (true, replaces_the_snapshot),
+        "{racing:?}: (the compaction committed after the commit, it replaced the snapshot)"
     );
     store.expect_rows(&ids, "after the compaction").await;
     assert_eq!(
