@@ -5,7 +5,7 @@ use stateright::{Checker, Expectation, Model};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 mod action_compatibility;
-mod checkpoint_pages;
+mod checkpoint_packs;
 mod commits;
 mod concurrent;
 mod core;
@@ -1032,49 +1032,49 @@ pub fn runs() -> Vec<Run> {
             failure: "I2 acknowledged logical write exactly once",
         },
         Run {
-            name: "checkpoint-pages",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages",
+            name: "checkpoint-packs",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs",
             bound: 2,
             seed: None,
             failure: "",
         },
         Run {
-            name: "checkpoint-pages-reuse-found-present",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-reuse-found-present",
+            name: "checkpoint-packs-reuse-found-present",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-reuse-found-present",
             bound: 2,
             seed: None,
             failure: "retained checkpoints are whole",
         },
         Run {
-            name: "checkpoint-pages-reuse-older-floor",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-reuse-older-floor",
+            name: "checkpoint-packs-collect-below-floor",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-collect-below-floor",
             bound: 2,
             seed: None,
             failure: "retained checkpoints are whole",
         },
         Run {
-            name: "checkpoint-pages-collect-ignores-floor",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-collect-ignores-floor",
+            name: "checkpoint-packs-reuse-older-floor",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-reuse-older-floor",
             bound: 2,
             seed: None,
             failure: "retained checkpoints are whole",
         },
         Run {
-            name: "checkpoint-pages-collect-ignores-listing",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-collect-ignores-listing",
+            name: "checkpoint-packs-collect-ignores-floor",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-collect-ignores-floor",
             bound: 2,
             seed: None,
             failure: "retained checkpoints are whole",
         },
         Run {
-            name: "checkpoint-pages-collect-trusts-recreated",
-            family: "checkpoint-pages",
-            mode: "checkpoint-pages-collect-trusts-recreated",
+            name: "checkpoint-packs-collect-trusts-recreated",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-collect-trusts-recreated",
             bound: 2,
             seed: None,
             failure: "retained checkpoints are whole",
@@ -4367,6 +4367,12 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             }
             _ => false,
         };
+    // Each reuse, repack, kept-below-floor and orphan-collection witness must
+    // be reached, so a safe checkpoint-packs run cannot pass by never
+    // sharing or collecting anything.
+    let packs_required = run.family == "checkpoint-packs"
+        && run.failure.is_empty()
+        && *expectation == Expectation::Sometimes;
     let intent_required = run.family == "intent-roll-forward"
         && run.failure.is_empty()
         && run.seed.is_none()
@@ -4423,6 +4429,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && !run.mode.contains("sqlite")
             && name == "cancel after staging")
         || intent_required
+        || packs_required
         || added_required
         || standby_required
         || remote_retention_required
@@ -4691,7 +4698,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
-        "checkpoint-pages" => v.visit(checkpoint_pages::Protocol::new(r.mode), r, None),
+        "checkpoint-packs" => v.visit(checkpoint_packs::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
             v.visit(retention::deadline::Protocol::new(r.mode), r, None)
         }
@@ -5064,7 +5071,7 @@ mod explorer_tests {
     /// Families that show text only; every other family draws its state.
     const TEXT_ONLY: [&str; 15] = [
         "action-compatibility",
-        "checkpoint-pages",
+        "checkpoint-packs",
         "group-commit",
         "publisher",
         "publisher-conflicts",
