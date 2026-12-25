@@ -378,7 +378,9 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   that takeover settles nothing: a copy of the attempt can still land, so the
   dataset serves none of it. An instance that loses the lease meanwhile serves
   the committed state only once that state shows the attempt landed, or the
-  head has moved off version V. Catalog reads on that node wait for the
+  head has moved off version V. One that hands the lease over or shuts down
+  first settles the attempt by reopening the log, while it still holds the
+  lease. Catalog reads on that node wait for the
   resolution meanwhile, for up to a minute (`READ_BACK_WAIT`), and the write
   learns its outcome from it (see *Consistency* in the direction document).
   Model: `unknown-outcome-wait-2-exhaust`, and `unknown-outcome-lease-2-exhaust`

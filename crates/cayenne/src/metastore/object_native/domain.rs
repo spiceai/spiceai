@@ -21,7 +21,7 @@ use super::{
         actions,
         state_reader::{self, DatasetStateReader},
     },
-    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Stop, ValueChange,
+    Access, Domain, Head, Inner, NativeCatalogConfig, OpenSummary, Settles, Stop, ValueChange,
     fenced_message, invalid, not_writer_message, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
@@ -202,15 +202,17 @@ impl Domain {
         }
         self.data_writes.set(false);
         self.name_writer(handoff.recipient().map(Arc::from));
-        if let Err(error) = inner.settle_unresolved().await {
-            tracing::debug!(
-                "{} could not settle a change whose outcome is unknown before handing writing over, so its next writer settles it: {error}",
-                subject(&self.name)
-            );
-        }
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
+                subject(&self.name)
+            );
+        }
+        // After the flush, whose own commit's outcome may be unknown.
+        inner.settles = Settles::HandedOver;
+        if let Err(error) = inner.settle_unknown_commit().await {
+            tracing::debug!(
+                "{} could not settle a change whose outcome is unknown before handing writing over, so it retries in the background: {error}",
                 subject(&self.name)
             );
         }
@@ -2415,7 +2417,7 @@ impl Inner {
     pub(super) fn needs_recovery(&self) -> bool {
         !self.recovering
             && match self.stop {
-                Some(Stop::Unresolved) => !self.awaits_takeover,
+                Some(Stop::Unresolved) => self.settles != Settles::Takeover,
                 Some(Stop::Fenced) => true,
                 _ => false,
             }
@@ -2436,7 +2438,7 @@ impl Inner {
                 )
                 .await
                 .map_err(super::read_failure)?;
-                self.awaits_takeover = true;
+                self.settles = Settles::Takeover;
                 renew_now.notify_one();
                 tracing::info!(
                     "{} read its state back after an unconfirmed change, and resumes writing once its writer lease takes it over again.",
@@ -2518,22 +2520,45 @@ impl Inner {
                     Err(error) => Err(error),
                 }
             }
-            (Some(Stop::Fenced), _) => self.reload_committed(fenced_message(&self.dataset)).await,
+            (Some(Stop::Fenced), _) => {
+                if self.settles == Settles::HandedOver {
+                    self.settle_unknown_commit().await?;
+                }
+                self.reload_committed(fenced_message(&self.dataset)).await
+            }
             _ => Ok(()),
         }
     }
-    /// Settle a commit whose outcome is unknown before this process gives its
-    /// writer lease up: no renewal takes the log over here again, and no other
-    /// instance may be there to. The log is reopened as one without a lease is,
-    /// which moves the head only while it is at this writer's generation.
-    async fn settle_unresolved(&mut self) -> CatalogResult<()> {
-        if !matches!(self.stop, Some(Stop::Unresolved)) {
+    /// Move the head past a commit whose outcome is unknown, if there is one,
+    /// for a log this instance hands over: no renewal takes it over here again,
+    /// and no other instance may be there to. The head moves only from the
+    /// generation this instance wrote it at. A next writer's lease that was
+    /// granted the generation this uses finds it taken, and its next renewal
+    /// takes a later one.
+    async fn settle_unknown_commit(&self) -> CatalogResult<()> {
+        if self.carried_attempt().is_none() {
             return Ok(());
         }
-        let retake = std::mem::replace(&mut self.retake, super::Retake::Reopen);
-        let settled = self.recover().await;
-        self.retake = retake;
-        settled
+        let held = self.writer()?.generation();
+        let (store, prefix) = (&self.reader.store, &self.reader.prefix);
+        let current = object_store_occ::headlog::head_generation(store.as_ref(), prefix)
+            .await
+            .map_err(super::read_failure)?;
+        if current != Some(held) {
+            return Ok(());
+        }
+        let generation = held
+            .checked_add(1)
+            .ok_or_else(|| invalid("catalog lease exhausted"))?;
+        Writer::take_over(
+            Arc::clone(store),
+            prefix.clone(),
+            self.config.log,
+            generation,
+        )
+        .await
+        .map_err(invalid)?;
+        Ok(())
     }
     /// Learn from the head whether the commit whose outcome stopped the log
     /// landed: one read of the head once the store answers. `Ok(true)` when it
@@ -2643,6 +2668,7 @@ impl Inner {
         let carried = self.carried_attempt();
         let carried_landed = self.reread_as_replica(carried.as_ref()).await?;
         self.drop_unconfirmed(message, carried_landed);
+        self.settles = Settles::Recovery;
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
@@ -2986,7 +3012,7 @@ impl Inner {
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
                 recovering: false,
-                awaits_takeover: false,
+                settles: Settles::Recovery,
                 unresolved_attempt: None,
                 unconfirmed: None,
                 retake: super::Retake::Reopen,
@@ -3174,7 +3200,7 @@ impl Inner {
                 .map_err(super::read_failure)?;
         if carried.is_some_and(|attempt| may_yet_land(&reader, &opened, attempt)) {
             return Err(invalid(
-                "a change whose outcome is unknown could still be saved until another instance takes over writing the dataset",
+                "a change whose outcome is unknown could still be saved until the dataset is taken over again",
             ));
         }
         let landed = carried_landed(&self.dataset, &reader, &opened, carried);

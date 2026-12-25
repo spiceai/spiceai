@@ -244,9 +244,8 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
-    /// Whether the log, [`Stop::Unresolved`], asked its writer lease to take
-    /// it over again, which replaces this state.
-    awaits_takeover: bool,
+    /// What moves the head past a commit whose outcome is unknown.
+    settles: Settles,
     /// The commit whose outcome left the log [`Stop::Unresolved`], when its
     /// prepared attempt is known: recovery resolves it from the head, which
     /// takes one read once the store answers, before reopening the log.
@@ -499,6 +498,20 @@ enum Stop {
     /// This instance reads the log as a replica: it serves the committed state
     /// and follows the writer's commits, and accepts no change itself.
     Replica,
+}
+
+/// What moves the head past a commit whose outcome is unknown, after which the
+/// commit can no longer land and the history tells whether it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settles {
+    /// The background recovery, or whichever instance took the log over.
+    Recovery,
+    /// The takeover this log asked its writer lease for, which replaces its
+    /// state.
+    Takeover,
+    /// This instance handed the log over before it could: it moves the head
+    /// itself unless another instance has, since none may be there to.
+    HandedOver,
 }
 
 /// How a log's owner is named in what it reports.
