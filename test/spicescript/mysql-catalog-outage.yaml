@@ -1,0 +1,73 @@
+name: mysql-catalog-outage
+duration: 170s
+tags: [long]
+description: >
+  A MySQL catalog whose database is down when Spice starts loads by itself
+  once the database answers. When the database stops later, the catalog keeps
+  listing its tables and says in the log that it could not refresh, a query
+  fails instead of returning no rows, and after the database returns the same
+  Spice process serves MySQL's rows, and tables and rows added since.
+
+sources:
+  src: { kind: mysql }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog-outage
+  catalogs:
+    - from: mysql
+      name: my
+      include: ['${sources.src.namespace}.*']
+      params: ${sources.src.params}
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id INT PRIMARY KEY, v TEXT);
+        INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100) SELECT i, IF(i % 7 = 0, NULL, CONCAT('v', i)) FROM s;
+
+  # The database is down when Spice first starts.
+  - stop-source: src
+  - start: { ready: false }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 5s
+  - query: SELECT * FROM my."${sources.src.namespace}".t
+    expect-error: true
+  - start-source: src
+  # The wait between tries grows for as long as the database is down.
+  - query: SELECT * FROM my."${sources.src.namespace}".t
+    oracle-sql: SELECT * FROM t
+    eventually: 240s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+
+  # The database stops while the catalog is loaded, for longer than one refresh.
+  - stop-source: src
+  # Not asked before, so no cached result can answer it. The text is Spice's own,
+  # so a query that hangs until the runner gives up does not pass.
+  - query: SELECT max(id) FROM my."${sources.src.namespace}".t
+    expect-error: MySQL
+  - assert-log: { contains: ["Failed to refresh catalog 'my'"] }
+    eventually: 120s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'my' AND table_schema = '${sources.src.namespace}'
+    expect: { rows: [[t]] }
+
+  # It comes back changed. Spice is not restarted.
+  - start-source: src
+  - source-exec:
+      src: |
+        UPDATE t SET v = 'after' WHERE id <= 10;
+        CREATE TABLE added (id INT PRIMARY KEY, v TEXT);
+        INSERT INTO added VALUES (1, 'new'), (2, NULL);
+  - query: SELECT * FROM my."${sources.src.namespace}".t
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+  - query: SELECT * FROM my."${sources.src.namespace}".added
+    oracle-sql: SELECT * FROM added
+    eventually: 150s
