@@ -189,8 +189,9 @@ pub struct CacheableFiles {
     pub unpublished: Vec<String>,
     /// The keys of files that left the live set and are not deleted yet.
     pub retired: Vec<String>,
-    /// The commit of the state these were read from: no listing read at that
-    /// commit or later names a file in `retired`.
+    /// The commit at which the table's retired set last changed: no listing of
+    /// a live snapshot read at that commit or later names a file in
+    /// `retired`.
     pub commit: u64,
 }
 
@@ -1688,9 +1689,9 @@ impl ObjectNativeCatalog {
     }
     /// The keys of `table_id`'s retired files that are not deleted yet, on the
     /// writer or a replica, for releasing what the caches hold of them; never
-    /// a license to delete one. With them, the commit of the state they were
-    /// read from: no listing read at that commit or later names one. `None`
-    /// when [`Self::cacheable_files`] is.
+    /// a license to delete one. With them, the commit at which the table's
+    /// retired set last changed: no listing of a live snapshot read at that
+    /// commit or later names one. `None` when [`Self::cacheable_files`] is.
     ///
     /// # Errors
     ///
@@ -1704,8 +1705,8 @@ impl ObjectNativeCatalog {
             .await
     }
 
-    /// [`crate::catalog::MetadataCatalog::retired_files`], with the commit of
-    /// the state the keys were read from (see
+    /// [`crate::catalog::MetadataCatalog::retired_files`], with the commit at
+    /// which the table's retired set last changed (see
     /// [`Self::retired_files_to_release`]).
     ///
     /// # Errors

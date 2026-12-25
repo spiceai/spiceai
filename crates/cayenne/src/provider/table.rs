@@ -5909,8 +5909,9 @@ struct RetiredRelease {
     deadline: Instant,
     /// When it was queued.
     queued_at: Instant,
-    /// For files a catalog read retired, the commit of the state it read
-    /// them from: only scan pins listed below it can read them (see
+    /// For files a catalog read retired, the commit at which the table's
+    /// retired set last changed in the state it read them from: only scan pins
+    /// listed below it can read them (see
     /// [`CayenneTableProvider::release_after_stale_scans`]).
     at_commit: Option<u64>,
     /// For a release with `at_commit`, the ticket of the next scan capture once
@@ -13212,8 +13213,8 @@ impl CayenneTableProvider {
     }
 
     /// The table's committed retired set ([`MetadataCatalog::retired_files`]),
-    /// with, in the object-native metastore, the commit of the state it was
-    /// read from: the boundary of their cache release (see
+    /// with, in the object-native metastore, the commit at which it last
+    /// changed: the boundary of their cache release (see
     /// [`Self::release_after_stale_scans`]).
     async fn retired_files_at(
         &self,
@@ -15289,7 +15290,7 @@ impl CayenneTableProvider {
     }
 
     /// Stop timing the files the record (`keys`, the committed retired set,
-    /// read from the state at commit `at_commit` in the object-native
+    /// which last changed at commit `at_commit` in the object-native
     /// metastore) no longer names: forgotten, by this process or another. Then
     /// queue the release of what the Vortex caches hold for the files this
     /// process has not observed yet, and start their retention from when this
@@ -15380,12 +15381,15 @@ impl CayenneTableProvider {
     /// while such a scan runs, a file is read from the store again and its
     /// segments cached again, the scan paying the misses on the query path.
     ///
-    /// In the object-native metastore, `at_commit` is the commit of the state
-    /// the retired keys were read from. Every scan pin carries the commit of
-    /// the catalog state its files were listed from, the lowest of the
-    /// listings it captured ([`super::scan::SnapshotScanRefs::oldest_listed_at`]),
-    /// and a listing read at `at_commit` or later names none of `paths`: a
-    /// later state of the log holds every record an earlier one holds. So the
+    /// In the object-native metastore, `at_commit` is the commit at which the
+    /// table's retired set last changed, as of the state the retired keys were
+    /// read from. Every scan pin carries the commit of the catalog state its
+    /// files were listed from, the lowest of the listings it captured
+    /// ([`super::scan::SnapshotScanRefs::oldest_listed_at`]), and a listing of
+    /// a live snapshot read at `at_commit` or later names none of `paths`: a
+    /// later state of the log holds every record an earlier one holds, and a
+    /// retired file is never live again. Commits that leave the retired set
+    /// alone, of other tables on the log or of appends, do not move it. So the
     /// release waits only for the live pins listed below `at_commit`, or from
     /// no catalog state, whatever snapshot they name: a compaction committed
     /// in place retires files and leaves the snapshot id current. Scans, and
@@ -15799,10 +15803,10 @@ impl CayenneTableProvider {
         else {
             return;
         };
-        // Read with the commit of the state it came from: a scan of this table
-        // that listed its files from an earlier state, as one planned before
-        // this table reloaded the head that retired them does, holds the
-        // release (see `release_after_stale_scans`).
+        // Read with the commit at which the retired set last changed: a scan of
+        // this table that listed its files from an earlier state, as one
+        // planned before this table reloaded the head that retired them does,
+        // holds the release (see `release_after_stale_scans`).
         match native
             .retired_files_to_release(&self.table_metadata.table_id)
             .await

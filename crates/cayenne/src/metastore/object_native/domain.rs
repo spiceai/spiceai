@@ -821,6 +821,9 @@ impl Domain {
                     floor_state: DatasetState::default(),
                     since_floor: Vec::new(),
                     commit,
+                    // Unknown: each table's retired set counts as changed at
+                    // `commit` ([`DatasetStateReader::retired_changed_at`]).
+                    retired_changed: cayenne_metastore_actions::state::SharedMap::new(),
                 },
             ),
         );
@@ -899,6 +902,9 @@ pub(super) struct Replayed {
     /// The commit of the last record `state` holds
     /// ([`DatasetStateReader::commit`]).
     commit: u64,
+    /// The commit at which each table's retired set last changed
+    /// ([`DatasetStateReader::retired_changed_at`]).
+    retired_changed: cayenne_metastore_actions::state::SharedMap<String, u64>,
 }
 /// Whether `carried`, the prepared attempt of a commit whose outcome is
 /// unknown, landed in `opened`, the history `reader` fetched from the head it
@@ -961,12 +967,22 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         .records
         .last()
         .map_or(opened.floor, |entry| entry.commit);
+    // What the checkpoint retired, it retired by the floor.
+    let mut retired_changed = cayenne_metastore_actions::state::SharedMap::new();
+    state_reader::note_retired_changes(
+        &mut retired_changed,
+        &DatasetState::default(),
+        &state,
+        opened.floor,
+    );
     let mut since_floor = Vec::with_capacity(opened.records.len());
     for entry in opened.records {
         let records = commit_records(entry.record.payload)?;
+        let before = state.clone();
         for record in &records {
             state.apply(record).map_err(invalid)?;
         }
+        state_reader::note_retired_changes(&mut retired_changed, &before, &state, entry.commit);
         since_floor.push((entry.commit, records));
     }
     if !state.unknown.is_empty() {
@@ -977,6 +993,7 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         floor_state,
         since_floor,
         commit,
+        retired_changed,
     })
 }
 
@@ -1529,6 +1546,7 @@ impl Inner {
     pub(super) fn committed_record(&mut self, commit: u64, record: &Record) {
         if let Some(committed) = self.committed.as_mut() {
             let committed = Arc::make_mut(committed);
+            let before = committed.state.clone();
             if let Err(error) = committed.state.apply(record) {
                 // The record applied to the state with every buffered change, and
                 // the log holds it now, so the committed state can no longer be
@@ -1539,19 +1557,33 @@ impl Inner {
                 return;
             }
             committed.commit = commit;
+            committed.note_retired_changes(&before, commit);
         }
         if self.pending.is_empty() && self.in_flight.is_none() {
-            self.committed = None;
             // Readers are served this state from here, which holds no change
             // past the one `commit` carried.
-            Arc::make_mut(&mut self.reader).commit = commit;
+            let caught_up = self.committed.take();
+            let reader = Arc::make_mut(&mut self.reader);
+            reader.commit = commit;
+            match caught_up {
+                // The same records, so the same retired sets.
+                Some(committed) => reader.copy_retired_changes(&committed),
+                // The record was applied without a committed state to compare
+                // with: every table's retired set counts as changed by it.
+                None => reader.note_retired_changes(&DatasetState::default(), commit),
+            }
         }
     }
 
-    /// Replace the state with `state`, read back from the log at `commit`.
-    fn replace_state(&mut self, state: DatasetState, commit: u64) {
+    /// Replace the state with `replayed`, read back from the log.
+    fn replace_state(&mut self, replayed: &Replayed) {
         self.committed = None;
-        self.reader = Arc::new(self.reader.with_state(state).at_commit(commit));
+        self.reader = Arc::new(
+            self.reader
+                .with_state(replayed.state.clone())
+                .at_commit(replayed.commit)
+                .with_retired_changes(replayed.retired_changed.clone()),
+        );
     }
 
     /// Set the commit time on the actions that keep one.
@@ -1628,13 +1660,15 @@ impl Domain {
             deletions,
             unpublished,
             retired: table.retired.iter().cloned().collect(),
-            commit: inner.readers_state().commit,
+            commit: inner.readers_state().retired_changed_at(table_id),
         }))
     }
 
     /// The keys of `table_id`'s retired files that are not deleted yet, for
-    /// releasing what the caches hold of them, with the commit of the state
-    /// they were read from: no listing read at that commit or later names one.
+    /// releasing what the caches hold of them, with the commit at which the
+    /// table's retired set last changed in the state they were read from
+    /// ([`DatasetStateReader::retired_changed_at`]): no listing of a live
+    /// snapshot read at that commit or later names one.
     /// Answers on a replica too, which `retired_files` does not: that read
     /// licenses deletes, while a release only drops cached copies of files no
     /// committed snapshot names. `None` under the same conditions as
@@ -1650,13 +1684,13 @@ impl Domain {
         }
         Ok(Some((
             inner.table(table_id)?.retired.iter().cloned().collect(),
-            inner.readers_state().commit,
+            inner.readers_state().retired_changed_at(table_id),
         )))
     }
 
     /// The keys of `table_id`'s retired files, as
     /// [`crate::catalog::MetadataCatalog::retired_files`] reads them, with the
-    /// commit of the state they were read from (see
+    /// commit at which the table's retired set last changed (see
     /// [`Self::retired_files_to_release`]).
     pub(super) async fn retired_files_at(
         &self,
@@ -1671,7 +1705,7 @@ impl Domain {
         }
         Ok(Some((
             inner.table(table_id)?.retired.iter().cloned().collect(),
-            inner.readers_state().commit,
+            inner.readers_state().retired_changed_at(table_id),
         )))
     }
 
@@ -2969,6 +3003,7 @@ impl Inner {
             floor_state,
             since_floor,
             commit,
+            retired_changed,
         } = replayed;
         let opened = OpenSummary {
             replayed: since_floor.len(),
@@ -2990,7 +3025,8 @@ impl Inner {
                     DatasetStateReader::from_state(state, store, prefix)
                         .with_anchor(anchor)
                         .with_datasets(datasets)
-                        .at_commit(commit),
+                        .at_commit(commit)
+                        .with_retired_changes(retired_changed),
                 ),
                 head,
                 revision: 0,
@@ -3076,17 +3112,15 @@ impl Inner {
                 }
                 // A failed replay publishes none of the batch.
                 let published_ms = reader.published_ms();
-                let mut state = self.reader.state.clone();
-                let (oldest, latest, commit) = match Self::apply_followed(&mut state, entries) {
-                    Ok(followed) => followed,
+                let mut followed = DatasetStateReader::clone(&self.reader);
+                let (oldest, latest) = match Self::apply_followed(&mut followed, entries) {
+                    Ok(times) => times,
                     Err(error) => {
                         self.reread = true;
                         return Err(error);
                     }
                 };
-                let reader = Arc::make_mut(&mut self.reader);
-                reader.state = state;
-                reader.commit = commit;
+                self.reader = Arc::new(followed);
                 self.revision += 1;
                 self.note_followed_revision(oldest.or(Some(published_ms)), latest);
                 // A replica's state is what the writer committed.
@@ -3177,8 +3211,9 @@ impl Inner {
         committed_ms: Option<u64>,
     ) {
         let reader = Arc::make_mut(&mut self.reader);
-        reader.state = state;
+        let before = std::mem::replace(&mut reader.state, state);
         reader.commit = commit;
+        reader.note_retired_changes(&before, commit);
         self.committed = None;
         self.revision += 1;
         self.note_followed_revision(committed_ms, committed_ms);
@@ -3209,7 +3244,7 @@ impl Inner {
             .since_floor
             .last()
             .and_then(|(_, records)| commit_time(records));
-        self.replace_state(replayed.state, replayed.commit);
+        self.replace_state(&replayed);
         self.revision += 1;
         self.note_followed_revision(oldest, latest);
         self.floor_state = replayed.floor_state;
@@ -3221,28 +3256,29 @@ impl Inner {
         Ok(landed)
     }
 
-    /// Apply records followed from the writer and retain the oldest and
-    /// newest commit times for lag reporting, and the commit of the last entry
-    /// (`0` for none: the caller follows no empty batch).
+    /// Apply records followed from the writer to `reader`, at each entry's
+    /// commit, and retain the oldest and newest commit times for lag
+    /// reporting.
     fn apply_followed(
-        state: &mut DatasetState,
+        reader: &mut DatasetStateReader,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
-    ) -> CatalogResult<(Option<u64>, Option<u64>, u64)> {
+    ) -> CatalogResult<(Option<u64>, Option<u64>)> {
         let mut oldest: Option<u64> = None;
         let mut latest = None;
-        let mut commit = 0;
         for entry in entries {
-            commit = entry.commit;
             let records = commit_records(entry.record.payload)?;
             latest = commit_time(&records);
             if let Some(time) = latest {
                 oldest = Some(oldest.map_or(time, |prior| prior.min(time)));
             }
+            let before = reader.state.clone();
             for record in &records {
-                state.apply(record).map_err(invalid)?;
+                reader.state.apply(record).map_err(invalid)?;
             }
+            reader.commit = entry.commit;
+            reader.note_retired_changes(&before, entry.commit);
         }
-        Ok((oldest, latest, commit))
+        Ok((oldest, latest))
     }
 }
 

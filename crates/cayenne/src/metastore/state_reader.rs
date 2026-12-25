@@ -32,7 +32,10 @@ use crate::{
         VortexConfig,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto, state::Inlined};
+use cayenne_metastore_actions::{
+    DatasetState, ObjRef, TableState, proto,
+    state::{Inlined, SharedMap},
+};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
@@ -59,6 +62,30 @@ pub(crate) struct DatasetStateReader {
     /// with changes not committed yet keeps the number of the state it was
     /// built on. `0` for a state built from no commit.
     pub(crate) commit: u64,
+    /// For each table, the commit at which its retired set last changed
+    /// ([`Self::retired_changed_at`]).
+    retired_changed: SharedMap<String, u64>,
+}
+
+/// Record `commit` in `changed` for each table of `after` whose retired set is
+/// not the one it had in `before`. Sets are compared by identity, which a
+/// record leaves alone unless it changes the set, so an equal set rebuilt
+/// counts as changed: that only records a later commit.
+pub(crate) fn note_retired_changes(
+    changed: &mut SharedMap<String, u64>,
+    before: &DatasetState,
+    after: &DatasetState,
+    commit: u64,
+) {
+    for (table_id, table) in &after.tables {
+        let same = before
+            .tables
+            .get(table_id)
+            .is_some_and(|earlier| earlier.retired.ptr_eq(&table.retired));
+        if !same {
+            changed.insert(table_id.clone(), commit);
+        }
+    }
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -151,6 +178,7 @@ impl DatasetStateReader {
             anchor: None,
             datasets: None,
             commit: 0,
+            retired_changed: SharedMap::new(),
         }
     }
 
@@ -185,7 +213,39 @@ impl DatasetStateReader {
             anchor: self.anchor.clone(),
             datasets: self.datasets.clone(),
             commit: self.commit,
+            retired_changed: self.retired_changed.clone(),
         }
+    }
+
+    /// This reader with `changed` as the commit at which each table's retired
+    /// set last changed ([`note_retired_changes`]).
+    pub(crate) fn with_retired_changes(mut self, changed: SharedMap<String, u64>) -> Self {
+        self.retired_changed = changed;
+        self
+    }
+
+    /// The commit at which table `table_id`'s retired set last changed, as far
+    /// as the records this state was built from show, and [`Self::commit`]
+    /// where they do not. A listing of a snapshot live in a state at that
+    /// commit or later names no file the set holds, however many commits of
+    /// other tables, or of other changes to this one, came since.
+    pub(crate) fn retired_changed_at(&self, table_id: &str) -> u64 {
+        self.retired_changed
+            .get(table_id)
+            .copied()
+            .unwrap_or(self.commit)
+    }
+
+    /// Take `other`'s record of when each table's retired set last changed,
+    /// for a state that holds the same records.
+    pub(crate) fn copy_retired_changes(&mut self, other: &Self) {
+        self.retired_changed = other.retired_changed.clone();
+    }
+
+    /// Record `commit` as when the retired set of each table that differs
+    /// between `before` and this state changed ([`note_retired_changes`]).
+    pub(crate) fn note_retired_changes(&mut self, before: &DatasetState, commit: u64) {
+        note_retired_changes(&mut self.retired_changed, before, &self.state, commit);
     }
 
     fn table(&self, id: &str) -> CatalogResult<&TableState> {
