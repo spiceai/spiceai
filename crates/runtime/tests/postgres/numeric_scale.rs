@@ -35,8 +35,9 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use arrow::array::Decimal128Array;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{AsArray, Decimal128Array};
+use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
+use arrow::util::display::array_value_to_string;
 use datafusion_table_providers::sql::arrow_sql_gen::postgres::rows_to_arrow;
 
 use crate::postgres::common;
@@ -132,6 +133,108 @@ async fn test_postgres_avg_rounds_to_declared_scale_instead_of_erroring()
 
             running_container.cleanup().await;
 
+            Ok(())
+        })
+        .await
+}
+
+/// A `NUMERIC` with no declared scale keeps the decimals of every row, not only
+/// as many as the first row has.
+#[tokio::test]
+async fn test_postgres_undeclared_numeric_keeps_every_rows_decimals() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let client = common::connect(container.host_port(5432)?).await?;
+            client
+                .batch_execute(
+                    "CREATE TABLE undeclared (id INT, v NUMERIC); \
+                     INSERT INTO undeclared VALUES \
+                     (1, 1), (2, 2.5), (3, NULL), (4, -0.123456789), (5, 0.00000000000000000001)",
+                )
+                .await?;
+
+            let rows = client
+                .query("SELECT v FROM undeclared ORDER BY id", &[])
+                .await?;
+            let batch = rows_to_arrow(&rows, &None)?;
+            let column = batch.column(0);
+            let actual = (0..column.len())
+                .map(|row| {
+                    (!column.is_null(row))
+                        .then(|| array_value_to_string(column, row))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // PostgreSQL writes the same values at 20 decimals itself.
+            let expected = client
+                .query(
+                    "SELECT CAST(CAST(v AS NUMERIC(38, 20)) AS TEXT) FROM undeclared ORDER BY id",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect::<Vec<Option<String>>>();
+            assert_eq!(actual, expected);
+
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+/// `PostgreSQL` answers `avg` and `sum` over a `bigint` column with a `NUMERIC`
+/// named after the function, while the plan expects a `Float64` and an `Int64`
+/// under its own names. The value is read into the type the plan expects, also
+/// when it has 19 digits.
+#[tokio::test]
+async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result<(), anyhow::Error>
+{
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let client = common::connect(container.host_port(5432)?).await?;
+            client
+                .batch_execute(
+                    "CREATE TABLE big (v BIGINT); \
+                     INSERT INTO big VALUES (4611686018427387904), (4611686018427387903)",
+                )
+                .await?;
+
+            let planned: SchemaRef = Arc::new(Schema::new(vec![
+                Field::new("avg(big.v)", DataType::Float64, true),
+                Field::new("sum(big.v)", DataType::Int64, true),
+            ]));
+            let rows = client.query("SELECT avg(v), sum(v) FROM big", &[]).await?;
+            let batch = rows_to_arrow(&rows, &Some(planned))?;
+            let actual = (
+                batch
+                    .column(0)
+                    .as_primitive_opt::<Float64Type>()
+                    .map(|v| v.value(0)),
+                batch
+                    .column(1)
+                    .as_primitive_opt::<Int64Type>()
+                    .map(|v| v.value(0)),
+            );
+
+            // PostgreSQL casts the same results itself.
+            let expected = client
+                .query_one(
+                    "SELECT CAST(avg(v) AS DOUBLE PRECISION), CAST(sum(v) AS BIGINT) FROM big",
+                    &[],
+                )
+                .await?;
+            assert_eq!(actual, (Some(expected.get(0)), Some(expected.get(1))));
+            assert_eq!(actual.1, Some(i64::MAX));
+
+            container.cleanup().await;
             Ok(())
         })
         .await
