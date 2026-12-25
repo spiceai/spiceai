@@ -78,6 +78,12 @@ pub(crate) fn note_retired_changes(
     commit: u64,
 ) {
     for (table_id, table) in &after.tables {
+        // Identity, not equality: O(1). `before` is a clone taken before the
+        // record applied, sharing its sets with `after`, so a record that
+        // changes a set copies it and the identity differs. A false negative
+        // (an equal set rebuilt, reading as changed) records a later commit,
+        // which only delays a release; a false positive (a changed set reading
+        // as the same) would release early, and cannot happen this way.
         let same = before
             .tables
             .get(table_id)
