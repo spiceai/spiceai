@@ -2732,7 +2732,7 @@ impl Core {
     /// The requested parts of resident blocks, `None` for each part not
     /// read. Every part a store error left unread counts as one read error.
     /// `None` when the block store did not answer within the lookup deadline
-    /// (a stalled disk, including the wait for a free read slot): the read
+    /// (a stalled disk, including the wait for a free reader thread): the read
     /// goes to the object store instead of waiting on the disk, and each
     /// block the index listed counts as a lookup timeout, not an error.
     async fn lookup_parts(

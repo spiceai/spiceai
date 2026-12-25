@@ -483,7 +483,7 @@ mod tests {
             converted.refresh_mode,
             Some(spicepod::acceleration::RefreshMode::Changes)
         );
-        assert_eq!(converted.mode, spicepod::acceleration::Mode::File);
+        assert_eq!(converted.mode, Some(spicepod::acceleration::Mode::File));
         assert_eq!(
             converted
                 .params

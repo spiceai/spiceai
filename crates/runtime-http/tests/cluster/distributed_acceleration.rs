@@ -973,7 +973,7 @@ fn make_cayenne_partitioned_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         partition_by: vec![partition_by],
         params: Some(spicepod::param::Params::from_string_map(
