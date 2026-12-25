@@ -26,11 +26,8 @@ use std::fmt;
 
 use datafusion::error::DataFusionError;
 use snafu::prelude::*;
-use util::single_line;
 
-/// The longest reason quoted from a service's answer, in bytes. A longer one is left
-/// out rather than cut: secrets are redacted from the finished message by matching
-/// them whole, so a cut through an echoed token would leave part of it readable.
+/// The longest reason quoted from a service's answer, in bytes.
 const MAX_REASON_BYTES: usize = 1000;
 
 /// A service that refused the credentials Spice sent it.
@@ -222,13 +219,19 @@ fn response_reason(body: &str) -> Option<String> {
     .and_then(readable)
 }
 
-/// `text` on one line, or `None` when it is blank, a web page or too long to quote.
+/// `text` when it can be quoted exactly as sent on one line, or `None` when it is
+/// blank, a web page, too long, padded or holds control characters.
+///
+/// Nothing is trimmed, cut or replaced: secrets are redacted from the finished
+/// message by matching them whole, so an edited reason could show a secret the
+/// service echoed in it.
 fn readable(text: &str) -> Option<String> {
-    let text = text.trim();
-    if text.is_empty() || text.starts_with('<') || text.len() > MAX_REASON_BYTES {
-        return None;
-    }
-    Some(single_line(text).into_owned())
+    let quotable = !text.is_empty()
+        && text.len() <= MAX_REASON_BYTES
+        && text.trim() == text
+        && !text.contains(char::is_control)
+        && !text.starts_with('<');
+    quotable.then(|| text.to_string())
 }
 
 #[cfg(test)]
@@ -312,10 +315,13 @@ mod tests {
             );
         }
 
-        // An empty body, a proxy's web page and an overlong body give no reason.
+        // An empty body, a proxy's web page, an overlong body and one that would need
+        // editing give no reason.
         for answer in [
             ResponseTemplate::new(401),
             ResponseTemplate::new(401).set_body_string("x".repeat(MAX_REASON_BYTES + 1)),
+            ResponseTemplate::new(401).set_body_string("bad secret "),
+            ResponseTemplate::new(401).set_body_string("bad\nsecret"),
             ResponseTemplate::new(401).set_body_string("<html>Sign in</html>"),
         ] {
             assert_eq!(

@@ -4,8 +4,8 @@ description: >
   An Iceberg catalog whose service refuses Spice's credentials is reported with
   the reason the service gave and the parameters to change: a rejected token, an
   identity without access, and a rejected OAuth2 credential, which is not
-  reported as invalid table data. A token the service repeats in its answer is
-  redacted. A server error stays an unknown error. When
+  reported as invalid table data. A credential the service repeats in its
+  answer is not shown. A server error stays an unknown error. When
   the object store refuses the credentials, or the catalog stops accepting the
   token after it loaded, the query fails with an error that names the table and
   the parameters. The catalog loads and the query runs once the service accepts
@@ -25,8 +25,9 @@ spicepod:
     - { from: 'iceberg:${sources.api.url}/token/v1/namespaces', name: bad_token, params: { iceberg_token: test } }
     - { from: 'iceberg:${sources.api.url}/denied/v1/namespaces', name: denied, params: { iceberg_token: test } }
     - { from: 'iceberg:${sources.api.url}/oauth/v1/namespaces', name: bad_oauth2, params: { iceberg_oauth2_credential: 'id:test' } }
-    # The service repeats this token in its answer.
+    # The service repeats these credentials in its answer.
     - { from: 'iceberg:${sources.api.url}/echo/v1/namespaces', name: echoed, params: { iceberg_token: 'CANARYq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zp..' } }
+    - { from: 'iceberg:${sources.api.url}/echo-oauth/v1/namespaces', name: echoed_oauth2, params: { iceberg_oauth2_credential: 'CANARYsecret ' } }
     - { from: 'iceberg:${sources.api.url}/server/v1/namespaces', name: server_error, params: { iceberg_token: test } }
     - from: 'iceberg:${sources.api.url}/good/v1/namespaces'
       name: ice
@@ -61,6 +62,11 @@ steps:
           status: 401
           headers: { content-type: text/plain }
           body: 'Invalid bearer token: CANARYq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zpq7Zp..'
+        - |
+          path: /echo-oauth/v1/oauth/tokens
+          status: 401
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Unknown client: CANARYsecret ","type":"NotAuthorizedException","code":401}}'
         - |
           path: /server/v1/config
           status: 500
@@ -99,8 +105,9 @@ steps:
         - "Failed to setup the catalog denied \\(iceberg\\)\\. The Iceberg catalog denied access \\(HTTP 403\\): Principal lacks LIST_NAMESPACES\\. Grant the configured identity access to the catalog's namespaces and tables, or change the credentials: `iceberg_token` or `iceberg_oauth2_credential`, or the AWS credentials when `iceberg_sigv4_enabled` is set\\. See: https://spiceai\\.org/docs/components/catalogs/iceberg"
         - "Failed to setup the catalog bad_oauth2 \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\): Credentials given were invalid\\. Verify the credentials: `iceberg_token` or `iceberg_oauth2_credential`, or the AWS credentials when `iceberg_sigv4_enabled` is set\\. See: https://spiceai\\.org/docs/components/catalogs/iceberg"
         - "Failed to setup the catalog server_error \\(iceberg\\)\\. An unknown error occurred while interacting with the Iceberg catalog"
-        # The echoed token is redacted, whatever its length and last characters.
+        # An echoed credential is redacted, or its reason left out, whatever its length and last characters.
         - "Failed to setup the catalog echoed \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\): Invalid bearer token: \\*\\*\\*"
+        - "Failed to setup the catalog echoed_oauth2 \\(iceberg\\)\\. The Iceberg catalog did not accept the credentials \\(HTTP 401\\)"
       lacks: ['The data in the Iceberg table is invalid', CANARY]
     eventually: 30s
 
