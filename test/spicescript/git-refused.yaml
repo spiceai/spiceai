@@ -2,7 +2,7 @@ name: git-refused
 duration: 15s
 description: >
   A Git server that refuses. A token the server rejects, or a 403, stops the
-  connector for that repository: the server gets the token twice, and nothing
+  connector for that repository: the server gets the token once, and nothing
   after that until Spice restarts. The dataset says that authentication failed.
   With `disable_on_permanent_error: false` each load asks again, without
   retries. A 503 is retried `git_max_retries` times, and no more.
@@ -43,10 +43,9 @@ steps:
       contains:
         - 'Permanent error from Git remote; disabling connector\. Authentication failed for Git repository \S+/rejected\.git: the server rejected the credentials;'
         - 'Permanent error from Git remote; disabling connector\. Failed to access Git repository: unexpected http status code: 403;'
-  # The server's challenge, then the token (`x-access-token:wrong`) twice: the second offer is for a
-  # remote that redirects to another port of its host.
+  # The server's challenge, then the token (`x-access-token:wrong`), once.
   - source-query: { remote: header /rejected.git/info/refs authorization }
-    expect: { rows: [[null], ['Basic eC1hY2Nlc3MtdG9rZW46d3Jvbmc='], ['Basic eC1hY2Nlc3MtdG9rZW46d3Jvbmc=']] }
+    expect: { rows: [[null], ['Basic eC1hY2Nlc3MtdG9rZW46d3Jvbmc=']] }
   - source-query: { remote: count /forbidden.git/info/refs }
     expect: { rows: [['1']] }
 

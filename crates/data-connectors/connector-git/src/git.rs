@@ -846,8 +846,7 @@ impl GitClient {
 
     /// Fetch options for the configured remote. While the connector has an HTTP(S) user name
     /// and password or token, libgit2 follows no redirect to another host: it would answer that
-    /// host's authentication challenge with the remote's credentials, and its credentials
-    /// callback is not told the request moved. A redirect within the remote's host, such as a
+    /// host's authentication challenge with the remote's credentials. A redirect within the remote's host, such as a
     /// renamed repository, is still followed.
     fn fetch_options<'cb>(
         callbacks: RemoteCallbacks<'cb>,
@@ -1043,14 +1042,13 @@ impl GitClient {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
-                let mut offers = 0;
+                let mut offered_to = None;
                 callbacks.credentials(move |url, username_from_url, allowed_types| {
                     let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
-                    if is_http_url(url) {
-                        if offers == MAX_CREDENTIAL_OFFERS {
-                            return Err(rejected_credentials());
-                        }
-                        offers += 1;
+                    if let Some(origin) = http_origin(url)
+                        && offered_to.replace(origin.clone()) == Some(origin)
+                    {
+                        return Err(rejected_credentials());
                     }
                     Ok(cred)
                 });
@@ -1768,20 +1766,18 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+/// The scheme, host and port of an HTTP(S) URL. `None` for any other URL.
+fn http_origin(url: &str) -> Option<url::Origin> {
+    let url = Url::parse(url).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin())
 }
 
-/// How many times one clone or fetch gives an HTTP remote its credentials. libgit2 sends them again
-/// by itself with every later request to the same scheme, host and port, and asks for them again
-/// only when the server refused them, or when a redirect led to another port or to HTTPS on the
-/// remote's host, which challenges for itself. The callback cannot tell the two apart, so the second
-/// offer is for one such redirect.
-const MAX_CREDENTIAL_OFFERS: u32 = 2;
-
-/// The error for an HTTP remote that asks for credentials more than [`MAX_CREDENTIAL_OFFERS`] times.
-/// Left to itself, libgit2 offers refused credentials until its replay limit, and then reports an
-/// error that does not say authentication failed.
+/// The error for an HTTP server that asks for credentials twice in a row in one clone or fetch.
+/// libgit2 sends the credentials it was given with every later request to the same scheme, host and
+/// port, so a second challenge from there means the server refused them. After a redirect to another
+/// port, or to HTTPS, that server's first challenge is not a refusal; libgit2 1.9.8 and later name
+/// the server that asks. Left to itself, libgit2 offers refused credentials until its replay limit,
+/// and then reports an error that does not say authentication failed.
 fn rejected_credentials() -> git2::Error {
     git2::Error::new(
         git2::ErrorCode::Auth,
@@ -2510,13 +2506,13 @@ mod tests {
                 "Authentication failed for Git repository {repo_url}: the server rejected the credentials; class=Http (34); code=Auth (-16). Verify the credentials and ensure the host is reachable."
             )
         );
-        assert_eq!(offers.load(Ordering::SeqCst), 2);
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
 
         assert!(matches!(
             client.get_repository().await,
             Err(Error::ConnectorDisabled)
         ));
-        assert_eq!(offers.load(Ordering::SeqCst), 2);
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2530,30 +2526,35 @@ mod tests {
                 client.get_repository().await,
                 Err(Error::AuthenticationFailed { .. })
             ));
-            assert_eq!(offers.load(Ordering::SeqCst), 2 * scan);
+            assert_eq!(offers.load(Ordering::SeqCst), scan);
         }
     }
 
     #[tokio::test]
-    async fn a_redirect_to_another_port_is_offered_the_credentials_again() {
-        let (target, target_offers) =
+    async fn each_server_of_a_redirect_chain_is_offered_the_credentials() {
+        let redirect_to = |target: &str| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+            )
+        };
+        let (last, last_offers) =
             start_auth_server("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
-        let (repo_url, offers) = start_auth_server(format!(
-            "HTTP/1.1 302 Found\r\nLocation: {target}/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
-        ));
+        let (middle, middle_offers) = start_auth_server(redirect_to(&last));
+        let (repo_url, offers) = start_auth_server(redirect_to(&middle));
         let cache = tempfile::tempdir().expect("create the cache's parent directory");
         let mut client = client_with_token(&repo_url, &cache.path().join("cache"), true);
         client.resilience.max_retries = 0;
 
         let Err(error) = client.get_repository().await else {
-            panic!("the redirect's target has no repository");
+            panic!("the last server has no repository");
         };
         assert_eq!(
             error.to_string(),
             "Failed to access Git repository: unexpected http status code: 404; class=Http (34)"
         );
-        assert_eq!(offers.load(Ordering::SeqCst), 1);
-        assert_eq!(target_offers.load(Ordering::SeqCst), 1);
+        for offers in [offers, middle_offers, last_offers] {
+            assert_eq!(offers.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// A local HTTP server that answers every request with a `401` Basic
