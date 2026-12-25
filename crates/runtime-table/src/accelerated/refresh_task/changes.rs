@@ -5444,10 +5444,12 @@ mod tests {
     /// not held back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn building_ahead_stays_within_the_buffer_budget() {
-        /// A deferred input of `encoded_len` bytes that counts its builds.
+        /// A deferred input of `encoded_len` bytes that counts its builds. Every
+        /// build after the first waits until `open` is set.
         struct CountedBuild {
             encoded_len: usize,
             builds: Arc<AtomicUsize>,
+            open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         }
 
         impl cdc::ChangeRows for CountedBuild {
@@ -5467,7 +5469,13 @@ mod tests {
                 false
             }
             fn build(self: Box<Self>) -> Result<cdc::ChangeBatch, cdc::ChangeBatchError> {
-                self.builds.fetch_add(1, AtomicOrdering::SeqCst);
+                if self.builds.fetch_add(1, AtomicOrdering::SeqCst) > 0 {
+                    let (open, opened) = &*self.open;
+                    let mut open = open.lock().expect("build gate lock");
+                    while !*open {
+                        open = opened.wait(open).expect("build gate lock");
+                    }
+                }
                 Box::new(OneRow {
                     encoded_len: self.encoded_len,
                 })
@@ -5479,12 +5487,14 @@ mod tests {
         const QUEUED: usize = 10;
 
         let builds = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let input = |encoded_len: usize| {
             cdc::ChangeEnvelope::new_from_rows(
                 Box::new(cdc::NoOpCommitter),
                 Box::new(CountedBuild {
                     encoded_len,
                     builds: Arc::clone(&builds),
+                    open: Arc::clone(&open),
                 }),
                 false,
             )
@@ -5522,6 +5532,24 @@ mod tests {
         // room unbuilt.
         for _ in 0..QUEUED {
             tx.send(input(INPUT)).expect("the stream is running");
+        }
+        // While the group is still building, its rows already hold their room:
+        // the budget has none left for another stream on the same sink.
+        wait_for_pulled(&builds, built_before + 1, "building ahead starts").await;
+        assert_eq!(
+            sink.buffer_budget(
+                runtime_acceleration::change_sink::batching::cdc_buffer_budget_bytes(
+                    cfg.max_coalesced_bytes
+                )
+            )
+            .room(),
+            0,
+            "rows being built ahead must hold their room in the buffer budget"
+        );
+        {
+            let (gate, opened) = &*open;
+            *gate.lock().expect("build gate lock") = true;
+            opened.notify_all();
         }
         wait_for_pulled(&pulled, 4, "the stream reads past the first burst").await;
         tokio::time::sleep(Duration::from_millis(300)).await;

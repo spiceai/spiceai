@@ -254,9 +254,12 @@ impl RefreshTask {
         let mut held: Option<cdc::ChangeEnvelope> = None;
         let mut built: VecDeque<ChangeStreamItem> = VecDeque::new();
         let mut carried: Option<SourceItem> = None;
-        // The buffer charge taken for envelopes built ahead, which each one
-        // takes its share of when it is admitted.
+        // The buffer charge taken for the envelopes in `built`: each takes its
+        // share into `held_charge` when it becomes `held`, and keeps it until it
+        // is admitted or consumed some other way. What remains once `built` is
+        // empty is released.
         let mut built_charge = BufferCharge::default();
+        let mut held_charge: Option<BufferCharge> = None;
         let mut source_ended = false;
         // Set once the acceleration declines the snapshot bulk append, so the rest
         // of that snapshot takes the sink without probing storage per envelope.
@@ -360,6 +363,9 @@ impl RefreshTask {
             let mut admission = None;
             // A reload replaces the acceleration, so it waits for every accepted
             // write to publish; changes received meanwhile apply after it.
+            // The share of `built_charge` that an envelope taken from `built`
+            // carries into `held`.
+            let mut built_share: Option<BufferCharge> = None;
             let event = if !reloads.is_empty() && held.is_none() {
                 if pending.is_empty() {
                     let Some(reloaded) = self.reload_served_partitions(&mut context).await else {
@@ -395,6 +401,9 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
+                        // The snapshot consumes `held` and whatever is in `built`.
+                        held_charge = None;
+                        built_charge = BufferCharge::default();
                         match self
                             .consume_snapshot(
                                 envelope,
@@ -437,6 +446,7 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
+                        held_charge = None;
                         if !self.consume_rebuild(&mut context, envelope, &ingress).await {
                             break;
                         }
@@ -447,18 +457,16 @@ impl RefreshTask {
                     // Neither wait owns `held`. Losing this select race to a
                     // completion cannot drop source rows or their committer, and
                     // drops any buffer charge or queue slot taken so far.
+                    // An envelope built ahead already holds its share of its
+                    // group's charge in `held_charge`, which stays there if this
+                    // wait loses the race.
                     let bytes = envelope.encoded_len();
-                    // An envelope built ahead was charged with its group. When
-                    // what remains of that charge cannot cover this envelope, it
-                    // is released, so no room stays held for nothing.
-                    let prepaid = built_charge.split(ingress.buffer_charge_bytes(bytes));
-                    if prepaid.is_none() {
-                        built_charge = BufferCharge::default();
-                    }
+                    let prepaid = held_charge.is_some();
                     let reserve = async {
-                        let charge = match prepaid {
-                            Some(charge) => charge,
-                            None => ingress.reserve_buffer(bytes).await?,
+                        let charge = if prepaid {
+                            BufferCharge::default()
+                        } else {
+                            ingress.reserve_buffer(bytes).await?
                         };
                         let permit = sink.reserve().await?;
                         Ok::<_, DataFusionError>((charge, permit))
@@ -473,12 +481,17 @@ impl RefreshTask {
                     }
                 }
             } else if let Some(item) = built.pop_front() {
+                built_share =
+                    built_charge.split(ingress.buffer_charge_bytes(cdc_item_budget_bytes(&item)));
                 Event::Built(item)
             } else if let Some(item) = carried.take() {
+                built_charge = BufferCharge::default();
                 Event::Source(Some(item))
             } else if source_ended || retained >= metadata_limit {
+                built_charge = BufferCharge::default();
                 Event::Published(await_front(&mut pending).await)
             } else {
+                built_charge = BufferCharge::default();
                 let receive_start = Instant::now();
                 tokio::select! {
                     biased;
@@ -561,6 +574,7 @@ impl RefreshTask {
                     let Some(envelope) = held.take() else {
                         continue;
                     };
+                    let charge = held_charge.take().unwrap_or(charge);
                     let timestamp = (!envelope.is_heartbeat())
                         .then(|| envelope.source_commit_ts_ms())
                         .flatten();
@@ -652,6 +666,7 @@ impl RefreshTask {
                             }
                         }
                     } else {
+                        held_charge = built_share.take();
                         held = Some(envelope);
                     }
                     Ok(true)

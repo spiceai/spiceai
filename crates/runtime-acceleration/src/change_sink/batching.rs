@@ -408,6 +408,13 @@ impl CdcBufferBudget {
         }
     }
 
+    /// The bytes the budget can charge right now without waiting. Only charges
+    /// taken since can make the answer smaller.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
     /// The budget's size in bytes.
     #[must_use]
     pub fn bytes(&self) -> usize {
@@ -487,9 +494,7 @@ impl CdcIngress {
     /// if it has a budget. Only charges taken since can make the answer smaller.
     #[must_use]
     pub fn buffer_room(&self) -> Option<usize> {
-        self.buffer
-            .as_ref()
-            .map(|budget| budget.semaphore.available_permits())
+        self.buffer.as_ref().map(CdcBufferBudget::room)
     }
 
     /// Wait until the lane's buffer budget has room for `bytes` of input, and
