@@ -93,6 +93,7 @@ pub struct VortexSource {
     /// every row, shared by every split of the scan (see `proven_true`).
     proven_true_by_file: ProvenByFile,
     expression_convertor: Arc<dyn ExpressionConvertor>,
+    pub(super) expected_etags: bool,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
@@ -193,6 +194,7 @@ impl VortexSource {
             natural_split_ranges: Arc::new(DashMap::default()),
             proven_true_by_file: Arc::new(DashMap::default()),
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
+            expected_etags: false,
             vortex_reader_factory: None,
             vx_metrics_registry: Arc::new(DefaultMetricsRegistry::default()),
             file_metadata_cache: None,
@@ -233,6 +235,18 @@ impl VortexSource {
     ) -> Self {
         self.vortex_reader_factory = Some(vortex_reader_factory);
         self
+    }
+
+    fn reader_factory(&self, object_store: Arc<dyn ObjectStore>) -> Arc<dyn VortexReaderFactory> {
+        self.vortex_reader_factory.as_ref().map_or_else(
+            || {
+                Arc::new(DefaultVortexReaderFactory::new(
+                    object_store,
+                    self.expected_etags,
+                )) as _
+            },
+            Arc::clone,
+        )
     }
 
     /// Returns the [`MetricsRegistry`] attached to this source.
@@ -400,18 +414,13 @@ impl VortexSource {
         if conjuncts.is_empty() || !self.table_schema.table_partition_cols().is_empty() {
             return Ok(proven);
         }
-        let reader_factory: Arc<dyn VortexReaderFactory> =
-            self.vortex_reader_factory.as_ref().map_or_else(
-                || Arc::new(DefaultVortexReaderFactory::new(object_store)) as _,
-                Arc::clone,
-            );
+        let reader_factory = self.reader_factory(object_store);
         let labels = vec![Label::new(PATH_LABEL, file.path().to_string())];
         let reader = InstrumentedReadAt::new_with_labels(
-            reader_factory.create_reader(file.path().as_ref(), &self.session)?,
+            reader_factory.create_reader(&file.object_meta, &self.session)?,
             self.vx_metrics_registry.as_ref(),
             labels.clone(),
         );
-        let object_store_url: Arc<str> = Arc::from(base_config.object_store_url.as_str());
         let vxf = open_vortex_file(
             &self.session,
             reader,
@@ -419,7 +428,7 @@ impl VortexSource {
             &self.vx_metrics_registry,
             labels,
             self.segment_cache.as_ref(),
-            &object_store_url,
+            &Arc::from(base_config.object_store_url.as_str()),
             self.file_metadata_cache.as_ref(),
         )
         .await?;
@@ -490,10 +499,7 @@ impl FileSource for VortexSource {
             .as_ref()
             .map_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory), Arc::clone);
 
-        let vortex_reader_factory = self.vortex_reader_factory.as_ref().map_or_else(
-            || Arc::new(DefaultVortexReaderFactory::new(object_store)),
-            Arc::clone,
-        );
+        let vortex_reader_factory = self.reader_factory(object_store);
 
         let planned_file_count = planned_file_count(&base_config.file_groups);
         let target_partitions = self.effective_target_partitions(base_config);
