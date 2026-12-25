@@ -1226,3 +1226,91 @@ async fn limits_windows_and_floats_answer_with_the_right_rows() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// spiceai/datafusion#372, a backport of apache/datafusion#27118. Without it, the
+/// filter that a `TopK` pushes into a scan reads other columns when one sort key
+/// contains another, and the scan drops rows of the answer. One row per row group
+/// lets the `TopK` tighten the filter while the file is read.
+#[tokio::test]
+async fn a_top_k_whose_sort_key_contains_another_reads_the_right_columns() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    let file = dir.path().join("t.parquet");
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT CASE WHEN value < 19 THEN 100 ELSE 200 END AS g, 19 - value AS n, \
+                 value AS id, value % 2 AS k FROM generate_series(0, 19)) TO '{}' \
+                 STORED AS PARQUET OPTIONS ('format.max_row_group_size' '1')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, x FROM (SELECT n + k AS x, id FROM t) t ORDER BY x + id % 7, id LIMIT 3",
+            ["14,5", "16,3", "18,1"],
+        ),
+        (
+            "SELECT n, g FROM t ORDER BY g, n + g LIMIT 3",
+            ["1,100", "2,100", "3,100"],
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(&expected)), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#375, backports of apache/datafusion#27222 and
+/// apache/datafusion#27066. Without the first, an `=` above a join on
+/// `IS NOT DISTINCT FROM` matches NULL with NULL. Without the second, inner joins
+/// of three tables lose an equality over two cross-joined tables, or stop matching
+/// NULL with NULL.
+#[tokio::test]
+async fn rebuilt_inner_joins_keep_each_condition_and_its_null_semantics() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE l(id INT, a INT, x INT) AS VALUES (1, NULL, NULL), (2, 1, 1), (3, 1, NULL)",
+            "CREATE TABLE r(k INT, b INT) AS VALUES (NULL, NULL), (1, 1), (NULL, 1)",
+            "CREATE TABLE t1(a INT, b INT) AS VALUES (NULL, 1), (5, 2)",
+            "CREATE TABLE t2(a INT) AS VALUES (NULL), (5)",
+            "CREATE TABLE t3(b INT) AS VALUES (1), (2)",
+            "CREATE TABLE wide(t INT, x INT, y INT) AS VALUES (1, 17, 18)",
+            "CREATE TABLE pick(k INT) AS VALUES (0), (1)",
+            "CREATE TABLE many(t INT, id INT) AS VALUES (1, 16), (1, 17), (1, 18), (1, 19)",
+        ],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT l.id, r.k FROM l JOIN r ON l.a IS NOT DISTINCT FROM r.b WHERE l.x = r.k",
+            &["2,1"][..],
+        ),
+        (
+            "SELECT id, k FROM (SELECT l.id, l.x, r.k FROM l JOIN r ON l.a IS NOT DISTINCT FROM r.b) t \
+             WHERE x = k",
+            &["2,1"],
+        ),
+        (
+            "SELECT t1.a, t1.b, t2.a, t3.b FROM t1 JOIN t2 ON t1.a IS NOT DISTINCT FROM t2.a \
+             JOIN t3 ON t1.b = t3.b ORDER BY t1.b",
+            &["NULL,1,NULL,1", "5,2,5,2"],
+        ),
+        (
+            "SELECT pick.k, many.id FROM wide CROSS JOIN pick JOIN many ON many.t = wide.t \
+             AND many.id = CASE pick.k WHEN 0 THEN wide.x ELSE wide.y END ORDER BY pick.k",
+            &["0,17", "1,18"],
+        ),
+    ] {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+}
