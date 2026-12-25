@@ -132,19 +132,20 @@ fn failed_to_load(error: &impl std::fmt::Display) -> ChatError {
     }
 }
 
-/// Why the thread that loads a model stopped without a result: the loader's panic message.
-fn loader_stopped(error: tokio::task::JoinError) -> String {
-    let reason = error.try_into_panic().map_or_else(
-        |e| e.to_string(),
-        |panic| {
-            panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
-                .unwrap_or_else(|| "no reason given".to_string())
-        },
-    );
-    format!("the model loader stopped: {reason}.")
+/// Runs `load`, with a panic in it as a load error. mistral.rs unwraps its parse of some model
+/// files, and a panic would end the task that loads the model without reporting its status.
+/// It runs in place, so cancelling the task cannot leave a load running behind the next one.
+fn catch_loader_panic<T>(load: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no reason given");
+        Err(ChatError::FailedToLoadModel {
+            source: format!("the model loader stopped: {reason}.").into(),
+        })
+    })
 }
 
 impl MistralLlama {
@@ -231,33 +232,23 @@ impl MistralLlama {
         };
         let device_map = DeviceMapSetting::Auto(Self::text_device_map_params(context_length));
         let paged_attn_requested = paged_attn_config.is_some();
-        let chat_template = chat_template_literal.map(ToString::to_string);
-        let is_gguf = model_weights
+        let load = match model_weights
             .first()
             .and_then(|weights| weights.extension())
-            .is_some_and(|extension| extension == "gguf");
-        // Reading and converting the weights blocks for as long as the disk takes, and
-        // mistral.rs panics on some malformed files, so it runs off the async runtime, where
-        // a panic is this model's load error.
-        let pipeline = tokio::task::spawn_blocking(move || {
-            let load = if is_gguf {
-                Self::load_gguf_pipeline
-            } else {
-                Self::load_default_pipeline
-            };
+        {
+            Some(extension) if extension == "gguf" => Self::load_gguf_pipeline,
+            _ => Self::load_default_pipeline,
+        };
+        let pipeline = catch_loader_panic(|| {
             load(
                 paths,
                 &device,
                 &model_id,
-                chat_template.as_deref(),
+                chat_template_literal,
                 device_map,
                 paged_attn_config,
             )
-        })
-        .await
-        .map_err(|e| ChatError::FailedToLoadModel {
-            source: loader_stopped(e).into(),
-        })??;
+        })?;
 
         Self::from_pipeline(pipeline, paged_attn_requested, ring_config_path, reasoning).await
     }
