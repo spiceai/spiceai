@@ -717,6 +717,11 @@ pub(crate) struct DeleteScanTable {
     /// manifest by the file's location; `None` lists the directory, or reads
     /// the committed files for a delete that takes none out.
     committed_manifest: Option<Arc<CommittedManifest>>,
+    /// Whether the statistics the listing reads from a file's footer may tell
+    /// a delete to skip the file. Never for a table whose committed state
+    /// names its files: only the statistics recorded there with a file decide
+    /// for it.
+    skips_by_listed_statistics: bool,
 }
 
 /// The snapshot a [`DeleteScanTable`] reads the committed files of, with the
@@ -733,6 +738,7 @@ impl DeleteScanTable {
             listing,
             committed_files: None,
             committed_manifest: None,
+            skips_by_listed_statistics: true,
         }
     }
 
@@ -742,7 +748,9 @@ impl DeleteScanTable {
     /// the table's own directory in a flat table, the snapshot's folder
     /// otherwise.
     ///
-    /// Directory partitions keep their listing. File tags follow the committed
+    /// Directory partitions keep their listing, and a delete then reads every
+    /// file the listing finds: the footers a listing reads are not the
+    /// committed state's record of a file. File tags follow the committed
     /// files in the manifest, together with their recorded footer statistics.
     ///
     /// `manifest_paths` keeps each file's manifest path for a delete that may
@@ -756,7 +764,10 @@ impl DeleteScanTable {
         check_file_etags: bool,
     ) -> datafusion_common::Result<Self> {
         if !listing.options().table_partition_cols.is_empty() {
-            return Ok(Self::listed(listing));
+            return Ok(Self {
+                skips_by_listed_statistics: false,
+                ..Self::listed(listing)
+            });
         }
         let Some(url) = listing.table_paths().first() else {
             return Err(datafusion_common::DataFusionError::Internal(format!(
@@ -800,6 +811,7 @@ impl DeleteScanTable {
             listing,
             committed_files: Some(files.into()),
             committed_manifest,
+            skips_by_listed_statistics: false,
         })
     }
 
@@ -890,8 +902,11 @@ impl DeleteScanTable {
     /// Decides the files a delete by `filters` need not read. The statistics of
     /// a snapshot's files are laid out as its listing's schema: the ones its
     /// listing read from each footer, or the ones its committed state recorded
-    /// with each file it names.
+    /// with each file it names. `None` reads every file.
     fn unmatched_files(&self, state: &dyn Session, filters: &[Expr]) -> Option<UnmatchedFiles> {
+        if self.committed_files.is_none() && !self.skips_by_listed_statistics {
+            return None;
+        }
         let schema = self.listing.schema();
         let source = if self.committed_files.is_some() {
             FooterStatistics::Recorded

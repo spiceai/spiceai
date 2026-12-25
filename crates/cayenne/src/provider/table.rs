@@ -107003,6 +107003,132 @@ mod tests {
         }
     }
 
+    /// A table whose committed state names its files lets only the statistics
+    /// recorded there tell a delete to skip a file. Read by a listing with
+    /// directory partitions, which carries no file of that state, it skips
+    /// none: the footers a listing reads are not the state's record.
+    ///
+    /// The listing here is built by hand over two files in a `p=a` directory,
+    /// and the same listing read as a listed table's skips one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_of_committed_files_read_by_a_listing_skips_no_file() {
+        use datafusion_expr::{col, lit};
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+
+        let time = PrunedDeleteTime::TimestampMicrosUtc;
+        let mut random = PrunedDeleteRandom(pruned_delete_seed());
+        let ctx = SessionContext::new();
+        let (provider, catalog, _dir) = create_pruned_delete_table(
+            "partitioned_listing",
+            time,
+            PrunedDeleteStore::Listed,
+            false,
+            false,
+            &ctx,
+        )
+        .await;
+        insert_pruned_delete_files(&provider, &mut random, time, &[2, 4]).await;
+
+        // The two files, copied under a directory that names a partition.
+        let written = provider.listing_table.load_full();
+        let url = written.table_paths().first().expect("a path").clone();
+        let objects = ctx
+            .runtime_env()
+            .object_store(&url)
+            .expect("the table's object store");
+        let files: Vec<object_store::ObjectMeta> = objects
+            .list(Some(url.prefix()))
+            .try_filter(|object| {
+                futures::future::ready(object.location.as_ref().ends_with(".vortex"))
+            })
+            .try_collect()
+            .await
+            .expect("list data files");
+        assert_eq!(files.len(), 2, "one data file an insert: {files:?}");
+        let partitioned = url.prefix().child("partitioned");
+        for file in &files {
+            let bytes = objects
+                .get(&file.location)
+                .await
+                .expect("a data file")
+                .bytes()
+                .await
+                .expect("its bytes");
+            let name = file.location.filename().expect("a file name");
+            objects
+                .put(&partitioned.child("p=a").child(name), bytes.into())
+                .await
+                .expect("copy the file");
+        }
+        let listing = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(
+                    ListingTableUrl::parse(format!(
+                        "{}/partitioned/",
+                        url.as_str().trim_end_matches('/')
+                    ))
+                    .expect("the directory's url"),
+                )
+                .with_listing_options(
+                    written
+                        .options()
+                        .clone()
+                        .with_table_partition_cols(vec![("p".to_string(), DataType::Utf8)]),
+                )
+                .with_schema(written.schema()),
+            )
+            .expect("a listing with a directory partition"),
+        );
+
+        let of_file_2 = [col("n").lt(lit(300_i64))];
+        let state = ctx.state();
+        let read_and_skipped = |table: DeleteScanTable| {
+            let (state, of_file_2) = (&state, &of_file_2);
+            async move {
+                let matching = table
+                    .files_matching(state, of_file_2)
+                    .await
+                    .expect("the files a delete reads");
+                assert!(
+                    matching
+                        .files
+                        .iter()
+                        .all(|file| file.object_meta.e_tag.is_none()),
+                    "a listed file is read with no ETag"
+                );
+                let scan = table
+                    .scan(state, None, of_file_2)
+                    .await
+                    .expect("the plan a delete by key reads");
+                (
+                    (matching.files.len(), matching.skipped),
+                    (scan.files_read, scan.files_skipped),
+                )
+            }
+        };
+        assert_eq!(
+            read_and_skipped(DeleteScanTable::listed(Arc::clone(&listing))).await,
+            ((1, 1), (1, 1)),
+            "a listed table skips file 4 by the statistics its listing read"
+        );
+        let committed = DeleteScanTable::committed(
+            listing,
+            &provider.get_current_snapshot_id(),
+            catalog.as_ref(),
+            &provider.table_metadata.table_id,
+            false,
+            true,
+        )
+        .await
+        .expect("the listing of a table whose committed state names its files");
+        assert_eq!(
+            read_and_skipped(committed).await,
+            ((2, 0), (2, 0)),
+            "a table whose committed state names its files skips none by a listing"
+        );
+    }
+
     /// Unkeyed replacement rows that cannot stay inline take
     /// `write_prepared_stream` → staged current-snapshot append. Completing this
     /// UPDATE proves that path does not re-acquire `write_lock` after the delete.
