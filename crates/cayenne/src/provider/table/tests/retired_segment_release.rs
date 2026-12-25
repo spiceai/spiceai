@@ -1313,6 +1313,10 @@ async fn writer_and_replica(
     (writer, replica)
 }
 
+/// The retired files' paths, and what the caches held of them when the
+/// release was queued and a while after.
+type ReleaseSeen = (HashSet<ObjectStorePath>, usize, usize);
+
 /// A replica reload reads the protected snapshots from the catalog, then
 /// publishes them in memory. A retirement of those snapshots that the
 /// replica's log follows in between is released only once nothing can still
@@ -1330,8 +1334,7 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
         .await
         .expect("plan a scan on the writer before the merge");
 
-    type Seen = (HashSet<ObjectStorePath>, usize, usize);
-    let seen: Arc<parking_lot::Mutex<Option<Seen>>> = Arc::default();
+    let seen: Arc<parking_lot::Mutex<Option<ReleaseSeen>>> = Arc::default();
     *replica.test_reload_before_publish_hook.lock() = Some({
         let (writer, replica, seen) =
             (Arc::clone(&writer), Arc::clone(&replica), Arc::clone(&seen));
