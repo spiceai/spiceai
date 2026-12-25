@@ -1,15 +1,24 @@
 ---
-source: crates/runtime/tests/models/hf.rs
+source: crates/runtime-http/tests/models/hf.rs
 expression: "normalize_chat_completion_response(response, true)"
 ---
 {
   "choices": [
     {
-      "finish_reason": "stop",
+      "finish_reason": "tool_calls",
       "index": 0,
       "message": {
-        "content": "content_val",
-        "role": "assistant"
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"output\":\"minimal\"}",
+              "name": "table_schema"
+            },
+            "id": "call-6e6312d0-6d05-4979-93ca-5c0a518ad875",
+            "type": "function"
+          }
+        ]
       }
     }
   ],
