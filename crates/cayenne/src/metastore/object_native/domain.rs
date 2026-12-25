@@ -2426,6 +2426,12 @@ impl Inner {
     /// the committed state of a fenced one.
     pub(super) async fn recover(&mut self) -> CatalogResult<()> {
         match (self.stop, &self.retake) {
+            // A hand-over may stop part way, leaving the log unresolved with
+            // no renewal to come: only this moves the head.
+            (Some(Stop::Unresolved | Stop::Fenced), _) if self.settles == Settles::HandedOver => {
+                self.settle_unknown_commit().await?;
+                self.reload_committed(fenced_message(&self.dataset)).await
+            }
             // Under a writer lease, its unit takes every member over again at
             // a new generation, at once now that the location answers. Until
             // then the log serves nothing: a copy of the unknown commit can
@@ -2520,12 +2526,7 @@ impl Inner {
                     Err(error) => Err(error),
                 }
             }
-            (Some(Stop::Fenced), _) => {
-                if self.settles == Settles::HandedOver {
-                    self.settle_unknown_commit().await?;
-                }
-                self.reload_committed(fenced_message(&self.dataset)).await
-            }
+            (Some(Stop::Fenced), _) => self.reload_committed(fenced_message(&self.dataset)).await,
             _ => Ok(()),
         }
     }

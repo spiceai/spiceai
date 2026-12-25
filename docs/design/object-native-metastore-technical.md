@@ -379,8 +379,12 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   dataset serves none of it. An instance that loses the lease meanwhile serves
   the committed state only once that state shows the attempt landed, or the
   head has moved off version V. One that hands the lease over or shuts down
-  first settles the attempt by reopening the log, while it still holds the
-  lease. Catalog reads on that node wait for the
+  moves the head to its next generation itself, since no other instance may be
+  there to: before it releases the lease, or once the location answers. It
+  writes nothing at that generation, and moves the head only from the
+  generation it wrote it at, so it never fences a later writer. A next writer
+  whose lease was granted the same generation takes a later one at its next
+  renewal. Catalog reads on that node wait for the
   resolution meanwhile, for up to a minute (`READ_BACK_WAIT`), and the write
   learns its outcome from it (see *Consistency* in the direction document).
   Model: `unknown-outcome-wait-2-exhaust`, and `unknown-outcome-lease-2-exhaust`
