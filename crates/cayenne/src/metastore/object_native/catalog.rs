@@ -542,6 +542,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction_fenced(
@@ -552,6 +553,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 protected_snapshot_ids_to_clear,
                 read_files,
                 manifest,
+                table_statistics,
             )
             .await
     }
@@ -596,6 +598,14 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
         self.for_table(&partition.table_id)
             .add_partition(partition)
+            .await
+    }
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        self.for_table(&stats.table_id)
+            .stage_table_statistics(stats)
             .await
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
