@@ -5212,11 +5212,12 @@ mod tests {
         join.abort();
     }
 
-    /// A change sink backend that applies nothing. Each apply first waits for a
-    /// permit from `apply_gate`, if it has one, and every publication waits for a
-    /// permit from `release`.
+    /// A change sink backend that applies nothing. Each apply counts itself in
+    /// `applies`, then waits for a permit from `apply_gate`, if it has one, and
+    /// every publication waits for a permit from `release`.
     struct HeldPublications {
         schema: SchemaRef,
+        applies: Arc<AtomicUsize>,
         apply_gate: Option<Arc<tokio::sync::Semaphore>>,
         release: Arc<tokio::sync::Semaphore>,
     }
@@ -5245,6 +5246,7 @@ mod tests {
             _context: &SessionContext,
             _positions: Vec<runtime_acceleration::change_sink::PositionWrite>,
         ) -> DataFusionResult<runtime_acceleration::change_sink::BackendWrite> {
+            self.applies.fetch_add(1, AtomicOrdering::SeqCst);
             if let Some(gate) = &self.apply_gate {
                 gate.acquire()
                     .await
@@ -5283,12 +5285,14 @@ mod tests {
 
     fn held_publications_sink(
         schema: SchemaRef,
+        applies: &Arc<AtomicUsize>,
         apply_gate: Option<&Arc<tokio::sync::Semaphore>>,
         release: &Arc<tokio::sync::Semaphore>,
     ) -> runtime_acceleration::change_sink::ChangeSink {
         runtime_acceleration::change_sink::ChangeSink::new(
             Arc::new(HeldPublications {
                 schema,
+                applies: Arc::clone(applies),
                 apply_gate: apply_gate.map(Arc::clone),
                 release: Arc::clone(release),
             }),
@@ -5354,7 +5358,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restarted_changes_stream_waits_for_the_budget_its_predecessor_holds() {
         let release = Arc::new(tokio::sync::Semaphore::new(0));
-        let sink = held_publications_sink(Arc::new(create_test_data_schema()), None, &release);
+        let sink = held_publications_sink(
+            Arc::new(create_test_data_schema()),
+            &Arc::new(AtomicUsize::new(0)),
+            None,
+            &release,
+        );
         let task_on_sink = || refresh_task_on_sink(&sink, "restarted_budget");
         let log = CommitLog::new();
         let input_bytes = make_tracked_envelope(0, Arc::clone(&log), false).encoded_len();
@@ -5435,13 +5444,56 @@ mod tests {
     /// not held back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn building_ahead_stays_within_the_buffer_budget() {
+        /// A deferred input of `encoded_len` bytes that counts its builds.
+        struct CountedBuild {
+            encoded_len: usize,
+            builds: Arc<AtomicUsize>,
+        }
+
+        impl cdc::ChangeRows for CountedBuild {
+            fn is_empty(&self) -> bool {
+                false
+            }
+            fn num_rows_hint(&self) -> usize {
+                1
+            }
+            fn encoded_len(&self) -> usize {
+                self.encoded_len
+            }
+            fn source_commit_ts_ms(&self) -> Option<i64> {
+                None
+            }
+            fn is_heartbeat(&self) -> bool {
+                false
+            }
+            fn build(self: Box<Self>) -> Result<cdc::ChangeBatch, cdc::ChangeBatchError> {
+                self.builds.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::new(OneRow {
+                    encoded_len: self.encoded_len,
+                })
+                .build()
+            }
+        }
+
         const INPUT: usize = 64 * 1024;
         const QUEUED: usize = 10;
 
+        let builds = Arc::new(AtomicUsize::new(0));
+        let input = |encoded_len: usize| {
+            cdc::ChangeEnvelope::new_from_rows(
+                Box::new(cdc::NoOpCommitter),
+                Box::new(CountedBuild {
+                    encoded_len,
+                    builds: Arc::clone(&builds),
+                }),
+                false,
+            )
+        };
+        let applies = Arc::new(AtomicUsize::new(0));
         let apply_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let sink = held_publications_sink(schema, Some(&apply_gate), &release);
+        let sink = held_publications_sink(schema, &applies, Some(&apply_gate), &release);
         let task = refresh_task_on_sink(&sink, "build_ahead_budget");
         // A burst is two inputs, so the budget (twice the burst) holds four.
         let cfg = CdcConfig {
@@ -5461,25 +5513,26 @@ mod tests {
 
         // The first burst takes half the budget, and its apply waits on the gate,
         // so the lane stays applying.
-        tx.send(deferred_envelope_of(2 * INPUT))
-            .expect("the stream is running");
-        wait_for_pulled(&pulled, 1, "the stream reads the first burst").await;
-        // Let the burst reach the sink's apply.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(input(2 * INPUT)).expect("the stream is running");
+        wait_for_pulled(&applies, 1, "the first burst reaches the sink's apply").await;
+        let built_before = builds.load(AtomicOrdering::SeqCst);
 
         // Ten more inputs are ready at once. The budget has room for two: the
-        // stream builds those ahead and reads one more, which starts the next
-        // group and waits for room.
+        // stream builds those two ahead, then reads one more, which waits for
+        // room unbuilt.
         for _ in 0..QUEUED {
-            tx.send(deferred_envelope_of(INPUT))
-                .expect("the stream is running");
+            tx.send(input(INPUT)).expect("the stream is running");
         }
-        wait_for_pulled(&pulled, 2, "the stream reads past the first burst").await;
+        wait_for_pulled(&pulled, 4, "the stream reads past the first burst").await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
-            pulled.load(AtomicOrdering::SeqCst),
-            4,
-            "building ahead must read only the inputs the buffer budget has room for"
+            (
+                builds.load(AtomicOrdering::SeqCst) - built_before,
+                pulled.load(AtomicOrdering::SeqCst),
+            ),
+            (2, 4),
+            "while the sink applies, the stream must build ahead exactly the inputs \
+             the buffer budget has room for (built, read)"
         );
 
         // Once the apply finishes and the bursts publish, the stream reads the rest.

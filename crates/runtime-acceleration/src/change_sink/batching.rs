@@ -350,6 +350,34 @@ impl BufferCharge {
     pub fn is_empty(&self) -> bool {
         self.permit.is_none()
     }
+
+    /// Moves `bytes` of this charge into a charge of their own, or returns
+    /// `None`, leaving this charge as it was, when it holds fewer.
+    pub fn split(&mut self, bytes: usize) -> Option<Self> {
+        if bytes == 0 {
+            return Some(Self::default());
+        }
+        let permit = self.permit.as_mut()?.split(bytes)?;
+        if self
+            .permit
+            .as_ref()
+            .is_some_and(|rest| rest.num_permits() == 0)
+        {
+            self.permit = None;
+        }
+        Some(Self {
+            permit: Some(permit),
+        })
+    }
+
+    /// Adds `other`, a charge against the same budget, to this one.
+    pub fn merge(&mut self, other: Self) {
+        match (&mut self.permit, other.permit) {
+            (Some(permit), Some(other)) => permit.merge(other),
+            (permit @ None, other) => *permit = other,
+            (Some(_), None) => {}
+        }
+    }
 }
 
 /// The bytes of CDC input a table may hold until it is published.
@@ -444,6 +472,15 @@ impl CdcIngress {
     #[must_use]
     pub fn buffer_budget(&self) -> Option<usize> {
         self.buffer.as_ref().map(CdcBufferBudget::bytes)
+    }
+
+    /// The bytes [`Self::reserve_buffer`] charges for an input of `bytes`: all
+    /// of them, at most the whole budget, and none on a lane without a budget.
+    #[must_use]
+    pub fn buffer_charge_bytes(&self, bytes: usize) -> usize {
+        self.buffer
+            .as_ref()
+            .map_or(0, |budget| bytes.min(budget.bytes))
     }
 
     /// The bytes the lane's buffer budget can charge right now without waiting,

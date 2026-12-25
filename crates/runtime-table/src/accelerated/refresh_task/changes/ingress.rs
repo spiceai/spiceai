@@ -25,7 +25,7 @@ use data_components::cdc::{self, ChangesStream};
 use datafusion::error::{DataFusionError, Result};
 use futures::{FutureExt, Stream, StreamExt};
 use runtime_acceleration::change_sink::batching::{
-    CdcIngress, CoalescingLimits, cdc_buffer_budget_bytes,
+    BufferCharge, CdcIngress, CoalescingLimits, cdc_buffer_budget_bytes,
 };
 use runtime_acceleration::change_sink::{
     ChangeBatch, DurabilityObserver, Recovery, StorageDurability, Submission, WriteOptions,
@@ -254,6 +254,9 @@ impl RefreshTask {
         let mut held: Option<cdc::ChangeEnvelope> = None;
         let mut built: VecDeque<ChangeStreamItem> = VecDeque::new();
         let mut carried: Option<SourceItem> = None;
+        // The buffer charge taken for envelopes built ahead, which each one
+        // takes its share of when it is admitted.
+        let mut built_charge = BufferCharge::default();
         let mut source_ended = false;
         // Set once the acceleration declines the snapshot bulk append, so the rest
         // of that snapshot takes the sink without probing storage per envelope.
@@ -445,8 +448,18 @@ impl RefreshTask {
                     // completion cannot drop source rows or their committer, and
                     // drops any buffer charge or queue slot taken so far.
                     let bytes = envelope.encoded_len();
+                    // An envelope built ahead was charged with its group. When
+                    // what remains of that charge cannot cover this envelope, it
+                    // is released, so no room stays held for nothing.
+                    let prepaid = built_charge.split(ingress.buffer_charge_bytes(bytes));
+                    if prepaid.is_none() {
+                        built_charge = BufferCharge::default();
+                    }
                     let reserve = async {
-                        let charge = ingress.reserve_buffer(bytes).await?;
+                        let charge = match prepaid {
+                            Some(charge) => charge,
+                            None => ingress.reserve_buffer(bytes).await?,
+                        };
                         let permit = sink.reserve().await?;
                         Ok::<_, DataFusionError>((charge, permit))
                     };
@@ -508,6 +521,20 @@ impl RefreshTask {
                         take_ready_group(Ok(envelope), &mut source, room, max_bytes);
                     source_ended |= ended;
                     carried = next;
+                    // Charge the group before building it, so its rows hold their
+                    // room from the moment they are built.
+                    let group_bytes = group
+                        .iter()
+                        .map(|item| ingress.buffer_charge_bytes(cdc_item_budget_bytes(item)))
+                        .fold(0_usize, usize::saturating_add);
+                    match ingress.reserve_buffer(group_bytes).await {
+                        Ok(charge) => built_charge.merge(charge),
+                        Err(error) => {
+                            change_not_stored = true;
+                            self.source_error(&context, &error).await;
+                            break;
+                        }
+                    }
                     built.extend(cdc::prebuild_offloaded(group).await);
                     continue;
                 }
