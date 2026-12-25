@@ -4544,10 +4544,17 @@ impl MetadataCatalog for CayenneCatalog {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         if manifest.is_some() {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
+        let table_statistics = table_statistics.map(|commit| commit.record);
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("Compaction statistics must belong to table '{table_id}'"),
             });
         }
         // Same transaction/retry envelope as `commit_compaction`; only the
@@ -4566,8 +4573,8 @@ impl MetadataCatalog for CayenneCatalog {
                 }
             })?;
 
-            match self
-                .commit_compaction_fenced_in_txn(
+            let applied = async {
+                self.commit_compaction_fenced_in_txn(
                     &mut *tx,
                     table_id,
                     ReplacedSnapshot {
@@ -4578,8 +4585,18 @@ impl MetadataCatalog for CayenneCatalog {
                     clear,
                     protected_snapshot_ids_to_clear,
                 )
-                .await
-            {
+                .await?;
+                if let Some(stats) = table_statistics {
+                    tx.execute(ExecuteParams {
+                        sql: TABLE_STATISTICS_UPSERT_SQL,
+                        params: table_statistics_params(stats),
+                    })
+                    .await?;
+                }
+                Ok::<(), CatalogError>(())
+            }
+            .await;
+            match applied {
                 Ok(()) => match tx.commit().await {
                     Ok(()) => return Ok(()),
                     Err(e) if attempt < max_attempts && is_retryable_write_conflict(&e) => {
@@ -4989,6 +5006,15 @@ impl MetadataCatalog for CayenneCatalog {
             .map_err(|e| CatalogError::FailedToGetPartitions {
                 source: Box::new(e),
             })
+    }
+
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        // The record holds all of it.
+        let _ = stats;
+        Ok(crate::catalog::StagedTableStatistics::default())
     }
 
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
@@ -12104,6 +12130,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
             )
             .await;
         let pointer_only = catalog
@@ -12233,6 +12260,7 @@ mod tests {
                     relink: &[(id_of(&before, "carried"), carried_link.clone())],
                 },
                 &[],
+                None,
                 None,
                 None,
             )

@@ -38,7 +38,8 @@ limitations under the License.
 //! DISTINCT FROM`, and three-valued `NOT`, `LIKE` with escaped wildcards,
 //! fractional-second timestamp bounds, `bigint` boundaries, `numeric`
 //! arithmetic, `SET` expressions that read the row, and inserts of NULLs and
-//! boundary values. The tables live in a database whose sessions default to a
+//! boundary values, dates outside the range of a 32-bit second, and text that
+//! holds quotes. The tables live in a database whose sessions default to a
 //! time zone west of UTC, so a literal rendered as a `timestamptz` changes the
 //! rows a statement writes.
 
@@ -189,6 +190,15 @@ const HISTORY: &[Step] = &[
          (18, 'x''y', 12.34, -9223372036854775808), (19, '', -0.01, 9223372036854775807)",
     ),
     changes("UPDATE {t} SET grp = 7, flag = false WHERE id >= 17 AND grp IS NULL").refused(),
+    // Dates past 2038-01-19 and before 1901-12-13, whose second does not fit in
+    // 32 bits, as a value and as a bound.
+    changes("INSERT INTO {t} (id, d) VALUES (20, DATE '2100-06-15'), (21, DATE '1850-03-10')"),
+    changes("UPDATE {t} SET d = DATE '2150-12-31' WHERE d = DATE '2100-06-15'"),
+    changes("DELETE FROM {t} WHERE d < DATE '1900-01-01'"),
+    changes("DELETE FROM {t} WHERE d > DATE '2100-01-01'"),
+    // Text shaped like SQL is a value that no row holds.
+    no_change("UPDATE {t} SET qty = 0 WHERE name = 'x'' OR ''1''=''1'"),
+    no_change("DELETE FROM {t} WHERE name = 'x'' OR ''1''=''1'"),
     // Statements that change every row, and none.
     changes("UPDATE {t} SET qty = COALESCE(qty, -1)").refused(),
     no_change("DELETE FROM {t} WHERE id > 1000"),

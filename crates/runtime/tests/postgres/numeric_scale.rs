@@ -35,12 +35,19 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use arrow::array::Decimal128Array;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{Array, AsArray, Decimal128Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
+use arrow::util::display::array_value_to_string;
 use datafusion_table_providers::sql::arrow_sql_gen::postgres::rows_to_arrow;
 
+use spicepod::component::access::AccessMode;
+
 use crate::postgres::common;
-use crate::{init_tracing, utils::test_request_context};
+use crate::postgres::dml::{start_runtime, write_through_dataset};
+use crate::{
+    init_tracing,
+    utils::{pushed_down_sql, run_query, test_request_context},
+};
 
 #[tokio::test]
 async fn test_postgres_avg_rounds_to_declared_scale_instead_of_erroring()
@@ -132,6 +139,117 @@ async fn test_postgres_avg_rounds_to_declared_scale_instead_of_erroring()
 
             running_container.cleanup().await;
 
+            Ok(())
+        })
+        .await
+}
+
+/// A `NUMERIC` with no declared scale keeps up to 20 decimals of every row, not
+/// only as many as the first row has.
+#[tokio::test]
+async fn test_postgres_undeclared_numeric_keeps_every_rows_decimals() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let client = common::connect(container.host_port(5432)?).await?;
+            client
+                .batch_execute(
+                    "CREATE TABLE undeclared (id INT, v NUMERIC); \
+                     INSERT INTO undeclared VALUES \
+                     (1, 1), (2, 2.5), (3, NULL), (4, -0.123456789), (5, 0.00000000000000000001)",
+                )
+                .await?;
+
+            let rows = client
+                .query("SELECT v FROM undeclared ORDER BY id", &[])
+                .await?;
+            let batch = rows_to_arrow(&rows, &None)?;
+            let column = batch.column(0);
+            let actual = (0..column.len())
+                .map(|row| {
+                    (!column.is_null(row))
+                        .then(|| array_value_to_string(column, row))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // PostgreSQL writes the same values at 20 decimals itself.
+            let expected = client
+                .query(
+                    "SELECT CAST(CAST(v AS NUMERIC(38, 20)) AS TEXT) FROM undeclared ORDER BY id",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect::<Vec<Option<String>>>();
+            assert_eq!(actual, expected);
+
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+/// `PostgreSQL` answers `avg` and `sum` over a `bigint` column with a `NUMERIC`
+/// named after the function, while the plan expects a `Float64` and an `Int64`.
+/// A query that sends the aggregates to the source reads each value into the type
+/// the plan expects, also when it has 19 digits.
+#[tokio::test]
+async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result<(), anyhow::Error>
+{
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+            client
+                .batch_execute(
+                    "CREATE TABLE big (v BIGINT); \
+                     INSERT INTO big VALUES (9223372036854774807), (1000)",
+                )
+                .await?;
+
+            // Aggregates run in the source only for a read-only dataset.
+            let mut dataset = write_through_dataset(usize::from(port), "big", "big");
+            dataset.access = AccessMode::Read;
+            let rt = start_runtime(dataset).await?;
+            let query = "SELECT avg(v), sum(v) FROM big";
+            let plan = run_query(&rt, &format!("EXPLAIN {query}")).await?;
+            let sent = pushed_down_sql(&plan)?;
+            assert!(
+                sent.contains("avg(") && sent.contains("sum("),
+                "the aggregates have to run in PostgreSQL: {sent}"
+            );
+
+            let batches = run_query(&rt, query).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let row = &batches[0];
+            let actual = (
+                row.column(0)
+                    .as_primitive_opt::<Float64Type>()
+                    .and_then(|v| v.is_valid(0).then(|| v.value(0))),
+                row.column(1)
+                    .as_primitive_opt::<Int64Type>()
+                    .and_then(|v| v.is_valid(0).then(|| v.value(0))),
+            );
+
+            // PostgreSQL casts the same results itself.
+            let expected = client
+                .query_one(
+                    "SELECT CAST(avg(v) AS DOUBLE PRECISION), CAST(sum(v) AS BIGINT) FROM big",
+                    &[],
+                )
+                .await?;
+            assert_eq!(actual, (Some(expected.get(0)), Some(expected.get(1))));
+            assert_eq!(actual.1, Some(i64::MAX));
+
+            rt.shutdown().await;
+            container.cleanup().await;
             Ok(())
         })
         .await
