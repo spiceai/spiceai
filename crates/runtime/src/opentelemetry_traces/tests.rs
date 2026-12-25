@@ -530,12 +530,14 @@ fn new_attribute_keys_do_not_change_the_schema() {
 }
 
 /// Records every write the export path makes, failing writes to `failing` tables.
-struct FakeQueryEngine {
+/// A query engine that records the writes of an OTLP export, for the tests of the ingest
+/// services of the append-only signals.
+pub(crate) struct FakeQueryEngine {
     session: Arc<SessionContext>,
     writable: Vec<String>,
     failing: Vec<String>,
     /// Each accepted write: the table, the schema it was written in and the batches it carried.
-    writes: Mutex<Vec<(String, SchemaRef, Vec<RecordBatch>)>>,
+    pub(crate) writes: Mutex<Vec<(String, SchemaRef, Vec<RecordBatch>)>>,
 }
 
 impl std::fmt::Debug for FakeQueryEngine {
@@ -545,7 +547,7 @@ impl std::fmt::Debug for FakeQueryEngine {
 }
 
 impl FakeQueryEngine {
-    fn new(writable: &[&str], failing: &[&str]) -> Arc<Self> {
+    pub(crate) fn new(writable: &[&str], failing: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             session: Arc::new(SessionContext::new()),
             writable: writable.iter().map(ToString::to_string).collect(),
@@ -576,7 +578,7 @@ impl QueryEngine for FakeQueryEngine {
     async fn get_arrow_schema(&self, table_ref: TableReference) -> QueryEngineResult<Schema> {
         Err(QueryEngineError::GetSchema {
             table_ref: table_ref.to_string(),
-            source: DataFusionError::Plan("not used by the traces export".to_string()),
+            source: DataFusionError::Plan("not used by an OTLP export".to_string()),
         })
     }
 
@@ -600,14 +602,14 @@ impl QueryEngine for FakeQueryEngine {
         &self,
         _request: QueryRequest,
     ) -> QueryEngineResult<SendableRecordBatchStream> {
-        unimplemented!("the traces export path does not run queries")
+        unimplemented!("an OTLP export path does not run queries")
     }
 
     async fn execute_plan(
         &self,
         _plan: LogicalPlan,
     ) -> QueryEngineResult<SendableRecordBatchStream> {
-        unimplemented!("the traces export path does not run plans")
+        unimplemented!("an OTLP export path does not run plans")
     }
 
     async fn write_data(
@@ -663,7 +665,7 @@ fn spans(n: u64) -> ExportTraceServiceRequest {
     )
 }
 
-fn local_operator() -> Arc<RequestContext> {
+pub(crate) fn local_operator() -> Arc<RequestContext> {
     let context = Arc::new(RequestContextBuilder::new(Protocol::Flight).build());
     context
         .set_auth_principal(Arc::new(runtime_auth::anonymous::LocalPrincipal) as AuthPrincipalRef)

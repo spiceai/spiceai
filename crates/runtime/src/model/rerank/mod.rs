@@ -37,7 +37,7 @@ use runtime_secrets::{Secrets, get_params_with_secrets, secret_sources_from_temp
 use secrecy::ExposeSecret;
 use snafu::{OptionExt, ResultExt, Snafu};
 use spicepod::component::rerankers::{Reranker, RerankerPrefix};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 pub use llms::rerank::RerankerModelStore;
@@ -146,19 +146,7 @@ pub async fn try_to_rerank_model(
     component: &Reranker,
     secrets: Arc<RwLock<Secrets>>,
 ) -> Result<Arc<dyn Rerank>> {
-    let string_params: HashMap<String, String> = component
-        .params
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                },
-            )
-        })
-        .collect();
+    let string_params = crate::model::provider_params(&component.params);
     let params = get_params_with_secrets(Arc::clone(&secrets), &string_params).await;
     let secret_sources = secret_sources_from_templates(&string_params);
 

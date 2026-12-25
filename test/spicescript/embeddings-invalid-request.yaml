@@ -1,0 +1,118 @@
+name: embeddings-invalid-request
+duration: 3s
+description: >
+  An `openai:` embedding model asks its endpoint once when the endpoint refuses
+  the texts themselves, so a query or a refresh fails with the endpoint's reason
+  right away instead of waiting minutes in silence. The endpoint here refuses as
+  OpenAI refuses a text over the model's context length: HTTP 400 without a
+  `code`. A route that is missing for a moment, as while a gateway restarts, and
+  a server error can clear, and are still retried.
+
+# A retried refusal would hold a query for minutes.
+defaults: { query-timeout: 20s }
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: embeddings-invalid-request
+  embeddings:
+    - from: openai:text-embedding-3-small-mock
+      name: too_long
+      params: { endpoint: '${sources.api.url}/too_long/v1', openai_api_key: test }
+    - from: openai:text-embedding-3-small-mock
+      name: no_route
+      params: { endpoint: '${sources.api.url}/no_route/v1', openai_api_key: test }
+    - from: openai:text-embedding-3-small-mock
+      name: busy
+      params: { endpoint: '${sources.api.url}/busy/v1', openai_api_key: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: too_long, row_id: [id] }]
+
+steps:
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,one\n2,two\n"
+  - source-exec:
+      api:
+        - |
+          path: /too_long/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]},{"object":"embedding","index":1,"embedding":[2,1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}'
+        - |
+          path: /no_route/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}'
+        - |
+          path: /busy/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}'
+  - start: {}
+
+  # From here `too_long` refuses every request, and `no_route` and `busy` one.
+  # The rows are new, so no cache holds their vectors.
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n11,eleven\n12,twelve\n"
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /too_long/v1/embeddings
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"This model''s maximum context length is 8192 tokens, however you requested 9000 tokens","type":"invalid_request_error","param":null,"code":null}}'
+        - |
+          path: /no_route/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}'
+        - |
+          path: /busy/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[1,1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}'
+        # Later routes come first.
+        - |
+          path: /no_route/v1/embeddings
+          times: 1
+          status: 404
+          headers: { content-type: text/html }
+          body: '<html><body>404 Not Found</body></html>'
+        - |
+          path: /busy/v1/embeddings
+          times: 1
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"The server had an error","type":"server_error","param":null,"code":null}}'
+
+  # The query's text reaches the endpoint once, after the requests made at load,
+  # and the answer has the endpoint's reason. It comes from a column, because the
+  # planner tries to evaluate a constant call more than once when it fails.
+  - query: SELECT embed(body, 'too_long') FROM docs WHERE id = 1
+    expect-error: maximum context length is 8192 tokens
+  - source-query: { api: json /too_long/v1/embeddings /input }
+    expect: { rows: [['["health"]'], ['["infer_size"]'], ['[["one","two"]]'], ['[["one"]]']] }
+
+  # The controls: a refusal that can clear is retried, and the query is answered.
+  - query: SELECT array_element(embed('a query text', 'no_route'), 1) AS e0
+    expect: { rows: [['1.0']] }
+  - source-query: { api: json /no_route/v1/embeddings /input }
+    expect: { rows: [['["health"]'], ['["infer_size"]'], ['["a query text"]'], ['["a query text"]']] }
+  - query: SELECT array_element(embed('a query text', 'busy'), 1) AS e0
+    expect: { rows: [['1.0']] }
+  - source-query: { api: json /busy/v1/embeddings /input }
+    expect: { rows: [['["health"]'], ['["infer_size"]'], ['["a query text"]'], ['["a query text"]']] }
+
+  # The refresh says why it failed, and the last good rows are still served.
+  - refresh: { dataset: docs, expect-error: true }
+  - assert-log: { contains: ['Failed to load data for dataset docs', 'maximum context length is 8192 tokens'] }
+  - query: SELECT id, array_element(body_embedding, 1) AS e0 FROM docs ORDER BY id
+    expect: { rows: [['1', '1.0'], ['2', '2.0']] }

@@ -42,6 +42,7 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [dev-dependencies]
+object_store_occ = { path = "../../crates/object_store_occ" }
 spiced-args = { path = "../../crates/spiced-args" }
 
 [lints]

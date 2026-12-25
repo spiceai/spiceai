@@ -2071,10 +2071,12 @@ pub trait ListingTableConnector: DataConnector {
                 },
             })?;
 
-        let resolved_schema = with_declared_types(
+        let resolved_schema = crate::declared_types::with_declared_types(
             resolved_schema,
-            dataset.schema.as_deref(),
-            file_format.as_ref(),
+            dataset
+                .schema
+                .as_deref()
+                .filter(|_| decodes_text(file_format.as_ref())),
         );
         let expanded_schema = Arc::new(expand_views_schema(&resolved_schema));
 
@@ -2578,65 +2580,13 @@ fn listing_suffix(
     }
 }
 
-/// `inferred` with each column that the dataset declares in `columns[].type` and that inference
-/// saw no value of given its declared type, for a format whose reader decodes text values into
-/// the file schema's types (JSON and CSV). Their inference reads only a sample of records, so a
-/// field that is empty in every sampled record is inferred as `Null`: the JSON reader then
-/// rejects the first later value and the CSV reader reads it as NULL. A column that inference
-/// typed from its values keeps that type, so a dataset that loads today reads the same types.
-/// Parquet, ORC and Vortex files store their own types.
-fn with_declared_types(
-    inferred: SchemaRef,
-    declared: Option<&Schema>,
-    format: &dyn FileFormat,
-) -> SchemaRef {
-    let decodes_text = format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
+/// Whether `format` decodes text values into the file schema's types (JSON and CSV), which it
+/// infers from a sample of records. Parquet, ORC and Vortex files store their own types.
+fn decodes_text(format: &dyn FileFormat) -> bool {
+    format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
         || format.downcast_ref::<CsvFormat>().is_some()
         || format.downcast_ref::<JsonFormat>().is_some()
-        || format.downcast_ref::<SpiceJsonFormat>().is_some();
-    let Some(declared) = declared.filter(|_| decodes_text) else {
-        return inferred;
-    };
-    let fields: Vec<Field> = inferred
-        .fields()
-        .iter()
-        .map(|field| match declared.field_with_name(field.name()) {
-            Ok(declared) if inferred_from_no_values(field.data_type(), declared.data_type()) => {
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(declared.data_type().clone())
-            }
-            _ => field.as_ref().clone(),
-        })
-        .collect();
-    Arc::new(Schema::new_with_metadata(
-        fields,
-        inferred.metadata().clone(),
-    ))
-}
-
-/// Whether inference saw no value of a column it typed `inferred`, and `declared` has its shape:
-/// `inferred` is `Null`, or a list or struct made only of `Null` (an array that is empty in every
-/// sampled record infers a list of `Null`) and `declared` is a list or struct of the same names.
-fn inferred_from_no_values(inferred: &DataType, declared: &DataType) -> bool {
-    match (inferred, declared) {
-        (DataType::Null, _) => true,
-        (
-            DataType::List(inferred)
-            | DataType::LargeList(inferred)
-            | DataType::FixedSizeList(inferred, _),
-            DataType::List(declared)
-            | DataType::LargeList(declared)
-            | DataType::FixedSizeList(declared, _),
-        ) => inferred_from_no_values(inferred.data_type(), declared.data_type()),
-        (DataType::Struct(inferred), DataType::Struct(declared)) => inferred.iter().all(|field| {
-            declared.find(field.name()).is_some_and(|(_, declared)| {
-                inferred_from_no_values(field.data_type(), declared.data_type())
-            })
-        }),
-        _ => false,
-    }
+        || format.downcast_ref::<SpiceJsonFormat>().is_some()
 }
 
 fn default_jsonl_extension(
@@ -7422,6 +7372,121 @@ mod tests {
             let (rows, got) = rows_and_scan_metric(plan_of(&ctx, sql).await, &ctx, metric).await;
             assert_eq!(cells(&rows), row.into_iter().collect::<Vec<_>>(), "{sql}");
             assert_eq!(got, value, "{metric} of {sql}");
+        }
+    }
+
+    /// Files of old writers have only the deprecated bounds, which compare as
+    /// signed. Those of strings and unsigned integers prune nothing and answer
+    /// no `max`; signed integers and booleans still prune.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
+        use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+        use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use datafusion::parquet::file::statistics::Statistics;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(1..5)) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["a", "é", "b", "c"])) as ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(UInt32Array::from(vec![1, u32::MAX, 2, 3])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BooleanArray::from(vec![true, true, false, false])) as ArrayRef,
+            ),
+        ])
+        .expect("batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+
+        let mut old = file.clone();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(file.clone()))
+            .expect("footer");
+        let strings = |min: &str, max: &str| {
+            Statistics::byte_array(Some(min.into()), Some(max.into()), None, Some(0), true)
+        };
+        let integers =
+            |min: i32, max: i32| Statistics::int32(Some(min), Some(max), None, Some(0), true);
+        let boolean = |value| Statistics::boolean(Some(value), Some(value), None, Some(0), true);
+        let row_groups = metadata
+            .row_groups()
+            .iter()
+            .zip([
+                [strings("é", "a"), integers(-1, 1), boolean(true)],
+                [strings("b", "c"), integers(2, 3), boolean(false)],
+            ])
+            .map(|(row_group, bounds)| {
+                let mut columns = row_group.columns().to_vec();
+                for (column, bounds) in columns[1..].iter_mut().zip(bounds) {
+                    *column = column
+                        .clone()
+                        .into_builder()
+                        .set_statistics(bounds)
+                        .build()
+                        .expect("column");
+                }
+                let row_group = row_group.clone().into_builder();
+                row_group
+                    .set_column_metadata(columns)
+                    .build()
+                    .expect("row group")
+            })
+            .collect();
+        let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+        let length = old[old.len() - 8..][..4].try_into().expect("footer length");
+        old.truncate(old.len() - 8 - u32::from_le_bytes(length) as usize);
+        ParquetMetaDataWriter::new(&mut old, &metadata)
+            .finish()
+            .expect("write footer");
+
+        for (file, matched) in [(file, "1"), (old, "2")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("t.parquet"), file).expect("write file");
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+            for (filter, matched) in [
+                ("s = 'a'", matched),
+                ("u = 1", matched),
+                ("id = 1", "1"),
+                ("b AND id % 2 = 1", "1"),
+            ] {
+                let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
+                let (rows, metric) =
+                    rows_and_scan_metric(plan, &ctx, "row_groups_pruned_statistics").await;
+                assert_eq!(cells(&rows), ["1"], "{filter}");
+                assert_eq!(metric, format!("2 total → {matched} matched"), "{filter}");
+            }
+            for (sql, expected) in [
+                ("SELECT id FROM t ORDER BY s LIMIT 1", "1"),
+                ("SELECT max(u) FROM t", "4294967295"),
+            ] {
+                let batches = ctx.sql(sql).await.expect("plan").collect().await;
+                let rows =
+                    arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
+                        .expect("format rows")
+                        .to_string();
+                assert_eq!(cells(&rows), [expected], "{sql}");
+            }
         }
     }
 
