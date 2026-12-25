@@ -660,18 +660,25 @@ fn hold_fence_with_overlapping_reads(
 /// Only a release without a commit, of a retired snapshot directory on local
 /// disk, fixes its boundary under the fence; a merge's release carries the
 /// commit that retired its files and waits on none. So this queues one by
-/// hand, of the protected snapshots' files, which the warm-up scan cached:
-/// releasing a live file's cached segments costs a later scan only misses.
+/// hand, of the files live after a merge, which a scan cached: releasing a live
+/// file's cached segments costs a later scan only misses. The merge runs first,
+/// and its own release is made, so no later retirement releases those files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_waits_for_the_fence_while_captures_overlap() {
     let provider = create("fence_wait").await;
     let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let retired = merge_and_observe(&provider, &root).await;
+    wait_for_release(&retired, "the merge's own release").await;
+    assert_eq!(scan_sum(&provider).await, expected_sum());
     let mut paths = HashSet::new();
-    for snapshot in provider.protected_snapshots.load().keys() {
+    let mut snapshots = vec![provider.get_current_snapshot_id()];
+    snapshots.extend(provider.protected_snapshots.load().keys().cloned());
+    for snapshot in &snapshots {
         for (key, _) in provider
             .list_snapshot_files_with_sizes(snapshot)
             .await
-            .expect("list a protected snapshot")
+            .expect("list a live snapshot")
         {
             paths.insert(CayenneTableProvider::retired_file_location(&root, &key));
         }
@@ -684,7 +691,7 @@ async fn a_release_waits_for_the_fence_while_captures_overlap() {
     let before = cached_for(&paths).await;
     assert!(
         before > 0,
-        "precondition: the protected snapshots' files have cached segments"
+        "precondition: the live files have cached segments"
     );
     provider.release_after_stale_scans(paths.clone(), None, None);
     assert!(
