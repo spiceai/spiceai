@@ -35,13 +35,19 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use arrow::array::{AsArray, Decimal128Array};
+use arrow::array::{AsArray, Decimal128Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use datafusion_table_providers::sql::arrow_sql_gen::postgres::rows_to_arrow;
 
+use spicepod::component::access::AccessMode;
+
 use crate::postgres::common;
-use crate::{init_tracing, utils::test_request_context};
+use crate::postgres::dml::{start_runtime, write_through_dataset};
+use crate::{
+    init_tracing,
+    utils::{pushed_down_sql, run_query, test_request_context},
+};
 
 #[tokio::test]
 async fn test_postgres_avg_rounds_to_declared_scale_instead_of_erroring()
@@ -188,9 +194,9 @@ async fn test_postgres_undeclared_numeric_keeps_every_rows_decimals() -> Result<
 }
 
 /// `PostgreSQL` answers `avg` and `sum` over a `bigint` column with a `NUMERIC`
-/// named after the function, while the plan expects a `Float64` and an `Int64`
-/// under its own names. The value is read into the type the plan expects, also
-/// when it has 19 digits.
+/// named after the function, while the plan expects a `Float64` and an `Int64`.
+/// A query that sends the aggregates to the source reads each value into the type
+/// the plan expects, also when it has 19 digits.
 #[tokio::test]
 async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result<(), anyhow::Error>
 {
@@ -199,7 +205,8 @@ async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result
     test_request_context()
         .scope(async {
             let container = common::start_postgres_docker_container().await?;
-            let client = common::connect(container.host_port(5432)?).await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
             client
                 .batch_execute(
                     "CREATE TABLE big (v BIGINT); \
@@ -207,19 +214,26 @@ async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result
                 )
                 .await?;
 
-            let planned: SchemaRef = Arc::new(Schema::new(vec![
-                Field::new("avg(big.v)", DataType::Float64, true),
-                Field::new("sum(big.v)", DataType::Int64, true),
-            ]));
-            let rows = client.query("SELECT avg(v), sum(v) FROM big", &[]).await?;
-            let batch = rows_to_arrow(&rows, &Some(planned))?;
+            // Aggregates run in the source only for a read-only dataset.
+            let mut dataset = write_through_dataset(usize::from(port), "big", "big");
+            dataset.access = AccessMode::Read;
+            let rt = start_runtime(dataset).await?;
+            let query = "SELECT avg(v), sum(v) FROM big";
+            let plan = run_query(&rt, &format!("EXPLAIN {query}")).await?;
+            let sent = pushed_down_sql(&plan)?;
+            assert!(
+                sent.contains("avg(") && sent.contains("sum("),
+                "the aggregates have to run in PostgreSQL: {sent}"
+            );
+
+            let batches = run_query(&rt, query).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let row = &batches[0];
             let actual = (
-                batch
-                    .column(0)
+                row.column(0)
                     .as_primitive_opt::<Float64Type>()
                     .map(|v| v.value(0)),
-                batch
-                    .column(1)
+                row.column(1)
                     .as_primitive_opt::<Int64Type>()
                     .map(|v| v.value(0)),
             );
@@ -234,6 +248,7 @@ async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result
             assert_eq!(actual, (Some(expected.get(0)), Some(expected.get(1))));
             assert_eq!(actual.1, Some(i64::MAX));
 
+            rt.shutdown().await;
             container.cleanup().await;
             Ok(())
         })

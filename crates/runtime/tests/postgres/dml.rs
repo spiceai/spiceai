@@ -61,7 +61,7 @@ use crate::{
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 /// Build a Postgres-backed dataset with `access: ReadWrite` (no acceleration).
-fn write_through_dataset(port: usize, table: &str, name: &str) -> Dataset {
+pub(super) fn write_through_dataset(port: usize, table: &str, name: &str) -> Dataset {
     let mut ds = Dataset::new(format!("postgres:{table}"), name.to_string());
     ds.access = AccessMode::ReadWrite;
     ds.params = Some(Params::from_string_map(
@@ -88,7 +88,9 @@ fn write_through_duckdb_dataset(port: usize, table: &str, name: &str) -> Dataset
 }
 
 /// Start the runtime with a single dataset and wait until it is ready.
-async fn start_runtime(dataset: Dataset) -> Result<Arc<runtime::Runtime>, anyhow::Error> {
+pub(super) async fn start_runtime(
+    dataset: Dataset,
+) -> Result<Arc<runtime::Runtime>, anyhow::Error> {
     register_test_connectors().await;
     let app = AppBuilder::new("postgres_dml_test")
         .with_dataset(dataset)
