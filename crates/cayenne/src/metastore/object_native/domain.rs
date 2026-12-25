@@ -4038,6 +4038,159 @@ mod tests {
         );
     }
 
+    /// A takeover that commits nothing moves only the head's lease, so the
+    /// state it replays serves the same commit.
+    #[tokio::test]
+    async fn a_takeover_with_no_commit_keeps_the_served_commit() {
+        let (store, domain, _table, _snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let head = head_commit(&store, &prefix).await;
+        assert_eq!(
+            domain.read().await.expect("the writer's state").commit,
+            head
+        );
+        let lease = Reader::open(Arc::clone(&store), prefix.clone())
+            .await
+            .expect("open the log from storage")
+            .0
+            .state()
+            .head
+            .lease;
+        domain
+            .take_over_at(lease + 1)
+            .await
+            .expect("take the log over again");
+        assert_eq!(
+            head_commit(&store, &prefix).await,
+            head,
+            "premise: the takeover committed nothing"
+        );
+        assert_eq!(
+            domain.read().await.expect("the writer's state").commit,
+            head
+        );
+    }
+
+    /// A writer fenced by another that committed reads the log back, and
+    /// serves the commit of the last record it read, not the one it served
+    /// before.
+    #[tokio::test]
+    async fn a_reload_serves_the_commit_of_the_last_record_it_read() {
+        use object_store_occ::headlog::{Outcome, Writer};
+        use prost::Message;
+        let (store, domain, _table, _snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let served = domain.read().await.expect("the writer's state").commit;
+        let config = NativeCatalogConfig::default();
+        let lease = Reader::open(Arc::clone(&store), prefix.clone())
+            .await
+            .expect("open the log from storage")
+            .0
+            .state()
+            .head
+            .lease;
+        let mut other =
+            Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, lease + 1)
+                .await
+                .expect("another writer takes the log over");
+        for value in 0..2_u8 {
+            let commit = other.state().head.commit + 1;
+            let record = super::Record {
+                committed_unix_ms: 1_000,
+                actions: vec![super::super::position(KEY, "", Some(vec![value]))],
+            };
+            let attempt = other
+                .prepare_group(vec![record.encode_to_vec().into()])
+                .await
+                .expect("prepare the record");
+            assert_eq!(
+                other.commit(&attempt).await.expect("publish the record"),
+                Outcome::Accepted { commit }
+            );
+        }
+        let head = head_commit(&store, &prefix).await;
+        assert_eq!(
+            head,
+            served + 2,
+            "premise: the other writer committed twice"
+        );
+
+        let mut inner = domain.inner.take().await;
+        inner
+            .reload_committed("fenced by another writer".to_string())
+            .await
+            .expect("read the log back");
+        assert_eq!(
+            inner.readers_state().commit,
+            head,
+            "a reload serves the commit of the last record it read"
+        );
+    }
+
+    /// Changes buffered together commit as one record: a compaction in place
+    /// behind a delete on another file. The retired set changed at the commit
+    /// that carried both, which is the head's, and a state read at it lists
+    /// none of the retired inputs, so it holds no release of them. While the
+    /// change is buffered, no retired keys are read for a release, and readers
+    /// keep the commit of the state the buffer was built on.
+    #[tokio::test]
+    async fn a_joined_commit_changes_the_retired_set_at_the_commit_that_carried_it() {
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let before = head_commit(&store, &prefix).await;
+        crate::catalog::with_deferred_commits(
+            domain.add_delete_files(vec![position_delete(&table, "c", false)]),
+        )
+        .await
+        .expect("buffer a delete on a file the compaction keeps");
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        let output = [compaction_output(&table, "m")];
+        crate::catalog::with_deferred_commits(domain.commit_replace_files(
+            &table,
+            &snapshot,
+            &inputs,
+            &[],
+            output[..].into(),
+        ))
+        .await
+        .expect("buffer the replace behind the delete");
+        assert_eq!(
+            domain.retired_files_at(&table).await.expect("read"),
+            None,
+            "nothing buffered is read for a release"
+        );
+        assert_eq!(
+            domain.read().await.expect("the writer's state").commit,
+            before,
+            "a buffered state keeps the commit it was built on"
+        );
+
+        domain.commit_pending().await.expect("publish both");
+        let carried = head_commit(&store, &prefix).await;
+        assert_eq!(
+            carried,
+            before + 1,
+            "premise: one commit carried both changes"
+        );
+        let (retired, boundary) = domain
+            .retired_files_at(&table)
+            .await
+            .expect("read")
+            .expect("the committed retirement");
+        assert_eq!(retired, inputs.to_vec());
+        assert_eq!(boundary, carried);
+        let served = domain.read().await.expect("the writer's state");
+        assert!(
+            served.commit >= boundary,
+            "a listing read now does not hold the release"
+        );
+        assert_eq!(
+            current_files(&domain, &table).await,
+            ["data/c.vortex", "data/m.vortex"],
+            "and lists none of the retired inputs"
+        );
+    }
+
     /// A replica that follows several commits in one poll serves the commit of
     /// the last, though its revision moves by one, and the commit at which a
     /// table's retired set last changed among them.
