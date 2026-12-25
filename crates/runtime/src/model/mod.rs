@@ -59,6 +59,24 @@ pub use responses_via_chat::ResponsesViaChat;
 pub use tool_use::ToolUsingChat;
 pub use tool_use_responses::ToolUsingResponses;
 
+/// The app validates the retention declaration in zero mode. It is not a provider setting.
+pub(crate) fn provider_params(
+    params: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, String> {
+    let mut provider = HashMap::with_capacity(params.len());
+    for (key, value) in params {
+        if key == "zero_data_retention" {
+            continue;
+        }
+        let value = match value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        provider.insert(key.clone(), value);
+    }
+    provider
+}
+
 #[derive(Clone)]
 pub struct LlmRuntimeStores {
     completion_llms: Arc<RwLock<LLMChatCompletionsModelStore>>,

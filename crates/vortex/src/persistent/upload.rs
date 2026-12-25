@@ -173,7 +173,7 @@ impl StagedObjectWrite {
     ///
     /// The multipart handle stays in the writer until the complete succeeds, so
     /// a failed complete is aborted here and a cancelled one by [`Drop`].
-    pub(super) async fn publish(mut self) -> io::Result<()> {
+    pub(super) async fn publish(mut self) -> io::Result<Option<String>> {
         if !self.staged {
             return Err(io::Error::other(format!(
                 "the upload of '{}' was published before it was staged",
@@ -182,14 +182,15 @@ impl StagedObjectWrite {
         }
         match std::mem::replace(&mut self.state, UploadState::Finished) {
             UploadState::Buffering(bytes) => {
-                self.store
+                let result = self
+                    .store
                     .put_opts(
                         &self.location,
                         PutPayload::from(bytes),
                         PutOptions::default(),
                     )
                     .await?;
-                Ok(())
+                Ok(result.e_tag)
             }
             UploadState::Multipart(mut parts) => parts.complete().await,
             UploadState::Finished => Err(finished(&self.location)),
@@ -363,14 +364,14 @@ impl PartUploads {
 
     /// Completes the upload. The handle is kept until the complete succeeds,
     /// so a failed or cancelled complete still aborts the upload.
-    async fn complete(&mut self) -> io::Result<()> {
+    async fn complete(&mut self) -> io::Result<Option<String>> {
         let Some(upload) = self.upload.as_mut() else {
             return Err(finished(&self.location));
         };
         match upload.complete().await {
-            Ok(_) => {
+            Ok(result) => {
                 self.upload = None;
-                Ok(())
+                Ok(result.e_tag)
             }
             Err(e) => Err(self.abort(e.into()).await),
         }
@@ -713,7 +714,7 @@ mod tests {
             VortexWrite::flush(&mut writer).await?;
         }
         VortexWrite::shutdown(&mut writer).await?;
-        writer.publish().await
+        writer.publish().await.map(drop)
     }
 
     async fn stored(store: &RecordingStore) -> Option<Vec<u8>> {

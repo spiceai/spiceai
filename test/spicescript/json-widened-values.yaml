@@ -1,0 +1,103 @@
+name: json-widened-values
+duration: 2s
+description: >
+  A JSON column is typed from the first records Spice reads, so a later value
+  can be wider than its column. A number with a fractional part, in a column
+  that held only whole numbers when the dataset loaded, fails the query with
+  an error that names the column, never a truncated value: for `graphql:`
+  datasets and for JSON files. A dataset that declares the column's type in
+  `columns[*].type` returns every value, and so it does for a field that was
+  null in every record at load. An integer spelled `4.0` still reads into an
+  integer column. The mock endpoint's responses and the literal file are the
+  reference for every expected value. The file holds the fractional value
+  after the two records its schema is inferred from.
+sources:
+  api: { kind: mock-http }
+  dir: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: json-widened-values
+  datasets:
+    - from: 'graphql:${sources.api.url}/graphql'
+      name: inferred
+      params: { json_pointer: /data/items, graphql_query: 'query { items { id f n } }' }
+    - from: 'graphql:${sources.api.url}/graphql'
+      name: declared
+      params: { json_pointer: /data/items, graphql_query: 'query { items { id f n } }' }
+      columns:
+        - { name: f, type: Float64 }
+        - { name: n, type: Utf8 }
+    - from: 'file:${sources.dir.path}/items.ndjson'
+      name: file_inferred
+      params: { file_format: ndjson, schema_infer_max_records: '2' }
+    - from: 'file:${sources.dir.path}/items.ndjson'
+      name: file_declared
+      params: { file_format: ndjson, schema_infer_max_records: '2' }
+      columns:
+        - { name: f, type: Float64 }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /graphql
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":1,"f":2,"n":null},{"id":2,"f":3,"n":null}]}}'
+  - source-exec:
+      dir: |
+        items.ndjson: |
+          {"id":1,"f":1}
+          {"id":2,"f":1}
+          {"id":3,"f":2.5}
+  - start: {}
+
+  # JSON files: the third record is past the sample.
+  - query: SELECT sum(f) AS total FROM file_inferred
+    expect-error: "whilst decoding field 'f': failed to parse 2.5 as Int64"
+  - query: SELECT sum(f) AS total, arrow_typeof(sum(f)) AS type FROM file_declared
+    expect: { rows: [[4.5, Float64]] }
+
+  # GraphQL: both datasets read the same response, whose values fit the inferred types.
+  - query: SELECT id, f, CAST(n AS VARCHAR) AS n, arrow_typeof(f) AS f_type, arrow_typeof(n) AS n_type FROM inferred ORDER BY id
+    expect: { rows: [[1, 2, null, Int64, 'Null'], [2, 3, null, Int64, 'Null']] }
+  - query: SELECT id, f, CAST(n AS VARCHAR) AS n, arrow_typeof(f) AS f_type, arrow_typeof(n) AS n_type FROM declared ORDER BY id
+    expect: { rows: [[1, 2.0, null, Float64, Utf8], [2, 3.0, null, Float64, Utf8]] }
+
+  # Another spelling of an integer is still that integer.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /graphql
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":1,"f":4.0,"n":null},{"id":2,"f":3,"n":null}]}}'
+  - query: SELECT id, f FROM inferred ORDER BY id
+    expect: { rows: [[1, 4], [2, 3]] }
+
+  # A fractional number.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /graphql
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":1,"f":2,"n":null},{"id":2,"f":2.5,"n":null}]}}'
+  - query: SELECT id, f FROM inferred ORDER BY id
+    expect-error: "Failed to read the GraphQL response for dataset 'inferred': Json error: whilst decoding field 'f': failed to parse 2.5 as Int64. Column types are set from the values returned when the dataset loads. If the field was null or a whole number then, declare its type in `columns[*].type`, for example `Float64`."
+  - query: SELECT id, f FROM declared ORDER BY id
+    expect: { rows: [[1, 2.0], [2, 2.5]] }
+
+  # A value for a field that was null at load.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /graphql
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":1,"f":2,"n":null},{"id":2,"f":3,"n":"later"}]}}'
+  - query: SELECT id, n FROM inferred ORDER BY id
+    expect-error: "whilst decoding field 'n': expected null got"
+  - query: SELECT id, n FROM declared ORDER BY id
+    expect: { rows: [[1, null], [2, later]] }

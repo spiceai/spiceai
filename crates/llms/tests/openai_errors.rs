@@ -218,15 +218,12 @@ async fn an_openai_error_is_unchanged() {
     }
 }
 
-/// An embedding still retries a rate limit whose error fields are at the top level. Its retry
-/// policy does not retry an error code it can read and does not list, so it must not read this one.
-#[tokio::test]
-async fn an_embedding_retries_a_rate_limit_it_cannot_read() {
+/// The embedding of one text by an endpoint that answers its first request with `status` and
+/// `body`, and any later one with a vector. The endpoint must receive `requests` requests.
+async fn embed_after(status: u16, body: &str, requests: u64) -> Result<Vec<Vec<f32>>, String> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(429).set_body_string(
-            r#"{"message":"slow down","type":"requests","param":null,"code":"rate_limit_exceeded"}"#,
-        ))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
         .up_to_n_times(1)
         .expect(1)
         .with_priority(1)
@@ -239,7 +236,7 @@ async fn an_embedding_retries_a_rate_limit_it_cannot_read() {
             "data": [{ "object": "embedding", "index": 0, "embedding": [0.5, 0.25] }],
             "usage": { "prompt_tokens": 1, "total_tokens": 1 }
         })))
-        .expect(1)
+        .expect(requests - 1)
         .mount(&server)
         .await;
     let client = new_openai_client(
@@ -252,9 +249,73 @@ async fn an_embedding_retries_a_rate_limit_it_cannot_read() {
     )
     .expect("OpenAI client");
 
-    let vectors = OpenaiEmbed::new(client, None)
+    OpenaiEmbed::new(client, None)
         .embed(EmbeddingInput::String("hi".to_string()))
         .await
-        .expect("the second attempt is answered");
-    assert_eq!(*vectors, vec![vec![0.5_f32, 0.25]]);
+        .map(|vectors| vectors.to_vec())
+        .map_err(|error| error.to_string())
+}
+
+/// An endpoint that refuses the texts themselves is asked once. The first body is how `OpenAI`
+/// refuses a text over the model's context length, without a `code`.
+#[tokio::test]
+async fn an_embedding_does_not_retry_an_invalid_request() {
+    for (status, body, message) in [
+        (
+            400,
+            r#"{"error":{"message":"maximum context length is 8192 tokens","type":"invalid_request_error","param":null,"code":null}}"#,
+            "maximum context length is 8192 tokens",
+        ),
+        (
+            400,
+            r#"{"error":{"message":"too long","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+            "(code: context_length_exceeded)",
+        ),
+        (413, "<html>Request Entity Too Large</html>", "Too Large"),
+        (422, "", "HTTP 422"),
+    ] {
+        let error = embed_after(status, body, 1)
+            .await
+            .expect_err("an invalid request");
+        assert!(error.contains(message), "{status}: {error}");
+    }
+}
+
+/// An endpoint that may accept the same texts later is asked again. That includes a key it does not
+/// accept yet, which some servers answer with a 400, and a route it does not serve yet.
+#[tokio::test]
+async fn an_embedding_retries_a_refusal_that_can_clear() {
+    for (status, body) in [
+        (
+            429,
+            r#"{"message":"slow down","type":"requests","param":null,"code":"rate_limit_exceeded"}"#,
+        ),
+        (
+            429,
+            r#"{"error":{"message":"slow down","type":"invalid_request_error","code":null}}"#,
+        ),
+        (
+            401,
+            r#"{"error":{"message":"bad key","type":"invalid_request_error","code":null}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}"#,
+        ),
+        (400, r#"{"error":{"message":"bad key"}}"#),
+        (403, "Forbidden"),
+        (404, "<html>404 Not Found</html>"),
+        (408, "timed out"),
+        (
+            500,
+            r#"{"error":{"message":"oops","type":"server_error","code":null}}"#,
+        ),
+        (503, "loading"),
+    ] {
+        assert_eq!(
+            embed_after(status, body, 2).await,
+            Ok(vec![vec![0.5_f32, 0.25]]),
+            "{status} {body}"
+        );
+    }
 }

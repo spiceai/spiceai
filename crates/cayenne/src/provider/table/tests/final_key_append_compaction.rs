@@ -513,6 +513,10 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
         .await
         .expect("list the current snapshot");
     assert_eq!(files.len(), 4, "premise: one file per append");
+    let before = provider
+        .snapshot_rows_by_name(&snapshot_id)
+        .await
+        .expect("input manifest");
     let candidate = CompactionCandidate {
         tier: crate::provider::compaction::Tier::Small,
         paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
@@ -533,6 +537,14 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
         1_000..1_050,
     )
     .await;
+    let after = provider
+        .snapshot_rows_by_name(&provider.get_current_snapshot_id())
+        .await
+        .expect("compacted manifest");
+    for (name, _) in &files[2..] {
+        let tag = before[name].e_tag.as_ref().expect("append ETag");
+        assert_eq!(after[name].e_tag.as_ref(), Some(tag));
+    }
 }
 
 /// Installs a pre-commit hook on `provider` that stages a CDC append of

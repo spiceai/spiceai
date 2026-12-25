@@ -48,6 +48,7 @@ pub(crate) fn add_files(
                 min_seq: f.min_sequence,
                 max_seq: f.max_sequence,
                 digest: f.digest.clone(),
+                e_tag: f.e_tag.clone(),
                 stats: f
                     .recorded_statistics
                     .as_ref()
