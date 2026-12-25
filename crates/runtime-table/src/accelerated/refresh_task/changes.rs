@@ -2355,6 +2355,20 @@ fn handle_stream_error(err: &cdc::StreamError, dataset_name: &TableReference) ->
     StreamErrorType::Fatal
 }
 
+/// `DynamoDB` Streams advances its in-memory shard iterator when `GetRecords`
+/// returns. A conversion failure arrives as [`cdc::StreamError::Connector`];
+/// reading on would apply a later batch and persist a checkpoint past the
+/// failed record. Other connectors keep the existing continue-on-error path.
+fn is_unrecoverable_dynamodb_stream_error(err: &cdc::StreamError) -> bool {
+    matches!(
+        err,
+        cdc::StreamError::Connector {
+            connector: "DynamoDB",
+            ..
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::ingress::{
@@ -5707,6 +5721,106 @@ mod tests {
             log.ids().await,
             vec![1],
             "nothing after the change the indexes refused may commit"
+        );
+    }
+
+    fn dynamodb_conversion_stream_error() -> CdcStreamError {
+        CdcStreamError::Connector {
+            connector: "DynamoDB",
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "DynamoDB attribute 'qty' has the number 12.345, which does not fit its column type Int64",
+            )),
+        }
+    }
+
+    #[test]
+    fn dynamodb_connector_errors_are_unrecoverable_stream_errors() {
+        assert!(is_unrecoverable_dynamodb_stream_error(
+            &dynamodb_conversion_stream_error()
+        ));
+        assert!(!is_unrecoverable_dynamodb_stream_error(
+            &CdcStreamError::Connector {
+                connector: "MongoDB",
+                source: Box::new(std::io::Error::other(
+                    "synthetic mongodb conversion failure"
+                )),
+            }
+        ));
+        assert!(!is_unrecoverable_dynamodb_stream_error(
+            &CdcStreamError::Arrow("synthetic test failure".into())
+        ));
+        assert!(!is_unrecoverable_dynamodb_stream_error(
+            &CdcStreamError::Index("synthetic index failure".into())
+        ));
+    }
+
+    /// A `DynamoDB` Streams conversion failure must not be read past: the next
+    /// poll (even empty) carries a checkpoint beyond the failed record.
+    #[tokio::test]
+    async fn a_dynamodb_connector_error_stops_the_changes_stream_before_later_checkpoints() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(dynamodb_conversion_stream_error()),
+            // `is_ready: true` would mark the dataset Ready and clear
+            // `error_message` if the consumer kept reading.
+            Ok(make_tracked_envelope(2, Arc::clone(&log), true)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1],
+            "nothing after the DynamoDB conversion failure may commit"
+        );
+        let status = task
+            .runtime_status
+            .get_dataset_status(&TableReference::bare("test"))
+            .expect("conversion failure should set dataset status");
+        assert!(
+            status.is_error(),
+            "dataset must remain Error, not Ready, got {status:?}"
+        );
+        let message = status.error_message().unwrap_or_default();
+        assert!(
+            message.contains("'qty'") && message.contains("12.345") && message.contains("Int64"),
+            "Error status must keep the conversion message naming the attribute, value, and column type, got {message:?}"
+        );
+        assert!(
+            !message.is_empty(),
+            "error_message must not be cleared to null"
+        );
+    }
+
+    /// Other connectors keep the existing continue-on-error path.
+    #[tokio::test]
+    async fn a_non_dynamodb_connector_error_still_continues_the_changes_stream() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(CdcStreamError::Connector {
+                connector: "MongoDB",
+                source: Box::new(std::io::Error::other(
+                    "synthetic mongodb conversion failure",
+                )),
+            }),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("start_changes_stream should not propagate stream errors");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1, 2],
+            "non-DynamoDB connector errors keep the existing continue-on-error path"
         );
     }
 
