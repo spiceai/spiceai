@@ -1,0 +1,36 @@
+name: kafka-undecodable
+duration: 80s
+tags: [long]
+description: Measures a message that is not JSON (throwaway).
+sources:
+  src: { kind: kafka }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-undecodable
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: t
+      params: ${sources.src.table_params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - source-exec:
+      src: |
+        rpk topic create ${sources.src.namespace}_t -p 1 && for g in $(seq 1 100); do echo "{\"id\": $g}"; done | rpk topic produce ${sources.src.namespace}_t
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['100']] }
+    eventually: 30s
+  - source-exec:
+      src: |
+        printf '%s\n' '{"id": 201}' 'not json' '{"id": 202}' | rpk topic produce ${sources.src.namespace}_t
+  - sleep: 5s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id > 100) AS new, min(id) FILTER (WHERE id > 100) AS lo, max(id) AS hi FROM t
+    expect: { rows: [['-1', '-1', '-1', '-1', '-1']] }
+  - assert-status: { dataset: t, status: print }
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+  - restart: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id > 100) AS new, min(id) FILTER (WHERE id > 100) AS lo, max(id) AS hi FROM t
+    expect: { rows: [['-1', '-1', '-1', '-1', '-1']] }
+  - assert-status: { dataset: t, status: print }
