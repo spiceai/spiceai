@@ -396,7 +396,7 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
 
         let reader = self
             .reader_factory
-            .create_reader(self.file.path().as_ref(), &self.session)?;
+            .create_reader(&self.file.object_meta, &self.session)?;
         let reader = InstrumentedReadAt::new_with_labels(
             reader,
             self.metrics_registry.as_ref(),

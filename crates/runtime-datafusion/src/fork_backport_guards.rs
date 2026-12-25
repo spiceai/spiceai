@@ -2006,6 +2006,42 @@ async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
     );
 }
 
+/// spiceai/datafusion#355. `TRY_CAST` returns NULL for the year 2500, which
+/// nanoseconds cannot hold, and the filter drops that row. Limit pruning counted
+/// it as a match, read only the first row group and returned one row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT arrow_cast(arrow_cast(s, 'Timestamp(Second, None)'), \
+                 'Timestamp(Microsecond, None)') AS ts FROM (VALUES (1, 946684800), \
+                 (2, 16725225600), (3, 978307200), (4, 978393600)) v(i, s) ORDER BY i) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(TRY_CAST(ts AS TIMESTAMP(9))) FROM (SELECT ts FROM t WHERE \
+             TRY_CAST(ts AS TIMESTAMP(9)) <> TIMESTAMP '1970-01-01 00:00:00.0000001' LIMIT 2)"
+        )
+        .await,
+        Ok(owned(&["2"]))
+    );
+}
+
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in

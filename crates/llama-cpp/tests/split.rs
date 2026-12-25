@@ -64,9 +64,9 @@ fn split(metadata: &Metadata, devices: &[Device]) -> Model {
         .expect("builds the model split by tensor")
 }
 
-fn context(model: &Model, params: ContextParams) -> Context<'_> {
+fn context(model: &Model, params: ContextParams, n_ctx: u32) -> Context<'_> {
     model
-        .new_context(Backend::get(), &params.with_n_ctx(NonZeroU32::new(256)))
+        .new_context(Backend::get(), &params.with_n_ctx(NonZeroU32::new(n_ctx)))
         .expect("creates a context")
 }
 
@@ -140,17 +140,18 @@ const NMSE_MAX: f64 = 1e-4;
 fn assert_split_computes_whole(
     metadata: &Metadata,
     n_devices: usize,
-    params: ContextParams,
+    n_ctx: u32,
     steps: &[Vec<Entry>],
 ) {
     let whole = whole(metadata);
     let (_held, devices) = servers(n_devices);
     let split = split(metadata, &devices);
-    let mut a = context(&whole, params);
-    let mut b = context(&split, params);
+    let mut a = context(&whole, ContextParams::default(), n_ctx);
+    let mut b = context(&split, ContextParams::default(), n_ctx);
     for (i, step) in steps.iter().enumerate() {
         let want = decode(&mut a, step);
         let got = decode(&mut b, step);
+        assert_eq!(got.len(), want.len(), "step {i}: output count");
         for (w, g) in want.iter().zip(&got) {
             let e = nmse(w, g);
             assert!(
@@ -159,6 +160,11 @@ fn assert_split_computes_whole(
             );
         }
     }
+    assert_eq!(
+        testing::same_size_reallocations(&b),
+        0,
+        "a replacement graph must fit its reservation even when the node count stays the same"
+    );
 }
 
 /// A prompt of 8 tokens of sequence 0, then 4 one-token decodes.
@@ -322,12 +328,7 @@ fn rpc_protocol_major_is_the_forks() {
 /// over one device reaches that rule, and a split over two or three does not.
 #[test]
 fn kv_head_held_whole_decodes_one_token() {
-    assert_split_computes_whole(
-        &qwen3(),
-        1,
-        ContextParams::default(),
-        &prompt_then_decodes(),
-    );
+    assert_split_computes_whole(&qwen3(), 1, 256, &prompt_then_decodes());
 }
 
 /// A recurrent state one device holds whole is gathered on the dimension it is split on: a
@@ -335,35 +336,56 @@ fn kv_head_held_whole_decodes_one_token() {
 /// (spiceai/llama.cpp#49).
 #[test]
 fn recurrent_state_held_whole_gathers() {
-    assert_split_computes_whole(
-        &qwen35(),
-        1,
-        ContextParams::default(),
-        &[run(0, 0, 8, true)],
-    );
+    assert_split_computes_whole(&qwen35(), 1, 256, &[run(0, 0, 8, true)]);
+}
+
+/// GLM-5.4 reuses two layers with separate window caches. Eight heads split unevenly
+/// across three ranks. Distinct query and value widths catch mismatched projection slices.
+#[test]
+fn glm_loop_splits_three_ways() {
+    let metadata = base("glm-loop", 256, 768, 5)
+        .set("context_length", 512u32)
+        .set("attention.head_count", 8u32)
+        .set("attention.head_count_kv", 1u32)
+        .set("attention.key_length", 576u32)
+        .set("attention.value_length", 512u32)
+        .set("rope.dimension_count", 64u32)
+        .set("attention.key_length_mla", 192u32)
+        .set("attention.value_length_mla", 128u32)
+        .set("attention.q_lora_rank", 384u32)
+        .set("attention.kv_lora_rank", 512u32)
+        .set("attention.indexer.head_count", 32u32)
+        .set("attention.indexer.key_length", 128u32)
+        .set("attention.indexer.top_k", 8u32)
+        .set("attention.indexer.types", vec![1u32, 0, 1, 0, 0])
+        .set("attention.sliding_window", 4u32)
+        .set("loop.start", 2u32)
+        .set("loop.end", 4u32)
+        .set("loop.count", 2u32)
+        .set("leading_dense_block_count", 1u32)
+        .set("expert_count", 5u32)
+        .set("expert_used_count", 2u32)
+        .set("expert_shared_count", 1u32)
+        .set("expert_feed_forward_length", 512u32)
+        .set("expert_gating_func", 2u32);
+    // A single-token graph must adapt when the padded KV mask grows at token 257.
+    let mut steps = prompt_then_decodes();
+    steps.push(run(0, 12, 242, false));
+    steps.extend((254..258).map(|pos| run(0, pos, 1, true)));
+    assert_split_computes_whole(&metadata, 3, 512, &steps);
 }
 
 /// Mistral Large 4 splits by tensor (spiceai/llama.cpp#20).
 #[test]
 fn mistral_large4_splits() {
-    assert_split_computes_whole(
-        &mistral_large4(),
-        2,
-        ContextParams::default(),
-        &prompt_then_decodes(),
-    );
+    assert_split_computes_whole(&mistral_large4(), 2, 256, &prompt_then_decodes());
 }
 
 /// Split three ways, Mistral Large 4 reads the rope part of each query head where it is, not
 /// from where no value starts (spiceai/llama.cpp#39).
 #[test]
 fn mistral_large4_splits_three_ways() {
-    assert_split_computes_whole(
-        &mistral_large4(),
-        3,
-        ContextParams::default(),
-        &prompt_then_decodes(),
-    );
+    assert_split_computes_whole(&mistral_large4(), 3, 256, &prompt_then_decodes());
 }
 
 /// Graphs `steps` reused after `warmup`, on a context of `params`.
@@ -373,7 +395,7 @@ fn graphs_reused(
     warmup: &[Vec<Entry>],
     steps: &[Vec<Entry>],
 ) -> i32 {
-    let mut ctx = context(model, params);
+    let mut ctx = context(model, params, 256);
     for step in warmup {
         decode(&mut ctx, step);
     }

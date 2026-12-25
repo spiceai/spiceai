@@ -2159,6 +2159,7 @@ async fn an_auto_table_is_sized_by_its_live_snapshots_not_the_storage_figures() 
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
