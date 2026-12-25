@@ -9673,7 +9673,7 @@ async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
     };
     let fixture = table_of("three_slices", &ctx, config).await;
     let (writer, name) = (&fixture.provider, fixture.name);
-    let held = || writer.inline_tail.as_ref().expect("a tail").inline_bytes();
+    let inline = || writer.inline_tail.as_ref().expect("a tail").inline_bytes();
     let mut hold = writer.hold_inline_flush_encode().await;
 
     let mut ids: Vec<i64> = Vec::new();
@@ -9683,7 +9683,7 @@ async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
         let rows: Vec<i64> = (first..first + ROWS).collect();
         let batch = rows_batch(writer, &rows, "other", number, Some(STAGED_AT)).await;
         let committed = StagedCommit::Committed { rows: batch.rows };
-        let (stops, before) = (writer.staged_rows_bound().is_none(), held());
+        let (stops, before) = (writer.staged_rows_bound().is_none(), inline());
         match commit_encoded(writer, &batch.encode()).await {
             Ok(commit) => {
                 assert_eq!(commit, committed);
@@ -9702,7 +9702,7 @@ async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
         ids.extend(rows);
         past_two += usize::from(stops);
         number += 1;
-        if !flushing && held() >= SLICE {
+        if !flushing && inline() >= SLICE {
             // It measures the rows, and from then on their size is counted by that.
             tokio::time::timeout(
                 std::time::Duration::from_secs(30),
