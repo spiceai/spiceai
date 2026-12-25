@@ -117,9 +117,11 @@ pub(super) fn describe(action: &Action) -> String {
             "http {} {}{}",
             h.method,
             h.path,
-            h.body
-                .as_deref()
-                .map_or_default(|b| format!(": {}", one_line(b, 60)))
+            match (&h.body, &h.body_bytes) {
+                (Some(text), _) => format!(": {}", one_line(text, 60)),
+                (None, Some(bytes)) => format!(": {} bytes", bytes.len()),
+                (None, None) => String::new(),
+            }
         ),
         Action::SpiceCli { args, .. } => format!("spice {}", one_line(&args.join(" "), 80)),
         Action::MarkMetrics(m) => format!("mark-metrics {m}"),

@@ -4557,10 +4557,17 @@ impl MetadataCatalog for CayenneCatalog {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         if manifest.is_some() {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
+        let table_statistics = table_statistics.map(|commit| commit.record);
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("Compaction statistics must belong to table '{table_id}'"),
             });
         }
         // Same transaction/retry envelope as `commit_compaction`; only the
@@ -4579,8 +4586,8 @@ impl MetadataCatalog for CayenneCatalog {
                 }
             })?;
 
-            match self
-                .commit_compaction_fenced_in_txn(
+            let applied = async {
+                self.commit_compaction_fenced_in_txn(
                     &mut *tx,
                     table_id,
                     ReplacedSnapshot {
@@ -4591,8 +4598,18 @@ impl MetadataCatalog for CayenneCatalog {
                     clear,
                     protected_snapshot_ids_to_clear,
                 )
-                .await
-            {
+                .await?;
+                if let Some(stats) = table_statistics {
+                    tx.execute(ExecuteParams {
+                        sql: TABLE_STATISTICS_UPSERT_SQL,
+                        params: table_statistics_params(stats),
+                    })
+                    .await?;
+                }
+                Ok::<(), CatalogError>(())
+            }
+            .await;
+            match applied {
                 Ok(()) => match tx.commit().await {
                     Ok(()) => return Ok(()),
                     Err(e) if attempt < max_attempts && is_retryable_write_conflict(&e) => {
@@ -5004,6 +5021,15 @@ impl MetadataCatalog for CayenneCatalog {
             })
     }
 
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        // The record holds all of it.
+        let _ = stats;
+        Ok(crate::catalog::StagedTableStatistics::default())
+    }
+
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
         self.metastore
             .execute_helper(ExecuteParams {
@@ -5288,6 +5314,7 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        e_tag: None,
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
@@ -5391,6 +5418,7 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        e_tag: None,
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
@@ -8805,6 +8833,7 @@ mod tests {
             min_sequence: 3,
             max_sequence: 4,
             digest: Some("xxh3-128:01".to_string()),
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -8902,6 +8931,7 @@ mod tests {
             min_sequence: 11,
             max_sequence: 11,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -8956,6 +8986,7 @@ mod tests {
                 min_sequence: i,
                 max_sequence: i + 1,
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
+                e_tag: None,
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
@@ -12112,6 +12143,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
             )
             .await;
         let pointer_only = catalog
@@ -12243,6 +12275,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
             )
             .await
             .expect("commit_compaction_fenced failed");
@@ -12370,6 +12403,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -12465,6 +12499,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -12679,6 +12714,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -12871,6 +12907,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -12999,6 +13036,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            e_tag: None,
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
@@ -15544,6 +15582,7 @@ mod tests {
                 min_sequence: 0,
                 max_sequence: 0,
                 digest: None,
+                e_tag: None,
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
@@ -15758,6 +15797,7 @@ mod tests {
                     min_sequence: 7,
                     max_sequence: 7,
                     digest: None,
+                    e_tag: None,
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
@@ -16254,6 +16294,7 @@ mod tests {
                     min_sequence: 7,
                     max_sequence: 7,
                     digest: None,
+                    e_tag: None,
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,

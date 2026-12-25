@@ -93,6 +93,7 @@ pub(crate) mod file_aggregate_cache;
 pub(crate) mod file_aggregate_exec;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
+mod finish_when_dropped;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
@@ -196,10 +197,10 @@ pub use staged_files::{
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
-    CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
-    sort_fits_one_merge,
+    BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
+    FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
+    LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
+    SnapshotDirPins, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{

@@ -412,18 +412,8 @@ impl Runtime {
     ) -> HashMap<String, secrecy::SecretString> {
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
         // This will require handling secrets with `Value` type.
-        let p = m
-            .params
-            .iter()
-            .map(|(k, v)| {
-                let k = k.clone();
-                match v.as_str() {
-                    Some(s) => (k, s.to_string()),
-                    None => (k, v.to_string()),
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        get_params_with_secrets(self.secrets(), &p).await
+        let params = crate::model::provider_params(&m.params);
+        get_params_with_secrets(self.secrets(), &params).await
     }
 
     /// One attempt to load `m`, reported in its status, metrics and logs.

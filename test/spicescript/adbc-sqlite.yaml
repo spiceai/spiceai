@@ -3,7 +3,10 @@ duration: 2s
 description: >
   File-backed SQLite through ADBC agrees with sqlite3 for reads, predicates,
   projections and limits, preserves NULL and empty text, discovers populated
-  and empty schemas, and serves with explicit connection pool options.
+  and empty schemas, and serves with explicit connection pool options. Rows
+  written through Spice (HTTP and Flight SQL, `access: read_write`) are the
+  rows sqlite3 reads back, with their storage classes, and an insert the
+  source rejects leaves none of its rows behind.
 sources:
   src: { kind: sqlite }
 matrix:
@@ -18,6 +21,10 @@ spicepod:
       params: ${sources.src.adbc_params}
     - from: adbc:rw_table
       name: rw_table
+      params: ${sources.src.adbc_params}
+    - from: adbc:writes
+      name: writes
+      access: read_write
       params: ${sources.src.adbc_params}
     - from: adbc:diverse_types
       name: diverse_types
@@ -48,6 +55,10 @@ steps:
         CREATE TABLE diverse_types (int_col INTEGER, text_col TEXT, real_col REAL, blob_col BLOB, numeric_col NUMERIC);
         INSERT INTO diverse_types VALUES (42, 'hello', 3.14, X'DEADBEEF', 99.9);
         CREATE TABLE empty_table (id INTEGER, name TEXT, value REAL);
+        CREATE TABLE writes (id INTEGER PRIMARY KEY, name TEXT, value DOUBLE, big INTEGER);
+        -- One row so the ADBC driver types the columns from values; an empty
+        -- table's columns all come back Int64 (see `empty_table` below).
+        INSERT INTO writes VALUES (0, 'seed', 0.5, 0);
         CREATE TABLE options_test (id INTEGER);
         INSERT INTO options_test VALUES (7), (11);
   - source-query:
@@ -105,3 +116,55 @@ steps:
   - query: SELECT blob_col FROM diverse_types
   - query: SELECT real_col, numeric_col FROM diverse_types
     comparison: exact
+
+  # Writes through Spice land in the SQLite file as sqlite3 reads it: the
+  # values, their storage classes, and the affected-row counts.
+  - spice-exec: >
+      INSERT INTO writes VALUES
+        (1, 'alice', 1.5, 9223372036854775807),
+        (2, NULL, NULL, -9223372036854775808),
+        (3, '', -0.25, 0),
+        (4, '東京😀', 1e300, NULL)
+  # sqlite3 3.45 prints 1e300 as 1.0000000000000001e+300 and 3.54 as
+  # 1.0e+300, so each REAL is compared with its literal, not as text.
+  - source-query:
+      src: >
+        SELECT w.id, w.name, typeof(w.name), w.value IS e.column2, typeof(w.value), w.big, typeof(w.big)
+        FROM writes w LEFT JOIN (VALUES (1, 1.5), (2, NULL), (3, -0.25), (4, 1e300)) e ON e.column1 = w.id
+        WHERE w.id > 0 ORDER BY w.id
+    expect:
+      rows:
+        - [1, alice, text, 1, real, 9223372036854775807, integer]
+        - [2, null, 'null', 1, 'null', -9223372036854775808, integer]
+        - [3, '', text, 1, real, 0, integer]
+        - [4, '東京😀', text, 1, real, null, 'null']
+  - query: SELECT * FROM writes ORDER BY id
+    comparison: exact
+  - flight-exec: INSERT INTO writes SELECT id + 100, name, value, id * 10 FROM test_table WHERE id <= 5
+    count: 5
+  - source-query:
+      src: >
+        SELECT w.id, w.name, w.value IS t.value, typeof(w.value), w.big
+        FROM writes w LEFT JOIN test_table t ON t.id = w.id - 100
+        WHERE w.id > 100 ORDER BY w.id
+    expect:
+      rows:
+        - [101, alice, 1, real, 10]
+        - [102, bob, 1, real, 20]
+        - [103, charlie, 1, real, 30]
+        - [104, '', 1, 'null', 40]
+        - [105, null, 1, real, 50]
+  - query: SELECT * FROM writes ORDER BY id
+    comparison: exact
+  - query: SELECT count(*), count(name), sum(big) FILTER (WHERE id > 100), min(value), max(value) FROM writes
+  # A rejected insert leaves the table as it was, including the rows before
+  # the conflicting one in the same statement.
+  - query: SELECT * FROM writes ORDER BY id
+    id: before-rejected
+  - spice-exec: INSERT INTO writes VALUES (200, 'kept?', 0.0, 0), (1, 'dup', 0.0, 0)
+    expect-error: "UNIQUE constraint failed: writes.id"
+  - source-query:
+      src: SELECT count(*), sum(id) FROM writes
+    expect: { rows: [[10, 525]] }
+  - query: SELECT * FROM writes ORDER BY id
+    expect: { same-as: before-rejected }

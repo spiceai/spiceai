@@ -684,6 +684,7 @@ mod tests {
             "otlp:logs",
             "otlp:metrics",
             "otlp:traces",
+            "otlp:profiles",
             "otlp://logs",
             "otlp/logs",
         ] {

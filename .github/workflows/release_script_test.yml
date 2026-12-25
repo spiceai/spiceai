@@ -14,8 +14,11 @@ on:
       - '.github/scripts/test_get_release_version.py'
       - '.github/scripts/publish_release.py'
       - '.github/scripts/test_publish_release.py'
+      - '.github/scripts/test_release_latest_tags.py'
       - '.github/scripts/verify_install_site.py'
       - '.github/scripts/test_verify_install_site.py'
+      - '.github/workflows/publish_release.yml'
+      - '.github/workflows/spiced_docker.yml'
       - '.github/workflows/release_script_test.yml'
   push:
     branches:
@@ -27,8 +30,11 @@ on:
       - '.github/scripts/test_get_release_version.py'
       - '.github/scripts/publish_release.py'
       - '.github/scripts/test_publish_release.py'
+      - '.github/scripts/test_release_latest_tags.py'
       - '.github/scripts/verify_install_site.py'
       - '.github/scripts/test_verify_install_site.py'
+      - '.github/workflows/publish_release.yml'
+      - '.github/workflows/spiced_docker.yml'
       - '.github/workflows/release_script_test.yml'
   workflow_dispatch:
 
@@ -57,7 +63,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install requests
+        run: pip install 'requests==2.34.2' 'pyyaml==6.0.5'
 
       - name: Run tests
         env:
@@ -69,6 +75,10 @@ jobs:
 
       - name: Run publish_release.py tests
         run: python .github/scripts/test_publish_release.py -v
+
+      # Runs the image push job's steps to see where the `latest` tags end.
+      - name: Run the latest image tag tests
+        run: python .github/scripts/test_release_latest_tags.py -v
 
       - name: Run verify_install_site.py tests
         run: python .github/scripts/test_verify_install_site.py -v

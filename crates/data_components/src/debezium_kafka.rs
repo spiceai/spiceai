@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::kafka::{
@@ -271,17 +272,19 @@ fn event_commit_ts_ms(change: &ChangeEvent) -> i64 {
     }
 }
 
-/// User-facing skip message: dataset, Kafka location, and error kind only.
+/// User-facing skip message: dataset, Kafka location, and the cause, which is
+/// the error kind and, for a value its column cannot hold, the column and the
+/// two types. Nothing of the row is shown.
 #[must_use]
 pub(crate) fn skipped_change_event_log(
     dataset: &str,
     topic: &str,
     partition: i32,
     offset: i64,
-    kind: &str,
+    cause: &str,
 ) -> String {
     format!(
-        "Failed to decode a change event for dataset '{dataset}' from Kafka topic '{topic}' partition {partition} offset {offset}, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: {kind}. See: https://spiceai.org/docs/components/data-connectors/debezium"
+        "Failed to decode a change event for dataset '{dataset}' from Kafka topic '{topic}' partition {partition} offset {offset}, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: {cause}. See: https://spiceai.org/docs/components/data-connectors/debezium"
     )
 }
 
@@ -290,10 +293,10 @@ fn report_skipped_change_event(
     topic: &str,
     partition: i32,
     offset: i64,
-    kind: &str,
+    cause: &str,
     runtime_status: Option<&Arc<runtime_status::RuntimeStatus>>,
 ) {
-    let message = skipped_change_event_log(dataset, topic, partition, offset, kind);
+    let message = skipped_change_event_log(dataset, topic, partition, offset, cause);
     tracing::error!("{message}");
     runtime_metrics::acceleration::record_cdc_decode_error(dataset);
     if let Some(status) = runtime_status {
@@ -301,13 +304,15 @@ fn report_skipped_change_event(
     }
 }
 
+/// Decodes one change event, or returns the cause to log for skipping it (see
+/// [`crate::debezium::arrow::Error::skip_cause`]).
 fn decode_one_change(
     schema: &SchemaRef,
     primary_keys: &[String],
     change: &ChangeEvent,
     projection: Option<&SchemaProjection>,
     column_defaults: &ColumnDefaults,
-) -> Result<ChangeBatch, &'static str> {
+) -> Result<ChangeBatch, Cow<'static, str>> {
     let source_commit_ts_ms = event_commit_ts_ms(change);
     changes::to_change_batch_with_defaults(
         schema,
@@ -317,7 +322,7 @@ fn decode_one_change(
         column_defaults,
     )
     .map(|batch| batch.with_source_commit_ts_ms(Some(source_commit_ts_ms)))
-    .map_err(|e| e.kind())
+    .map_err(|e| e.skip_cause())
 }
 
 fn concat_decoded_change_batches(
@@ -366,12 +371,12 @@ fn decode_debezium_chunk(
             ctx.column_defaults,
         ) {
             Ok(batch) => decoded.push(batch),
-            Err(kind) => report_skipped_change_event(
+            Err(cause) => report_skipped_change_event(
                 ctx.dataset_name,
                 message.topic(),
                 message.partition(),
                 message.offset(),
-                kind,
+                &cause,
                 ctx.runtime_status,
             ),
         }
@@ -429,9 +434,99 @@ impl TableProvider for DebeziumKafka {
 
 #[cfg(test)]
 mod tests {
-    use super::skipped_change_event_log;
+    use super::{decode_one_change, skipped_change_event_log};
+    use crate::debezium::{arrow::ColumnDefaults, change_event::ChangeEvent};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use std::sync::Arc;
 
     const SECRET: &str = "s3cr3t-token-value";
+
+    /// Regression test for #17751 on the Kafka path: an event whose value its
+    /// column cannot hold decodes to no batch, so it is skipped and reported,
+    /// where it used to be applied with a NULL in that column. The logged cause
+    /// names the column and both types, and nothing of the row.
+    #[test]
+    fn an_event_with_a_value_of_the_wrong_type_is_skipped_with_its_cause() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let change: ChangeEvent = serde_json::from_value(serde_json::json!({
+            "schema": {"type": "struct", "fields": [], "optional": false, "name": "s"},
+            "payload": {
+                "before": {"id": 20, "amount": 50.0},
+                "after": {"id": 20, "amount": SECRET},
+                "source": {
+                    "version": "x", "connector": "x", "name": "x", "ts_ms": 0,
+                    "snapshot": "false", "db": "x", "table": "x"
+                },
+                "op": "u",
+                "ts_ms": 0,
+                "transaction": null
+            }
+        }))
+        .expect("valid change event");
+
+        let cause = decode_one_change(
+            &schema,
+            &["id".to_string()],
+            &change,
+            None,
+            &ColumnDefaults::new(),
+        )
+        .expect_err("a string must not decode into a Float64 column");
+        assert_eq!(
+            cause,
+            "column_type_mismatch: column 'amount' is declared `Float64`, but a change event carries a string for it"
+        );
+        assert_eq!(
+            skipped_change_event_log("orders", "dbserver1.public.orders", 0, 42, &cause),
+            "Failed to decode a change event for dataset 'orders' from Kafka topic 'dbserver1.public.orders' partition 0 offset 42, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: column_type_mismatch: column 'amount' is declared `Float64`, but a change event carries a string for it. See: https://spiceai.org/docs/components/data-connectors/debezium"
+        );
+    }
+
+    /// A delete is skipped like any other event when its `before` image has a
+    /// value its column cannot hold. This is the delete a Debezium connector
+    /// sent for the row `(7, 40000)` after its source widened `version` to an
+    /// integer and made the primary key `(id, version)`, read with the table's
+    /// earlier schema, where `version` is a `smallint` and the key is `id`. By
+    /// `id` alone it names the row `(7, 1)`, which the source still has.
+    #[test]
+    fn a_delete_whose_before_image_cannot_be_read_is_skipped_with_its_cause() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("version", DataType::Int16, false),
+        ]));
+        let change: ChangeEvent = serde_json::from_value(serde_json::json!({
+            "schema": {"type": "struct", "fields": [], "optional": false, "name": "s"},
+            "payload": {
+                "before": {"id": 7, "version": 40000},
+                "after": null,
+                "source": {
+                    "version": "x", "connector": "x", "name": "x", "ts_ms": 0,
+                    "snapshot": "false", "db": "x", "table": "x"
+                },
+                "op": "d",
+                "ts_ms": 0,
+                "transaction": null
+            }
+        }))
+        .expect("valid change event");
+
+        let cause = decode_one_change(
+            &schema,
+            &["id".to_string()],
+            &change,
+            None,
+            &ColumnDefaults::new(),
+        )
+        .expect_err("a delete must not go by `id` when `version` cannot be read");
+
+        assert_eq!(
+            cause,
+            "column_type_mismatch: column 'version' is declared `Int16`, but a change event carries an integer outside the range of `Int16` for it"
+        );
+    }
 
     #[test]
     fn skipped_change_event_log_names_location_and_kind_without_payload() {

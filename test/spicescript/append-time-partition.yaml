@@ -90,8 +90,8 @@ steps:
   - query: SELECT * FROM events
 
   # Before 1970: later the same day, across midnight to the last second of
-  # 1969, and into 1970. (Epoch milliseconds before 1970 fail the refresh:
-  # known-failing/append-and-retention/append-negative-epoch.yaml.)
+  # 1969, and into 1970. (Epoch milliseconds before 1970:
+  # append-negative-epoch.yaml.)
   - source-exec: { src: "SELECT add_rows('old', ARRAY['1969-12-30 12:00Z', '1969-12-31 23:59:59Z']::timestamptz[])" }
     only: [ts-and-day, object-native, day-only, day-text-only]
   - refresh: old

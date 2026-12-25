@@ -1502,16 +1502,22 @@ impl AfterCommit {
             .await
     }
 
-    /// Publish the writes' rows, in the order the writes left them, then send
+    /// Publish the writes' rows, in the order the writes left them. Call only
+    /// once the record holding the writes' changes has committed.
+    pub async fn publish(&self) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        for publish in publishes {
+            publish.run.await;
+        }
+    }
+
+    /// [`Self::publish`] what is not published yet, then send
     /// the deletes in the order they were left, stopping at the first that
     /// fails: a later delete may depend on an earlier one (a staging WAL goes
     /// only after the staged files it describes). Call only once the record
     /// holding the writes' changes has committed.
     pub async fn run(self) {
-        let publishes = std::mem::take(&mut *self.publishes.lock());
-        for publish in publishes {
-            publish.run.await;
-        }
+        self.publish().await;
         let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
         while let Some(delete) = pending.next() {
             if let Err(error) = delete.run.await {
@@ -1759,6 +1765,23 @@ impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
             lookup_runs: &[],
         }
     }
+}
+
+/// What [`MetadataCatalog::stage_table_statistics`] stored, for the commit that
+/// records the statistics. Empty for a metastore that keeps them in its record.
+#[derive(Default)]
+pub struct StagedTableStatistics {
+    pub(crate) parts: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The statistics record a commit writes with its other changes.
+#[derive(Clone, Copy)]
+pub struct StatisticsCommit<'a> {
+    /// The record.
+    pub record: &'a TableStatistics,
+    /// What was stored for the record beforehand. A part of the record that is
+    /// not among it is stored by the commit.
+    pub staged: Option<&'a StagedTableStatistics>,
 }
 
 /// Trait for metadata catalog operations.
@@ -2320,9 +2343,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// With [`TombstoneClear::DeleteFiles`], steps 1 and 2 instead delete exactly
     /// the listed delete files and no insert record, and point each relinked
     /// delete file at its new data file path.
+    ///
+    /// `table_statistics` replaces the table's statistics record in the same
+    /// commit, so no stop leaves the new snapshot with the statistics of the rows
+    /// it replaced; `None` leaves the record as it is.
     #[expect(
         clippy::too_many_arguments,
-        reason = "The replacement manifest is optional and independent of the snapshot and sequence guards"
+        reason = "The replacement manifest and statistics are optional and independent of the snapshot and sequence guards"
     )]
     async fn commit_compaction_fenced(
         &self,
@@ -2333,6 +2360,7 @@ pub trait MetadataCatalog: Send + Sync {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<StatisticsCommit<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -2422,6 +2450,16 @@ pub trait MetadataCatalog: Send + Sync {
     /// a serialized Vortex `FileStatistics` flatbuffer with per-column stats.
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()>;
 
+    /// Store now the parts of `stats` that a commit of them would store outside
+    /// its record, for a caller that then commits while others wait. Pass the
+    /// result to that commit ([`StatisticsCommit::staged`]) and keep it until the
+    /// commit ends: dropping it gives up what no commit named. A wrapper must
+    /// forward this.
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<StagedTableStatistics>;
+
     /// Get table-level aggregate statistics for a table.
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>>;
 
@@ -2433,6 +2471,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`TableStatistics::sketched_files`]). Empty for a metastore that does
     /// not track them.
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
+
+    /// Whether the table's statistics record claims an exact row count that the
+    /// rows of its files, cold files and inlined entries contradict. A table
+    /// without a record claims 0 rows, since its first record counts on from
+    /// there. `false` when the two cannot be compared: while deletions hide
+    /// rows the entries still list, when a file's unknown row count may be the
+    /// difference, and for a metastore that does not compare them.
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let _ = table_id;
+        Ok(false)
+    }
 
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(

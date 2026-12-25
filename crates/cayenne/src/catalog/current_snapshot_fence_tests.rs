@@ -109,6 +109,7 @@ fn manifest_row(table_id: &str, snapshot_id: &str) -> SnapshotFile {
         min_sequence: 0,
         max_sequence: 0,
         digest: None,
+        e_tag: None,
         recorded_statistics: None,
         partition_values: None,
         sketch_pending: false,
@@ -428,6 +429,7 @@ async fn replace(
                     crate::catalog::TombstoneClear::Through(i64::MAX),
                     &[],
                     read,
+                    None,
                     None,
                 )
                 .await
@@ -1120,6 +1122,7 @@ async fn retire_by_id(metastore: Metastore) -> (Vec<String>, bool) {
             &[],
             None,
             None,
+            None,
         )
         .await
         .expect("the compaction commits");
@@ -1165,6 +1168,7 @@ async fn object_native_compaction_refuses_to_relink_a_delete_file() {
             &[],
             None,
             None,
+            None,
         )
         .await;
     assert_eq!(
@@ -1178,5 +1182,78 @@ async fn object_native_compaction_refuses_to_relink_a_delete_file() {
             true,
             vec!["carried.vortex".to_string(), "merged.vortex".to_string()]
         )
+    );
+}
+
+/// A compaction's statistics commit with its snapshot or not at all: a commit
+/// refused because the table moved on leaves the record as it was, and one that
+/// lands replaces it.
+async fn compaction_statistics(metastore: Metastore) -> [(bool, Option<i64>); 2] {
+    let (catalog, table_id, _dir) = open(metastore).await;
+    let statistics = |num_rows| crate::metadata::TableStatistics {
+        table_id: table_id.clone(),
+        statistics_blob: vec![1, 2, 3],
+        num_rows,
+        ndv_sketches: Some(vec![4, 5, 6]),
+        num_rows_exact: true,
+        sketched_files: Vec::new(),
+    };
+    catalog
+        .upsert_table_statistics(&statistics(7))
+        .await
+        .expect("record the statistics before the compaction");
+    let current = current_snapshot(&catalog).await;
+    let mut outcomes = [(false, None); 2];
+    for (outcome, source) in outcomes
+        .iter_mut()
+        .zip([uuid::Uuid::now_v7().to_string(), current])
+    {
+        let committed = catalog
+            .commit_compaction_fenced(
+                &table_id,
+                &source,
+                &uuid::Uuid::now_v7().to_string(),
+                super::TombstoneClear::Through(i64::MAX),
+                &[],
+                None,
+                None,
+                Some(super::StatisticsCommit {
+                    record: &statistics(3),
+                    staged: None,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                committed,
+                Ok(()) | Err(CatalogError::SnapshotReplaced { .. })
+            ),
+            "{committed:?}"
+        );
+        *outcome = (
+            committed.is_ok(),
+            catalog
+                .get_table_statistics(&table_id)
+                .await
+                .expect("read the statistics")
+                .map(|stats| stats.num_rows),
+        );
+    }
+    outcomes
+}
+
+#[tokio::test]
+async fn sqlite_compaction_records_its_statistics_only_with_its_snapshot() {
+    assert_eq!(
+        compaction_statistics(Metastore::Sqlite).await,
+        [(false, Some(7)), (true, Some(3))]
+    );
+}
+
+#[tokio::test]
+async fn object_native_compaction_records_its_statistics_only_with_its_snapshot() {
+    assert_eq!(
+        compaction_statistics(Metastore::ObjectNative).await,
+        [(false, Some(7)), (true, Some(3))]
     );
 }

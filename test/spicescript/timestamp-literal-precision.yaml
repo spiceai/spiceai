@@ -4,7 +4,8 @@ description: >
   A filter on a time column returns the right rows when the literal has a finer
   precision than the column. `TIMESTAMP '…'` literals are in nanoseconds, the
   columns here in milliseconds and microseconds, read from Parquet in place and
-  accelerated into Cayenne.
+  accelerated into Cayenne. A filter on the time of day keeps the rows on both
+  sides of midnight.
 
 sources:
   src: { kind: duckdb }
@@ -136,3 +137,10 @@ steps:
   # The scan gets the rounded literal, not a cast of the column.
   - explain: SELECT count(*) FROM ms WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.0016'
     contains: ['partial_filters=[ms.ts >= TimestampMillisecond(2, None)]']
+
+  # The file spans midnight, so its first row has a later time of day than its last.
+  - query: |
+      SELECT
+        (SELECT count(*) FROM us WHERE CAST(ts AS TIME) > TIME '12:00:00') AS "after",
+        (SELECT count(*) FROM us WHERE CAST(ts AS TIME) < TIME '12:00:00') AS "before"
+    expect: { rows: [[2, 4]] }
