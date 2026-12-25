@@ -5360,6 +5360,100 @@ mod tests {
         }
     }
 
+    /// A file declares the order of the rows in each row group, not that of the
+    /// row groups, and not whether `NaN` comes first or last.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_declared_order_of_floats() {
+        use arrow::array::{ArrayRef, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let nan_in_the_first_row_group = ([1.0, 2.0, nan, 0.5, 3.0, inf], 3);
+        let nan_first_in_one_row_group = ([nan, 0.5, 1.0, 3.0, 4.0, inf], 6);
+        let queries = |expected: [[&'static str; 2]; 3]| {
+            [
+                "SELECT id FROM t WHERE f > 2.5 ORDER BY f LIMIT 2",
+                "SELECT id FROM t ORDER BY f LIMIT 2",
+                "SELECT id FROM t WHERE f > 2.5 ORDER BY id LIMIT 2",
+            ]
+            .into_iter()
+            .zip(expected)
+        };
+        let files = [
+            (
+                nan_in_the_first_row_group,
+                [["5", "6"], ["4", "1"], ["3", "5"]],
+            ),
+            (
+                nan_first_in_one_row_group,
+                [["4", "5"], ["2", "3"], ["1", "4"]],
+            ),
+        ];
+        // `id` is column 0, and in order in the whole file.
+        for (order, sorts_by_id) in [
+            (vec![1], true),
+            (vec![1, 0], true),
+            (vec![0], false),
+            (vec![0, 1], false),
+        ] {
+            for ((floats, rows_per_row_group), expected) in files {
+                let batch = RecordBatch::try_from_iter([
+                    (
+                        "id",
+                        Arc::new(Int64Array::from_iter_values(1..7)) as ArrayRef,
+                    ),
+                    (
+                        "f",
+                        Arc::new(Float64Array::from(floats.to_vec())) as ArrayRef,
+                    ),
+                ])
+                .expect("batch");
+                let sorting_columns = order.iter().map(|&column_idx| SortingColumn {
+                    column_idx,
+                    descending: false,
+                    nulls_first: false,
+                });
+                let properties = WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(rows_per_row_group))
+                    .set_sorting_columns(Some(sorting_columns.collect()))
+                    .build();
+                let dir = tempfile::tempdir().expect("tempdir");
+                let file =
+                    std::fs::File::create(dir.path().join("t.parquet")).expect("create file");
+                let mut writer =
+                    ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+                writer.write(&batch).expect("write parquet");
+                writer.close().expect("close parquet");
+
+                let ctx =
+                    register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+                ctx.sql("SET datafusion.execution.target_partitions = 1")
+                    .await
+                    .expect("set target_partitions");
+                for (sql, expected) in queries(expected) {
+                    let batches = ctx.sql(sql).await.expect("plan").collect().await;
+                    let rows =
+                        arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
+                            .expect("format rows")
+                            .to_string();
+                    assert_eq!(cells(&rows), expected, "{sql}, {floats:?} by {order:?}");
+                }
+                for (sql, sorts) in [
+                    ("SELECT id FROM t ORDER BY id", sorts_by_id),
+                    ("SELECT id FROM t ORDER BY id, f", true),
+                ] {
+                    let plan = plan_of(&ctx, sql).await;
+                    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+                        .indent(false)
+                        .to_string();
+                    assert_eq!(plan.contains("SortExec"), sorts, "{sql}, {order:?}: {plan}");
+                }
+            }
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
     /// signed. Those of strings and unsigned integers prune nothing and answer
     /// no `max`; signed integers and booleans still prune.
@@ -5367,7 +5461,9 @@ mod tests {
     async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
         use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
         use datafusion::parquet::arrow::ArrowWriter;
-        use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+        use datafusion::parquet::file::metadata::{
+            ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
+        };
         use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
         use datafusion::parquet::file::statistics::Statistics;
 
@@ -5394,6 +5490,11 @@ mod tests {
             .set_max_row_group_row_count(Some(2))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_offset_index_disabled(true)
+            .set_sorting_columns(Some(vec![SortingColumn {
+                column_idx: 1,
+                descending: false,
+                nulls_first: false,
+            }]))
             .build();
         let mut file = Vec::new();
         let mut writer =
@@ -5461,16 +5562,22 @@ mod tests {
                 assert_eq!(cells(&rows), ["1"], "{filter}");
                 assert_eq!(metric, format!("2 total → {matched} matched"), "{filter}");
             }
-            for (sql, expected) in [
+            let queries = [
                 ("SELECT id FROM t ORDER BY s LIMIT 1", "1"),
                 ("SELECT max(u) FROM t", "4294967295"),
-            ] {
+                // "é" is in the first row group, "b" in the second. Only the old
+                // file is sorted for this: the order of a file whose bounds are
+                // used counts across its row groups.
+                ("SELECT id FROM t WHERE s > 'aa' ORDER BY s LIMIT 1", "3"),
+            ];
+            let only_deprecated = matched == "2";
+            for (sql, expected) in &queries[..if only_deprecated { 3 } else { 2 }] {
                 let batches = ctx.sql(sql).await.expect("plan").collect().await;
                 let rows =
                     arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
                         .expect("format rows")
                         .to_string();
-                assert_eq!(cells(&rows), [expected], "{sql}");
+                assert_eq!(cells(&rows), [*expected], "{sql}");
             }
         }
     }

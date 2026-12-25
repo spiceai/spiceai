@@ -352,6 +352,27 @@ fn has_bounds_in_another_order(metadata: &ParquetMetaData, index: usize) -> bool
         })
 }
 
+/// The part of the order that a file declares which this reader relies on.
+///
+/// A Parquet file declares the order of the rows in each row group, not that of
+/// its row groups, and not whether `NaN` comes first or last. So the order ends
+/// before the first column whose bounds are not used: a float, or a column with
+/// [`has_bounds_in_another_order`].
+fn trusted_ordering(ordering: LexOrdering, footer: &ParquetMetaData) -> Option<LexOrdering> {
+    let leaves = footer.file_metadata().schema_descr().columns();
+    let is_untrusted = |name: &str| {
+        leaves.iter().enumerate().any(|(index, leaf)| {
+            leaf.path().parts().first().is_some_and(|root| root == name)
+                && (is_float_leaf(leaf) || has_bounds_in_another_order(footer, index))
+        })
+    };
+    LexOrdering::new(ordering.into_iter().take_while(|sort| {
+        sort.expr
+            .downcast_ref::<Column>()
+            .is_some_and(|column| !is_untrusted(column.name()))
+    }))
+}
+
 /// Drop min/max on columns with [`has_bounds_in_another_order`].
 fn drop_bounds_in_another_order(
     mut statistics: Statistics,
@@ -782,9 +803,8 @@ impl FileFormat for NanSafeParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Option<LexOrdering>> {
-        self.inner
-            .infer_ordering(state, store, table_schema, object)
-            .await
+        let meta = self.infer_stats_and_ordering(state, store, table_schema, object);
+        Ok(meta.await?.ordering)
     }
 
     async fn infer_stats_and_ordering(
@@ -801,7 +821,8 @@ impl FileFormat for NanSafeParquetFormat {
             .with_file_metadata_cache(Some(cache))
             .fetch_metadata()
             .await?;
-        let ordering = ordering_from_parquet_metadata(&footer, &table_schema)?;
+        let ordering = ordering_from_parquet_metadata(&footer, &table_schema)?
+            .and_then(|ordering| trusted_ordering(ordering, &footer));
         let statistics = drop_untrusted_float_bounds(
             DFParquetMetadata::statistics_from_parquet_metadata(&footer, &table_schema)?,
             &table_schema,
