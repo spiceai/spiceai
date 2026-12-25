@@ -125,27 +125,35 @@ steps:
         (2, NULL, NULL, -9223372036854775808),
         (3, '', -0.25, 0),
         (4, '東京😀', 1e300, NULL)
+  # sqlite3 3.45 prints 1e300 as 1.0000000000000001e+300 and 3.54 as
+  # 1.0e+300, so each REAL is compared with its literal, not as text.
   - source-query:
-      src: SELECT id, name, typeof(name), value, typeof(value), big, typeof(big) FROM writes WHERE id > 0 ORDER BY id
+      src: >
+        SELECT w.id, w.name, typeof(w.name), w.value IS e.column2, typeof(w.value), w.big, typeof(w.big)
+        FROM writes w LEFT JOIN (VALUES (1, 1.5), (2, NULL), (3, -0.25), (4, 1e300)) e ON e.column1 = w.id
+        WHERE w.id > 0 ORDER BY w.id
     expect:
       rows:
-        - [1, alice, text, 1.5, real, 9223372036854775807, integer]
-        - [2, null, 'null', null, 'null', -9223372036854775808, integer]
-        - [3, '', text, -0.25, real, 0, integer]
-        - [4, '東京😀', text, '1.0e+300', real, null, 'null']
+        - [1, alice, text, 1, real, 9223372036854775807, integer]
+        - [2, null, 'null', 1, 'null', -9223372036854775808, integer]
+        - [3, '', text, 1, real, 0, integer]
+        - [4, '東京😀', text, 1, real, null, 'null']
   - query: SELECT * FROM writes ORDER BY id
     comparison: exact
   - flight-exec: INSERT INTO writes SELECT id + 100, name, value, id * 10 FROM test_table WHERE id <= 5
     count: 5
   - source-query:
-      src: SELECT id, name, value, big FROM writes WHERE id > 100 ORDER BY id
+      src: >
+        SELECT w.id, w.name, w.value IS t.value, typeof(w.value), w.big
+        FROM writes w LEFT JOIN test_table t ON t.id = w.id - 100
+        WHERE w.id > 100 ORDER BY w.id
     expect:
       rows:
-        - [101, alice, 10.5, 10]
-        - [102, bob, 20.3, 20]
-        - [103, charlie, 15.7, 30]
-        - [104, '', null, 40]
-        - [105, null, -1.5, 50]
+        - [101, alice, 1, real, 10]
+        - [102, bob, 1, real, 20]
+        - [103, charlie, 1, real, 30]
+        - [104, '', 1, 'null', 40]
+        - [105, null, 1, real, 50]
   - query: SELECT * FROM writes ORDER BY id
     comparison: exact
   - query: SELECT count(*), count(name), sum(big) FILTER (WHERE id > 100), min(value), max(value) FROM writes
