@@ -35,7 +35,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use arrow::array::{AsArray, Decimal128Array, RecordBatch};
+use arrow::array::{Array, AsArray, Decimal128Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use datafusion_table_providers::sql::arrow_sql_gen::postgres::rows_to_arrow;
@@ -210,7 +210,7 @@ async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result
             client
                 .batch_execute(
                     "CREATE TABLE big (v BIGINT); \
-                     INSERT INTO big VALUES (4611686018427387904), (4611686018427387903)",
+                     INSERT INTO big VALUES (9223372036854774807), (1000)",
                 )
                 .await?;
 
@@ -232,10 +232,10 @@ async fn test_postgres_bigint_aggregates_read_into_the_planned_types() -> Result
             let actual = (
                 row.column(0)
                     .as_primitive_opt::<Float64Type>()
-                    .map(|v| v.value(0)),
+                    .and_then(|v| v.is_valid(0).then(|| v.value(0))),
                 row.column(1)
                     .as_primitive_opt::<Int64Type>()
-                    .map(|v| v.value(0)),
+                    .and_then(|v| v.is_valid(0).then(|| v.value(0))),
             );
 
             // PostgreSQL casts the same results itself.
