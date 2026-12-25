@@ -19,7 +19,9 @@ limitations under the License.
 
 use arrow::datatypes::DataType;
 use datafusion::{
-    logical_expr::{Expr, Operator, binary_expr, cast, lit, try_cast},
+    logical_expr::{
+        Expr, Operator, binary_expr, cast, lit, try_cast, utils::split_conjunction_owned,
+    },
     prelude::{and, ident},
     scalar::ScalarValue,
 };
@@ -34,11 +36,13 @@ pub enum TimestampFormat {
     /// ISO 8601 string column of the given string type (`Utf8`, `LargeUtf8`,
     /// `Utf8View`). The type is the one text literals compared with the column take.
     Iso8601(DataType),
-    /// Integer column representing a unix epoch value, divided by `scale`
+    /// Number column representing a unix epoch value, divided by `scale`
     /// to convert from nanoseconds.
     ///
     /// `scale = 1_000_000_000` → seconds, `scale = 1_000_000` → milliseconds.
-    UnixTimestamp { scale: u128 },
+    /// `data_type` is the column's own type, which the literal it is compared
+    /// with takes: not every engine coerces the two sides of a comparison.
+    UnixTimestamp { scale: u128, data_type: DataType },
     /// `Date64`, `Time32`, `Time64`
     Timestamp,
     /// `Timestamp(unit, tz)` — with optional timezone.
@@ -51,19 +55,18 @@ pub enum TimestampFormat {
 ///
 /// Constructs `CAST(col AS Timestamp(ns, tz)) op literal` for timestamp columns,
 /// or `col op literal_value` for unix integer columns.
-#[expect(clippy::cast_possible_truncation)]
+///
+/// `timestamp_in_nanos` is signed: a time before 1970 is a negative count.
 fn convert_timestamp_expr(
-    timestamp_in_nanos: u128,
+    timestamp_in_nanos: i128,
     time_column: &str,
     time_format: &TimestampFormat,
     op: Operator,
 ) -> Expr {
     match time_format {
-        TimestampFormat::UnixTimestamp { scale } => binary_expr(
-            ident(time_column),
-            op,
-            lit((timestamp_in_nanos / scale) as u64),
-        ),
+        TimestampFormat::UnixTimestamp { scale, data_type } => {
+            unix_comparison(time_column, data_type, timestamp_in_nanos, *scale, op)
+        }
         // ISO 8601 strings are compared as instants, not as text. Text order only
         // matches time order when every value shares one spelling: a space separator
         // sorts before `T`, and an offset (`-07:00`) or `Z` suffix is ignored. Casting
@@ -109,12 +112,135 @@ fn convert_timestamp_expr(
                 ),
                 op,
                 Expr::Literal(
-                    ScalarValue::TimestampNanosecond(Some(timestamp_in_nanos as i64), tz),
+                    ScalarValue::TimestampNanosecond(Some(saturating_i64(timestamp_in_nanos)), tz),
                     None,
                 ),
             )
         }
     }
+}
+
+/// `col op <timestamp_in_nanos>` for an epoch column of `data_type`.
+///
+/// The bound is converted to the column's unit and written as a literal of the
+/// column's own type: a comparison between a `bigint` column and an unsigned
+/// literal is refused by engines that do not coerce (`Comparison requires equal
+/// dtypes`). A column holds a negative count for a time before 1970, so the
+/// bound is signed. A bound between two units selects the same rows of a
+/// whole-number column as the bound itself (`secs >= 10.25` is `secs >= 11`).
+///
+/// A bound the column's type cannot hold is beyond every value of the column, so
+/// the comparison has one answer for every row. It keeps its `col op literal`
+/// shape: the literal becomes the nearest value of the type, and the operator the
+/// one that gives that answer (`col > -5` on an unsigned column is
+/// `col >= 0`, every row).
+fn unix_comparison(
+    time_column: &str,
+    data_type: &DataType,
+    timestamp_in_nanos: i128,
+    scale: u128,
+    op: Operator,
+) -> Expr {
+    let scale = i128::try_from(scale).unwrap_or(i128::MAX).max(1);
+    let whole_units_below = timestamp_in_nanos.div_euclid(scale);
+    // A whole-number column holds no value between two units, so a bound
+    // between two units is exact as `> the unit below` or `>= the unit above`
+    // (and `<=`, `<` the same way). A float column can hold a value between
+    // them, and is compared with the unit below: a lower bound then reads no
+    // fewer rows than the exact one, and an upper bound no more.
+    let rounds_up = timestamp_in_nanos.rem_euclid(scale) != 0
+        && !data_type.is_floating()
+        && matches!(op, Operator::GtEq | Operator::Lt);
+    let units = if rounds_up {
+        whole_units_below.saturating_add(1)
+    } else {
+        whole_units_below
+    };
+    let (lowest, highest) = unix_value_range(data_type);
+    let (units, op) = if units < lowest {
+        let op = match op {
+            Operator::Gt | Operator::GtEq => Operator::GtEq,
+            Operator::Lt | Operator::LtEq | Operator::Eq => Operator::Lt,
+            other => other,
+        };
+        (lowest, op)
+    } else if units > highest {
+        let op = match op {
+            Operator::Gt | Operator::GtEq | Operator::Eq => Operator::Gt,
+            Operator::Lt | Operator::LtEq => Operator::LtEq,
+            other => other,
+        };
+        (highest, op)
+    } else {
+        (units, op)
+    };
+    binary_expr(
+        ident(time_column),
+        op,
+        Expr::Literal(unix_literal(units, data_type), None),
+    )
+}
+
+/// The lowest and highest whole value a number column of `data_type` holds. A
+/// float column has no such limit that a time reaches.
+fn unix_value_range(data_type: &DataType) -> (i128, i128) {
+    match data_type {
+        DataType::Int8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
+        DataType::Int16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
+        DataType::Int32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        DataType::UInt8 => (0, i128::from(u8::MAX)),
+        DataType::UInt16 => (0, i128::from(u16::MAX)),
+        DataType::UInt32 => (0, i128::from(u32::MAX)),
+        DataType::UInt64 => (0, i128::from(u64::MAX)),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => (i128::MIN, i128::MAX),
+        _ => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    }
+}
+
+/// `units`, which is within [`unix_value_range`] of `data_type`, as a literal of
+/// that type. Any type other than a number is compared as a 64-bit integer. A
+/// count a 32-bit or 64-bit float cannot hold becomes the nearest value below
+/// it, as [`unix_comparison`] promises for a float column.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn unix_literal(units: i128, data_type: &DataType) -> ScalarValue {
+    type F16 = <arrow::datatypes::Float16Type as arrow::datatypes::ArrowPrimitiveType>::Native;
+    match data_type {
+        DataType::Int8 => ScalarValue::Int8(Some(units as i8)),
+        DataType::Int16 => ScalarValue::Int16(Some(units as i16)),
+        DataType::Int32 => ScalarValue::Int32(Some(units as i32)),
+        DataType::UInt8 => ScalarValue::UInt8(Some(units as u8)),
+        DataType::UInt16 => ScalarValue::UInt16(Some(units as u16)),
+        DataType::UInt32 => ScalarValue::UInt32(Some(units as u32)),
+        DataType::UInt64 => ScalarValue::UInt64(Some(units as u64)),
+        DataType::Float16 => ScalarValue::Float16(Some(F16::from_f64(units as f64))),
+        DataType::Float32 => {
+            let nearest = units as f32;
+            ScalarValue::Float32(Some(if nearest as i128 > units {
+                nearest.next_down()
+            } else {
+                nearest
+            }))
+        }
+        DataType::Float64 => {
+            let nearest = units as f64;
+            ScalarValue::Float64(Some(if nearest as i128 > units {
+                nearest.next_down()
+            } else {
+                nearest
+            }))
+        }
+        _ => ScalarValue::Int64(Some(units as i64)),
+    }
+}
+
+/// `nanos` as the `i64` an Arrow nanosecond timestamp holds, saturating at the
+/// ends of that range (the years 1677 and 2262) instead of wrapping around.
+fn saturating_i64(nanos: i128) -> i64 {
+    i64::try_from(nanos).unwrap_or(if nanos < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// The string `col` with an ISO 8601 *basic* (compact) spelling rewritten to the
@@ -173,8 +299,7 @@ pub fn without_iso8601_rewrite(expr: &str, columns: &[&str]) -> String {
 }
 
 /// `CAST(col AS Timestamp(ns)) op <timestamp_in_nanos>`.
-#[expect(clippy::cast_possible_truncation)]
-fn instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: Operator) -> Expr {
+fn instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: Operator) -> Expr {
     binary_expr(
         cast(
             ident(time_column),
@@ -182,7 +307,7 @@ fn instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: Operator)
         ),
         op,
         Expr::Literal(
-            ScalarValue::TimestampNanosecond(Some(timestamp_in_nanos as i64), None),
+            ScalarValue::TimestampNanosecond(Some(saturating_i64(timestamp_in_nanos)), None),
             None,
         ),
     )
@@ -197,9 +322,8 @@ fn instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: Operator)
 /// only a value within the bound's microsecond is compared in nanoseconds; that
 /// value is in nanosecond range, and `TRY_CAST` leaves every other row NULL there
 /// rather than failing. For `>`: `us > floor(b) OR (us = floor(b) AND ns > b)`.
-#[expect(clippy::cast_possible_truncation)]
-fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: Operator) -> Expr {
-    let bound = timestamp_in_nanos as i64;
+fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: i128, op: Operator) -> Expr {
+    let bound = saturating_i64(timestamp_in_nanos);
     let bound_micros = bound.div_euclid(1_000);
     let micros = || {
         cast(
@@ -244,14 +368,14 @@ fn iso8601_instant_comparison(time_column: &str, timestamp_in_nanos: u128, op: O
 /// type, so an engine that compares without coercion sees matching types. `None`
 /// for an operator with no such bound, or a bound outside the dates `chrono` can
 /// spell.
-#[expect(clippy::cast_possible_truncation)]
 fn iso8601_text_superset(
     time_column: &str,
     string_type: &DataType,
-    timestamp_in_nanos: u128,
+    timestamp_in_nanos: i128,
     op: Operator,
 ) -> Option<Expr> {
-    let day = chrono::DateTime::from_timestamp_nanos(timestamp_in_nanos as i64).date_naive();
+    let day =
+        chrono::DateTime::from_timestamp_nanos(saturating_i64(timestamp_in_nanos)).date_naive();
     // A basic-format value starts `YYYYMMDD`, and `'0' > '-'`, so within one
     // calendar year it sorts after every extended value of that year. For `>`/`>=`
     // that only widens the bound, which stays a superset. For `<`/`<=` an expired
@@ -326,7 +450,10 @@ pub fn data_type_to_timestamp_format(
         | DataType::Float32
         | DataType::Float64 => {
             let scale = unix_timestamp_scale?;
-            Some(TimestampFormat::UnixTimestamp { scale })
+            Some(TimestampFormat::UnixTimestamp {
+                scale,
+                data_type: data_type.clone(),
+            })
         }
         DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) => {
             Some(TimestampFormat::Timestamp)
@@ -362,9 +489,31 @@ pub struct TimestampFilterConvert {
     /// Whether `time_column`'s Arrow type is day-granular ([`is_day_granular`]).
     /// Consulted by the high-water-mark builders only.
     time_is_day_granular: bool,
-    /// Whether `time_partition_column`'s Arrow type is day-granular. Also bounds the
-    /// partition side of [`TimestampFilterConvert::convert_window_start`].
+    /// Whether `time_partition_column`'s Arrow type is day-granular. A
+    /// [`PartitionMark`] is then never later than the start of the day read from.
     time_partition_is_day_granular: bool,
+}
+
+/// What a refresh knows about `time_partition_column` at the time it reads from:
+/// an append mark, or the start of a `refresh_data_window`.
+///
+/// A partition value is derived from the row's time and never decreases as the
+/// time advances: an hour bucket, the first day of the month, a date in a local
+/// time zone. How it is derived is not known here, so the time read from says
+/// nothing about it: `2031-05-15T10:20Z` is in the bucket `10:00`, which sorts
+/// *before* that time. Only a stored row's own partition value is a safe bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionMark {
+    /// No stored row gives a bound. The filter compares the time column alone.
+    Unbounded,
+    /// The partition value, in nanoseconds, of the newest stored row at or
+    /// before the time read from. Every later row is in that partition or a
+    /// later one.
+    ///
+    /// The filter never bounds the partition later than that time itself (the
+    /// start of its day for a day-granular partition column), so a stored value
+    /// that is ahead of its row's time cannot exclude a partition the time is in.
+    At(i128),
 }
 
 impl TimestampFilterConvert {
@@ -394,15 +543,15 @@ impl TimestampFilterConvert {
     ///
     /// Both default to `false`, which keeps
     /// [`convert_high_water_mark`](TimestampFilterConvert::convert_high_water_mark)
-    /// on strict `>` for every column; set them whenever the source Arrow
+    /// on the exact mark for every column; set them whenever the source Arrow
     /// `DataType`s are available.
     ///
     /// When two converters are used against the two sides of one high-water
     /// comparison — a source filter and a dedupe filter — they must be given the
-    /// *same* flags. Deriving them separately from each side's own schema lets the
-    /// two disagree, which widens one side only: the already-loaded rows then fall
-    /// outside the dedupe's comparison set and the re-fetched rows are appended
-    /// again on every refresh.
+    /// *same* time-column flag. Deriving it separately from each side's own schema
+    /// lets the two disagree, which widens one side only: the already-loaded rows
+    /// then fall outside the dedupe's comparison set and the re-fetched rows are
+    /// appended again on every refresh.
     #[must_use]
     pub fn with_day_granular_columns(
         mut self,
@@ -419,7 +568,7 @@ impl TimestampFilterConvert {
     /// If a partition column is configured, the result is
     /// `time_expr AND partition_expr`.
     #[must_use]
-    pub fn convert(&self, timestamp_in_nanos: u128, op: Operator) -> Expr {
+    pub fn convert(&self, timestamp_in_nanos: i128, op: Operator) -> Expr {
         let bound = Bound {
             timestamp_in_nanos,
             op,
@@ -429,90 +578,147 @@ impl TimestampFilterConvert {
 
     /// Build the `refresh_data_window` filter: rows newer than `start_in_nanos`.
     ///
-    /// The time column compares `> start` exactly. A day-granular *partition* column
-    /// instead compares `>=` against midnight of `start`'s day: each of its values
-    /// casts to midnight, so `CAST(day AS Timestamp) > start` is false for the
-    /// partition holding the window's oldest rows whenever `start` falls after
-    /// midnight — a `24h` window would then load only rows since midnight UTC
-    /// today. The time column still trims the window precisely.
+    /// The time column compares `> start` exactly. The partition column is bounded
+    /// by `partition`, never by the start: the partition that holds the window's
+    /// oldest rows begins before it (see [`PartitionMark`]), so a comparison with
+    /// the start leaves those rows out, and with a month or a year as the
+    /// partition, most of the window. A row whose partition value is NULL passes
+    /// the partition bound. Without a bound the time column alone selects the
+    /// window, and the source reads every partition.
     #[must_use]
-    pub fn convert_window_start(&self, start_in_nanos: u128) -> Expr {
-        self.convert_with_bounds(
-            Bound {
-                timestamp_in_nanos: start_in_nanos,
-                op: Operator::Gt,
-            },
-            mark_bound(
-                start_in_nanos,
-                self.time_partition_is_day_granular,
-                Operator::Gt,
-            ),
-        )
+    pub fn convert_window_start(&self, start_in_nanos: i128, partition: PartitionMark) -> Expr {
+        let time_expr = self.time_expr(Bound {
+            timestamp_in_nanos: start_in_nanos,
+            op: Operator::Gt,
+        });
+        self.and_partition_from(time_expr, start_in_nanos, partition)
     }
 
     /// Build a filter expression selecting rows *after* an append high-water mark
-    /// that was itself read out of one of these columns.
+    /// that was itself read out of the time column.
     ///
-    /// A day-granular column (`Date32`/`Date64`) is compared inclusively against the
-    /// **start of the mark's day**. Every one of its values casts to midnight, so
-    /// once any row of day *D* is loaded the mark is *D*-midnight and a strict `>`
-    /// excludes every other row of day *D* — they are skipped on each later refresh
-    /// and lost for good once the source advances past *D*. Callers must pair this
-    /// with an exact-row dedupe against the already-loaded rows, widened the same
-    /// way, so the rows that come back are dropped instead of appended twice.
-    ///
-    /// Flooring to the day is what makes a day-granular *partition* column work when
-    /// the time column itself is sub-day: the mark then carries a time of day, and
-    /// `CAST(day AS Timestamp) >= <midday>` is false for the very partition the new
-    /// rows live in. Flooring is a no-op when the mark came from a day-granular
-    /// column, since it is already midnight.
+    /// A day-granular time column (`Date32`/`Date64`) is compared inclusively
+    /// against the **start of the mark's day**. Every one of its values casts to
+    /// midnight, so once any row of day *D* is loaded the mark is *D*-midnight and
+    /// a strict `>` excludes every other row of day *D* — they are skipped on each
+    /// later refresh and lost for good once the source advances past *D*. Callers
+    /// must pair this with an exact-row dedupe against the already-loaded rows,
+    /// widened the same way, so the rows that come back are dropped instead of
+    /// appended twice. Flooring also keeps the comparison on a day boundary when an
+    /// overlap moved the mark off midnight.
     ///
     /// An ISO 8601 text column compares `>=` against the exact mark, so a row that
     /// reaches the source after a refresh at the same instant as the newest loaded
     /// row is still read; the same exact-row dedupe drops the copies already loaded.
     ///
-    /// Sub-day columns (`Time32`, `Time64`, `Timestamp`) keep the strict `>` against
-    /// the exact mark.
+    /// Sub-day columns (`Time32`, `Time64`, `Timestamp`) and epoch columns keep the
+    /// strict `>` against the exact mark.
+    ///
+    /// The partition column is bounded by `partition`, never by the mark: see
+    /// [`PartitionMark`]. A row whose partition value is NULL passes the partition
+    /// bound, so the time column alone decides for it.
     #[must_use]
-    pub fn convert_high_water_mark(&self, timestamp_in_nanos: u128) -> Expr {
-        self.convert_with_bounds(
-            high_water_mark_bound(
-                timestamp_in_nanos,
-                self.time_is_day_granular,
-                Some(&self.time_format),
-            ),
-            high_water_mark_bound(
-                timestamp_in_nanos,
-                self.time_partition_is_day_granular,
-                self.time_partition_format.as_ref(),
-            ),
-        )
+    pub fn convert_high_water_mark(
+        &self,
+        timestamp_in_nanos: i128,
+        partition: PartitionMark,
+    ) -> Expr {
+        let time_expr = self.time_expr(high_water_mark_bound(
+            timestamp_in_nanos,
+            self.time_is_day_granular,
+            Some(&self.time_format),
+        ));
+        self.and_partition_from(time_expr, timestamp_in_nanos, partition)
+    }
+
+    /// `time_expr`, with the partition column bounded by `partition` for rows read
+    /// from `timestamp_in_nanos` on: at or after the stored partition value, never
+    /// later than that time itself, and a NULL partition value passes.
+    ///
+    /// Each conjunct of the bound admits the NULL value on its own. The bound on an
+    /// ISO 8601 text column is a text comparison a source can run and a cast that
+    /// stays local: under one `OR` the two would stay local together, and the source
+    /// would read every partition.
+    fn and_partition_from(
+        &self,
+        time_expr: Expr,
+        timestamp_in_nanos: i128,
+        partition: PartitionMark,
+    ) -> Expr {
+        match (
+            partition,
+            &self.time_partition_column,
+            &self.time_partition_format,
+        ) {
+            (
+                PartitionMark::At(partition_in_nanos),
+                Some(time_partition_column),
+                Some(time_partition_format),
+            ) => {
+                let from_time = mark_bound(
+                    timestamp_in_nanos,
+                    self.time_partition_is_day_granular,
+                    Operator::GtEq,
+                );
+                let at_or_after = convert_timestamp_expr(
+                    partition_in_nanos.min(from_time.timestamp_in_nanos),
+                    time_partition_column,
+                    time_partition_format,
+                    Operator::GtEq,
+                );
+                let no_partition = ident(time_partition_column).is_null();
+                split_conjunction_owned(at_or_after)
+                    .into_iter()
+                    .map(|bound| bound.or(no_partition.clone()))
+                    .fold(time_expr, and)
+            }
+            _ => time_expr,
+        }
     }
 
     /// Build a filter expression selecting rows *at or after* a mark that is a value
-    /// incoming rows can hold, rather than one read out of these columns.
+    /// incoming rows can hold, rather than one read out of the time column.
     ///
     /// The lowest `time_column` bound of a set of source files is such a mark: a row
     /// exactly at it is among the incoming rows, so the stored rows it must be compared
-    /// with start at it, inclusive. The day-granular handling is the same as
+    /// with start at it, inclusive. A day-granular time column is floored to its day as in
     /// [`convert_high_water_mark`](TimestampFilterConvert::convert_high_water_mark).
+    /// The partition column is not compared: nothing relates its values to the mark.
     #[must_use]
-    pub fn convert_at_or_after_mark(&self, timestamp_in_nanos: u128) -> Expr {
-        self.convert_with_bounds(
-            at_or_after_mark_bound(timestamp_in_nanos, self.time_is_day_granular),
-            at_or_after_mark_bound(timestamp_in_nanos, self.time_partition_is_day_granular),
+    pub fn convert_at_or_after_mark(&self, timestamp_in_nanos: i128) -> Expr {
+        self.time_expr(at_or_after_mark_bound(
+            timestamp_in_nanos,
+            self.time_is_day_granular,
+        ))
+    }
+
+    /// Build a filter expression selecting rows *at or before* a mark, by the time
+    /// column alone.
+    ///
+    /// This is the complement of the rows a high-water mark still has to read, so
+    /// the newest row it selects is the one a [`PartitionMark`] is read from.
+    #[must_use]
+    pub fn convert_at_or_before_mark(&self, timestamp_in_nanos: i128) -> Expr {
+        self.time_expr(Bound {
+            timestamp_in_nanos,
+            op: Operator::LtEq,
+        })
+    }
+
+    /// The time column's half of a filter.
+    fn time_expr(&self, time: Bound) -> Expr {
+        convert_timestamp_expr(
+            time.timestamp_in_nanos,
+            &self.time_column,
+            &self.time_format,
+            time.op,
         )
     }
 
     /// Build the filter expression, applying a separate comparison to the time column
     /// and to the partition column.
     fn convert_with_bounds(&self, time: Bound, time_partition: Bound) -> Expr {
-        let time_expr = convert_timestamp_expr(
-            time.timestamp_in_nanos,
-            &self.time_column,
-            &self.time_format,
-            time.op,
-        );
+        let time_expr = self.time_expr(time);
         match (&self.time_partition_column, &self.time_partition_format) {
             (Some(time_partition_column), Some(time_partition_format)) => {
                 let time_partition_expr = convert_timestamp_expr(
@@ -531,31 +737,22 @@ impl TimestampFilterConvert {
 /// One column's half of a filter: the literal to compare against, and the operator.
 #[derive(Clone, Copy)]
 struct Bound {
-    timestamp_in_nanos: u128,
+    timestamp_in_nanos: i128,
     op: Operator,
 }
 
 /// Nanoseconds in a UTC day. Arrow dates carry no leap seconds, so this is exact.
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 /// Round a mark down to midnight UTC of its own day.
 ///
-/// Done in **signed** space. A mark taken from an Arrow timestamp arrives here as
-/// `i64 as u128`, so a pre-1970 value is a wrapped two's-complement number — it is only
-/// meaningful again after the `as i64` that builds the literal. Flooring the wrapped
-/// value with an unsigned modulo would produce a bound unrelated to the mark's day
-/// (`1969-12-31T23:00Z` floors to some instant late on the 30th), and the day's own
-/// partition would then fail its predicate. `rem_euclid` is never negative, so
-/// subtracting it always rounds toward negative infinity.
-/// `saturating_sub` because the plain subtraction underflows near `i64::MIN`: `rem_euclid`
-/// is non-negative, so subtracting it from a mark within one day of the floor of the range
-/// would panic in debug and wrap in release. Saturating clamps the bound to `i64::MIN`,
-/// which for an inclusive `>=` comparison simply admits everything — safe, and the mark
-/// would have to sit before 1678 to get there at all.
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn floor_to_day(timestamp_in_nanos: u128) -> u128 {
-    let signed = timestamp_in_nanos as i64;
-    signed.saturating_sub(signed.rem_euclid(NANOS_PER_DAY)) as u128
+/// `rem_euclid` is never negative, so subtracting it rounds toward negative
+/// infinity: `1969-12-31T23:00Z` floors to midnight on the 31st, not to the epoch.
+/// The subtraction saturates, and the literal built from the result saturates to
+/// the range of an Arrow timestamp, so a mark within a day of the bottom of that
+/// range gives an inclusive bound that admits every row.
+fn floor_to_day(timestamp_in_nanos: i128) -> i128 {
+    timestamp_in_nanos.saturating_sub(timestamp_in_nanos.rem_euclid(NANOS_PER_DAY))
 }
 
 /// The comparison a high-water mark implies for one column of `format`.
@@ -565,7 +762,7 @@ fn floor_to_day(timestamp_in_nanos: u128) -> u128 {
 /// mark itself. See
 /// [`convert_high_water_mark`](TimestampFilterConvert::convert_high_water_mark).
 fn high_water_mark_bound(
-    timestamp_in_nanos: u128,
+    timestamp_in_nanos: i128,
     is_day_granular: bool,
     format: Option<&TimestampFormat>,
 ) -> Bound {
@@ -580,13 +777,13 @@ fn high_water_mark_bound(
 /// The comparison an inclusive mark implies for one column: `>=` the mark, floored to
 /// midnight for a day-granular column. See
 /// [`convert_at_or_after_mark`](TimestampFilterConvert::convert_at_or_after_mark).
-fn at_or_after_mark_bound(timestamp_in_nanos: u128, is_day_granular: bool) -> Bound {
+fn at_or_after_mark_bound(timestamp_in_nanos: i128, is_day_granular: bool) -> Bound {
     mark_bound(timestamp_in_nanos, is_day_granular, Operator::GtEq)
 }
 
 /// A day-granular column compares `>=` against midnight of the mark's day; any other
 /// column compares with `exact_op` against the mark itself.
-fn mark_bound(timestamp_in_nanos: u128, is_day_granular: bool, exact_op: Operator) -> Bound {
+fn mark_bound(timestamp_in_nanos: i128, is_day_granular: bool, exact_op: Operator) -> Bound {
     if is_day_granular {
         Bound {
             timestamp_in_nanos: floor_to_day(timestamp_in_nanos),
@@ -628,20 +825,22 @@ pub fn nanos_to_iso8601_string(nanos: u128) -> String {
     datetime.format("%Y-%m-%dT%H:%M:%S%.9f").to_string()
 }
 
-/// Parse an ISO 8601 string back to nanoseconds since Unix epoch.
+/// Parse an ISO 8601 string back to nanoseconds since Unix epoch, negative for a
+/// time before 1970.
 ///
 /// Tries RFC 3339 first, then `%Y-%m-%dT%H:%M:%S%.f` (no timezone).
-#[expect(clippy::cast_sign_loss)]
 #[must_use]
-pub fn parse_iso8601_to_nanos(s: &str) -> Option<u128> {
+pub fn parse_iso8601_to_nanos(s: &str) -> Option<i128> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.timestamp_nanos_opt()? as u128);
+        return Some(i128::from(dt.timestamp_nanos_opt()?));
     }
     if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(dt.and_utc().timestamp_nanos_opt()? as u128);
+        return Some(i128::from(dt.and_utc().timestamp_nanos_opt()?));
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_nanos_opt()? as u128);
+        return Some(i128::from(
+            date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_nanos_opt()?,
+        ));
     }
     // ISO 8601 basic (compact) spellings, read as the extended spelling they name.
     let extended = iso8601_extended_spelling_str(s);
@@ -716,7 +915,7 @@ mod tests {
     fn test_convert(
         data_type: &DataType,
         unix_scale: Option<u128>,
-        timestamp: u128,
+        timestamp: i128,
         expected: &str,
     ) {
         let format =
@@ -735,7 +934,7 @@ mod tests {
             &DataType::Int64,
             Some(1_000_000),
             1_620_000_000_000_000_000,
-            "timestamp > UInt64(1620000000000)",
+            "timestamp > Int64(1620000000000)",
         );
     }
 
@@ -783,7 +982,7 @@ mod tests {
             &DataType::Int64,
             Some(1_000_000_000),
             1_620_000_000_000_000_000,
-            "timestamp > UInt64(1620000000)",
+            "timestamp > Int64(1620000000)",
         );
     }
 
@@ -882,7 +1081,7 @@ mod tests {
         let result = converter.convert(1_620_000_000_000_000_000, Operator::Gt);
         assert_eq!(
             result.to_string(),
-            "timestamp > UInt64(1620000000000) AND partition_ts > UInt64(1620000000000)",
+            "timestamp > Int64(1620000000000) AND partition_ts > Int64(1620000000000)",
         );
     }
 
@@ -904,14 +1103,14 @@ mod tests {
         let result = converter.convert(1_620_000_000_000_000_000, Operator::Gt);
         assert_eq!(
             result.to_string(),
-            "timestamp > UInt64(1620000000000) AND CAST(partition_ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
+            "timestamp > Int64(1620000000000) AND CAST(partition_ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
         );
     }
 
     /// 2021-05-03T00:00:00Z, the instant the other tests in this module use.
-    const TS_NANOS: u128 = 1_620_000_000_000_000_000;
+    const TS_NANOS: i128 = 1_620_000_000_000_000_000;
     /// 2021-05-03T12:00:00Z — the same day, but with a time of day.
-    const TS_MIDDAY_NANOS: u128 = 1_620_043_200_000_000_000;
+    const TS_MIDDAY_NANOS: i128 = 1_620_043_200_000_000_000;
     /// Expected high-water-mark filter for a day-granular column named `ts`.
     const TS_INCLUSIVE: &str =
         "CAST(ts AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None)";
@@ -928,7 +1127,9 @@ mod tests {
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None)
             .with_day_granular_columns(is_day_granular(data_type), false);
         without_iso8601_rewrite(
-            &converter.convert_high_water_mark(TS_NANOS).to_string(),
+            &converter
+                .convert_high_water_mark(TS_NANOS, PartitionMark::Unbounded)
+                .to_string(),
             &["ts"],
         )
     }
@@ -987,7 +1188,7 @@ mod tests {
         ];
         let format = data_type_to_timestamp_format(&DataType::Utf8, None).expect("resolves");
         let mark = TimestampFilterConvert::new("ts".to_string(), format, None, None)
-            .convert_high_water_mark(TS_NANOS);
+            .convert_high_water_mark(TS_NANOS, PartitionMark::Unbounded);
         assert_eq!(
             surviving_iso_rows(&DataType::Utf8, &values, &mark),
             vec![
@@ -1005,7 +1206,9 @@ mod tests {
         let format = data_type_to_timestamp_format(&DataType::Date32, None).expect("resolves");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None);
         assert_eq!(
-            converter.convert_high_water_mark(TS_NANOS).to_string(),
+            converter
+                .convert_high_water_mark(TS_NANOS, PartitionMark::Unbounded)
+                .to_string(),
             TS_STRICT,
         );
     }
@@ -1028,41 +1231,266 @@ mod tests {
     }
 
     #[test]
-    fn test_high_water_mark_widens_a_day_partition_independently() {
-        // A sub-day time column partitioned by day: the partition predicate is ANDed on,
-        // so leaving it strict would exclude the whole current-day partition and stall
-        // the append just as surely as a day-granular time column would.
+    fn test_high_water_mark_bounds_the_partition_by_the_stored_partition_value() {
+        // A sub-day time column partitioned by day, with the mark at midday
+        // (2021-05-03T12:00Z). The partition bound is the stored row's own partition
+        // value, midnight of that day: `CAST(day) >= <midday>` is false for the
+        // partition the new rows are in. A NULL partition value passes, so the time
+        // column alone decides for that row.
         assert_eq!(
             sub_day_time_with_day_partition()
-                .convert_high_water_mark(TS_NANOS)
+                .convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::At(TS_NANOS))
                 .to_string(),
-            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None) AND CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None)",
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None) OR day IS NULL)",
         );
     }
 
     #[test]
-    fn test_high_water_mark_floors_a_day_partition_to_midnight() {
-        // The regression `>=` alone does not fix: with a sub-day time column the mark
-        // carries a time of day, and every `day` value casts to midnight — so
-        // `CAST(day) >= <midday>` is false for the partition the new rows are in and the
-        // whole current day stays excluded. The partition literal has to be floored to
-        // the start of the mark's day. Not `>=` at midday: 2021-05-03T12:00Z.
+    fn test_high_water_mark_bounds_a_partition_that_sorts_before_the_mark() {
+        // The first day of the month as the partition of a mark on the third: the
+        // bound is the first, which a bound taken from the mark's own day excludes.
+        const MONTH_START: i128 = 1_619_827_200_000_000_000; // 2021-05-01T00:00:00Z
         assert_eq!(
             sub_day_time_with_day_partition()
-                .convert_high_water_mark(TS_MIDDAY_NANOS)
+                .convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::At(MONTH_START))
                 .to_string(),
-            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None) AND CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None)",
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619827200000000000, None) OR day IS NULL)",
+        );
+    }
+
+    #[test]
+    fn test_high_water_mark_never_bounds_the_partition_after_the_mark() {
+        // A stored partition value a day ahead of its row's time: the bound stays at
+        // the start of the mark's own day, where it was without a stored value.
+        const NEXT_DAY: i128 = TS_NANOS + 86_400_000_000_000;
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::At(NEXT_DAY))
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None) OR day IS NULL)",
+        );
+    }
+
+    #[test]
+    fn test_high_water_mark_without_a_partition_value_compares_the_time_column_alone() {
+        // No stored row gives a partition value, so nothing may be assumed about how
+        // the partition column relates to the mark.
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::Unbounded)
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None)",
+        );
+    }
+
+    #[test]
+    fn test_at_or_after_mark_compares_the_time_column_alone() {
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_at_or_after_mark(TS_MIDDAY_NANOS)
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) >= TimestampNanosecond(1620043200000000000, None)",
+        );
+    }
+
+    #[test]
+    fn test_at_or_before_mark_compares_the_time_column_alone() {
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_at_or_before_mark(TS_MIDDAY_NANOS)
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) <= TimestampNanosecond(1620043200000000000, None)",
+        );
+    }
+
+    #[test]
+    fn test_unix_bound_before_1970_is_a_signed_literal_rounded_down() {
+        let format =
+            data_type_to_timestamp_format(&DataType::Int64, Some(1_000_000)).expect("resolves");
+        let converter = TimestampFilterConvert::new("ms".to_string(), format, None, None);
+        // -1.5 ms is inside millisecond -2, so every value above the bound is -1 or later.
+        assert_eq!(
+            converter.convert(-1_500_000, Operator::Gt).to_string(),
+            "ms > Int64(-2)"
+        );
+        // One hour before 1970.
+        assert_eq!(
+            converter
+                .convert(-3_600_000_000_000, Operator::Lt)
+                .to_string(),
+            "ms < Int64(-3600000)"
+        );
+        assert_eq!(
+            converter.convert(0, Operator::Gt).to_string(),
+            "ms > Int64(0)"
+        );
+    }
+
+    #[test]
+    fn test_unix_bound_between_two_units_selects_the_rows_the_bound_selects() {
+        // 10.25 s on a whole-second column: the rows at or after it start at 11, and
+        // the rows before it end at 10.
+        let between = 10_250_000_000;
+        for (op, expected) in [
+            (Operator::Gt, "secs > Int64(10)"),
+            (Operator::GtEq, "secs >= Int64(11)"),
+            (Operator::Lt, "secs < Int64(11)"),
+            (Operator::LtEq, "secs <= Int64(10)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&DataType::Int64, between, op),
+                expected
+            );
+        }
+        // The same before 1970: -1.5 s is between -2 and -1.
+        let between = -1_500_000_000;
+        for (op, expected) in [
+            (Operator::Gt, "secs > Int64(-2)"),
+            (Operator::GtEq, "secs >= Int64(-1)"),
+            (Operator::Lt, "secs < Int64(-1)"),
+            (Operator::LtEq, "secs <= Int64(-2)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&DataType::Int64, between, op),
+                expected
+            );
+        }
+        // A whole bound is itself, and a bound between the last value of the type
+        // and the next unit still has one answer for every row.
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int64, 10_000_000_000, Operator::GtEq),
+            "secs >= Int64(10)"
+        );
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int8, 127_250_000_000, Operator::GtEq),
+            "secs > Int8(127)"
+        );
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int8, 127_250_000_000, Operator::Lt),
+            "secs <= Int8(127)"
+        );
+        // A float column can hold 10.5, so it is compared with the unit below.
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Float64, between, Operator::GtEq),
+            "secs >= Float64(-2)"
+        );
+    }
+
+    #[test]
+    fn test_unix_literal_of_a_float_column_never_rounds_up() {
+        // A 32-bit float holds every 128th second near 1.7e9: 1699999999 is nearer
+        // 1700000000 than 1699999872, and `secs > 1700000000` would skip a row at
+        // 1700000000 that the bound selects.
+        let format = data_type_to_timestamp_format(&DataType::Float32, Some(1_000_000_000))
+            .expect("resolves");
+        let converter = TimestampFilterConvert::new("secs".to_string(), format, None, None);
+        let above = |seconds: f32| {
+            binary_expr(
+                ident("secs"),
+                Operator::Gt,
+                Expr::Literal(ScalarValue::Float32(Some(seconds)), None),
+            )
+        };
+        assert_eq!(
+            converter.convert(1_699_999_999_000_000_000, Operator::Gt),
+            above(1_699_999_872.0)
+        );
+        assert_eq!(
+            converter.convert(1_700_000_000_000_000_000, Operator::Gt),
+            above(1_700_000_000.0)
+        );
+    }
+
+    /// The comparison `convert` builds for a seconds column of `data_type`.
+    fn unix_seconds_comparison(data_type: &DataType, nanos: i128, op: Operator) -> String {
+        let format =
+            data_type_to_timestamp_format(data_type, Some(1_000_000_000)).expect("resolves");
+        TimestampFilterConvert::new("secs".to_string(), format, None, None)
+            .convert(nanos, op)
+            .to_string()
+    }
+
+    #[test]
+    fn test_unix_literal_takes_the_type_of_its_column() {
+        // 2021-05-03T00:00:00Z. An engine that does not coerce refuses a comparison
+        // between a column and a literal of another type.
+        for (data_type, expected) in [
+            (DataType::Int32, "secs < Int32(1620000000)"),
+            (DataType::Int64, "secs < Int64(1620000000)"),
+            (DataType::UInt32, "secs < UInt32(1620000000)"),
+            (DataType::UInt64, "secs < UInt64(1620000000)"),
+            (DataType::Float32, "secs < Float32(1620000000)"),
+            (DataType::Float64, "secs < Float64(1620000000)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&data_type, TS_NANOS, Operator::Lt),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_unix_bound_outside_the_column_type_keeps_its_answer() {
+        // One second before 1970 on an unsigned column: every row is after it, and
+        // none is before it.
+        let before_1970 = -1_000_000_000;
+        for (op, expected) in [
+            (Operator::Gt, "secs >= UInt64(0)"),
+            (Operator::GtEq, "secs >= UInt64(0)"),
+            (Operator::Lt, "secs < UInt64(0)"),
+            (Operator::LtEq, "secs < UInt64(0)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&DataType::UInt64, before_1970, op),
+                expected
+            );
+        }
+        // 2100-01-01T00:00:00Z on a 32-bit seconds column, which ends in 2038: no
+        // row is after it, and every row is before it.
+        let year_2100 = 4_102_444_800_000_000_000;
+        for (op, expected) in [
+            (Operator::Gt, "secs > Int32(2147483647)"),
+            (Operator::GtEq, "secs > Int32(2147483647)"),
+            (Operator::Lt, "secs <= Int32(2147483647)"),
+            (Operator::LtEq, "secs <= Int32(2147483647)"),
+        ] {
+            assert_eq!(
+                unix_seconds_comparison(&DataType::Int32, year_2100, op),
+                expected
+            );
+        }
+        // The same holds at the ends of the widest signed type.
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int64, i128::MIN, Operator::Gt),
+            "secs >= Int64(-9223372036854775808)"
+        );
+        assert_eq!(
+            unix_seconds_comparison(&DataType::Int64, i128::MAX, Operator::Lt),
+            "secs <= Int64(9223372036854775807)"
+        );
+    }
+
+    #[test]
+    fn test_timestamp_bound_outside_the_nanosecond_range_saturates() {
+        // A year-3000 mark read from a `Timestamp(s)` column is past the last
+        // nanosecond timestamp (2262); wrapping it would give a bound in the past.
+        let format =
+            data_type_to_timestamp_format(&DataType::Timestamp(TimeUnit::Second, None), None)
+                .expect("resolves");
+        let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None);
+        assert_eq!(
+            converter
+                .convert(32_503_680_000_000_000_000_000, Operator::Gt)
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(9223372036854775807, None)"
         );
     }
 
     #[test]
     fn test_high_water_mark_floors_a_pre_1970_mark_in_signed_space() {
-        // 1969-12-31T23:00:00Z as the runtime delivers it: the mark is an `i64` epoch
-        // value widened with `as u128`, so a negative one arrives two's-complement
-        // wrapped and only means anything again after the `as i64` that builds the
-        // literal. Flooring the wrapped value with an unsigned modulo would land on an
-        // unrelated instant, and the mark's own day would fail its partition predicate.
-        let mark = u128::MAX - 3_600_000_000_000 + 1;
+        // 1969-12-31T23:00:00Z, one hour before the epoch. Rounding toward zero would
+        // floor it to the epoch itself, a day the mark is not in.
+        let mark = -3_600_000_000_000_i128;
 
         let format =
             data_type_to_timestamp_format(&DataType::Date32, None).expect("format resolves");
@@ -1071,18 +1499,19 @@ mod tests {
 
         // Midnight on 1969-12-31 — not some instant on the 30th.
         assert_eq!(
-            converter.convert_high_water_mark(mark).to_string(),
+            converter
+                .convert_high_water_mark(mark, PartitionMark::Unbounded)
+                .to_string(),
             "CAST(ts AS Timestamp(ns)) >= TimestampNanosecond(-86400000000000, None)",
         );
     }
 
     #[test]
     fn test_high_water_mark_floors_an_extreme_negative_mark_without_underflowing() {
-        // The two's-complement wrap of i64::MIN, written without a signed cast: the floor of
-        // a mark this low is less than i64::MIN, so subtracting the remainder outright would
-        // panic in debug and wrap in release. It saturates instead, and an inclusive bound at
-        // the bottom of the range simply admits every row.
-        let mark = u128::MAX - (1u128 << 63) + 1;
+        // The floor of a mark this low is before the first nanosecond timestamp. The
+        // literal saturates to that timestamp, and an inclusive bound at the bottom of
+        // the range admits every row.
+        let mark = i128::from(i64::MIN);
 
         let format =
             data_type_to_timestamp_format(&DataType::Date32, None).expect("format resolves");
@@ -1090,7 +1519,9 @@ mod tests {
             .with_day_granular_columns(true, false);
 
         assert_eq!(
-            converter.convert_high_water_mark(mark).to_string(),
+            converter
+                .convert_high_water_mark(mark, PartitionMark::Unbounded)
+                .to_string(),
             "CAST(ts AS Timestamp(ns)) >= TimestampNanosecond(-9223372036854775808, None)",
         );
     }
@@ -1108,7 +1539,7 @@ mod tests {
 
         assert_eq!(
             converter
-                .convert_high_water_mark(TS_MIDDAY_NANOS)
+                .convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::Unbounded)
                 .to_string(),
             TS_INCLUSIVE,
         );
@@ -1302,35 +1733,86 @@ mod tests {
         );
     }
 
+    /// `refresh_data_window: 24h` before 2021-05-03T12:00Z is 2021-05-02T12:00Z
+    /// (1619956800 s). The partition that holds the window's oldest rows starts
+    /// before the window does, by a length nothing here knows, so the start
+    /// itself never bounds the partition column.
     #[test]
-    fn window_start_floors_a_day_partition_and_keeps_the_time_column_exact() {
-        // refresh_data_window: 24h before 2021-05-03T12:00Z is 2021-05-02T12:00Z. The
-        // `day` partition holding the window's oldest rows is 2021-05-02, which casts to
-        // midnight — `> 12:00` would exclude it and leave only today's partition.
+    fn window_start_without_a_stored_partition_value_compares_the_time_column_alone() {
         let window_start = TS_MIDDAY_NANOS - 86_400_000_000_000;
         assert_eq!(
             sub_day_time_with_day_partition()
-                .convert_window_start(window_start)
+                .convert_window_start(window_start, PartitionMark::Unbounded)
                 .to_string(),
-            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None) AND CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619913600000000000, None)",
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None)",
+        );
+    }
+
+    /// The text half of an ISO 8601 partition bound stays a conjunct of its own,
+    /// with no cast in it, so a source can still evaluate it.
+    #[test]
+    fn an_iso_text_partition_bound_keeps_a_conjunct_a_source_can_run() {
+        let time_format =
+            data_type_to_timestamp_format(&DataType::Timestamp(TimeUnit::Nanosecond, None), None)
+                .expect("time format resolves");
+        let partition_format =
+            data_type_to_timestamp_format(&DataType::Utf8, None).expect("text format resolves");
+        let converter = TimestampFilterConvert::new(
+            "ts".to_string(),
+            time_format,
+            Some("day_text".to_string()),
+            Some(partition_format),
+        );
+        // The mark is 2021-05-03T12:00Z; the newest stored row at or before it is in
+        // the partition '2021-05-03'.
+        let conjuncts: Vec<String> = split_conjunction_owned(
+            converter.convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::At(TS_NANOS)),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let [time, text_bound, instant_bound] = conjuncts.as_slice() else {
+            panic!("expected the time bound and two partition bounds, got {conjuncts:?}");
+        };
+        assert_eq!(
+            time,
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None)"
+        );
+        // A day of slack for a value written with an offset: the text bound is a
+        // superset of the rows the instant bound selects.
+        assert_eq!(
+            text_bound,
+            "day_text >= Utf8(\"2021-05-02\") OR day_text IS NULL"
+        );
+        assert!(
+            instant_bound.starts_with("CAST(regexp_replace(")
+                && instant_bound.ends_with(
+                    " AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None) OR day_text IS NULL"
+                ),
+            "{instant_bound}"
         );
     }
 
     #[test]
-    fn window_start_leaves_a_sub_day_partition_strict() {
-        let format =
-            data_type_to_timestamp_format(&DataType::Timestamp(TimeUnit::Nanosecond, None), None)
-                .expect("resolves");
-        let converter = TimestampFilterConvert::new(
-            "ts".to_string(),
-            format.clone(),
-            Some("hour".to_string()),
-            Some(format),
-        )
-        .with_day_granular_columns(false, false);
+    fn window_start_bounds_the_partition_by_the_stored_value_and_admits_a_null_one() {
+        let window_start = TS_MIDDAY_NANOS - 86_400_000_000_000;
+        // The newest stored row at or before the start is in the partition of
+        // 2021-05-01 (1619827200 s): the first day of its month, say.
+        let stored = 1_619_827_200_000_000_000;
         assert_eq!(
-            converter.convert_window_start(TS_MIDDAY_NANOS).to_string(),
-            converter.convert(TS_MIDDAY_NANOS, Operator::Gt).to_string(),
+            sub_day_time_with_day_partition()
+                .convert_window_start(window_start, PartitionMark::At(stored))
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619827200000000000, None) OR day IS NULL)",
+        );
+        // A stored value ahead of the start's own day (a date east of UTC) is capped
+        // at that day, 2021-05-02 (1619913600 s).
+        let ahead = 1_620_000_000_000_000_000;
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_window_start(window_start, PartitionMark::At(ahead))
+                .to_string(),
+            "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1619956800000000000, None) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1619913600000000000, None) OR day IS NULL)",
         );
     }
 
@@ -1394,7 +1876,10 @@ mod tests {
         let original: u128 = 1_706_215_421_123_456_789;
         let iso = nanos_to_iso8601_string(original);
         let parsed = parse_iso8601_to_nanos(&iso).expect("roundtrip should succeed");
-        assert_eq!(original, parsed);
+        assert_eq!(
+            i128::try_from(original).expect("the instant fits a signed value"),
+            parsed
+        );
     }
 
     /// Basic (compact) ISO 8601 spellings name the same instant as their extended

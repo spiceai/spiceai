@@ -3773,10 +3773,14 @@ impl CayenneAccelerator {
 
         let retention_seconds = retention_duration.as_secs();
 
-        let builder =
-            cayenne::TimeRetentionFilterBuilder::try_new(time_column, retention_seconds, schema)
-                .boxed()
-                .context(AccelerationCreationFailedSnafu)?;
+        let builder = cayenne::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            time_column,
+            retention_seconds,
+            schema,
+            source.unix_timestamp_scale(),
+        )
+        .boxed()
+        .context(AccelerationCreationFailedSnafu)?;
 
         tracing::debug!(
             dataset = %source.name(),

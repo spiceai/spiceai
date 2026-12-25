@@ -110,6 +110,7 @@ use tokio::{
 };
 use tracing::{Instrument, Span};
 use util::fibonacci_backoff::FibonacciBackoffBuilder;
+use util::timestamp_filter::PartitionMark;
 use util::timestamp_filter::data_type_to_timestamp_format;
 use util::timestamp_filter::is_day_granular;
 use util::{RetryError, retry};
@@ -126,13 +127,13 @@ mod source_schema;
 pub use source_schema::SourceSchemaEvolution;
 
 /// The largest UTC offset a time may carry (+14:00), in nanoseconds.
-const MAX_UTC_OFFSET_NANOS: u128 = 14 * 3_600 * 1_000_000_000;
+const MAX_UTC_OFFSET_NANOS: i128 = 14 * 3_600 * 1_000_000_000;
 
 // Reuse the single shared schema-evolution instrument rather than registering a
 // same-named counter under a second meter.
 use runtime_component::schema_evolution::SCHEMA_EVOLUTION_FAILED;
 
-const NANOS_TO_MILLIS: u128 = 1_000_000;
+const NANOS_TO_MILLIS: i128 = 1_000_000;
 
 // Callback which is called after each batch of streaming data is processed by the `RefreshTask`.
 type StreamBatchProcessCallback =
@@ -743,35 +744,52 @@ enum StoredRowsFrom {
     /// acceleration has none.
     None,
     /// The stored rows from the high-water mark the source filter used, compared the
-    /// way that filter compares (`convert_high_water_mark`).
-    AfterMark(u128),
+    /// way that filter compares the time column (`convert_high_water_mark`).
+    AfterMark(i128),
     /// The stored rows at or after the lowest time the incoming rows can hold.
-    AtOrAfter(u128),
+    AtOrAfter(i128),
     /// Every stored row, when no mark is safe.
     All,
 }
 
 impl StoredRowsFrom {
     /// The high-water mark an append read from the acceleration, when it has one.
-    fn from_mark(mark: Option<u128>) -> Self {
+    fn from_mark(mark: Option<i128>) -> Self {
         mark.map_or(Self::None, Self::AfterMark)
     }
 
     fn from_seed(seed: SeedMark) -> Self {
         match seed {
-            SeedMark::Lowest(nanos) => Self::AtOrAfter(nanos),
+            // A lowest time past the signed range is the highest possible mark, which
+            // compares no stored row.
+            SeedMark::Lowest(nanos) => Self::AtOrAfter(i128::try_from(nanos).unwrap_or(i128::MAX)),
             SeedMark::AllStoredRows(_) => Self::All,
         }
     }
 
     /// The filter selecting the stored rows to compare, or `None` for all of them.
+    ///
+    /// The stored rows are selected by the time column alone. The source filter also
+    /// bounds the partition column, which only narrows what it reads: every row it
+    /// brings back passes the time comparison, so its stored copy is selected here.
     fn filter(self, converter: &TimestampFilterConvert) -> Option<Expr> {
         match self {
             Self::None | Self::All => None,
-            Self::AfterMark(mark) => Some(converter.convert_high_water_mark(mark)),
+            Self::AfterMark(mark) => {
+                Some(converter.convert_high_water_mark(mark, PartitionMark::Unbounded))
+            }
             Self::AtOrAfter(mark) => Some(converter.convert_at_or_after_mark(mark)),
         }
     }
+}
+
+/// Where a time-filtered append resumes reading its source.
+#[derive(Debug, Clone, Copy)]
+struct AppendMark {
+    /// The high-water mark of the time column, in nanoseconds since 1970.
+    time: i128,
+    /// What the stored rows say about `time_partition_column` at that mark.
+    partition: PartitionMark,
 }
 
 /// What an append refresh read.
@@ -1249,7 +1267,7 @@ impl RefreshTask {
     async fn get_max_timestamp_before_refresh(&self, refresh: &Refresh) -> Option<i64> {
         if refresh.time_column.is_some() {
             match self.timestamp_nanos_for_append_query(refresh).await {
-                Ok(Some(time_nanos)) => i64::try_from(time_nanos / NANOS_TO_MILLIS).ok(),
+                Ok(Some(time_nanos)) => i64::try_from(time_nanos.div_euclid(NANOS_TO_MILLIS)).ok(),
                 Ok(None) => None,
                 Err(e) => {
                     if !self.runtime_status.is_shutdown() {
@@ -1596,9 +1614,13 @@ impl RefreshTask {
     pub async fn get_full_or_incremental_append_update(
         &self,
         refresh: &Refresh,
-        overwrite_timestamp_in_nano: Option<u128>,
+        overwrite_timestamp_in_nano: Option<i128>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
-        self.get_full_or_incremental_append_update_from(refresh, overwrite_timestamp_in_nano, None)
+        let mark = overwrite_timestamp_in_nano.map(|time| AppendMark {
+            time,
+            partition: PartitionMark::Unbounded,
+        });
+        self.get_full_or_incremental_append_update_from(refresh, mark, None)
             .await
     }
 
@@ -1608,7 +1630,7 @@ impl RefreshTask {
     async fn get_full_or_incremental_append_update_from(
         &self,
         refresh: &Refresh,
-        overwrite_timestamp_in_nano: Option<u128>,
+        mark: Option<AppendMark>,
         source: Option<Arc<dyn TableProvider>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
@@ -1629,18 +1651,32 @@ impl RefreshTask {
         let refresh = refresh.clone();
         let mut filters = vec![];
         if let Some(converter) = filter_converter.as_ref() {
-            if let Some(timestamp) = overwrite_timestamp_in_nano {
+            if let Some(mark) = mark {
                 // A high-water mark read back out of the accelerator: compare
                 // inclusively on a day-granular time column, whose values all cast
                 // to midnight, and let `except_existing_records_from` drop the
-                // already-loaded rows it brings back (#12492).
-                filters.push(converter.convert_high_water_mark(timestamp));
+                // already-loaded rows it brings back (#12492). The partition column
+                // is bounded by a stored row's partition value, never by the mark.
+                filters.push(converter.convert_high_water_mark(mark.time, mark.partition));
             } else if let Some(period) = refresh.period {
-                filters.push(window_filter(
-                    converter,
-                    get_timestamp(SystemTime::now() - period),
-                    &refresh,
-                ));
+                // The window's start says nothing about the partition its oldest
+                // rows are in. A row already stored at or before the start does.
+                // The load itself needs no stored row: when they cannot be read,
+                // the time column alone bounds it, which reads more of the source
+                // and never fewer rows.
+                let start = get_timestamp(SystemTime::now() - period);
+                let partition = self
+                    .partition_mark(&refresh, start)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::debug!(
+                            "The refresh of {} {} reads its source without a bound on its partition column, because its stored rows could not be read: {e}",
+                            self.component_type(),
+                            self.dataset_name,
+                        );
+                        PartitionMark::Unbounded
+                    });
+                filters.push(window_filter(converter, start, partition, &refresh));
             }
         }
 
@@ -1943,8 +1979,33 @@ impl RefreshTask {
                     timestamp
                 );
 
+                let mark = match timestamp {
+                    Some(time) => Some(AppendMark {
+                        time,
+                        partition: self
+                            .partition_mark(refresh, time)
+                            .await
+                            .map_err(RetryError::permanent)?,
+                    }),
+                    None => None,
+                };
+                // Without a mark no stored row has a time: the acceleration is empty,
+                // or every stored time is NULL. Those rows are compared in full, or
+                // each refresh would append the source's rows again.
+                let stored_from = match StoredRowsFrom::from_mark(timestamp) {
+                    StoredRowsFrom::None
+                        if self
+                            .acceleration_has_rows()
+                            .await
+                            .map_err(RetryError::permanent)? =>
+                    {
+                        StoredRowsFrom::All
+                    }
+                    other => other,
+                };
+
                 match self
-                    .get_full_or_incremental_append_update_from(refresh, timestamp, source)
+                    .get_full_or_incremental_append_update_from(refresh, mark, source)
                     .await
                 {
                     // Ordering versions by time replaces the exact-row dedupe: it is
@@ -1955,21 +2016,12 @@ impl RefreshTask {
                         if refresh.versions_by_time.is_some()
                             && self.version_ordering(refresh).is_some() =>
                     {
-                        self.select_latest_by_time(
-                            refresh,
-                            data,
-                            StoredRowsFrom::from_mark(timestamp),
-                        )
-                        .await
+                        self.select_latest_by_time(refresh, data, stored_from).await
                     }
                     // Reuse `timestamp`: the dedupe must compare against the same mark the
                     // source filter just used, not a freshly read one (#12492).
                     Ok(data) => match self
-                        .except_existing_records_from(
-                            refresh,
-                            data,
-                            StoredRowsFrom::from_mark(timestamp),
-                        )
+                        .except_existing_records_from(refresh, data, stored_from)
                         .await
                     {
                         Ok(data) => Ok(data),
@@ -3218,11 +3270,111 @@ impl RefreshTask {
         Ok(existing_records)
     }
 
-    #[expect(clippy::cast_sign_loss)]
+    /// Whether the acceleration stores any row.
+    async fn acceleration_has_rows(&self) -> super::Result<bool> {
+        let ctx = Self::create_refresh_df_context(
+            self.source_provider().await,
+            &self.dataset_name,
+            &self.accelerator,
+            self.disable_federation,
+            self.io_runtime.clone(),
+        )
+        .await;
+        let first_row = accelerator_df(&Arc::clone(&self.accelerator), &ctx)
+            .and_then(|df| df.limit(0, Some(1)))
+            .map_err(find_datafusion_root)
+            .context(super::UnableToScanTableProviderSnafu)?
+            .collect()
+            .await
+            .map_err(find_datafusion_root)
+            .context(super::UnableToScanTableProviderSnafu)?;
+        Ok(first_row.iter().any(|batch| batch.num_rows() > 0))
+    }
+
+    /// What the stored rows say about `time_partition_column` at `mark`: the partition
+    /// value of the newest stored row at or before it.
+    ///
+    /// A partition value never decreases as the time advances, so every row after the
+    /// mark is in that partition or a later one. Anything short of such a value leaves
+    /// the partition unbounded, which reads more of the source and never fewer rows:
+    /// no partition column, no stored row at or before the mark, a NULL partition
+    /// value, or one that is not a time Spice can compare.
+    async fn partition_mark(&self, refresh: &Refresh, mark: i128) -> super::Result<PartitionMark> {
+        let (Some(time_column), Some(partition_column)) = (
+            refresh.time_column.as_deref(),
+            refresh.time_partition_column.as_deref(),
+        ) else {
+            return Ok(PartitionMark::Unbounded);
+        };
+        if self
+            .accelerator
+            .schema()
+            .column_with_name(partition_column)
+            .is_none()
+        {
+            return Ok(PartitionMark::Unbounded);
+        }
+        let Some(converter) = self.get_accelerator_filter_converter(refresh) else {
+            return Ok(PartitionMark::Unbounded);
+        };
+
+        let ctx = Self::create_refresh_df_context(
+            self.source_provider().await,
+            &self.dataset_name,
+            &self.accelerator,
+            self.disable_federation,
+            self.io_runtime.clone(),
+        )
+        .await;
+        // Sorted on the raw columns, as `max_timestamp_df` sorts its own. Among rows
+        // at one time the lowest partition value is the safe bound.
+        let newest = accelerator_df(&Arc::clone(&self.accelerator), &ctx)
+            .and_then(|df| df.filter(converter.convert_at_or_before_mark(mark)))
+            .and_then(|df| {
+                df.select(vec![
+                    ident(time_column).alias("t"),
+                    ident(partition_column).alias("p"),
+                ])
+            })
+            .and_then(|df| {
+                df.sort(vec![
+                    col("t").sort(false, false),
+                    col("p").sort(true, false),
+                ])
+            })
+            .and_then(|df| df.limit(0, Some(1)))
+            .map_err(find_datafusion_root)
+            .context(super::UnableToScanTableProviderSnafu)?
+            .collect()
+            .await
+            .map_err(find_datafusion_root)
+            .context(super::FailedToQueryLatestTimestampSnafu)?;
+        let Some(newest) = newest.iter().find(|batch| batch.num_rows() > 0) else {
+            return Ok(PartitionMark::Unbounded);
+        };
+
+        match self.stored_value_as_nanos(
+            newest.column(1).as_ref(),
+            partition_column,
+            refresh.time_partition_format,
+        ) {
+            Ok(Some(nanos)) => Ok(PartitionMark::At(nanos)),
+            Ok(None) => Ok(PartitionMark::Unbounded),
+            Err(e) => {
+                tracing::debug!(
+                    "The refresh of {} {} reads its source without a bound on partition column '{partition_column}': {e}",
+                    self.component_type(),
+                    self.dataset_name,
+                );
+                Ok(PartitionMark::Unbounded)
+            }
+        }
+    }
+
     async fn timestamp_nanos_for_append_query(
         &self,
         refresh: &Refresh,
-    ) -> super::Result<Option<u128>> {
+    ) -> super::Result<Option<i128>> {
         let federated = self.source_provider().await;
         let ctx = Self::create_refresh_df_context(
             federated,
@@ -3266,10 +3418,31 @@ impl RefreshTask {
             return Ok(None);
         }
 
-        let col_array = result.column(0);
+        let Some(value) =
+            self.stored_value_as_nanos(result.column(0).as_ref(), &column, refresh.time_format)?
+        else {
+            return Ok(None);
+        };
 
+        // The overlap can move the mark before 1970, where it is negative.
+        let overlap = refresh.append_overlap.map_or(0, |overlap| {
+            i128::try_from(overlap.as_nanos()).unwrap_or(i128::MAX)
+        });
+        Ok(Some(value.saturating_sub(overlap)))
+    }
+
+    /// The first value of `col_array`, read from the stored column `column`, as
+    /// nanoseconds since 1970: negative for a time before it, `None` for NULL.
+    ///
+    /// `time_format` gives the unit of a numeric column.
+    fn stored_value_as_nanos(
+        &self,
+        col_array: &dyn Array,
+        column: &str,
+        time_format: Option<TimeFormat>,
+    ) -> super::Result<Option<i128>> {
         let schema = &self.accelerator.schema();
-        let Ok(accelerated_field) = schema.field_with_name(&column) else {
+        let Ok(accelerated_field) = schema.field_with_name(column) else {
             return Err(super::Error::FailedToFindLatestTimestamp {
                 reason: "Failed to get the latest timestamp. The `time_column` parameter must be specified."
                     .to_string(),
@@ -3313,7 +3486,7 @@ impl RefreshTask {
                     .and_then(|a| (!a.is_null(0)).then(|| a.value(0).to_string()))
             });
 
-        let mut value: u128 = if let Some(iso_str) = iso_str_value {
+        let mut value: i128 = if let Some(iso_str) = iso_str_value {
             util::timestamp_filter::parse_iso8601_to_nanos(&iso_str).context(
                 super::FailedToFindLatestTimestampSnafu {
                     reason: format!(
@@ -3344,14 +3517,8 @@ impl RefreshTask {
                     if arr.is_null(0) {
                         return Ok(None);
                     }
-                    let int_val = arr.value(0);
-                    u128::try_from(int_val).map_err(|_| {
-                        super::Error::FailedToFindLatestTimestamp {
-                            reason: format!(
-                                "Integer time column value {int_val} is negative and cannot be used as a timestamp."
-                            ),
-                        }
-                    })?
+                    // A negative value is a time before 1970.
+                    i128::from(arr.value(0))
                 }
                 DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
                     let arr = arrow::compute::cast(col_array, &DataType::UInt64).map_err(|e| {
@@ -3372,7 +3539,7 @@ impl RefreshTask {
                     if arr.is_null(0) {
                         return Ok(None);
                     }
-                    u128::from(arr.value(0))
+                    i128::from(arr.value(0))
                 }
                 DataType::Float16 | DataType::Float32 | DataType::Float64 => {
                     let arr = arrow::compute::cast(col_array, &DataType::Float64).map_err(|e| {
@@ -3394,7 +3561,7 @@ impl RefreshTask {
                     whole_units_at_or_below(float_val).ok_or_else(|| {
                         super::Error::FailedToFindLatestTimestamp {
                             reason: format!(
-                                "Float time column value {float_val} is negative, not finite or out of range and cannot be used as a timestamp."
+                                "Float time column value {float_val} is not finite or is out of range and cannot be used as a timestamp."
                             ),
                         }
                     })?
@@ -3422,37 +3589,21 @@ impl RefreshTask {
                 return Ok(None);
             };
 
-            nanos as u128
+            i128::from(nanos)
         };
 
         if is_unix_time_column {
-            match refresh.time_format {
-                Some(TimeFormat::UnixMillis) => {
-                    value *= 1_000_000;
-                }
-                Some(TimeFormat::UnixSeconds) => {
-                    value *= 1_000_000_000;
-                }
-                Some(TimeFormat::UnixNanos) => {
-                    // value is already in nanoseconds; no scaling needed.
-                }
-                Some(
-                    TimeFormat::ISO8601
-                    | TimeFormat::Timestamp
-                    | TimeFormat::Timestamptz
-                    | TimeFormat::Date,
-                )
-                | None => unreachable!("refresh.validate_time_format should've returned error"),
-            }
+            let scale = crate::filter_converter::time_format_to_unix_scale(time_format)
+                .and_then(|scale| i128::try_from(scale).ok())
+                .context(super::FailedToFindLatestTimestampSnafu {
+                    reason: format!(
+                        "Column '{column}' holds numbers, so its values are times only with a unix time format."
+                    ),
+                })?;
+            value = value.saturating_mul(scale);
         }
 
-        let refresh_append_value = refresh.append_overlap.map_or_default(|f| f.as_nanos());
-
-        if refresh_append_value > value {
-            Ok(Some(0))
-        } else {
-            Ok(Some(value - refresh_append_value))
-        }
+        Ok(Some(value))
     }
 
     /// Returns this dataset's name plus the name of every synchronized
@@ -3710,16 +3861,17 @@ pub async fn read_first_refresh_batch(
 
 /// The `refresh_data_window` load filter: rows newer than `start_in_nanos`.
 ///
-/// A day-granular partition column is bounded by `start`'s day (see
-/// [`TimestampFilterConvert::convert_window_start`]). When the window stands in for
-/// `retention_period`, rows with a NULL `time_column` are kept as well, matching
-/// retention, which never deletes them.
+/// The partition column is bounded by `partition`, a stored row's value, and not at
+/// all without one (see [`TimestampFilterConvert::convert_window_start`]). When the
+/// window stands in for `retention_period`, rows with a NULL `time_column` are kept
+/// as well, matching retention, which never deletes them.
 fn window_filter(
     converter: &TimestampFilterConvert,
-    start_in_nanos: u128,
+    start_in_nanos: i128,
+    partition: PartitionMark,
     refresh: &Refresh,
 ) -> Expr {
-    let window = converter.convert_window_start(start_in_nanos);
+    let window = converter.convert_window_start(start_in_nanos, partition);
     match (&refresh.time_column, refresh.period_keeps_null_time) {
         (Some(time_column), true) => window.or(ident(time_column).is_null()),
         _ => window,
@@ -3729,7 +3881,7 @@ fn window_filter(
 #[cfg(test)]
 mod window_filter_tests {
     use super::{Refresh, RefreshMode, window_filter};
-    use util::timestamp_filter::{TimestampFilterConvert, TimestampFormat};
+    use util::timestamp_filter::{PartitionMark, TimestampFilterConvert, TimestampFormat};
 
     fn converter() -> TimestampFilterConvert {
         TimestampFilterConvert::new("ts".to_string(), TimestampFormat::Timestamp, None, None)
@@ -3741,7 +3893,13 @@ mod window_filter_tests {
             .time_column("ts".to_string())
             .period_keeps_null_time(true);
         assert_eq!(
-            window_filter(&converter(), 1_620_000_000_000_000_000, &refresh).to_string(),
+            window_filter(
+                &converter(),
+                1_620_000_000_000_000_000,
+                PartitionMark::Unbounded,
+                &refresh
+            )
+            .to_string(),
             "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None) OR ts IS NULL",
         );
     }
@@ -3750,7 +3908,13 @@ mod window_filter_tests {
     fn an_explicit_refresh_data_window_still_drops_null_time_rows() {
         let refresh = Refresh::new(RefreshMode::Full).time_column("ts".to_string());
         assert_eq!(
-            window_filter(&converter(), 1_620_000_000_000_000_000, &refresh).to_string(),
+            window_filter(
+                &converter(),
+                1_620_000_000_000_000_000,
+                PartitionMark::Unbounded,
+                &refresh
+            )
+            .to_string(),
             "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
         );
     }
@@ -3949,16 +4113,13 @@ pub fn max_timestamp_df(
 }
 
 /// The whole number of units at or below a float unix time, so a high-water mark read
-/// from it never passes a stored row. `None` for a negative, non-finite or out-of-range
-/// value.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn whole_units_at_or_below(value: f64) -> Option<u128> {
-    (value.is_finite() && (0.0..u64::MAX as f64).contains(&value))
-        .then(|| u128::from(value.floor() as u64))
+/// from it never passes a stored row. It is negative for a time before 1970, and
+/// rounds away from zero there: `-0.5` is in unit `-1`. `None` for a non-finite or
+/// out-of-range value.
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn whole_units_at_or_below(value: f64) -> Option<i128> {
+    (value.is_finite() && (i64::MIN as f64..u64::MAX as f64).contains(&value))
+        .then(|| value.floor() as i128)
 }
 
 /// Read the single temporal value `max_timestamp_df` returned as epoch nanoseconds,
@@ -8077,6 +8238,19 @@ mod tests {
         assert_eq!(compared_row_count(&task, &refresh, mark).await, 1);
     }
 
+    #[test]
+    fn a_float_time_rounds_down_to_its_whole_unit_on_both_sides_of_1970() {
+        assert_eq!(whole_units_at_or_below(1.75), Some(1));
+        assert_eq!(whole_units_at_or_below(0.0), Some(0));
+        assert_eq!(whole_units_at_or_below(-0.5), Some(-1));
+        assert_eq!(whole_units_at_or_below(-133_200.25), Some(-133_201));
+        assert_eq!(whole_units_at_or_below(-2.0), Some(-2));
+        assert_eq!(whole_units_at_or_below(f64::NAN), None);
+        assert_eq!(whole_units_at_or_below(f64::NEG_INFINITY), None);
+        assert_eq!(whole_units_at_or_below(1e30), None);
+        assert_eq!(whole_units_at_or_below(-1e30), None);
+    }
+
     /// Incoming rows can hold a commit's lowest time, so stored rows at it are compared.
     #[tokio::test]
     async fn append_from_a_commit_compares_the_stored_rows_at_its_lowest_time() {
@@ -8351,12 +8525,12 @@ mod tests {
         let source = task
             .get_filter_converter(&refresh)
             .expect("source converter")
-            .convert_high_water_mark(1_620_000_000_000_000_000)
+            .convert_high_water_mark(1_620_000_000_000_000_000, PartitionMark::Unbounded)
             .to_string();
         let dedupe = task
             .get_accelerator_filter_converter(&refresh)
             .expect("accelerator converter")
-            .convert_high_water_mark(1_620_000_000_000_000_000)
+            .convert_high_water_mark(1_620_000_000_000_000_000, PartitionMark::Unbounded)
             .to_string();
 
         assert_eq!(

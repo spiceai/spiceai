@@ -38,7 +38,7 @@ pub enum Error {
 
     /// The time column's data type is not supported for retention filtering.
     #[snafu(display(
-        "Unsupported data type '{data_type}' for time-based retention on column '{time_column}'. Expected Timestamp, Date, or string (ISO 8601) type"
+        "Unsupported data type '{data_type}' for time-based retention on column '{time_column}'. Expected Timestamp, Date, string (ISO 8601), or a number column with a unix `time_format` (`unix_seconds`, `unix_millis`, `unix_nanos`)"
     ))]
     UnsupportedDataType {
         /// Name of the column with the unsupported type.
@@ -81,6 +81,23 @@ impl TimeRetentionFilterBuilder {
         retention_seconds: u64,
         schema: &SchemaRef,
     ) -> Result<Self> {
+        Self::try_new_with_unix_scale(time_column, retention_seconds, schema, None)
+    }
+
+    /// Like [`Self::try_new`], and also accepts an integer or float time column
+    /// holding unix-epoch values. `unix_timestamp_scale` is the divisor from
+    /// nanoseconds to the column's unit (`1` for nanoseconds).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column is not found in the schema or its data
+    /// type is not supported for retention filtering.
+    pub fn try_new_with_unix_scale(
+        time_column: impl Into<String>,
+        retention_seconds: u64,
+        schema: &SchemaRef,
+        unix_timestamp_scale: Option<u128>,
+    ) -> Result<Self> {
         let time_column = time_column.into();
         let field = schema
             .column_with_name(&time_column)
@@ -88,12 +105,11 @@ impl TimeRetentionFilterBuilder {
             .context(ColumnNotFoundSnafu {
                 time_column: &time_column,
             })?;
-        let time_format = data_type_to_timestamp_format(field.data_type(), None).context(
-            UnsupportedDataTypeSnafu {
+        let time_format = data_type_to_timestamp_format(field.data_type(), unix_timestamp_scale)
+            .context(UnsupportedDataTypeSnafu {
                 time_column: &time_column,
                 data_type: field.data_type().clone(),
-            },
-        )?;
+            })?;
         let converter = TimestampFilterConvert::new(time_column.clone(), time_format, None, None);
 
         Ok(Self {
@@ -128,14 +144,12 @@ impl TimeRetentionFilterBuilder {
             .or(datafusion::logical_expr::ident(&self.column_name).is_null())
     }
 
-    /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`.
-    #[expect(clippy::cast_sign_loss)]
-    fn cutoff_nanos(&self) -> u128 {
+    /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`,
+    /// negative when the retention period reaches before 1970.
+    fn cutoff_nanos(&self) -> i128 {
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-        let retention_nanos = i64::try_from(self.retention_seconds)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000_000);
-        now_nanos.saturating_sub(retention_nanos) as u128
+        let retention_nanos = i128::from(self.retention_seconds).saturating_mul(1_000_000_000);
+        i128::from(now_nanos).saturating_sub(retention_nanos)
     }
 }
 

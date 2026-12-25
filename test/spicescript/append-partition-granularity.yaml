@@ -1,0 +1,75 @@
+name: append-partition-granularity
+duration: 11s
+description: >
+  Append refresh with a timestamp time column beside a
+  `time_partition_column` that is coarser than the time column but is not a
+  UTC day held as a date: an hour bucket, the first day of the month, the day
+  in a time zone west of UTC, a day held as epoch seconds at midnight, and a
+  partition value that is NULL. Rows later in the partition of the stored
+  maximum load. A partition bound taken from the stored maximum time itself
+  (or its UTC day) skips them, for good once a later partition arrives
+  (regression test for #15542); the bound is the partition value of the
+  newest stored row at or before the mark. PostgreSQL answers each check.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  hour: {}
+  month: { datasets: { events: { time_partition_column: month_date, time_partition_format: date } } }
+  local-day: { datasets: { events: { time_partition_column: day_la, time_partition_format: date } } }
+  epoch-day: { datasets: { events: { time_partition_column: day_epoch, time_partition_format: unix_seconds } } }
+  null-partition: { datasets: { events: { time_partition_column: day_nullable, time_partition_format: date } } }
+  # The hour bucket again, resuming five minutes before the stored maximum.
+  overlap: { datasets: { events: { acceleration: { refresh_append_overlap: 5m } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-partition-granularity
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      time_partition_column: hour_ts
+      time_partition_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  # `day_nullable` is the UTC day, and NULL for every third row.
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz NOT NULL, hour_ts timestamptz NOT NULL,
+          month_date date NOT NULL, day_la date NOT NULL, day_epoch bigint NOT NULL, day_nullable date);
+        CREATE FUNCTION add_rows(stamps timestamptz[]) RETURNS void LANGUAGE sql AS $$
+          INSERT INTO events SELECT i, ts, date_trunc('hour', ts),
+            date_trunc('month', ts AT TIME ZONE 'UTC')::date, (ts AT TIME ZONE 'America/Los_Angeles')::date,
+            extract(epoch FROM date_trunc('day', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::bigint,
+            CASE WHEN i % 3 = 0 THEN NULL ELSE (ts AT TIME ZONE 'UTC')::date END
+          FROM (SELECT (SELECT coalesce(max(id), 0) FROM events) + n AS i, ts
+                FROM unnest(stamps) WITH ORDINALITY AS u(ts, n)) AS x
+        $$;
+        SELECT add_rows(ARRAY['2031-05-15 10:10Z', '2031-05-15 10:20Z']::timestamptz[]);
+  - start: {}
+  - query: SELECT * FROM events
+
+  # Later in the hour, the month and the day of the stored maximum; then the
+  # next UTC day, which is still the same day in Los Angeles.
+  - source-exec: { src: "SELECT add_rows(ARRAY['2031-05-15 10:40Z', '2031-05-15 12:00Z', '2031-05-16 00:30Z']::timestamptz[])" }
+  - refresh: events
+  - query: SELECT * FROM events
+  # Later on the Los Angeles day of the stored maximum, and the next month.
+  - source-exec: { src: "SELECT add_rows(ARRAY['2031-05-16 01:00Z', '2031-06-01 00:00:01Z']::timestamptz[])" }
+  - refresh: events
+  - query: SELECT * FROM events
+  # A refresh with nothing new adds nothing.
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events
