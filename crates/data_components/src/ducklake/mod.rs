@@ -55,10 +55,17 @@ struct AttachedLake {
     /// Whether the database was opened read-only, so nothing can write through
     /// it.
     read_only: bool,
-    /// The S3 endpoint the lake's data files are read from, or `None` for AWS.
-    s3_endpoint: Option<String>,
+    s3_server: S3Server,
     /// Held while a write to the lake runs.
     write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The server a lake's S3 data files are read from, and whether without TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct S3Server {
+    /// `None` for AWS.
+    endpoint: Option<String>,
+    allow_http: bool,
 }
 
 /// The lakes this process has attached whose metadata is a local `DuckDB` file.
@@ -198,10 +205,10 @@ pub enum Error {
     ))]
     OpenedReadOnly { path: PathBuf },
     #[snafu(display(
-        "The DuckLake metadata file '{}' is already open with a different `ducklake_aws_endpoint`. Set the same `ducklake_aws_endpoint` on every dataset and catalog that uses this lake. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake",
+        "The DuckLake metadata file '{}' is already open with a different `ducklake_aws_endpoint` or `ducklake_aws_allow_http`. Set both the same on every dataset and catalog that uses this lake. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake",
         path.display()
     ))]
-    OpenedWithAnotherEndpoint { path: PathBuf },
+    OpenedWithAnotherServer { path: PathBuf },
 }
 
 impl DuckLakePool {
@@ -307,9 +314,10 @@ pub fn create_ducklake_pool(
         if lake.read_only && !read_only {
             return Err(Error::OpenedReadOnly { path: file }.into());
         }
-        // Another endpoint can hold other data under the same key.
-        if lake.s3_endpoint != s3.endpoint_host() {
-            return Err(Error::OpenedWithAnotherEndpoint { path: file }.into());
+        // Another server can hold other data under the same key, and a
+        // connector that requires TLS must not lose it to one that does not.
+        if lake.s3_server != s3.server() {
+            return Err(Error::OpenedWithAnotherServer { path: file }.into());
         }
         // Credentials may differ, as they do once they are rotated: the ones
         // loaded last apply to every connector on the lake.
@@ -385,7 +393,7 @@ fn attach_lake(
         // without its password.
         join_context: join_context(path, connection_string, catalog_name),
         read_only,
-        s3_endpoint: s3.endpoint_host(),
+        s3_server: s3.server(),
         write_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
@@ -575,6 +583,13 @@ pub struct DuckLakeS3Params {
 }
 
 impl DuckLakeS3Params {
+    fn server(&self) -> S3Server {
+        S3Server {
+            endpoint: self.endpoint_host(),
+            allow_http: self.allow_http,
+        }
+    }
+
     /// The endpoint without its scheme, as `DuckDB` takes it.
     fn endpoint_host(&self) -> Option<String> {
         self.endpoint.as_deref().map(|endpoint| {
@@ -810,6 +825,26 @@ mod tests {
             build_ducklake_attach_sql("postgres:dbname=x", "ducklake", true, true),
             "ATTACH 'ducklake:postgres:dbname=x' AS \"ducklake\" (AUTOMATIC_MIGRATION TRUE, META_SECRET '__ducklake_metadata')"
         );
+    }
+
+    /// Connectors that share a lake share its S3 settings, so any difference
+    /// that changes which data is read, or whether it is encrypted, must show.
+    #[test]
+    fn an_s3_server_is_its_endpoint_and_its_use_of_tls() {
+        let server = |endpoint: Option<&str>, allow_http, key: &str| {
+            DuckLakeS3Params {
+                endpoint: endpoint.map(ToString::to_string),
+                allow_http,
+                access_key_id: Some(key.to_string()),
+                ..DuckLakeS3Params::default()
+            }
+            .server()
+        };
+        let first = server(Some("http://minio:9000"), true, "one");
+        assert_eq!(server(Some("minio:9000"), true, "rotated"), first);
+        assert_ne!(server(Some("http://minio:9000"), false, "one"), first);
+        assert_ne!(server(Some("http://other:9000"), true, "one"), first);
+        assert_ne!(server(None, true, "one"), first);
     }
 
     #[test]
