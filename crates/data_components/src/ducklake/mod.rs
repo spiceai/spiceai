@@ -104,8 +104,9 @@ fn file_id(path: &Path) -> Option<FileId> {
 }
 
 /// `path` written so that `DuckDB` and the system find the same file at it:
-/// without `..`, `.`, or, outside Windows, `\`. It is what `DuckDB` is given,
-/// so the file it opens is the one [`file_id`] identifies.
+/// absolute, and without `..`, `.`, or, outside Windows, `\`. It is what `DuckDB` is given,
+/// so the file it opens is the one [`file_id`] identifies. An absolute path also
+/// cannot be read as naming another database, as `sqlite:lake` can.
 ///
 /// `DuckDB` resolves `..` in the text of the path and reads `\` as a separator,
 /// and so does this. The system instead follows a link before a `..` after it,
@@ -117,7 +118,11 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// file meant is not certain.
 fn resolve_lake_path(path: &Path) -> Result<PathBuf, Error> {
     let text = path.to_string_lossy().replace('\\', "/");
-    let mut resolved = PathBuf::new();
+    let mut resolved = if Path::new(&text).is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().map_err(|source| Error::CurrentDirectory { source })?
+    };
     for component in Path::new(&text).components() {
         match component {
             Component::CurDir => {}
@@ -151,9 +156,14 @@ fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
             .filter(|(p, _)| p.eq_ignore_ascii_case(prefix))
             .map(|(p, _)| p.len() + 1)
     };
-    // `duckdb:` only names the kind of database: what follows is any path
-    // DuckDB opens, a URL included.
-    let path = after(metadata_path, "duckdb").map_or(metadata_path, |at| &metadata_path[at..]);
+    // What follows `duckdb:` is a path or a URL, never another database.
+    let (path, names_a_file) = match after(metadata_path, "duckdb") {
+        Some(at) => (
+            &metadata_path[at..],
+            !metadata_path[at..].starts_with(':') && !metadata_path[at..].contains("://"),
+        ),
+        None => (metadata_path, false),
+    };
     let path = if let Some(at) = after(path, "file").filter(|&at| path[at..].starts_with('/')) {
         let rest = &path[at..];
         let rest = rest.strip_prefix("//").unwrap_or(rest);
@@ -166,7 +176,7 @@ fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
-        if names_another_database {
+        if names_another_database && !names_a_file {
             return None;
         }
         path
@@ -206,6 +216,10 @@ pub enum Error {
         path.display()
     ))]
     AmbiguousPath { path: PathBuf },
+    #[snafu(display(
+        "Failed to find the directory Spice runs in, which a relative DuckLake metadata path starts from: {source}"
+    ))]
+    CurrentDirectory { source: std::io::Error },
     #[snafu(display(
         "The DuckLake metadata file '{}' is already open read-only, through a catalog that sets `ducklake_open` and `access: read`. Remove `ducklake_open` from that catalog, or give it write access, and restart Spice. For details, visit: https://spiceai.org/docs/components/catalogs/ducklake",
         path.display()
@@ -754,6 +768,8 @@ mod tests {
             ("file:///lake/m.ducklake", "/lake/m.ducklake"),
             ("file://localhost/lake/m.ducklake", "/lake/m.ducklake"),
             ("duckdb:file:///lake/m.ducklake", "/lake/m.ducklake"),
+            ("duckdb:sqlite:m", "sqlite:m"),
+            ("./sqlite:m", "./sqlite:m"),
             ("/lake/a:b.ducklake", "/lake/a:b.ducklake"),
             ("C:/lake/m.ducklake", "C:/lake/m.ducklake"),
         ] {
@@ -772,6 +788,7 @@ mod tests {
             ":memory:",
             "duckdb::memory:",
             "file:m.ducklake",
+            "sqlite:m",
             "duckdb:s3://bucket/m.ducklake",
         ] {
             assert_eq!(local_metadata_file(metadata), None, "{metadata}");
@@ -813,10 +830,16 @@ mod tests {
         }
         assert_ne!(id(&other), lake);
         assert_eq!(id(Path::new("/nonexistent/m.ducklake")), None);
-        for (written, resolved) in [("../m", "../m"), ("a/../../m", "../m"), ("/../m", "/m")] {
+        assert_eq!(
+            resolve_lake_path(Path::new("/../m")).expect("one file"),
+            Path::new("/m")
+        );
+        // A relative path stays a path, whatever its name looks like.
+        let current = std::env::current_dir().expect("a current directory");
+        for written in ["sqlite:m", "./sqlite:m", "a/../sqlite:m"] {
             assert_eq!(
                 resolve_lake_path(Path::new(written)).expect("one file"),
-                Path::new(resolved)
+                current.join("sqlite:m")
             );
         }
 
