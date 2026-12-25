@@ -48,8 +48,8 @@ use datafusion::{
     },
 };
 use git2::{
-    Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository, TreeWalkMode,
-    TreeWalkResult, build::RepoBuilder,
+    Cred, CredentialType, FetchOptions, Oid, RemoteCallbacks, Repository, TreeWalkResult,
+    build::RepoBuilder,
 };
 use std::path::PathBuf;
 use tokio::{sync::Semaphore, task};
@@ -131,6 +131,8 @@ const MAX_BATCH_CONTENT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 const DEFAULT_BATCH_ROWS: usize = 8192;
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// The hexadecimal digits of a full commit SHA.
+const FULL_SHA_LEN: usize = 40;
 const RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -1059,12 +1061,15 @@ impl GitClient {
                 // Fetch latest changes
                 {
                     let mut fetch_options = Self::fetch_options(make_callbacks(), &credentials);
+                    // libgit2 follows tags by itself unless told not to, and then never replaces a
+                    // tag the clone has, so a tag moved on the remote would keep its old commit.
+                    fetch_options.download_tags(git2::AutotagOption::None);
                     let mut remote = repo.find_remote("origin").context(GitSnafu)?;
                     remote
                         .fetch(
                             &[
-                                "refs/heads/*:refs/remotes/origin/*",
-                                "refs/tags/*:refs/tags/*",
+                                "+refs/heads/*:refs/remotes/origin/*",
+                                "+refs/tags/*:refs/tags/*",
                             ],
                             Some(&mut fetch_options),
                             None,
@@ -1228,7 +1233,7 @@ impl GitClient {
         let mut failure = None;
         let objects = repo.odb().context(GitSnafu)?;
 
-        tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+        walk_tree(repo, tree, |raw_path, entry| {
             if stopped() {
                 return TreeWalkResult::Abort;
             }
@@ -1245,12 +1250,11 @@ impl GitClient {
                 return TreeWalkResult::Ok;
             }
 
-            let entry_name = entry.name().unwrap_or("");
-            let full_path = if root.is_empty() {
-                entry_name.to_string()
-            } else {
-                format!("{root}{entry_name}")
-            };
+            // Git does not require names to be UTF-8, and the columns are, so any other byte is
+            // replaced with U+FFFD.
+            let entry_name = String::from_utf8_lossy(entry.name_bytes());
+            let full_path = String::from_utf8_lossy(raw_path).into_owned();
+            let file_path = path_from_git(raw_path);
 
             // Apply glob filtering
             if let Some(glob_set) = &options.include
@@ -1281,7 +1285,7 @@ impl GitClient {
             // rejects tracked symlinks so a malicious repository cannot
             // coerce us into reading host files outside `cache_path`.
             let lfs_on_disk_size = if let Some(root) = options.lfs_content_root.as_ref() {
-                match std::fs::symlink_metadata(root.join(&full_path)) {
+                match std::fs::symlink_metadata(root.join(&file_path)) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         tracing::debug!(
                             "Skipping LFS-tracked symlink {} to avoid reading files outside the repository cache",
@@ -1344,7 +1348,7 @@ impl GitClient {
 
             let content = if options.fetch_content {
                 if let Some(root) = options.lfs_content_root.as_ref() {
-                    let candidate = root.join(&full_path);
+                    let candidate = root.join(&file_path);
                     // Re-check symlink-ness immediately before reading to
                     // narrow the TOCTOU window and ensure we never open a
                     // symlink that points outside the repository cache.
@@ -1391,14 +1395,14 @@ impl GitClient {
 
             // Get commit history for this file to determine created/updated times
             let (created_at, updated_at) = if options.fetch_timestamps {
-                Self::get_file_timestamps(repo, &full_path, commit_oid, stopped)
+                Self::get_file_timestamps(repo, &file_path, commit_oid, stopped)
             } else {
                 (None, None)
             };
             content_bytes += content.as_ref().map_or(0, String::len);
 
             entries.push(GitFileEntry {
-                name: entry_name.to_string(),
+                name: entry_name.into_owned(),
                 path: full_path,
                 size,
                 sha,
@@ -1428,15 +1432,6 @@ impl GitClient {
                 }
             }
         })
-        .or_else(|err| {
-            // A user-initiated abort (the configured limit is reached, or
-            // the query stopped reading) is a normal termination, not an error.
-            if matches!(err.code(), git2::ErrorCode::User) {
-                Ok(())
-            } else {
-                Err(err)
-            }
-        })
         .context(GitSnafu)?;
 
         if let Some(err) = failure {
@@ -1463,8 +1458,11 @@ impl GitClient {
                 .map(|c| c.id());
         }
 
-        // Try to resolve as a short or full commit SHA
-        if let Ok(oid) = Oid::from_str(reference) {
+        // Only a full SHA names a commit. `Oid::from_str` also takes fewer digits and pads them with
+        // zeros, so it would read a tag such as `20241201` as a commit that does not exist.
+        if reference.len() == FULL_SHA_LEN
+            && let Ok(oid) = Oid::from_str(reference)
+        {
             return Ok(oid);
         }
 
@@ -1503,7 +1501,7 @@ impl GitClient {
     /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
     fn get_file_timestamps(
         repo: &Repository,
-        path: &str,
+        path: &Path,
         start_commit: Oid,
         stopped: &dyn Fn() -> bool,
     ) -> (Option<i64>, Option<i64>) {
@@ -1531,7 +1529,7 @@ impl GitClient {
             };
 
             // Check if this commit contains the file
-            if tree.get_path(Path::new(path)).is_ok() {
+            if tree.get_path(path).is_ok() {
                 let timestamp = commit.time().seconds() * 1000; // Convert to milliseconds
 
                 if last_commit_time.is_none() {
@@ -1629,6 +1627,58 @@ impl GitClient {
 
         RecordBatch::try_new(schema, columns).context(UnableToConstructRecordBatchSnafu)
     }
+}
+
+/// Calls `visit` with each entry of `tree` and its path from the root, in the order `git ls-tree -r -t`
+/// lists them, until it returns [`TreeWalkResult::Abort`].
+///
+/// [`git2::Tree::walk`] fails on a directory whose name is not UTF-8, so it cannot be used here.
+fn walk_tree(
+    repo: &Repository,
+    tree: git2::Tree<'_>,
+    mut visit: impl FnMut(&[u8], &git2::TreeEntry<'_>) -> TreeWalkResult,
+) -> std::result::Result<(), git2::Error> {
+    let mut path = Vec::new();
+    // Each open directory, its next entry, and the length of its path. A stack of its own, because a
+    // repository chooses how deep its directories go.
+    let mut open = vec![(tree, 0, 0)];
+    while let Some((tree, next, path_len)) = open.last_mut() {
+        path.truncate(*path_len);
+        let Some(entry) = tree.get(*next) else {
+            open.pop();
+            continue;
+        };
+        *next += 1;
+        path.extend_from_slice(entry.name_bytes());
+        match visit(&path, &entry) {
+            TreeWalkResult::Abort => return Ok(()),
+            TreeWalkResult::Skip => continue,
+            TreeWalkResult::Ok => {}
+        }
+        let directory = (entry.kind() == Some(git2::ObjectType::Tree)).then(|| entry.id());
+        drop(entry);
+        if let Some(directory) = directory {
+            let directory = repo.find_tree(directory)?;
+            path.push(b'/');
+            let path_len = path.len();
+            open.push((directory, 0, path_len));
+        }
+    }
+    Ok(())
+}
+
+/// The path of a file in the working tree from its bytes in a Git tree.
+#[cfg(unix)]
+fn path_from_git(path: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    PathBuf::from(std::ffi::OsStr::from_bytes(path))
+}
+
+/// The path of a file in the working tree from its bytes in a Git tree. Windows paths cannot hold
+/// arbitrary bytes.
+#[cfg(not(unix))]
+fn path_from_git(path: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(path).into_owned())
 }
 
 /// The repository a Git URL names: the URL without HTTP(S) credentials, which can change while the
@@ -3186,5 +3236,205 @@ mod tests {
         ] {
             assert_eq!(repository_identity(url), identity);
         }
+    }
+
+    /// Writes a commit of `files` to a bare `repo` without a working tree, so a name can hold bytes
+    /// the file system refuses, and returns it.
+    fn commit_files(repo: &Repository, files: &[(&[u8], &[u8])]) -> Oid {
+        let mut root = repo.treebuilder(None).expect("start the root tree");
+        let mut directories = std::collections::BTreeMap::<&[u8], git2::TreeBuilder<'_>>::new();
+        for (path, content) in files {
+            let blob = repo.blob(content).expect("write the file");
+            let mut parts = path.rsplitn(2, |byte| *byte == b'/');
+            let name = parts.next().expect("a path has a name");
+            let builder = match parts.next() {
+                Some(directory) => directories
+                    .entry(directory)
+                    .or_insert_with(|| repo.treebuilder(None).expect("start a directory")),
+                None => &mut root,
+            };
+            builder.insert(name, blob, 0o100_644).expect("add the file");
+        }
+        for (name, directory) in directories {
+            let tree = directory.write().expect("write the directory");
+            root.insert(name, tree, 0o040_000)
+                .expect("add the directory");
+        }
+        let tree = root.write().expect("write the root tree");
+        let tree = repo.find_tree(tree).expect("find the root tree");
+        let author = git2::Signature::new(
+            "Spice Test",
+            "test@example.com",
+            &git2::Time::new(1_700_000_000, 0),
+        )
+        .expect("build the commit signature");
+        repo.commit(None, &author, &author, "Commit", &tree, &[])
+            .expect("write the commit")
+    }
+
+    /// Scans the files of `reference`, cloning `remote` into `cache_path` the first time.
+    async fn load_reference(
+        remote: &LocalRemote,
+        cache_path: &Path,
+        reference: &str,
+    ) -> Result<RecordBatch> {
+        let provider = GitTableProvider::new(
+            &remote.url(),
+            Some(reference),
+            None,
+            GitTableConfig {
+                fetch_content: true,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache_path.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig {
+                    max_retries: 0,
+                    ..GitResilienceConfig::default()
+                },
+            },
+        )
+        .await?;
+        let batches = provider
+            .client
+            .fetch_files(None, None, true, Arc::clone(&provider.schema))
+            .await?;
+        Ok(arrow::compute::concat_batches(&provider.schema, &batches)
+            .expect("batches of one schema"))
+    }
+
+    fn strings<'a>(batch: &'a RecordBatch, column: &str) -> Vec<&'a str> {
+        batch
+            .column_by_name(column)
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+            .expect("a Utf8 column")
+            .iter()
+            .map(|value| value.expect("a value"))
+            .collect()
+    }
+
+    /// `git rev-parse` resolves each of these names to the branch or tag.
+    #[tokio::test]
+    async fn a_branch_or_tag_named_with_hex_digits_is_not_read_as_a_commit() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let main = commit_files(&repo, &[(b"main.txt", b"")]);
+        let tagged = commit_files(&repo, &[(b"tagged.txt", b"")]);
+        let branched = commit_files(&repo, &[(b"branched.txt", b"")]);
+        let reference = |name: &str, commit| {
+            repo.reference(name, commit, true, "test")
+                .expect("write the reference");
+        };
+        reference("refs/heads/main", main);
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        reference("refs/tags/20241201", tagged);
+        reference("refs/heads/2024", branched);
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+
+        for (name, file) in [
+            ("20241201", "tagged.txt"),
+            ("2024", "branched.txt"),
+            (tagged.to_string().as_str(), "tagged.txt"),
+        ] {
+            let batch = load_reference(&remote, &clone, name)
+                .await
+                .expect("the reference exists");
+            assert_eq!(strings(&batch, "path"), [file], "{name}");
+        }
+        let error = load_reference(&remote, &clone, "20241202")
+            .await
+            .expect_err("no such reference")
+            .to_string();
+        assert!(
+            error.contains("Could not resolve reference '20241202' to a commit"),
+            "{error}"
+        );
+    }
+
+    /// A clone made before a reference was rewritten returns what a new clone does.
+    #[tokio::test]
+    async fn a_moved_tag_and_a_rewritten_branch_are_read_at_their_new_commit() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let old = commit_files(&repo, &[(b"old.txt", b"")]);
+        let new = commit_files(&repo, &[(b"new.txt", b"")]);
+        let names = ["refs/heads/main", "refs/heads/dev", "refs/tags/stable"];
+        let point_at = |commit| {
+            for name in names {
+                repo.reference(name, commit, true, "test")
+                    .expect("write the reference");
+            }
+        };
+        point_at(old);
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+
+        for (commit, file) in [(old, "old.txt"), (new, "new.txt")] {
+            point_at(commit);
+            for name in ["refs/remotes/origin/main", "dev", "stable"] {
+                let batch = load_reference(&remote, &clone, name)
+                    .await
+                    .expect("the reference exists");
+                assert_eq!(strings(&batch, "path"), [file], "{name}");
+            }
+        }
+    }
+
+    /// The order is the one `git ls-tree -r` lists.
+    #[tokio::test]
+    async fn a_name_that_is_not_utf8_keeps_its_row_and_its_directory() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let commit = commit_files(
+            &repo,
+            &[
+                (b"a.txt", b"1"),
+                (b"caf\xe9.txt", b"2"),
+                (b"d\xe9p/in.txt", b"3"),
+                (b"d\xe9p/na\xefve.txt", b"4"),
+                (b"z.txt", b"5"),
+            ],
+        );
+        // Not the default branch: a first clone checks that one out, and macOS refuses these names.
+        let main = commit_files(&repo, &[(b"main.txt", b"")]);
+        for (name, commit) in [("refs/heads/main", main), ("refs/heads/latin", commit)] {
+            repo.reference(name, commit, true, "test")
+                .expect("write the branch");
+        }
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+
+        let batch = load_reference(&remote, &cache.path().join("clone"), "latin")
+            .await
+            .expect("the branch exists");
+        assert_eq!(
+            strings(&batch, "path"),
+            [
+                "a.txt",
+                "caf\u{fffd}.txt",
+                "d\u{fffd}p/in.txt",
+                "d\u{fffd}p/na\u{fffd}ve.txt",
+                "z.txt"
+            ]
+        );
+        assert_eq!(
+            strings(&batch, "name"),
+            [
+                "a.txt",
+                "caf\u{fffd}.txt",
+                "in.txt",
+                "na\u{fffd}ve.txt",
+                "z.txt"
+            ]
+        );
+        assert_eq!(strings(&batch, "content"), ["1", "2", "3", "4", "5"]);
+        let created_at = batch
+            .column_by_name("created_at")
+            .expect("the column exists");
+        assert_eq!(created_at.null_count(), 0, "every file has a history");
     }
 }

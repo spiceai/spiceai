@@ -414,6 +414,7 @@ impl DataConnector for CosmosDB {
 
         let mut config = CosmosDBTableProviderConfig::new(database, container, query)
             .with_schema_infer_max_records(schema_infer_max_records)
+            .with_declared_types(dataset.schema.clone())
             .with_resilience(resilience);
 
         if let Some(action) = self.unsupported_type_action {

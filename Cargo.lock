@@ -475,6 +475,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "percent-encoding",
  "serde",
+ "serde_json",
  "snafu",
  "spicepod",
  "tempfile",
@@ -577,7 +578,7 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 [[package]]
 name = "arrow"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -597,7 +598,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -610,7 +611,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "ahash 0.8.12",
  "arrow-buffer",
@@ -629,7 +630,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "bytes",
  "half",
@@ -640,7 +641,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -661,7 +662,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -675,7 +676,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -687,7 +688,7 @@ dependencies = [
 [[package]]
 name = "arrow-flight"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -713,7 +714,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -728,7 +729,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -768,7 +769,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -780,7 +781,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -792,7 +793,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "bitflags 2.13.0",
  "serde",
@@ -803,7 +804,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
@@ -816,7 +817,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -3719,6 +3720,7 @@ dependencies = [
  "uuid 1.23.2",
  "vortex",
  "vortex-btrblocks",
+ "vortex-compressor",
  "vortex-datafusion",
  "vortex-io",
  "vortex-scan",
@@ -4461,6 +4463,7 @@ dependencies = [
  "snafu",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -6554,7 +6557,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6606,7 +6609,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6630,7 +6633,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6655,7 +6658,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -6681,7 +6684,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "futures",
  "log",
@@ -6692,7 +6695,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "async-compression",
@@ -6730,7 +6733,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -6754,7 +6757,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6777,7 +6780,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "async-trait",
@@ -6800,7 +6803,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6852,12 +6855,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 
 [[package]]
 name = "datafusion-execution"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -6882,7 +6885,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6907,7 +6910,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -6961,7 +6964,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -6992,7 +6995,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7012,7 +7015,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7037,7 +7040,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -7061,7 +7064,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "async-trait",
@@ -7078,7 +7081,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7094,7 +7097,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -7103,7 +7106,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -7113,7 +7116,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "chrono",
@@ -7164,7 +7167,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -7187,7 +7190,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7201,7 +7204,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "chrono",
@@ -7218,7 +7221,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7239,7 +7242,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -7276,7 +7279,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -7303,7 +7306,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7315,7 +7318,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -7327,7 +7330,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -7342,7 +7345,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -7356,7 +7359,7 @@ dependencies = [
 [[package]]
 name = "datafusion-spark"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -7383,7 +7386,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -7402,7 +7405,7 @@ dependencies = [
 [[package]]
 name = "datafusion-substrait"
 version = "55.3.0"
-source = "git+https://github.com/spiceai/datafusion.git?rev=77a297bacc898258fa82af3cb18c60a82daf5e65#77a297bacc898258fa82af3cb18c60a82daf5e65"
+source = "git+https://github.com/spiceai/datafusion.git?rev=33714b5f81f60c3a8e81c081735bb796fc30231d#33714b5f81f60c3a8e81c081735bb796fc30231d"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -7485,12 +7488,17 @@ name = "db_connection_pool"
 version = "2.5.0-unstable"
 dependencies = [
  "arrow",
+ "arrow-ipc",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "datafusion",
  "datafusion-table-providers",
  "futures",
+ "http 1.4.1",
  "pkcs8 0.10.2",
+ "reqwest 0.13.4",
+ "reqwest-middleware",
  "secrecy",
  "serde_json",
  "snafu",
@@ -11961,8 +11969,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-src"
-version = "1.2.0"
-source = "git+https://github.com/spiceai/llama.cpp?rev=1d1d48874943d128ee77dc72fb9cef256822eef8#1d1d48874943d128ee77dc72fb9cef256822eef8"
+version = "1.2.13702"
+source = "git+https://github.com/spiceai/llama.cpp?rev=ae6713cbe257c75bb191108f83a2f7aeb0d50d9e#ae6713cbe257c75bb191108f83a2f7aeb0d50d9e"
 
 [[package]]
 name = "llguidance"
@@ -14218,6 +14226,7 @@ dependencies = [
  "quick-xml 0.39.4",
  "rand 0.10.4",
  "rayon",
+ "roaring",
  "serde",
  "serde_json",
  "snafu",
@@ -14966,6 +14975,7 @@ dependencies = [
  "hex",
  "http 1.4.1",
  "object_store 0.13.2",
+ "object_store_occ",
  "opentelemetry-proto 0.32.0",
  "prost 0.14.3",
  "rand 0.10.4",
@@ -14992,6 +15002,22 @@ dependencies = [
  "prost 0.14.3",
  "rayon",
  "snmalloc-rs",
+]
+
+[[package]]
+name = "otlp-profiles"
+version = "2.5.0-unstable"
+dependencies = [
+ "arrow",
+ "base64 0.22.1",
+ "opentelemetry-proto 0.32.0",
+ "opentelemetry-proto 0.33.1",
+ "prost 0.14.3",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "snafu",
+ "twox-hash",
 ]
 
 [[package]]
@@ -15131,7 +15157,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
@@ -17983,6 +18009,7 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
  "otlp-logs-decode",
+ "otlp-profiles",
  "parking_lot",
  "paste",
  "pem",
@@ -21166,6 +21193,7 @@ dependencies = [
  "flight_client",
  "futures",
  "hex",
+ "http 1.4.1",
  "humantime",
  "indexmap 2.15.0",
  "md-5 0.10.6",
@@ -24278,7 +24306,7 @@ dependencies = [
 [[package]]
 name = "vortex"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "vortex-alp",
  "vortex-array",
@@ -24314,7 +24342,7 @@ dependencies = [
 [[package]]
 name = "vortex-alp"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "alp",
  "itertools 0.14.0",
@@ -24331,7 +24359,7 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arcref",
  "arrow-buffer",
@@ -24375,7 +24403,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -24385,7 +24413,7 @@ dependencies = [
 [[package]]
 name = "vortex-arrow"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -24407,7 +24435,7 @@ dependencies = [
 [[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "itertools 0.14.0",
  "pco",
@@ -24435,7 +24463,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
@@ -24452,7 +24480,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -24466,7 +24494,7 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -24484,7 +24512,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "vortex-buffer",
 ]
@@ -24541,7 +24569,7 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
@@ -24556,7 +24584,7 @@ dependencies = [
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
@@ -24571,7 +24599,7 @@ dependencies = [
 [[package]]
 name = "vortex-edition"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "parking_lot",
  "vortex-error",
@@ -24581,7 +24609,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arrow-schema",
  "flatbuffers",
@@ -24594,7 +24622,7 @@ dependencies = [
 [[package]]
 name = "vortex-expr"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot",
@@ -24608,7 +24636,7 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "fastlanes 0.7.2",
  "itertools 0.14.0",
@@ -24626,7 +24654,7 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -24675,7 +24703,7 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "fsst-rs",
  "num-traits",
@@ -24690,7 +24718,7 @@ dependencies = [
 [[package]]
 name = "vortex-io"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -24720,7 +24748,7 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "bytes",
  "flatbuffers",
@@ -24736,7 +24764,7 @@ dependencies = [
 [[package]]
 name = "vortex-json"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -24751,7 +24779,7 @@ dependencies = [
 [[package]]
 name = "vortex-layout"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arcref",
  "arrow-array",
@@ -24797,7 +24825,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -24807,7 +24835,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "parking_lot",
  "sketches-ddsketch",
@@ -24816,7 +24844,7 @@ dependencies = [
 [[package]]
 name = "vortex-onpair"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "num-traits",
  "onpair",
@@ -24831,7 +24859,7 @@ dependencies = [
 [[package]]
 name = "vortex-parquet-variant"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -24852,7 +24880,7 @@ dependencies = [
 [[package]]
 name = "vortex-pco"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "pco",
  "prost 0.14.3",
@@ -24866,7 +24894,7 @@ dependencies = [
 [[package]]
 name = "vortex-scan"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "async-trait",
  "futures",
@@ -24884,7 +24912,7 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
@@ -24900,7 +24928,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -24912,7 +24940,7 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -24927,7 +24955,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "dashmap",
  "hashbrown 0.17.1",
@@ -24936,7 +24964,7 @@ dependencies = [
 [[package]]
 name = "vortex-uuid"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -24951,7 +24979,7 @@ dependencies = [
 [[package]]
 name = "vortex-zigzag"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "vortex-array",
  "vortex-buffer",
@@ -24965,7 +24993,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
+source = "git+https://github.com/spiceai/vortex.git?rev=685d6dbf2335c28aca87044e0b8f822dad8b2a87#685d6dbf2335c28aca87044e0b8f822dad8b2a87"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -26322,6 +26350,7 @@ dependencies = [
  "llms",
  "model-capabilities",
  "rand 0.10.4",
+ "serde_json",
  "spicepod",
  "tokio",
  "tracing",

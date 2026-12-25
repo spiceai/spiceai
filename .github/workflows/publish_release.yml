@@ -35,13 +35,16 @@ on:
         default: ''
 
 # One publish at a time across all versions, never cancelled halfway. Each run
-# decides whether its release is the latest from the releases already
-# published, and moves the `latest` image tags in a later job, so two versions
-# publishing at once could leave `latest` on the lower one. GitHub keeps one
-# waiting run per group: a third run started while one waits replaces it.
+# decides whether its release is GitHub's latest release from the releases
+# already published, so two versions publishing at once could leave it on the
+# lower one. The image push job decides again, from the releases as they are
+# when it moves the `latest` image tags. A re-run attempt waits here too.
+# `queue: max` keeps every waiting run, so a newer run never cancels a waiting
+# one, such as a re-run that would move the `latest` tags.
 concurrency:
   group: publish-release
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -109,7 +112,6 @@ jobs:
       contents: write
       actions: read
     outputs:
-      make_latest: ${{ steps.publish.outputs.make_latest }}
       spiced_sha256_amd64: ${{ steps.sha256.outputs.amd64 }}
       spiced_sha256_arm64: ${{ steps.sha256.outputs.arm64 }}
     steps:
@@ -183,6 +185,5 @@ jobs:
     uses: ./.github/workflows/spiced_docker.yml
     with:
       release_tag: v${{ inputs.release_version }}
-      tag_latest: ${{ needs.publish.outputs.make_latest == 'true' }}
       spiced_sha256_amd64: ${{ needs.publish.outputs.spiced_sha256_amd64 }}
       spiced_sha256_arm64: ${{ needs.publish.outputs.spiced_sha256_arm64 }}

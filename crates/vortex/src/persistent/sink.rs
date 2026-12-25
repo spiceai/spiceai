@@ -568,11 +568,6 @@ struct StagedFile {
     digest: Option<u128>,
 }
 
-/// A published output file: its path, its summary, and the XXH3-128 digest of
-/// its bytes (`hash_index::hash_key_128`), hashed as the writer wrote them;
-/// `None` when the writer could not vouch for it.
-type PublishedFile = (Path, WriteSummary, Option<u128>);
-
 /// Abort every staged upload so a failed write publishes nothing, at most
 /// [`PUBLISH_CONCURRENCY`] at once.
 async fn abort_staged_files(files: Vec<StagedFile>) {
@@ -610,7 +605,7 @@ async fn publish_staged_files(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
     destination: Option<&Path>,
-) -> DFResult<Vec<PublishedFile>> {
+) -> DFResult<Vec<WrittenFile>> {
     let (last, files): (Vec<StagedFile>, Vec<StagedFile>) = files
         .into_iter()
         .partition(|file| destination.is_some_and(|destination| &file.path == destination));
@@ -639,8 +634,8 @@ async fn publish_staged_files(
 }
 
 /// Delete files a write published before a sibling failed to.
-async fn delete_published(object_store: &Arc<dyn ObjectStore>, published: Vec<PublishedFile>) {
-    for (path, _, _) in published {
+async fn delete_published(object_store: &Arc<dyn ObjectStore>, published: Vec<WrittenFile>) {
+    for WrittenFile { path, .. } in published {
         match object_store.delete(&path).await {
             Ok(()) | Err(ObjectStoreError::NotFound { .. }) => {}
             Err(e) => {
@@ -663,33 +658,42 @@ async fn publish_concurrently(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
     clean_failed: bool,
-) -> DFResult<Vec<PublishedFile>> {
-    let results: Vec<(PublishedFile, std::io::Result<()>)> =
-        futures::stream::iter(files.into_iter().map(|file| async move {
-            let StagedFile {
-                path,
-                summary,
-                write,
-                digest,
-            } = file;
-            let result = write.publish().await;
-            ((path, summary, digest), result)
-        }))
-        .buffer_unordered(PUBLISH_CONCURRENCY)
-        .collect()
-        .await;
+) -> DFResult<Vec<WrittenFile>> {
+    let results: Vec<_> = futures::stream::iter(files.into_iter().map(|file| async move {
+        let StagedFile {
+            path,
+            summary,
+            write,
+            digest,
+        } = file;
+        let result = write.publish().await;
+        (path, summary, digest, result)
+    }))
+    .buffer_unordered(PUBLISH_CONCURRENCY)
+    .collect()
+    .await;
 
     let mut published = Vec::with_capacity(results.len());
     let mut failed = Vec::new();
     let mut first_err = None;
-    for (file, result) in results {
+    for (path, summary, digest, result) in results {
+        let mut file = WrittenFile {
+            path,
+            summary,
+            partition: None,
+            digest,
+            e_tag: None,
+        };
         match result {
-            Ok(()) => published.push(file),
+            Ok(e_tag) => {
+                file.e_tag = e_tag;
+                published.push(file);
+            }
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(exec_datafusion_err!(
                         "Failed to publish Vortex file '{}': {e}",
-                        file.0
+                        file.path
                     ));
                 }
                 if clean_failed {
@@ -711,6 +715,7 @@ async fn publish_concurrently(
 /// What each Vortex file of a write is written with.
 #[derive(Clone)]
 pub(super) struct FileWriterConfig {
+    pub(super) expected_etags: bool,
     /// Converts batches to Vortex arrays and drives the writer.
     pub(super) session: VortexSession,
     /// Replaces the writer's default layout strategy when set.
@@ -994,6 +999,7 @@ impl DataSink for VortexSink {
             summary,
             partition,
             digest,
+            e_tag,
         } in summaries
         {
             row_count = row_count.checked_add(summary.row_count()).ok_or_else(|| {
@@ -1015,11 +1021,16 @@ impl DataSink for VortexSink {
                     summary.footer(),
                     partition.as_deref(),
                     digest,
+                    e_tag.as_deref(),
                 );
+            }
+            let mut meta = synthetic_object_meta(path.clone(), summary.size());
+            if self.writer.expected_etags {
+                meta.e_tag = e_tag;
             }
             cache_footer(
                 &file_metadata_cache,
-                synthetic_object_meta(path.clone(), summary.size()),
+                meta,
                 Arc::new(CachedVortexMetadata::from_footer(summary.footer().clone())),
                 "write",
             );
@@ -1043,6 +1054,7 @@ struct WrittenFile {
     /// hashed as the writer wrote them; `None` when the writer could not vouch
     /// for it.
     digest: Option<u128>,
+    e_tag: Option<String>,
 }
 
 /// Write batches from a single input stream to one or more output files,
@@ -1336,16 +1348,7 @@ async fn write_record_batch_stream_to_files(
     // A single-file write's exact destination is published last (see
     // `publish_staged_files`), so a failed numbered sibling never deletes it.
     let destination = single_file_output.then(|| output_options.base_output_path.prefix());
-    let published = publish_staged_files(&object_store, results, destination).await?;
-    Ok(published
-        .into_iter()
-        .map(|(path, summary, digest)| WrittenFile {
-            path,
-            summary,
-            partition: None,
-            digest,
-        })
-        .collect())
+    publish_staged_files(&object_store, results, destination).await
 }
 
 /// What a write split by partition key ([`ShardSpec::Partitioned`]) writes with.
@@ -1701,26 +1704,17 @@ async fn write_partitioned_files(
         .iter()
         .map(|staged| (staged.file.path.clone(), staged.key.clone()))
         .collect();
-    let published = publish_staged_files(
+    let mut published = publish_staged_files(
         &write.object_store,
         staged.into_iter().map(|staged| staged.file).collect(),
         None,
     )
     .await?;
-    Ok(published
-        .into_iter()
-        .map(|(path, summary, digest)| {
-            // Every published path is one this write staged; a file reported
-            // without a key is read as one that may hold rows of any key.
-            let partition = keys.remove(&path).flatten();
-            WrittenFile {
-                path,
-                summary,
-                partition,
-                digest,
-            }
-        })
-        .collect())
+    for file in &mut published {
+        // A file reported without a key may hold rows of any key.
+        file.partition = keys.remove(&file.path).flatten();
+    }
+    Ok(published)
 }
 
 /// The rows of one partition key a write holds because no file is open for it,
@@ -3347,6 +3341,7 @@ mod tests {
             // stamps, so recorded-metadata listings can match it.
             assert!(entry.meta.size > 0);
             assert_eq!(entry.meta.last_modified.timestamp(), 0);
+            assert_eq!(entry.meta.e_tag, None);
         }
         Ok(())
     }
@@ -4689,6 +4684,7 @@ mod tests {
             .expect("file:///table/ should parse as a listing url");
         write_record_batch_stream_to_files(
             super::FileWriterConfig {
+                expected_etags: false,
                 session,
                 strategy: None,
                 upload,
@@ -6179,10 +6175,18 @@ mod tests {
                 path,
                 summary,
                 digest,
+                e_tag,
                 ..
             } in &results
             {
-                let bytes = store.get(path).await?.bytes().await?;
+                let object = store.get(path).await?;
+                let stored = object
+                    .meta
+                    .e_tag
+                    .as_ref()
+                    .expect("in-memory store assigns an ETag");
+                assert_eq!(e_tag.as_ref(), Some(stored), "{path}");
+                let bytes = object.bytes().await?;
                 assert_eq!(bytes.len() as u64, summary.size(), "{path}");
                 assert_eq!(
                     *digest,
@@ -6470,6 +6474,7 @@ mod tests {
             footer: &vortex::file::Footer,
             partition: Option<&[ScalarValue]>,
             _digest: Option<u128>,
+            _e_tag: Option<&str>,
         ) {
             self.files.lock().push((
                 file_path.to_string(),
@@ -6610,6 +6615,7 @@ mod tests {
             .expect("file:///table/ should parse as a listing url");
         write_record_batch_stream_to_files(
             super::FileWriterConfig {
+                expected_etags: false,
                 session,
                 strategy: None,
                 upload: FileUpload::Multipart,
@@ -7123,6 +7129,7 @@ mod tests {
             _footer: &vortex::file::Footer,
             _partition: Option<&[ScalarValue]>,
             _digest: Option<u128>,
+            _e_tag: Option<&str>,
         ) {
         }
     }
@@ -8869,6 +8876,7 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let result = write_record_batch_stream_to_files(
             super::FileWriterConfig {
+                expected_etags: false,
                 session,
                 strategy: None,
                 upload: FileUpload::Multipart,
@@ -9164,6 +9172,7 @@ mod tests {
         let base = ListingTableUrl::parse(base)?;
         write_record_batch_stream_to_files(
             super::FileWriterConfig {
+                expected_etags: false,
                 session,
                 strategy: None,
                 upload: FileUpload::Multipart,

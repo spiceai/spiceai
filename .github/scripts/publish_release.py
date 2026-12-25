@@ -9,6 +9,10 @@ Used by publish_release.yml:
               to the tag's draft release (created when there is none), checks
               every asset against its sha256, and publishes the release at the
               built commit, which creates the tag there.
+  is-latest   Writes whether the tag's published release is the latest
+              release, by is_latest, from the releases as they are when it
+              runs. Image push jobs ask it right before they move a `latest`
+              tag, so a re-run after a newer release never moves it back.
 
 The tag is created only by publishing.
 A published release is never changed. An asset that already exists is accepted
@@ -261,26 +265,56 @@ def title_and_body(body, fallback):
 
 def find_release(api, repo, tag):
     # The by-tag endpoint does not return drafts, so search the list.
-    releases = [r for r in api.get_all(f"repos/{repo}/releases") if r["tag_name"] == tag]
-    if len(releases) > 1:
-        ids = ", ".join(str(r["id"]) for r in releases)
+    return release_in(api.get_all(f"repos/{repo}/releases"), tag)
+
+
+def release_in(releases, tag):
+    """The release of `releases` with tag, or None. Fails when more than one has it."""
+    matches = [r for r in releases if r["tag_name"] == tag]
+    if len(matches) > 1:
+        ids = ", ".join(str(r["id"]) for r in matches)
         raise PublishError(f"More than one release has tag {tag} (ids {ids}). Delete the extra drafts.")
-    return releases[0] if releases else None
+    return matches[0] if matches else None
 
 
 def is_latest(api, repo, tag, prerelease):
     """True when tag is a stable version at least as high as every published stable release."""
+    if prerelease or not STABLE_TAG.match(tag):
+        # Nothing to compare, so publishing a pre-release never lists the releases.
+        return False
+    return latest_among(api.get_all(f"repos/{repo}/releases"), tag, prerelease)
+
+
+def latest_among(releases, tag, prerelease):
+    """is_latest, decided from `releases` as listed."""
     m = STABLE_TAG.match(tag)
     if prerelease or not m:
         return False
     version = tuple(int(x) for x in m.groups()[:3])
-    for release in api.get_all(f"repos/{repo}/releases"):
+    for release in releases:
         if release["draft"] or release["prerelease"]:
             continue
         other = STABLE_TAG.match(release["tag_name"])
         if other and other.group(4) == m.group(4) and tuple(int(x) for x in other.groups()[:3]) > version:
             return False
     return True
+
+
+def release_is_latest(api, repo, tag):
+    """Whether tag's published release is the latest release, by is_latest.
+
+    One listing gives both the release, with its own pre-release flag as
+    published, and every release it is compared with, so the two never come
+    from listings that disagree.
+    """
+    releases = api.get_all(f"repos/{repo}/releases")
+    release = release_in(releases, tag)
+    if release is None or release["draft"]:
+        raise PublishError(
+            f"Release {tag} is not published, so whether it is the latest release cannot be decided. "
+            f"Publish it before moving its latest tags."
+        )
+    return latest_among(releases, tag, release["prerelease"])
 
 
 def publish(api, repo, tag, sha, files, notes, prerelease):
@@ -405,6 +439,8 @@ def main(argv=None):
     pub.add_argument("--prerelease", choices=["true", "false"], required=True)
     pub.add_argument("--sha", required=True, help="Commit the build was made from, where the tag is created")
 
+    sub.add_parser("is-latest", help="Write latest=true when the tag's published release is the latest release")
+
     args = parser.parse_args(argv)
     token = os.getenv("GITHUB_TOKEN")
     if not token:
@@ -420,6 +456,10 @@ def main(argv=None):
                 require_on_branch(api, args.repo, commit, args.branch, args.head)
             write_output("build_run_id", find_build_run(api, args.repo, args.workflow, version, commit, args.branch))
             write_output("commit", commit)
+            return 0
+
+        if args.action == "is-latest":
+            write_output("latest", "true" if release_is_latest(api, args.repo, args.tag) else "false")
             return 0
 
         files = release_files(args.dir, args.sums)

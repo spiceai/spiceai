@@ -257,8 +257,20 @@ async fn served_models(rt: &Runtime) -> Vec<String> {
 ))]
 pub(crate) async fn post(
     Extension(rt): Extension<Arc<Runtime>>,
-    Json(req): Json<CreateResponse>,
+    Json(mut req): Json<CreateResponse>,
 ) -> Response {
+    if super::refuses_store(rt.zero_data_retention(), req.store) {
+        return error_envelope(
+            StatusCode::BAD_REQUEST,
+            super::ZERO_RETENTION_STORE_REFUSAL,
+            "invalid_request_error",
+            Some("store"),
+            Some("invalid_value"),
+        );
+    }
+    if rt.zero_data_retention().is_enabled() {
+        req.store = Some(false);
+    }
     let context = RequestContext::current(AsyncMarker::new().await);
 
     let span = tracing::span!(

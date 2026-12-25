@@ -480,6 +480,31 @@ impl DatasetStateReader {
             .cloned()
             .collect()
     }
+    /// See [`crate::catalog::MetadataCatalog::row_count_misses_rows`].
+    pub(crate) fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let t = self.rows(table_id);
+        let (claimed, exact) = t
+            .stats
+            .as_ref()
+            .map_or((0, true), |stats| (stats.num_rows, stats.exact));
+        // The entries still list the rows a deletion hides, and the count
+        // leaves them out.
+        if !exact || !t.delete_files.is_empty() || !t.inlined_deletes.is_empty() {
+            return Ok(false);
+        }
+        let live = t.live_snapshots();
+        let files = t
+            .files
+            .iter()
+            .filter(|((snapshot, _), _)| live.contains(snapshot.as_ref()))
+            .map(|(_, file)| file.rows)
+            .chain(t.cold.values().map(|file| file.rows));
+        let mut unknown = false;
+        // A file recorded with 0 rows is one whose count is unknown.
+        let files = files.inspect(|rows| unknown |= *rows <= 0);
+        let held = sum(files.chain(t.inlined_data.values().map(|entry| entry.count)))?;
+        Ok(held > claimed || (held < claimed && !unknown))
+    }
     /// Every snapshot's files: the rows of live and staged snapshots, and
     /// each replaced snapshot the state keeps, resolved through its delta.
     pub(crate) fn get_all_snapshot_files(&self, table_id: &str) -> Vec<SnapshotFile> {
@@ -762,6 +787,7 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
         min_sequence: f.min_seq,
         max_sequence: f.max_seq,
         digest: f.digest.clone(),
+        e_tag: f.e_tag.clone(),
         recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
             rows: f.rows,
             blob: recorded.blob.clone(),

@@ -362,7 +362,7 @@ fn adopt_spicepod(
 /// The response an `http` step with `background` is waiting for.
 pub(super) struct PendingHttp {
     step: HttpStep,
-    response: tokio::task::JoinHandle<Result<crate::spiced::HttpResponse>>,
+    response: tokio::task::JoinHandle<Result<crate::spiced::RawHttpResponse>>,
 }
 
 impl PendingHttp {
@@ -385,7 +385,16 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         .iter()
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
-    let body = step.body.as_deref().map(|b| instance.sql(b)).transpose()?;
+    // A text body has its placeholders expanded; one given as bytes is sent as it is.
+    let body = match &step.body_bytes {
+        Some(bytes) => Some(bytes.clone()),
+        None => step
+            .body
+            .as_deref()
+            .map(|b| instance.sql(b))
+            .transpose()?
+            .map(String::into_bytes),
+    };
     let query = step
         .query
         .iter()
@@ -441,7 +450,7 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         let result = async {
             let response = instance_ref
                 .spiced
-                .http(&step.method, &path, &headers, body.as_deref(), &step.key)
+                .http_request(&step.method, &path, &headers, body.as_deref(), &step.key)?
                 .await;
             if step.refused {
                 return match response {
@@ -449,14 +458,14 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
                         Ok(("connection refused".to_string(), String::new()))
                     }
                     Err(e) => Err(e.context("expected the connection to be refused")),
-                    Ok((status, _, text)) => Err(anyhow!(
-                        "spiced answered {status}, expected the connection to be refused: {}",
-                        one_line(&text, 200)
+                    Ok(response) => Err(anyhow!(
+                        "spiced answered {}, expected the connection to be refused: {}",
+                        response.status,
+                        one_line(&response.text, 200)
                     )),
                 };
             }
-            let (status, got, text) = response?;
-            check_http_response(step, status, &got, text)
+            check_http_response(step, &response?)
         }
         .await;
         if let Some(outcome) = settled(step.timing, started, result) {
@@ -488,9 +497,8 @@ pub(super) async fn finish_http_background(
                     )
                 })?
                 .with_context(|| format!("background request '{id}' stopped"))?;
-            let (status, got, text) =
-                response.with_context(|| format!("background request '{id}'"))?;
-            let (shown, _) = check_http_response(&step, status, &got, text)?;
+            let response = response.with_context(|| format!("background request '{id}'"))?;
+            let (shown, _) = check_http_response(&step, &response)?;
             Ok(shown)
         }
         .await,
@@ -501,11 +509,30 @@ pub(super) async fn finish_http_background(
 /// and its body.
 fn check_http_response(
     step: &HttpStep,
-    status: u16,
-    got: &[(String, String)],
-    text: String,
+    response: &crate::spiced::RawHttpResponse,
 ) -> Result<(String, String)> {
+    // Every check but `body-hex` reads the body as text, in which a byte that is not text
+    // is U+FFFD, whichever byte it is.
+    let crate::spiced::RawHttpResponse {
+        status,
+        headers: got,
+        text,
+        bytes: body,
+    } = response;
+    let status = *status;
+    let body = body.as_slice();
     let mut problems = Vec::new();
+    if let Some(expected) = &step.expect_body_bytes
+        && body != expected.as_slice()
+    {
+        problems.push(format!(
+            "body is the {} bytes {}, expected the {} bytes {}",
+            body.len(),
+            shown_bytes(body),
+            expected.len(),
+            shown_bytes(expected)
+        ));
+    }
     if let Some(expected) = step.status
         && status != expected
     {
@@ -539,25 +566,25 @@ fn check_http_response(
     if let Some(needle) = &step.body_contains
         && !text.contains(needle.as_str())
     {
-        problems.push(format!("body lacks '{needle}': {}", one_line(&text, 200)));
+        problems.push(format!("body lacks '{needle}': {}", one_line(text, 200)));
     }
     for pattern in &step.body_matches {
-        if !pattern.is_match(&text) {
+        if !pattern.is_match(text) {
             problems.push(format!(
                 "body does not match /{pattern}/: {}",
-                one_line(&text, 2000)
+                one_line(text, 2000)
             ));
         }
     }
     for pattern in &step.body_lacks {
-        if let Some(m) = pattern.find(&text) {
+        if let Some(m) = pattern.find(text) {
             problems.push(format!(
                 "body matches /{pattern}/ at '{}'",
                 one_line(m.as_str(), 200)
             ));
         }
     }
-    problems.extend(crate::json_assert::check_all(&step.json, &text));
+    problems.extend(crate::json_assert::check_all(&step.json, text));
     ensure!(problems.is_empty(), "{}", problems.join("; "));
     let shown: Vec<String> = step
         .expect_headers
@@ -568,7 +595,18 @@ fn check_http_response(
                 .map(|(k, v)| format!("{k}: {v}"))
         })
         .collect();
-    Ok((format!("{status} {}", shown.join(", ")), text))
+    Ok((format!("{status} {}", shown.join(", ")), text.clone()))
+}
+
+/// The start of `bytes` as hexadecimal digits, for a message.
+fn shown_bytes(bytes: &[u8]) -> String {
+    const SHOWN: usize = 256;
+    let digits = hex::encode(bytes.get(..SHOWN).unwrap_or(bytes));
+    if bytes.len() > SHOWN {
+        format!("{digits}…")
+    } else {
+        digits
+    }
 }
 
 /// Keeps the values of the JSON body `text` that `pointers` names, as
@@ -694,7 +732,77 @@ pub(super) async fn source_query(
 
 #[cfg(test)]
 mod tests {
-    use super::with_query;
+    use super::{check_http_response, with_query};
+    use crate::script::{Action, Script};
+
+    /// `expect: { body-hex }` holds when the body is those bytes, each of them. Two bytes
+    /// that are not text read as the same character in every other check of the body, so
+    /// only this one tells a protobuf response from one that differs in such a byte.
+    #[tokio::test]
+    async fn a_body_is_checked_byte_for_byte() {
+        let script = Script::parse(
+            "name: t\nspicepod: {}\nsteps:\n  - http:\n      path: /p\n    expect:\n      body-hex: 0a83 01\n      body-matches: '^\\x0a.\\x01$'\n",
+        )
+        .expect("script parses");
+        let Action::Http(step) = &script.steps[0].action else {
+            panic!("an http step, got {:?}", script.steps[0].action);
+        };
+        let (shown, text) = check_http_response(step, &received(None, &[0x0a, 0x83, 0x01]).await)
+            .expect("the bytes expected");
+        assert_eq!((shown.as_str(), text.as_str()), ("200 ", "\n\u{fffd}\u{1}"));
+        // The pattern holds for another byte that is not text; the bytes do not.
+        let err = check_http_response(step, &received(None, &[0x0a, 0x82, 0x01]).await)
+            .expect_err("another byte");
+        assert_eq!(
+            format!("{err:#}"),
+            "body is the 3 bytes 0a8201, expected the 3 bytes 0a8301"
+        );
+        let err = check_http_response(step, &received(None, &[0x0a, 0x83]).await)
+            .expect_err("a byte short");
+        assert_eq!(
+            format!("{err:#}"),
+            "body is the 2 bytes 0a83, expected the 3 bytes 0a8301; body does not match /^\\x0a.\\x01$/: \u{fffd}"
+        );
+    }
+
+    /// The text checks read is the text they read before a response kept its bytes: in
+    /// the charset the response names, UTF-8 when it names none, and without a byte-order
+    /// mark. The bytes are the ones received.
+    #[tokio::test]
+    async fn a_body_is_text_in_its_charset_and_bytes_as_received() {
+        // UTF-8 behind a byte-order mark (EF BB BF): the text starts after the mark.
+        let marked = received(Some("text/csv"), b"\xef\xbb\xbffrom,name\n").await;
+        assert_eq!(
+            (marked.text.as_str(), marked.bytes.as_slice()),
+            ("from,name\n", b"\xef\xbb\xbffrom,name\n".as_slice())
+        );
+        // E9 is `é` in windows-1252, and no text in UTF-8.
+        let named = received(Some("text/plain; charset=windows-1252"), b"caf\xe9").await;
+        assert_eq!(
+            (named.text.as_str(), named.bytes.as_slice()),
+            ("café", b"caf\xe9".as_slice())
+        );
+        let unnamed = received(None, b"caf\xe9").await;
+        assert_eq!(
+            (unnamed.text.as_str(), unnamed.bytes.as_slice()),
+            ("caf\u{fffd}", b"caf\xe9".as_slice())
+        );
+    }
+
+    /// A response of status 200 whose body is `bytes`, sent as `content_type`.
+    async fn received(
+        content_type: Option<&'static str>,
+        bytes: &'static [u8],
+    ) -> crate::spiced::RawHttpResponse {
+        crate::spiced::RawHttpResponse::received(
+            200,
+            Vec::new(),
+            content_type.map(reqwest::header::HeaderValue::from_static),
+            bytes::Bytes::from_static(bytes),
+        )
+        .await
+        .expect("a response is read")
+    }
 
     #[test]
     fn query_parameters_go_before_a_fragment() {

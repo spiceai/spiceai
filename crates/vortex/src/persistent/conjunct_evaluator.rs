@@ -41,6 +41,7 @@ use vortex::layout::ArrayFuture;
 use vortex::layout::LayoutReader;
 use vortex::layout::RowSplits;
 use vortex::layout::SplitRange;
+use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::mask::AllOr;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
@@ -53,6 +54,7 @@ use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::persistent::opener::NaturalSplits;
 use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
 use crate::persistent::opener::natural_split_ranges_for_file;
@@ -367,7 +369,7 @@ pub(crate) struct FileConjunctEvaluator {
     pub segment_cache: Option<Arc<SharedSegmentCache>>,
     pub object_store_url: Arc<str>,
     pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    pub natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
+    pub natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     pub expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
     /// The table schema without partition columns, which the scan's predicate
     /// is written against.
@@ -394,7 +396,7 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
 
         let reader = self
             .reader_factory
-            .create_reader(self.file.path().as_ref(), &self.session)?;
+            .create_reader(&self.file.object_meta, &self.session)?;
         let reader = InstrumentedReadAt::new_with_labels(
             reader,
             self.metrics_registry.as_ref(),
@@ -439,32 +441,29 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
 
         let layout_reader =
             shared_layout_reader(&self.layout_readers, &self.file.object_meta.location, &vxf)?;
-        let dtype = layout_reader.dtype();
-        let bound: Arc<[BoundExpression]> = bound_conjuncts(
-            &predicate
-                .bind(dtype)
-                .map_err(|e| {
-                    exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
-                })?
-                .optimize_recursive()
-                .map_err(|e| exec_datafusion_err!("Failed to optimize the Vortex filter: {e}"))?,
-        )
-        .into();
-        let ranges = natural_split_ranges_for_file(
-            &self.natural_split_ranges,
-            &self.file.object_meta.location,
-            &layout_reader,
-        )?;
+        let predicate = predicate
+            .bind(layout_reader.dtype())
+            .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}"))?
+            .optimize_recursive()
+            .map_err(|e| exec_datafusion_err!("Failed to optimize the Vortex filter: {e}"))?;
+        let bound: Arc<[BoundExpression]> = bound_conjuncts(&predicate).into();
+        let splits = natural_split_ranges_for_file(&self.natural_split_ranges, &self.file, || {
+            // The predicate is the only expression evaluated here. The default projection reads every field.
+            ScanBuilder::new(self.session.clone(), Arc::clone(&layout_reader))
+                .with_projection(predicate)
+                .full_file_splits()
+        })?;
 
         // Every natural split of the file, evaluated on the session's runtime as
         // the scan's own split tasks are, a bounded number at a time and in file
         // order so each split's positions extend the set at its end.
         let handle = self.session.handle();
+        let ranges = splits.row_boundaries.array_windows::<2>().copied();
         let mut evaluations = std::pin::pin!(
-            stream::iter(ranges.iter().cloned().map(|range| {
+            stream::iter(ranges.map(|[start, end]| {
                 handle.spawn(true_rows_in_range(
                     Arc::clone(&layout_reader),
-                    range,
+                    start..end,
                     Arc::clone(&bound),
                 ))
             }))

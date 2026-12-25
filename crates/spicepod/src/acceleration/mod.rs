@@ -527,9 +527,9 @@ pub struct Acceleration {
     pub enabled: bool,
 
     /// Where the acceleration keeps its data. Unset is `memory`, except on a dataset that
-    /// stores an OpenTelemetry signal (`from: otlp:logs`, `otlp:metrics` or `otlp:traces`),
-    /// where unset is `file`: that dataset has no source to reload from, so the acceleration
-    /// is the only copy of its records.
+    /// stores an OpenTelemetry signal (`from: otlp:logs`, `otlp:metrics`, `otlp:traces` or
+    /// `otlp:profiles`), where unset is `file`: that dataset has no source to reload from,
+    /// so the acceleration is the only copy of its records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(with = "Mode"))]
     pub mode: Option<Mode>,

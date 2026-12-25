@@ -177,6 +177,7 @@ pub async fn try_to_chat_model(
 
     let tool_embedding_model = extract_secret!(params, TOOL_EMBEDDING_MODEL_PARAM);
 
+    let zero_data_retention = rt.zero_data_retention().is_enabled();
     let (tool_model, tool_offer, tools) = match spice_tool_opt {
         Some(opts) if opts.can_use_tools() => {
             let table_allowlist = create_table_allowlist(&component.datasets).map_err(|e| {
@@ -189,22 +190,34 @@ pub async fn try_to_chat_model(
             let tools = prepare_model_tools(Arc::clone(&rt), &opts, tools, tool_embedding_model)
                 .await
                 .map_err(|e| LlmError::FailedToLoadModel { source: e })?;
-            let tool_model =
+            let mut tool_model =
                 ToolUsingChat::new(Arc::clone(&model), tools.clone(), Some(recursion_limit));
+            if zero_data_retention {
+                tool_model = tool_model.keeping_no_tool_steps();
+            }
             let tool_offer = tool_model.tool_offer();
             (Arc::new(tool_model) as Arc<dyn Chat>, tool_offer, tools)
         }
         Some(_) | None => (Arc::clone(&model), ToolOffer::RequestOnly, Vec::new()),
     };
 
+    let defaults = request_defaults(component)?;
+    if zero_data_retention && sets_store(&defaults) {
+        return Err(LlmError::FailedToLoadModel {
+            source: format!(
+                "Model '{}' sets store: true, and runtime.zero_data_retention is enabled. Remove the store param, or set it to false.",
+                component.name
+            )
+            .into(),
+        });
+    }
     // The Spicepod's request defaults go above the tool loop, so they apply once to each client
     // request rather than again to each round of the loop.
-    let without_tools = RequestDefaults::new(
-        model,
-        &component.name,
-        request_defaults(component)?,
-        ToolOffer::RequestOnly,
-    );
+    let mut without_tools =
+        RequestDefaults::new(model, &component.name, defaults, ToolOffer::RequestOnly);
+    if zero_data_retention {
+        without_tools = without_tools.with_store_off();
+    }
     Ok(LoadedChatModel {
         chat: Arc::new(without_tools.over(tool_model, tool_offer)),
         without_tools: Arc::new(without_tools),
@@ -288,6 +301,13 @@ fn scheduler_link(
             )
             .into(),
         })
+}
+
+/// Whether the request defaults ask the provider to store each request.
+fn sets_store(defaults: &[(String, Value)]) -> bool {
+    defaults
+        .iter()
+        .any(|(key, value)| key == "store" && value.as_bool() == Some(true))
 }
 
 /// The request defaults that `component`'s params set, such as `temperature` or `tool_choice`.
