@@ -105393,6 +105393,116 @@ mod tests {
         }
     }
 
+    /// An `UPDATE` removes the rows it replaces with a delete by its own
+    /// filter, so it skips no file a `DELETE` by that filter must read: none on
+    /// a filter that answers anew, and none on a filter that casts a column. A
+    /// file skipped wrongly keeps the rows the statement replaced beside their
+    /// replacements. The statement moves each row it matches to `id + 1000`,
+    /// which a table with a primary key cannot do by replacing the row under
+    /// its key, so it deletes there too.
+    ///
+    /// The rows a filter matches are worked out here from the values. The
+    /// first filter matches every row: asked of a file's 64 rows it compares
+    /// with the largest number, and asked of the two files' statistics with
+    /// the smallest, which rules both files out. The second matches the one
+    /// `n` that is false as a boolean, the 0 between a smallest of -5 and a
+    /// largest of 58 that are both true.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_skips_no_file_on_a_filter_that_answers_anew_or_casts_a_column() {
+        use arrow::array::Int64Array;
+        use datafusion_expr::{ScalarUDF, Signature, Volatility, cast, col, lit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let files: [Vec<(i64, i64)>; 2] = [
+            (0..64).map(|id| (id, id - 5)).collect(),
+            (100..164).map(|id| (id, id)).collect(),
+        ];
+        let below_the_answer = col("n").lt(ScalarUDF::from(LargeForManyRows {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        })
+        .call(vec![]));
+        let false_as_a_boolean = cast(col("n"), DataType::Boolean).eq(lit(false));
+        // Each filter with the one `n` it matches, or `None` when it matches
+        // every row.
+        let updates = [
+            ("anew", below_the_answer, None),
+            ("cast", false_as_a_boolean, Some(0_i64)),
+        ];
+
+        for store in [PrunedDeleteStore::Listed, PrunedDeleteStore::Committed] {
+            for keyed in [false, true] {
+                for (label, filter, only) in &updates {
+                    let case = format!("{store:?} keyed={keyed} {label}");
+                    let selects = |n: i64| only.is_none_or(|only| only == n);
+                    let ctx = SessionContext::new();
+                    let name = format!("update_{label}_{}_{keyed}", store as u8);
+                    let (provider, _catalog, _dir) = create_delete_test_table(
+                        &name,
+                        Arc::clone(&schema),
+                        store,
+                        keyed,
+                        None,
+                        &ctx,
+                    )
+                    .await;
+                    for file in &files {
+                        let batch = RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![
+                                Arc::new(Int64Array::from_iter_values(
+                                    file.iter().map(|row| row.0),
+                                )),
+                                Arc::new(Int64Array::from_iter_values(
+                                    file.iter().map(|row| row.1),
+                                )),
+                            ],
+                        )
+                        .expect("file");
+                        insert_batch(&provider, batch).await;
+                    }
+                    let matched = files.iter().flatten().filter(|row| selects(row.1)).count();
+                    assert!(matched > 0, "{case}: the filter matches a row");
+                    let mut expected: Vec<i64> = files
+                        .iter()
+                        .flatten()
+                        .map(|&(id, n)| if selects(n) { id + 1_000 } else { id })
+                        .collect();
+                    expected.sort_unstable();
+
+                    provider.take_delete_scan_files();
+                    let plan = provider
+                        .update(
+                            &ctx.state(),
+                            vec![("id".to_string(), col("id") + lit(1_000_i64))],
+                            vec![filter.clone()],
+                        )
+                        .await
+                        .expect("update plan");
+                    let counted =
+                        update_count(&collect(plan, ctx.task_ctx()).await.expect("updated"));
+                    assert_eq!(
+                        usize::try_from(counted).expect("count"),
+                        matched,
+                        "{case}: the count"
+                    );
+                    assert_eq!(
+                        scan_ids(&provider).await,
+                        expected,
+                        "{case}: the rows stored"
+                    );
+                    assert_eq!(
+                        provider.take_delete_scan_files(),
+                        (2, 0),
+                        "{case}: the files the statement's delete read and skipped"
+                    );
+                }
+            }
+        }
+    }
+
     /// The retention pass removes a data file whole once every time in it is
     /// before the cutoff and no row lacks a time, also after a delete removed
     /// one of the file's rows: a count of no NULLs stays exact under deletes.
