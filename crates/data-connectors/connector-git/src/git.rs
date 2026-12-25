@@ -1043,13 +1043,14 @@ impl GitClient {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
-                let mut offered_to = None;
+                let mut offers = 0;
                 callbacks.credentials(move |url, username_from_url, allowed_types| {
                     let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
-                    if let Some(origin) = http_origin(url)
-                        && offered_to.replace(origin.clone()) == Some(origin)
-                    {
-                        return Err(rejected_credentials());
+                    if is_http_url(url) {
+                        if offers == MAX_CREDENTIAL_OFFERS {
+                            return Err(rejected_credentials());
+                        }
+                        offers += 1;
                     }
                     Ok(cred)
                 });
@@ -1767,18 +1768,20 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The scheme, host and port of an HTTP(S) URL. `None` for any other URL.
-fn http_origin(url: &str) -> Option<url::Origin> {
-    let url = Url::parse(url).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| url.origin())
+fn is_http_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-/// The error for an HTTP server that asks for credentials twice in a row in one clone or fetch.
-/// libgit2 sends the credentials it was given with every later request to the same scheme, host and
-/// port, so a second challenge from there means the server refused them. A redirect to another port,
-/// or to HTTPS, starts over: that server's first challenge is not a refusal. Left to itself, libgit2
-/// offers refused credentials until its replay limit, and then reports an error that does not say
-/// authentication failed.
+/// How many times one clone or fetch gives an HTTP remote its credentials. libgit2 sends them again
+/// by itself with every later request to the same scheme, host and port, and asks for them again
+/// only when the server refused them, or when a redirect led to another port or to HTTPS on the
+/// remote's host, which challenges for itself. The callback cannot tell the two apart, so the second
+/// offer is for one such redirect.
+const MAX_CREDENTIAL_OFFERS: u32 = 2;
+
+/// The error for an HTTP remote that asks for credentials more than [`MAX_CREDENTIAL_OFFERS`] times.
+/// Left to itself, libgit2 offers refused credentials until its replay limit, and then reports an
+/// error that does not say authentication failed.
 fn rejected_credentials() -> git2::Error {
     git2::Error::new(
         git2::ErrorCode::Auth,
@@ -2472,28 +2475,24 @@ mod tests {
         GitClient::new(
             repo_url,
             None,
-            GitTableConfig {
-                fetch_content: false,
-                rate_limiter: Arc::new(TestRateLimiter),
-                cache_path: Some(cache.to_path_buf()),
-                max_files: DEFAULT_MAX_FILES,
-                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-                credentials: GitCredentials {
-                    token: Some("wrong".to_string()),
-                    ..GitCredentials::default()
-                },
-                enable_lfs: false,
-                resilience: GitResilienceConfig {
-                    disable_on_permanent_error,
-                    ..GitResilienceConfig::default()
-                },
+            Arc::new(TestRateLimiter),
+            Some(cache.to_path_buf()),
+            DEFAULT_MAX_FILE_BYTES,
+            GitCredentials {
+                token: Some("wrong".to_string()),
+                ..GitCredentials::default()
+            },
+            false,
+            GitResilienceConfig {
+                disable_on_permanent_error,
+                ..GitResilienceConfig::default()
             },
         )
         .expect("a client")
     }
 
     #[tokio::test]
-    async fn a_rejected_token_is_offered_once_and_disables_the_connector() {
+    async fn a_rejected_token_disables_the_connector() {
         let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
         let cache = tempfile::tempdir().expect("create the cache's parent directory");
         let client = client_with_token(&repo_url, &cache.path().join("cache"), true);
@@ -2511,13 +2510,13 @@ mod tests {
                 "Authentication failed for Git repository {repo_url}: the server rejected the credentials; class=Http (34); code=Auth (-16). Verify the credentials and ensure the host is reachable."
             )
         );
-        assert_eq!(offers.load(Ordering::SeqCst), 1);
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
 
         assert!(matches!(
             client.get_repository().await,
             Err(Error::ConnectorDisabled)
         ));
-        assert_eq!(offers.load(Ordering::SeqCst), 1);
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -2531,7 +2530,7 @@ mod tests {
                 client.get_repository().await,
                 Err(Error::AuthenticationFailed { .. })
             ));
-            assert_eq!(offers.load(Ordering::SeqCst), scan);
+            assert_eq!(offers.load(Ordering::SeqCst), 2 * scan);
         }
     }
 
