@@ -43042,14 +43042,11 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                for (id, _) in &inputs {
-                    new_map.remove(id);
-                }
-                new_map.insert(new_snapshot_id.clone(), fence_max_delete_seq);
-                Arc::new(new_map)
-            });
+            self.publish_merged_protected_snapshot(
+                &old_ids,
+                &new_snapshot_id,
+                fence_max_delete_seq,
+            );
         }
         // Published, from a plan that held nothing back beside no claim or
         // reservation. A merge merges one size tier, so another tier the delete
@@ -43161,6 +43158,28 @@ impl CayenneTableProvider {
         self.schedule_orphan_dv_sweep();
 
         Ok(true)
+    }
+
+    /// Make scans read the protected snapshot `merged_id` instead of `input_ids`,
+    /// whose rows it holds. The caller holds `listing_fence.write()`.
+    ///
+    /// The inputs' files are deleted once their retention ends, so no later scan
+    /// may reuse a view that names them, even when no write follows.
+    fn publish_merged_protected_snapshot(
+        &self,
+        input_ids: &[String],
+        merged_id: &str,
+        max_delete_seq: i64,
+    ) {
+        self.protected_snapshots.rcu(|current| {
+            let mut protected = (**current).clone();
+            for id in input_ids {
+                protected.remove(id);
+            }
+            protected.insert(merged_id.to_owned(), max_delete_seq);
+            Arc::new(protected)
+        });
+        self.notify_scan_input_change();
     }
 
     /// Seq-prefix BAKE (Stage 2): consolidate the OLD protected snapshots that
@@ -44107,14 +44126,11 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                for (id, _) in &selected {
-                    new_map.remove(id);
-                }
-                new_map.insert(new_snapshot_id.clone(), fence_max_delete_seq);
-                Arc::new(new_map)
-            });
+            self.publish_merged_protected_snapshot(
+                &old_ids,
+                &new_snapshot_id,
+                fence_max_delete_seq,
+            );
         }
         if clean_prefix_holds {
             // Capped at the delete fence: every tombstone at or below it was applied,
@@ -117897,6 +117913,7 @@ mod tests {
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
+    mod object_native_view_after_merge;
     mod partition_key_before_delete;
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;
