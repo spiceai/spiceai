@@ -354,10 +354,25 @@ impl VortexSource {
     /// and the scan cannot drift apart.
     #[must_use]
     pub fn resolved_scan_concurrency(&self, base_config: &FileScanConfig) -> usize {
+        self.resolved_scan_concurrency_reading(
+            base_config,
+            planned_file_count(&base_config.file_groups),
+        )
+    }
+
+    /// [`Self::resolved_scan_concurrency`] for a run of `base_config`'s scan that
+    /// reads only `planned_files` of its planned files, counted as the scan plans
+    /// them: a file split into byte ranges counts once per range.
+    #[must_use]
+    pub fn resolved_scan_concurrency_reading(
+        &self,
+        base_config: &FileScanConfig,
+        planned_files: usize,
+    ) -> usize {
         resolve_scan_concurrency(
             self.options.scan_concurrency,
             self.effective_target_partitions(base_config),
-            planned_file_count(&base_config.file_groups),
+            planned_files,
             base_config.limit.is_some() && self.vortex_predicate.is_none(),
             cpu_budget::cpu_budget().scan_split_concurrency(),
         )
