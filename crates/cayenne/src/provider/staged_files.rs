@@ -404,6 +404,8 @@ pub(crate) struct SlicePosition<'a> {
 /// One data file of a [`StagedBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedFile {
+    /// The publisher must use the version the stager wrote.
+    pub e_tag: Option<String>,
     /// The file's name in the batch's directory.
     pub name: String,
     /// The file's size in bytes, as its writer closed it.
@@ -1444,6 +1446,8 @@ struct StagedFileRecord {
     statistics: Option<RecordedStatisticsRecord>,
     #[prost(message, optional, tag = "4")]
     partition_values: Option<PartitionValuesRecord>,
+    #[prost(string, optional, tag = "5")]
+    e_tag: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1499,6 +1503,7 @@ impl StagedBatch {
                 .map(|file| StagedFileRecord {
                     name: file.name,
                     size: file.size,
+                    e_tag: file.e_tag,
                     statistics: file.statistics.map(|statistics| RecordedStatisticsRecord {
                         rows: statistics.rows,
                         blob: statistics.blob,
@@ -1576,6 +1581,7 @@ impl StagedBatch {
                 .map(|file| StagedFile {
                     name: file.name,
                     size: file.size,
+                    e_tag: file.e_tag,
                     statistics: file.statistics.map(|statistics| RecordedFileStatistics {
                         rows: statistics.rows,
                         blob: statistics.blob,
@@ -2019,14 +2025,16 @@ impl CayenneTableProvider {
             .files(&write_key)
             .into_iter()
             .map(|(name, size)| {
-                let record = self.uncommitted_files().written_record(&name);
-                let (statistics, partition_values) =
-                    record.map_or_default(|record| (record.statistics, record.partition_values));
+                let record = self
+                    .uncommitted_files()
+                    .written_record(&name)
+                    .unwrap_or_default();
                 StagedFile {
                     name,
                     size,
-                    statistics,
-                    partition_values,
+                    e_tag: record.e_tag,
+                    statistics: record.statistics,
+                    partition_values: record.partition_values,
                 }
             })
             .collect();
@@ -4044,6 +4052,7 @@ impl CayenneTableProvider {
                 &file.name,
                 file.size,
                 super::uncommitted_files::WrittenFileRecord {
+                    e_tag: file.e_tag.clone(),
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
                     sketch_pending: true,
@@ -4434,7 +4443,9 @@ fn is_data_file_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordKind, split_by_record_kind};
+    use prost::Message;
+
+    use super::{PartitionValuesRecord, RecordKind, StagedFileRecord, split_by_record_kind};
 
     type Batch = (&'static str, u64, Option<RecordKind>);
 
@@ -4532,5 +4543,38 @@ mod tests {
             }
         }
         assert_eq!(rounds, 55_987, "every round of up to six batches was split");
+    }
+
+    #[test]
+    fn an_earlier_staged_file_has_no_expected_etag() {
+        #[derive(Clone, PartialEq, Message)]
+        struct EarlierFile {
+            #[prost(string, tag = "1")]
+            name: String,
+            #[prost(uint64, tag = "2")]
+            size: u64,
+            #[prost(message, optional, tag = "4")]
+            partition_values: Option<PartitionValuesRecord>,
+        }
+        let earlier = EarlierFile {
+            name: "a.vortex".into(),
+            size: 42,
+            partition_values: Some(PartitionValuesRecord {
+                values: vec!["abc".into()],
+            }),
+        };
+        let mut file = StagedFileRecord::decode(earlier.encode_to_vec().as_slice())
+            .expect("earlier staged file");
+        assert_eq!(file.e_tag, None);
+        file.e_tag = Some("v1".into());
+        let bytes = file.encode_to_vec();
+        assert!(
+            bytes.ends_with(&[0x2a, 2, b'v', b'1']),
+            "optional string tag 5"
+        );
+        assert_eq!(
+            EarlierFile::decode(bytes.as_slice()).expect("older reader"),
+            earlier
+        );
     }
 }

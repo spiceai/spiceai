@@ -357,8 +357,8 @@ async fn suffix_read_of_an_object_of_unknown_size_is_cold() {
     assert_read_bytes(&before, &after, 0, 5_000, 5_000);
 }
 
-/// A conditional read goes to the store even when its blocks are resident:
-/// cold. A HEAD of the same path adds nothing.
+/// A second condition requires the store even when the `ETag` matches.
+/// A HEAD of the same path adds nothing.
 #[tokio::test]
 async fn conditional_read_is_cold_and_head_adds_nothing() {
     let rig = Rig::plain(2 * MIB).await;
@@ -373,6 +373,7 @@ async fn conditional_read_is_cold_and_head_adds_nothing() {
             &p,
             GetOptions {
                 if_match: e_tag,
+                if_none_match: Some("other".to_string()),
                 range: Some(GetRange::Bounded(MIB - 50..MIB + 50)),
                 ..GetOptions::default()
             },
