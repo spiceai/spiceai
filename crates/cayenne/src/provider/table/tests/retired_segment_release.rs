@@ -813,15 +813,25 @@ async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_rel
                 !table.retired_releases.lock().waiting.is_empty(),
                 "premise: the committed retirement is queued before the publish"
             );
-            // ...and the queue polls long enough to fix a pin boundary, were
-            // the listing fence alone enough to fix one.
+            let cached = cached_for(&inputs_in_hook).await;
+            assert!(
+                cached > 0,
+                "premise: the retired inputs have cached segments"
+            );
+            // The queue polls long enough to fix a pin boundary, were the
+            // listing fence alone enough to fix one; no scan is pinned.
             tokio::time::sleep(HELD_FOR).await;
+            assert_eq!(
+                cached_for(&inputs_in_hook).await,
+                cached,
+                "the retired inputs' segments stay cached until the commit is published: a scan \
+                 planned before the publish still captures them"
+            );
             let ctx = SessionContext::new();
             let plan = table
                 .scan(&ctx.state(), None, &[], None)
                 .await
                 .expect("plan a scan between the commit and the publish");
-            let cached = cached_for(&inputs_in_hook).await;
             *planned_in_hook.lock() = Some((ctx, plan, cached));
         })
     }));
@@ -843,10 +853,6 @@ async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_rel
         fixture.retired().await,
         inputs,
         "premise: the compaction retired its two inputs"
-    );
-    assert!(
-        before > 0,
-        "premise: the retired inputs have cached segments"
     );
     tokio::time::sleep(HELD_FOR).await;
     assert_eq!(
@@ -902,7 +908,19 @@ async fn a_scan_planned_between_a_protected_merge_commit_and_its_publish_holds_t
                 !table.retired_releases.lock().waiting.is_empty(),
                 "premise: the committed retirement is queued before the publish"
             );
+            let retired = retired_in_hook(&table).await;
+            let cached = cached_for(&retired).await;
+            assert!(
+                cached > 0,
+                "premise: the retired files have cached segments"
+            );
             tokio::time::sleep(HELD_FOR).await;
+            assert_eq!(
+                cached_for(&retired).await,
+                cached,
+                "the retired files' segments stay cached until the merge is published: a scan \
+                 planned before the publish still captures them"
+            );
             let ctx = SessionContext::new();
             let plan = table
                 .scan(&ctx.state(), None, &[], None)
@@ -951,4 +969,20 @@ async fn a_scan_planned_between_a_protected_merge_commit_and_its_publish_holds_t
     );
     wait_for_release(&retired, "after the scan planned before the publish ended").await;
     assert_eq!(scan_sum(&provider).await, expected_sum());
+}
+
+/// The files the catalog's retirement record names, as the caches key them.
+async fn retired_in_hook(provider: &CayenneTableProvider) -> HashSet<ObjectStorePath> {
+    let root = provider
+        .snapshot_root_key_prefix()
+        .expect("the table's object prefix");
+    provider
+        .catalog
+        .retired_files(&provider.table_metadata.table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the catalog keeps a retirement record")
+        .iter()
+        .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+        .collect()
 }
