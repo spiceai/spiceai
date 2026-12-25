@@ -1,0 +1,111 @@
+name: schema-widen-json
+duration: 5s
+description: >
+  A JSON field that holds only nulls when a dataset loads is typed Null. Once
+  the file holds strings in it, a full refresh under sync_all_columns widens
+  the accelerated column to Utf8 and loads every row without a restart, later
+  refreshes keep loading with that type, and a restart serves the same.
+  block and append_new_columns, which do not evolve column types, fail that
+  refresh and keep serving the rows they loaded. A dataset with a description
+  serves the widened column too. A refresh_sql set while the dataset runs
+  decides which source columns a refresh takes, as one in the spicepod does.
+  Cluster exclusion is in schema-widen-json-cluster.yaml.
+  The literal fixture file is the reference for every expected row.
+
+sources:
+  src: { kind: files }
+
+variants:
+  block: {}
+  append-new-columns: { datasets: { t: { on_schema_change: append_new_columns } } }
+  sync-all-columns: { datasets: { t: { on_schema_change: sync_all_columns } } }
+  sync-all-columns-described:
+    datasets: { t: { on_schema_change: sync_all_columns, description: A list of domains, some not known yet } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: schema-widen-json
+  datasets:
+    - from: 'file:${sources.src.path}/list.ndjson'
+      name: t
+      params: { file_format: ndjson }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_retry_max_attempts: 1 }
+
+defaults:
+  # Each mode answers with its own rows.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        list.ndjson: |
+          {"id":1,"domain":null}
+          {"id":2,"domain":null}
+  - start: {}
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, 'Null'], [2, null, 'Null']] }
+    # A cluster's executor loads the rows after the scheduler is ready.
+    eventually: 30s
+
+  - source-exec:
+      src: |
+        list.ndjson: |
+          {"id":1,"domain":null}
+          {"id":2,"domain":null}
+          {"id":3,"domain":"d3.com"}
+  - refresh: t
+    only: [sync-all-columns, sync-all-columns-described]
+  - refresh: { dataset: t, expect-error: true }
+    only: [block, append-new-columns]
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, Utf8], [2, null, Utf8], [3, d3.com, Utf8]] }
+    only: [sync-all-columns, sync-all-columns-described]
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, 'Null'], [2, null, 'Null']] }
+    only: [block, append-new-columns]
+
+  # The next refresh reads with the new type too, not with the reader built at
+  # registration.
+  - source-exec:
+      src: |
+        list.ndjson: |
+          {"id":1,"domain":null}
+          {"id":2,"domain":null}
+          {"id":3,"domain":"d3.com"}
+          {"id":4,"domain":"d4.com"}
+  - refresh: t
+    only: [sync-all-columns, sync-all-columns-described]
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, Utf8], [2, null, Utf8], [3, d3.com, Utf8], [4, d4.com, Utf8]] }
+    only: [sync-all-columns, sync-all-columns-described]
+
+  - restart: {}
+    only: [sync-all-columns, sync-all-columns-described]
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, Utf8], [2, null, Utf8], [3, d3.com, Utf8], [4, d4.com, Utf8]] }
+    only: [sync-all-columns, sync-all-columns-described]
+
+  # A column the source adds outside a refresh_sql set while the dataset runs
+  # is not added to the acceleration.
+  - http:
+      method: PATCH
+      path: /v1/datasets/t/acceleration
+      headers: { content-type: application/json }
+      body: '{"refresh_sql": "SELECT id, domain FROM t"}'
+    expect: { status: 200 }
+    only: [sync-all-columns, sync-all-columns-described]
+  - source-exec:
+      src: |
+        list.ndjson: |
+          {"id":1,"domain":null,"extra":"e1"}
+          {"id":2,"domain":null,"extra":"e2"}
+          {"id":3,"domain":"d3.com","extra":"e3"}
+          {"id":4,"domain":"d4.com","extra":"e4"}
+          {"id":5,"domain":"d5.com","extra":"e5"}
+    only: [sync-all-columns, sync-all-columns-described]
+  - refresh: t
+    only: [sync-all-columns, sync-all-columns-described]
+  - query: SELECT * FROM t ORDER BY id
+    expect: { rows: [[1, null], [2, null], [3, d3.com], [4, d4.com], [5, d5.com]] }
+    only: [sync-all-columns, sync-all-columns-described]
