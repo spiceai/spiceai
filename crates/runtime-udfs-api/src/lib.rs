@@ -52,11 +52,11 @@ limitations under the License.
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::expr::{
     AggregateFunction, NullTreatment, ScalarFunction, WindowFunction,
 };
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
+use datafusion::logical_expr::{AggregateUDF, Expr};
 use datafusion_table_providers::util::supported_functions::{
     AggregateCallSupport, ExpressionSupport, FunctionRestriction, FunctionSupport,
     ScalarCallSupport, WindowCallSupport,
@@ -283,7 +283,7 @@ fn excluding_native(names: impl IntoIterator<Item = String>, native: &[&str]) ->
 ///
 /// Defaults to denying every Spice function (link-time set plus user-registered)
 /// the [`DATAFUSION_CAST_BUILTINS`] and the [`PLAN_INTROSPECTION_BUILTINS`], and
-/// to refusing the aggregate and window calls whose clauses the unparser drops
+/// to refusing the aggregate and window calls whose clauses a backend may not have
 /// ([`aggregate_clauses_survive_unparsing`], [`window_clauses_survive_unparsing`])
 /// and the expression nodes the unparser renders as something else
 /// ([`expression_survives_unparsing`]), and nothing else — correct for a source
@@ -526,7 +526,7 @@ pub fn and_expression_support(
     ))
 }
 
-/// Aggregates whose `ORDER BY` may be dropped although `DataFusion` does not
+/// Aggregates whose `ORDER BY` is left out of the SQL although `DataFusion` does not
 /// declare them order-insensitive the way it does `count`, `sum`, `min` and
 /// `max`: they keep `AggregateUDFImpl::order_sensitivity`'s conservative default.
 ///
@@ -542,17 +542,13 @@ const ORDER_INDEPENDENT_AGGREGATES: &[&str] = &["avg", "median"];
 /// Whether the SQL the unparser writes for this aggregate call asks the backend
 /// for the answer `DataFusion` would compute, so the call can federate.
 ///
-/// The unparser drops two clauses. It never renders `IGNORE NULLS` — a dialect's
-/// aggregate override is not even handed it — so `first_value(x) IGNORE NULLS`
-/// would reach the backend respecting nulls. And it renders an argument-list
-/// `ORDER BY` only as `WITHIN GROUP`, for the aggregates that take that form, so
-/// `array_agg(x ORDER BY y)` reaches `PostgreSQL` as `array_agg(x)` and comes back
-/// in whatever order the backend produced: `[1, 2, 3, 4, 5]` where `DataFusion`
-/// answers `[5, 4, 3, 2, 1]` for `ORDER BY x DESC`. A call that would lose either
-/// stays local — unless the dropped `ORDER BY` cannot change the answer, because
-/// `DataFusion` declares the aggregate order-insensitive or it is one of the
-/// `ORDER_INDEPENDENT_AGGREGATES`, or `renders_order_by` says the backend's
-/// dialect renders it itself.
+/// Two clauses are not portable. Few backends take `IGNORE NULLS` on an aggregate,
+/// and a dialect's aggregate override is not even handed it. An `ORDER BY` among
+/// the arguments is a syntax error on a backend such as `MySQL`. A call with
+/// either stays local, unless the `ORDER BY` cannot change the answer
+/// ([`order_by_cannot_change_aggregate`]), in which case it is left out of the SQL;
+/// or is written as `WITHIN GROUP`; or `renders_order_by` says the backend's
+/// dialect renders it.
 #[must_use]
 pub fn aggregate_clauses_survive_unparsing(
     call: &AggregateFunction,
@@ -564,14 +560,23 @@ pub fn aggregate_clauses_survive_unparsing(
     let name = call.func.name();
     call.params.order_by.is_empty()
         || call.func.supports_within_group_clause()
-        || matches!(
-            call.func.order_sensitivity(),
-            AggregateOrderSensitivity::Insensitive
-        )
-        || ORDER_INDEPENDENT_AGGREGATES
-            .iter()
-            .any(|independent| name.eq_ignore_ascii_case(independent))
+        || order_by_cannot_change_aggregate(&call.func)
         || renders_order_by(name)
+}
+
+/// Whether an `ORDER BY` among the arguments of `func` leaves its value the same:
+/// `DataFusion` declares it order-insensitive, or it is one of the
+/// `ORDER_INDEPENDENT_AGGREGATES`. Never true of an aggregate that takes
+/// `WITHIN GROUP`, whose ordering names the values it reads.
+#[must_use]
+pub fn order_by_cannot_change_aggregate(func: &AggregateUDF) -> bool {
+    !func.supports_within_group_clause()
+        && (matches!(
+            func.order_sensitivity(),
+            AggregateOrderSensitivity::Insensitive
+        ) || ORDER_INDEPENDENT_AGGREGATES
+            .iter()
+            .any(|independent| func.name().eq_ignore_ascii_case(independent)))
 }
 
 /// Whether the SQL the unparser writes for this window call asks the backend for
@@ -637,7 +642,7 @@ pub fn calls_local_models(function: &datafusion::logical_expr::ScalarUDF) -> boo
 ///   check reads the registry live, for the reason [`FunctionSupportBuilder::build`]
 ///   gives;
 /// * functions that call this runtime's models ([`calls_local_models`]);
-/// * calls whose clauses the unparser drops ([`aggregate_clauses_survive_unparsing`],
+/// * calls whose clauses a backend may not have ([`aggregate_clauses_survive_unparsing`],
 ///   [`window_clauses_survive_unparsing`]): `string_agg(s, '|' ORDER BY i)` would
 ///   reach that runtime as `string_agg(s, '|')` and come back in its scan order;
 /// * expressions the unparser writes as something else
@@ -911,8 +916,8 @@ mod tests {
         .expect("window expression")
     }
 
-    /// The unparser drops `IGNORE NULLS` from every aggregate and window it
-    /// writes, so no policy may federate one — not even with a backend check
+    /// Few backends take `IGNORE NULLS` where the unparser writes it, and an
+    /// aggregate override never sees it, so no policy may federate one — not even with a backend check
     /// that admits everything, which composes with the rule rather than
     /// replacing it.
     #[test]
@@ -943,8 +948,8 @@ mod tests {
         }
     }
 
-    /// Of every aggregate `DataFusion` registers, called with an `ORDER BY` the
-    /// unparser drops, only those whose answer the ordering cannot change
+    /// Of every aggregate `DataFusion` registers, called with an `ORDER BY`
+    /// among its arguments, only those whose answer the ordering cannot change
     /// federate — order-insensitive ones, `avg` and `median` — plus those it
     /// writes as `WITHIN GROUP`. `array_agg`, `string_agg`, `first_value`,
     /// `last_value` and `nth_value` would come back in the backend's order.

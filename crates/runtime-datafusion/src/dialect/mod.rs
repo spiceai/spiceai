@@ -298,9 +298,8 @@ pub fn duckdb_can_translate_aggregate(call: &AggregateFunction) -> bool {
 /// Whether the `DuckDB` dialect renders the argument-list `ORDER BY` of the
 /// aggregate of this name: inside the call, for the aggregates
 /// [`duckdb::ordered_aggregate_to_sql`] renders (`string_agg`, `array_agg`,
-/// `first_value`, `last_value`). The unparser drops every other one, so such an
-/// ordered aggregate would come back in whatever order `DuckDB` produced, and a
-/// memory accelerator and a file accelerator could disagree with each other.
+/// `first_value`, `last_value`). Every other aggregate whose value depends on the
+/// ordering stays local, so a memory accelerator and a file accelerator agree.
 #[must_use]
 pub fn duckdb_renders_aggregate_order_by(name: &str) -> bool {
     duckdb::renders_aggregate_order_by(name)

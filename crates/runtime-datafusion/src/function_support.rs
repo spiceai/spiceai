@@ -1663,7 +1663,7 @@ mod tests {
     /// `min` and `max` — one added later stays local until it is listed — and
     /// over a window `first_value`, `last_value` and `nth_value` too. Every
     /// `DataFusion` window function is one `SQLite` has, but not with
-    /// `IGNORE NULLS`, which the unparser drops, nor over a `DISTINCT` window,
+    /// `IGNORE NULLS`, nor over a `DISTINCT` window,
     /// which `SQLite` refuses. A grouping set stays local: `SQLite` has none.
     #[test]
     fn sqlite_federates_only_the_aggregates_and_windows_it_has() {
@@ -1782,9 +1782,8 @@ mod tests {
     /// Every policy keeps `IGNORE NULLS`, and an aggregate `ORDER BY` the answer
     /// depends on, above the federated scan, whatever the backend: `PostgreSQL`
     /// and `MySQL`, whose policies add no aggregate or window check of their own,
-    /// included. The unparser drops both clauses, so `PostgreSQL` answered
-    /// `lag(v) IGNORE NULLS` respecting nulls and `array_agg(x ORDER BY y)` in its
-    /// own order. The same window respecting nulls, and an ordering that cannot
+    /// included. `PostgreSQL` 17 has no `IGNORE NULLS` and `MySQL` no `ORDER BY`
+    /// inside a call. The same window respecting nulls, and an ordering that cannot
     /// change a `sum`, keep their pushdown everywhere, and `DuckDB`, whose dialect
     /// renders an `array_agg` ordering, keeps that one too.
     #[test]

@@ -30,6 +30,7 @@ limitations under the License.
 
 use std::{collections::HashSet, sync::Arc};
 
+use super::DefaultCallClauses;
 use datafusion::{
     common::{
         Column, Result,
@@ -53,11 +54,12 @@ use datafusion_federation::{
 /// The federation analyzer rule Spice registers.
 ///
 /// This is `datafusion_federation::sql::federation_analyzer_rule()` with its
-/// filter pushdown wrapped in [`CorrelatedFilterPushDown`]; keep the remaining
-/// rules in step with that function.
+/// filter pushdown wrapped in [`CorrelatedFilterPushDown`] and
+/// [`DefaultCallClauses`] first; keep the remaining rules in step with that function.
 #[must_use]
 pub fn federation_analyzer_rule() -> FederationAnalyzerRule {
     FederationAnalyzerRule::new().with_optimizer(Optimizer::with_rules(vec![
+        Arc::new(DefaultCallClauses),
         Arc::new(OptimizeUnions::new()),
         Arc::new(CorrelatedFilterPushDown::default()),
         Arc::new(OptimizeProjectionsFederation::new()),
