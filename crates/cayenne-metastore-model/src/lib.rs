@@ -31,6 +31,7 @@ mod reads;
 mod registry_create;
 mod replicas;
 mod retention;
+mod rewrite_statistics;
 mod schema;
 mod seq_order;
 mod snapshot_deltas;
@@ -2433,6 +2434,54 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "rewrite-statistics-one-record-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "one-record",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "rewrite-statistics-after-commit-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "after-commit",
+            bound: 3,
+            seed: None,
+            failure: "a compaction that read every write it kept leaves no replaced row's value",
+        },
+        Run {
+            name: "rewrite-statistics-ignores-late-writes-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "ignores-late-writes",
+            bound: 3,
+            seed: None,
+            failure: "statistics hold every live row's value or leave its file unsketched",
+        },
+        Run {
+            name: "rewrite-statistics-keeps-captured-deltas-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "keeps-captured-deltas",
+            bound: 3,
+            seed: None,
+            failure: "an exact count with every file sketched is the live row count",
+        },
+        Run {
+            name: "rewrite-statistics-exact-after-cancel-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "exact-after-cancel",
+            bound: 3,
+            seed: None,
+            failure: "an exact count with every file sketched is the live row count",
+        },
+        Run {
+            name: "rewrite-statistics-published-only-3-exhaust",
+            family: "rewrite-statistics",
+            mode: "published-only",
+            bound: 3,
+            seed: None,
+            failure: "statistics hold every live row's value or leave its file unsketched",
+        },
+        Run {
             name: "unknown-outcome-wait-2-exhaust",
             family: "unknown-outcome",
             mode: "wait",
@@ -4774,6 +4823,9 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
         "held-update" => v.visit(held_update::Protocol::new(r.mode), r, None),
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
+        "rewrite-statistics" => {
+            v.visit(rewrite_statistics::Protocol::new(r.mode, r.bound), r, None)
+        }
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
@@ -5120,7 +5172,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 16] = [
+    const TEXT_ONLY: [&str; 17] = [
         "held-update",
         "action-compatibility",
         "checkpoint-packs",
@@ -5134,6 +5186,7 @@ mod explorer_tests {
         "position-deletes",
         "predicate-progress",
         "read-delivery",
+        "rewrite-statistics",
         "schema",
         "state-rules",
         "unknown-outcome",
@@ -5235,7 +5288,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 42, "{:?}", render.families);
+        assert_eq!(render.families.len(), 43, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

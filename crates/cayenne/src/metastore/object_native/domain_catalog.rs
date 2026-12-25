@@ -642,6 +642,7 @@ impl MetadataCatalog for Domain {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
@@ -662,6 +663,20 @@ impl MetadataCatalog for Domain {
                 validate_uuid("delete file id", id)?;
             }
         }
+        if table_statistics.is_some_and(|commit| commit.record.table_id != table_id) {
+            return Err(invalid(format!(
+                "Compaction statistics must belong to table '{table_id}'"
+            )));
+        }
+        // Stored before taking the log's state, so other commits do not wait
+        // for the uploads.
+        let statistics = match table_statistics {
+            Some(commit) => Some(
+                self.store_table_stats_blobs(commit.record, commit.staged)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut inner = self.inner.take().await;
         inner.check_snapshot(table_id, replaced_snapshot_id).await?;
         if let Some(read) = read_files {
@@ -717,6 +732,10 @@ impl MetadataCatalog for Domain {
                 false,
             )?;
         }
+        if let Some(staged) = &statistics {
+            batch.push(staged.action(&inner).await?);
+        }
+        // `statistics` holds its uploads until the commit has named them.
         inner.commit(batch).await
     }
     async fn swap_protected_snapshots(
@@ -797,7 +816,7 @@ impl MetadataCatalog for Domain {
         // Stored before taking the log's state, so the commit does not wait
         // for the uploads.
         let statistics = match table_statistics {
-            Some(stats) => Some(self.store_table_stats_blobs(stats).await?),
+            Some(stats) => Some(self.store_table_stats_blobs(stats, None).await?),
             None => None,
         };
         let mut inner = self.inner.take().await;
@@ -859,8 +878,27 @@ impl MetadataCatalog for Domain {
             .await?;
         Ok(id)
     }
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        let staged = self.store_table_stats_blobs(stats, None).await?;
+        let parts = StagedBlobs {
+            table_id: stats.table_id.clone(),
+            references: staged
+                .blob
+                .into_iter()
+                .chain(staged.ndv)
+                .filter(|blob| blob.inline.is_none())
+                .collect(),
+            _holds: staged.holds,
+        };
+        Ok(crate::catalog::StagedTableStatistics {
+            parts: Some(Box::new(parts)),
+        })
+    }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
-        let staged = self.store_table_stats_blobs(stats).await?;
+        let staged = self.store_table_stats_blobs(stats, None).await?;
         let mut inner = self.inner.take().await;
         let action = staged.action(&inner).await?;
         // `staged` holds its uploads until the commit has named them.
@@ -1992,13 +2030,19 @@ impl Domain {
     /// `stats`, with the blobs the table's stored statistics do not already
     /// hold (NDV sketches a record republishes unchanged) uploaded before the
     /// log's state is taken. Column statistics small enough to carry in the
-    /// record ([`inline_table_stats`]) upload nothing. Each upload is held from
+    /// record ([`inline_table_stats`]) upload nothing, and a blob `staged` holds
+    /// is not uploaded again. Each upload is held from
     /// the orphan sweep until the result drops, after the commit that names
     /// it.
     async fn store_table_stats_blobs<'a>(
         &self,
         stats: &'a TableStatistics,
+        staged: Option<&crate::catalog::StagedTableStatistics>,
     ) -> CatalogResult<StagedStats<'a>> {
+        let staged = staged
+            .and_then(|staged| staged.parts.as_ref())
+            .and_then(|parts| parts.downcast_ref::<StagedBlobs>())
+            .filter(|staged| staged.table_id == stats.table_id);
         let dataset = self.read().await?;
         let (blobs, dir, spill_above_bytes) = self.blobs(&stats.table_id).await?;
         let holds = &self.inner.held_blobs;
@@ -2008,6 +2052,13 @@ impl Domain {
                 .is_some()
             {
                 return Ok((None, None));
+            }
+            if let Some(reference) = staged
+                .into_iter()
+                .flat_map(|staged| &staged.references)
+                .find(|stored| stored.holds(bytes))
+            {
+                return Ok((Some(reference.clone()), None));
             }
             let (reference, hold) = blobs
                 .put_held(holds, &stats.table_id, dir.as_ref(), bytes)
@@ -2031,7 +2082,7 @@ impl Domain {
             stats,
             blob,
             ndv: ndv.flatten(),
-            _holds: [blob_hold, ndv_hold.flatten()]
+            holds: [blob_hold, ndv_hold.flatten()]
                 .into_iter()
                 .flatten()
                 .collect(),
@@ -2048,6 +2099,15 @@ struct StagedStats<'a> {
     blob: Option<ObjRef>,
     ndv: Option<ObjRef>,
     /// Keep the uploads from the orphan sweep until the commit names them.
+    holds: Vec<BlobHold>,
+}
+
+/// The blobs [`Domain::stage_table_statistics`] uploaded, held from the orphan
+/// sweep until this drops.
+struct StagedBlobs {
+    /// The table whose folder holds them: a reference is relative to it.
+    table_id: String,
+    references: Vec<ObjRef>,
     _holds: Vec<BlobHold>,
 }
 

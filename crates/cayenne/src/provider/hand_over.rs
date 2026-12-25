@@ -872,6 +872,7 @@ impl MetadataCatalog for FencedCatalog {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -883,6 +884,7 @@ impl MetadataCatalog for FencedCatalog {
                 protected_snapshot_ids_to_clear,
                 read_files,
                 manifest,
+                table_statistics,
             )
             .await
     }
@@ -936,6 +938,14 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn get_partitions(&self, table_id: &str) -> CatalogResult<Vec<PartitionMetadata>> {
         self.inner.get_partitions(table_id).await
+    }
+
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        let _change = self.admit_change()?;
+        self.inner.stage_table_statistics(stats).await
     }
 
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {

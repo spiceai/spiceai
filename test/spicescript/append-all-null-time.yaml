@@ -1,0 +1,48 @@
+name: append-all-null-time
+duration: 6s
+description: >
+  Append refresh over a table whose rows all have a NULL time has no stored
+  maximum to read after, so each refresh reads the whole source again. The
+  rows it reads are compared with the rows already loaded, so no refresh
+  appends a row twice (regression test for #15542). PostgreSQL answers each
+  check.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  as-written: {}
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-all-null-time
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz);
+        INSERT INTO events VALUES (1, NULL), (2, NULL);
+  - start: {}
+  - query: SELECT * FROM events
+  # Nothing new at the source.
+  - refresh: events
+  - query: SELECT * FROM events
+  # One more row with no time, and a second copy of row 2.
+  - source-exec: { src: "INSERT INTO events VALUES (3, NULL), (2, NULL)" }
+  - refresh: events
+  - query: SELECT * FROM events
+  - refresh: events
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events
