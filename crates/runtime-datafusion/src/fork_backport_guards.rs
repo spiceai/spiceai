@@ -2507,6 +2507,43 @@ async fn a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset() {
     }
 }
 
+/// Regression test for #17939. The bounds of a file that stores local times were compared
+/// with the instants of the table's time zone, so the filter left out rows of the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_parquet_local_times_read_in_a_time_zone_counts_the_offset() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.time_zone = Some("+02:00".to_string());
+    });
+    write_parquet(
+        &ctx,
+        "SELECT * FROM (VALUES (1, TIMESTAMP '2025-01-01T10:00:00'), \
+         (2, TIMESTAMP '2025-01-01T12:00:00')) AS t(id, b)",
+        &dir.path().join("0.parquet"),
+    )
+    .await;
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE zoned_times(id BIGINT, b TIMESTAMPTZ) STORED AS PARQUET LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    for (filter, expected) in [
+        ("> '2025-01-01T11:00:00+02:00'", "2"),
+        ("< '2025-01-01T11:00:00+02:00'", "1"),
+        ("= '2025-01-01T10:00:00+02:00'", "1"),
+    ] {
+        let sql = format!("SELECT id FROM zoned_times WHERE b {filter}");
+        assert_eq!(
+            sorted_answer(&ctx, &sql).await,
+            Ok(owned(&[expected])),
+            "{sql}"
+        );
+    }
+}
+
 /// Regression test for #17929. The bounds of a file that stores a column as another type
 /// than the table were left out, so `max` came from the other files alone. `max` is asked
 /// for by itself, because only then do the statistics answer it.
