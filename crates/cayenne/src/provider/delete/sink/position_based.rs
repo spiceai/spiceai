@@ -189,7 +189,7 @@ impl<'a> ShownPositions<'a> {
         let rows = arrow::compute::concat_batches(&self.schema, &self.waiting)?;
         self.waiting.clear();
         self.waiting_rows = 0;
-        let shown = self.shown.of(&rows)?;
+        let shown = self.shown.of(&rows);
         let positions = rows
             .columns()
             .last()

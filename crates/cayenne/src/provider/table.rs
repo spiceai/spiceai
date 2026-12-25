@@ -57658,9 +57658,7 @@ impl CayenneTableProvider {
             }
             for batch in self.visible_mem_tier_batches(&shard, None)? {
                 rows.removed = rows.removed.saturating_add(batch.num_rows() as u64);
-                let shown = self
-                    .shown_row_count(&batch, shown.as_ref())
-                    .map_err(|source| Error::DataFusion { source })?;
+                let shown = Self::shown_row_count(&batch, shown.as_ref());
                 rows.shown = rows.shown.saturating_add(shown as u64);
             }
         }
@@ -57829,7 +57827,7 @@ impl CayenneTableProvider {
                     match visible {
                         Some(visible) => (
                             visible.num_rows(),
-                            self.shown_row_count(&visible, shown.as_ref())?,
+                            Self::shown_row_count(&visible, shown.as_ref()),
                         ),
                         None => (0, 0),
                     }
@@ -60745,12 +60743,12 @@ impl CayenneTableProvider {
                     let (kept, removed_rows) =
                         self.remove_inlined_rows_matching(visible_batch, &physical_filters)?;
                     entry_matched_rows += removed_rows;
-                    shown_deleted_rows += self.shown_rows_removed(
+                    shown_deleted_rows += Self::shown_rows_removed(
                         &visible,
                         kept.as_ref(),
                         removed_rows,
                         shown.as_ref(),
-                    )?;
+                    );
                     if let Some(batch) = kept {
                         remaining_rows += batch.num_rows();
                         rewritten_batches.push(batch);
@@ -60783,12 +60781,12 @@ impl CayenneTableProvider {
                         ))
                     })?;
                 entry_matched_rows += removed_rows;
-                shown_deleted_rows += self.shown_rows_removed(
+                shown_deleted_rows += Self::shown_rows_removed(
                     &visible,
                     filtered_batch.as_ref(),
                     removed_rows,
                     shown.as_ref(),
-                )?;
+                );
                 if let Some(batch) = filtered_batch {
                     remaining_rows += batch.num_rows();
                     rewritten_batches.push(batch);
@@ -60841,47 +60839,44 @@ impl CayenneTableProvider {
     fn plan_shown_filter(
         &self,
         shown: Option<&Expr>,
-    ) -> datafusion_common::Result<Option<Arc<dyn PhysicalExpr>>> {
+    ) -> datafusion_common::Result<Option<crate::provider::delete::ShownFilter>> {
         let Some(shown) = shown else {
             return Ok(None);
         };
-        let coerced = self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
-        Ok(self
-            .build_physical_filters_for_inlined_delete(&coerced)?
-            .pop())
+        crate::provider::delete::ShownFilter::plan(shown, |shown| {
+            let coerced = self.coerce_filters_for_inlined_delete(std::slice::from_ref(shown))?;
+            Ok(self
+                .build_physical_filters_for_inlined_delete(&coerced)?
+                .pop())
+        })
     }
 
-    /// How many rows of `batch` `shown` is TRUE for: every row with no filter.
+    /// How many rows of `batch` a delete counts as shown by `shown`
+    /// ([`crate::provider::delete::ShownFilter::counts`]): every row with no
+    /// filter.
     fn shown_row_count(
-        &self,
         batch: &RecordBatch,
-        shown: Option<&Arc<dyn PhysicalExpr>>,
-    ) -> datafusion_common::Result<usize> {
+        shown: Option<&crate::provider::delete::ShownFilter>,
+    ) -> usize {
         let Some(shown) = shown else {
-            return Ok(batch.num_rows());
+            return batch.num_rows();
         };
-        Ok(self
-            .delete_match_mask(batch, std::slice::from_ref(shown))?
-            .map_or(0, |shown| shown.true_count()))
+        shown.counts(batch, &AtomicU64::new(0)).true_count()
     }
 
     /// Of the `removed` rows a delete took out of `before`, leaving `after`,
     /// how many `shown` is TRUE for: all of them with no filter.
     fn shown_rows_removed(
-        &self,
         before: &RecordBatch,
         after: Option<&RecordBatch>,
         removed: usize,
-        shown: Option<&Arc<dyn PhysicalExpr>>,
-    ) -> datafusion_common::Result<usize> {
+        shown: Option<&crate::provider::delete::ShownFilter>,
+    ) -> usize {
         if shown.is_none() || removed == 0 {
-            return Ok(removed);
+            return removed;
         }
-        let left = match after {
-            Some(after) => self.shown_row_count(after, shown)?,
-            None => 0,
-        };
-        Ok(self.shown_row_count(before, shown)?.saturating_sub(left))
+        let left = after.map_or(0, |after| Self::shown_row_count(after, shown));
+        Self::shown_row_count(before, shown).saturating_sub(left)
     }
 
     fn coerce_filters_for_inlined_delete(
@@ -104573,6 +104568,265 @@ mod tests {
         }
     }
 
+    /// The filter a scan keeps rows by only counts for a `DELETE` statement: it
+    /// decides no row the statement removes, and cannot fail it. A time that
+    /// cannot be read fails the filter. The statement still removes the row,
+    /// and counts it: a row is hidden when its time is before the cutoff, and
+    /// a time that cannot be read is no more known to be than a missing one.
+    ///
+    /// One statement matches rows of four kinds, the kinds in turn: one row
+    /// before the cutoff, two after it, four whose time cannot be read and
+    /// eight with no time. Each kind is a different power of two, so the count
+    /// tells which kinds it holds. Two rows the statement does not match, one
+    /// of them unreadable, stay stored. Then, on a table of the same rows, one
+    /// statement for each kind alone.
+    ///
+    /// The cutoff is 2020-01-01T00:00:00Z.
+    #[tokio::test]
+    async fn a_delete_statement_removes_and_counts_a_row_whose_time_cannot_be_read() {
+        use arrow::array::{ArrayRef, StringArray};
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Time {
+            Before,
+            After,
+            Unreadable(&'static str),
+            Missing,
+        }
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        // Ids 1 to 15, which the statements match.
+        let matched = [
+            Time::Missing,
+            Time::Unreadable("not-a-date"),
+            Time::After,
+            Time::Missing,
+            Time::Unreadable("2020-02-30T00:00:00"),
+            Time::Missing,
+            Time::Before,
+            Time::Missing,
+            Time::Unreadable("2020-13-01T00:00:00Z"),
+            Time::Missing,
+            Time::After,
+            Time::Missing,
+            Time::Unreadable("yesterday"),
+            Time::Missing,
+            Time::Missing,
+        ];
+        // Ids 16 and 17, which no statement matches.
+        let left = [Time::After, Time::Unreadable("not-a-date")];
+        let text = |times: &[Time]| -> ArrayRef {
+            Arc::new(StringArray::from_iter(times.iter().map(
+                |time| match time {
+                    Time::Before => Some("2019-12-31T23:59:59Z"),
+                    Time::After => Some("2020-01-01T00:00:01Z"),
+                    Time::Unreadable(text) => Some(*text),
+                    Time::Missing => None,
+                },
+            )))
+        };
+        let ids_of = |kind: fn(&Time) -> bool| -> Vec<i64> {
+            (1_i64..)
+                .zip(&matched)
+                .filter(|(_, time)| kind(time))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let kinds: [(&str, Vec<i64>, usize); 4] = [
+            ("before the cutoff", ids_of(|time| *time == Time::Before), 0),
+            ("after the cutoff", ids_of(|time| *time == Time::After), 2),
+            (
+                "unreadable",
+                ids_of(|time| matches!(time, Time::Unreadable(_))),
+                4,
+            ),
+            ("no time", ids_of(|time| *time == Time::Missing), 8),
+        ];
+        assert_eq!(
+            kinds
+                .iter()
+                .map(|(_, ids, _)| ids.len())
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 8],
+            "the rows of each kind"
+        );
+        let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
+        let files = [(1, text(&matched)), (16, text(&left))];
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+
+        for key in [
+            FixedCutoffKey::None,
+            FixedCutoffKey::KeepsFirst,
+            FixedCutoffKey::Upsert,
+        ] {
+            let ctx = SessionContext::new();
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+
+            // One statement over every kind.
+            let name = format!("unreadable_every_{key:?}").to_lowercase();
+            let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                DataType::Utf8,
+                None,
+                now_nanos,
+                ctx.runtime_env(),
+                config.clone(),
+                key,
+            )
+            .await;
+            insert_time_files(&provider, &files).await;
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                (1..=17).collect::<Vec<i64>>(),
+                "{key:?}: stored rows"
+            );
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").lt_eq(lit(15_i64))])
+                .await
+                .expect("delete plan");
+            let counted = update_count(
+                &collect(plan, statement.task_ctx())
+                    .await
+                    .expect("a time that cannot be read fails no DELETE"),
+            );
+            assert_eq!(
+                counted, 14,
+                "{key:?}: two rows after the cutoff, four unreadable and eight with no time"
+            );
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                vec![16, 17],
+                "{key:?}: the statement removes the rows it matches and no other"
+            );
+
+            // One statement for each kind.
+            let name = format!("unreadable_each_{key:?}").to_lowercase();
+            let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                &name,
+                DataType::Utf8,
+                None,
+                now_nanos,
+                ctx.runtime_env(),
+                config.clone(),
+                key,
+            )
+            .await;
+            insert_time_files(&provider, &files).await;
+            let mut stored: Vec<i64> = (1..=17).collect();
+            for (kind, ids, shown) in &kinds {
+                let plan = provider
+                    .delete_from(
+                        &statement.state(),
+                        vec![col("id").in_list(ids.iter().map(|id| lit(*id)).collect(), false)],
+                    )
+                    .await
+                    .expect("delete plan");
+                let counted = update_count(
+                    &collect(plan, statement.task_ctx())
+                        .await
+                        .expect("a time that cannot be read fails no DELETE"),
+                );
+                assert_eq!(
+                    usize::try_from(counted).expect("count"),
+                    *shown,
+                    "{key:?}: the rows {kind}"
+                );
+                stored.retain(|id| !ids.contains(id));
+                assert_eq!(
+                    stored_ids(&catalog, &name, &ctx).await,
+                    stored,
+                    "{key:?}: the rows {kind} are removed and no other"
+                );
+            }
+            assert_eq!(
+                stored,
+                vec![16, 17],
+                "{key:?}: the rows no statement matched"
+            );
+        }
+    }
+
+    /// On a table with a primary key a `DELETE` statement counts each live row
+    /// it matched by that row's own time. A version of a key that a later write
+    /// replaced is asked with the rows beside it and is not counted, and its
+    /// time, which cannot be read, changes no other row's answer.
+    ///
+    /// One file holds id 1 with a time that cannot be read, id 2 after the
+    /// cutoff and id 3 before it. A second file replaces id 1 with a time
+    /// after the cutoff. The cutoff is 2020-01-01T00:00:00Z.
+    #[tokio::test]
+    async fn a_keyed_delete_statement_counts_each_live_row_by_its_own_time() {
+        use crate::provider::delete::ShownFilterAsks;
+        use arrow::array::{ArrayRef, StringArray};
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        const AFTER: &str = "2020-01-01T00:00:01Z";
+        const BEFORE: &str = "2019-12-31T23:59:59Z";
+        let text = |times: &[&str]| -> ArrayRef { Arc::new(StringArray::from(times.to_vec())) };
+        let files = [
+            (1, text(&["not-a-date", AFTER, BEFORE])),
+            (1, text(&[AFTER])),
+        ];
+        let ctx = SessionContext::new();
+        let statement =
+            SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+        let name = "unreadable_replaced_version";
+        let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+            name,
+            DataType::Utf8,
+            None,
+            (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+            FixedCutoffKey::Upsert,
+        )
+        .await;
+        insert_time_files(&provider, &files).await;
+        assert_eq!(stored_ids(&catalog, name, &ctx).await, vec![1, 2, 3]);
+
+        provider.take_delete_shown_filter_asks();
+        let plan = provider
+            .delete_from(&statement.state(), vec![col("id").lt_eq(lit(3_i64))])
+            .await
+            .expect("delete plan");
+        let counted = update_count(
+            &collect(plan, statement.task_ctx())
+                .await
+                .expect("a time that cannot be read fails no DELETE"),
+        );
+        assert_eq!(
+            counted, 2,
+            "id 1 by the version that replaced it and id 2: both after the cutoff"
+        );
+        assert_eq!(
+            provider.take_delete_shown_filter_asks(),
+            ShownFilterAsks {
+                evaluations: 3,
+                rows: 4
+            },
+            "the replaced version is asked with its file's rows, which are asked twice"
+        );
+        assert_eq!(stored_ids(&catalog, name, &ctx).await, Vec::<i64>::new());
+    }
+
     /// Inserts each `(first id, times)` as one data file of consecutive ids.
     async fn insert_time_files(
         provider: &CayenneTableProvider,
@@ -107305,6 +107559,7 @@ mod tests {
                     .expect_err("a scan of a changed file is refused")
                     .to_string();
                 assert!(error.contains(REFUSED), "{case}: {error}");
+
             } else {
                 assert_eq!(
                     update_count(&deleted.expect("deleted")),

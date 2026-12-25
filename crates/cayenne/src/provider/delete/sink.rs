@@ -199,7 +199,7 @@ impl DeletedRows {
 /// A delete's shown filter ([`CayenneDeletionSink::with_shown_filter`]),
 /// planned to be asked of the rows a scan of the delete returns.
 pub(super) struct ShownRows {
-    filter: Arc<dyn PhysicalExpr>,
+    filter: ShownFilter,
     /// How often this delete has asked the filter, and of how many rows.
     evaluations: AtomicU64,
     rows: AtomicU64,
@@ -220,9 +220,11 @@ impl ShownRows {
         let Some(filter) = filter else {
             return Ok(None);
         };
-        let mut planned =
-            CayenneDeletionSink::build_physical_filters(std::slice::from_ref(filter), schema)?;
-        Ok(planned.pop().map(|filter| Self {
+        let filter = ShownFilter::plan(filter, |filter| {
+            CayenneDeletionSink::build_physical_filters(std::slice::from_ref(filter), schema)
+                .map(|mut planned| planned.pop())
+        })?;
+        Ok(filter.map(|filter| Self {
             filter,
             evaluations: AtomicU64::new(0),
             rows: AtomicU64::new(0),
@@ -237,31 +239,183 @@ impl ShownRows {
         }
     }
 
-    /// For each row of `batch`, whether the filter is TRUE for it. A row the
-    /// filter cannot judge (NULL) is not shown, as a scan's filter drops it.
-    fn of(
-        &self,
-        batch: &arrow::record_batch::RecordBatch,
-    ) -> super::super::Result<arrow::array::BooleanArray> {
-        self.evaluations.fetch_add(1, Ordering::Relaxed);
+    /// For each row of `batch`, whether the delete counts it as shown
+    /// ([`ShownFilter::counts`]).
+    fn of(&self, batch: &arrow::record_batch::RecordBatch) -> arrow::array::BooleanArray {
         self.rows
             .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
-        let value = self.filter.evaluate(batch)?.into_array(batch.num_rows())?;
-        let shown = value
-            .as_any()
-            .downcast_ref::<arrow::array::BooleanArray>()
-            .ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(format!(
-                    "The shown filter of a delete did not evaluate to BooleanArray, got {:?}",
-                    value.data_type()
-                ))
-            })?;
-        Ok(if shown.null_count() == 0 {
-            shown.clone()
-        } else {
-            arrow::compute::prep_null_mask_filter(shown)
-        })
+        self.filter.counts(batch, &self.evaluations)
     }
+}
+
+/// The filter scans keep rows by, planned for a delete to count the rows it
+/// removes that a scan showed.
+///
+/// The filter only counts. It decides no row a delete removes and fails no
+/// delete. A time that cannot be read fails it, and such a row is not known to
+/// be hidden, as a row with no time is not. So a row counts when the filter is
+/// TRUE for it, when the filter has no answer for it because a cast cannot
+/// read a value of the row, and when the filter fails on it otherwise. A row
+/// the filter answers FALSE for does not count, whatever a cast cannot read,
+/// nor does a row it answers NULL for with every value read, as a scan's
+/// filter drops it.
+pub(crate) struct ShownFilter {
+    filter: Arc<dyn PhysicalExpr>,
+    /// For a filter with casts, [`counted_where_a_cast_fails`] of it.
+    where_a_cast_fails: Option<Arc<dyn PhysicalExpr>>,
+}
+
+impl ShownFilter {
+    /// `filter` as `plan` plans an expression against the rows the filter is
+    /// asked of; `None` when `plan` plans it to nothing.
+    pub(crate) fn plan<E>(
+        filter: &Expr,
+        plan: impl Fn(&Expr) -> Result<Option<Arc<dyn PhysicalExpr>>, E>,
+    ) -> Result<Option<Self>, E> {
+        let Some(planned) = plan(filter)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            filter: planned,
+            where_a_cast_fails: counted_where_a_cast_fails(filter)
+                .and_then(|counted| plan(&counted).ok().flatten()),
+        }))
+    }
+
+    /// For each row of `rows`, whether the delete counts it. `evaluations`
+    /// counts each asking.
+    ///
+    /// The filter is asked as a scan asks it. A failure names no row, so a
+    /// filter that fails is asked once more, in the form whose casts answer
+    /// NULL where they fail ([`counted_where_a_cast_fails`]). A failure of
+    /// that form is no cast's, and it is asked of each half of the rows
+    /// ([`rows_asked_in_halves`]). A row's answer is the same on each path,
+    /// so it does not depend on the rows beside it.
+    pub(crate) fn counts(
+        &self,
+        rows: &arrow::record_batch::RecordBatch,
+        evaluations: &AtomicU64,
+    ) -> arrow::array::BooleanArray {
+        let Some(where_a_cast_fails) = &self.where_a_cast_fails else {
+            return rows_asked_in_halves(&self.filter, rows, evaluations);
+        };
+        evaluations.fetch_add(1, Ordering::Relaxed);
+        let error = match shown_filter_answers(&self.filter, rows) {
+            Ok(answers) => return answers,
+            Err(error) => error,
+        };
+        tracing::debug!(
+            "A delete counts as shown the rows the filter scans keep rows by cannot answer for: {error}"
+        );
+        rows_asked_in_halves(where_a_cast_fails, rows, evaluations)
+    }
+}
+
+/// For a `filter` with casts, an expression that fails on no cast and is TRUE
+/// for the rows a delete counts ([`ShownFilter`]). `None` for a filter with no
+/// cast.
+///
+/// Each cast answers NULL where it fails. A row counts when the filter is then
+/// TRUE, or is NULL beside a cast that failed on the row. Where the filter is
+/// then FALSE its answer does not rest on the value the cast could not read
+/// (`FALSE AND ...`), and it stands. A filter that fails with its casts
+/// evaluated agrees with this form wherever it does not fail: a comparison a
+/// scan skips never changes an answer.
+fn counted_where_a_cast_fails(filter: &Expr) -> Option<Expr> {
+    use datafusion_common::tree_node::Transformed;
+    use datafusion_expr::expr::{Cast, TryCast};
+
+    let mut fails: Vec<Expr> = Vec::new();
+    let lenient = filter
+        .clone()
+        .transform_up(|expr| {
+            Ok(match expr {
+                Expr::Cast(Cast { expr, field }) => {
+                    let read = Expr::TryCast(TryCast {
+                        expr: expr.clone(),
+                        field,
+                    });
+                    fails.push((*expr).is_not_null().and(read.clone().is_null()));
+                    Transformed::yes(read)
+                }
+                other => Transformed::no(other),
+            })
+        })
+        .ok()?
+        .data;
+    let fails = fails.into_iter().reduce(Expr::or)?;
+    Some(lenient.clone().is_true().or(lenient.is_null().and(fails)))
+}
+
+/// For each row of `rows`, whether `filter` is TRUE for it, or fails when asked
+/// of it alone.
+///
+/// The filter is asked of all the rows, then of each half of the rows it
+/// failed on, down to the rows it fails on alone. A filter that fails with no
+/// row to ask fails whatever the rows are, and is then TRUE for every row.
+/// `evaluations` counts each asking.
+fn rows_asked_in_halves(
+    filter: &Arc<dyn PhysicalExpr>,
+    rows: &arrow::record_batch::RecordBatch,
+    evaluations: &AtomicU64,
+) -> arrow::array::BooleanArray {
+    let mut shown = arrow::array::BooleanBufferBuilder::new(rows.num_rows());
+    let mut failed: Option<(usize, datafusion_common::DataFusionError)> = None;
+    let mut asked_of_no_row = false;
+    let mut waiting = vec![rows.clone()];
+    while let Some(rows) = waiting.pop() {
+        evaluations.fetch_add(1, Ordering::Relaxed);
+        let error = match shown_filter_answers(filter, &rows) {
+            Ok(answers) => {
+                shown.append_buffer(answers.values());
+                continue;
+            }
+            Err(error) => error,
+        };
+        let fails_with_no_row = !asked_of_no_row && rows.num_rows() > 1 && {
+            asked_of_no_row = true;
+            evaluations.fetch_add(1, Ordering::Relaxed);
+            shown_filter_answers(filter, &rows.slice(0, 0)).is_err()
+        };
+        if rows.num_rows() <= 1 || fails_with_no_row {
+            shown.append_n(rows.num_rows(), true);
+            let (count, _) = failed.get_or_insert((0, error));
+            *count += rows.num_rows();
+        } else {
+            let first = rows.num_rows() / 2;
+            // The first half is asked next, so the answers stay in row order.
+            waiting.push(rows.slice(first, rows.num_rows() - first));
+            waiting.push(rows.slice(0, first));
+        }
+    }
+    if let Some((count, error)) = failed {
+        tracing::debug!(
+            "A delete counts {count} rows as shown, because the filter scans keep rows by fails on them: {error}"
+        );
+    }
+    arrow::array::BooleanArray::new(shown.finish(), None)
+}
+
+/// For each row of `rows`, whether `filter` is TRUE for it.
+fn shown_filter_answers(
+    filter: &Arc<dyn PhysicalExpr>,
+    rows: &arrow::record_batch::RecordBatch,
+) -> datafusion_common::Result<arrow::array::BooleanArray> {
+    let value = filter.evaluate(rows)?.into_array(rows.num_rows())?;
+    let answers = value
+        .as_any()
+        .downcast_ref::<arrow::array::BooleanArray>()
+        .ok_or_else(|| {
+            datafusion_common::DataFusionError::Internal(format!(
+                "The shown filter of a delete did not evaluate to BooleanArray, got {:?}",
+                value.data_type()
+            ))
+        })?;
+    Ok(if answers.null_count() == 0 {
+        answers.clone()
+    } else {
+        arrow::compute::prep_null_mask_filter(answers)
+    })
 }
 
 pub(crate) struct PreparedDeletionPublish {
@@ -1839,10 +1993,7 @@ impl CayenneDeletionSink {
                         // that replaced it — which never matched the predicate — with it.
                         // One bloom-prefiltered probe per row: no second scan, and nothing
                         // held that the raw scan did not already hold.
-                        let shown = shown_rows
-                            .as_ref()
-                            .map(|shown| shown.of(&batch))
-                            .transpose()?;
+                        let shown = shown_rows.as_ref().map(|shown| shown.of(&batch));
                         for (row, pk) in self
                             .extract_int64_pk_values(&batch, &projected_pk_indices)?
                             .into_iter()
@@ -1933,10 +2084,7 @@ impl CayenneDeletionSink {
 
                         // See the Int64 branch: this snapshot's threshold is what tells
                         // a superseded version from the row that replaced it.
-                        let shown = shown_rows
-                            .as_ref()
-                            .map(|shown| shown.of(&batch))
-                            .transpose()?;
+                        let shown = shown_rows.as_ref().map(|shown| shown.of(&batch));
                         for (row, key) in
                             Self::extract_row_keys(&batch, &projected_pk_indices, row_converter)?
                                 .into_iter()
@@ -2386,5 +2534,421 @@ impl DeletionSink for CayenneDeletionSink {
             .publish()
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
         Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use arrow::array::{BooleanArray, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::record_batch::RecordBatch;
+    use std::ops::Div;
+
+    use arrow::array::{Array, AsArray};
+    use datafusion::logical_expr::{Expr, cast, col, lit};
+    use datafusion::prelude::SessionContext;
+    use datafusion_common::{DFSchema, ScalarValue};
+    use datafusion_physical_expr::PhysicalExpr;
+
+    use super::{ShownFilter, rows_asked_in_halves};
+
+    /// 2020-01-01T00:00:00Z.
+    const CUTOFF_NANOS: i64 = 1_577_836_800_000_000_000;
+
+    /// `time`, read as a timestamp, is 2020-01-01 or later. It is NULL for a
+    /// row with no time and fails on a time that is no timestamp.
+    fn is_2020_or_later(time: Expr) -> Expr {
+        let cutoff = ScalarValue::TimestampNanosecond(Some(CUTOFF_NANOS), None);
+        cast(time, DataType::Timestamp(TimeUnit::Nanosecond, None)).gt_eq(lit(cutoff))
+    }
+
+    fn planned(schema: &Arc<Schema>, filter: &Expr) -> Arc<dyn PhysicalExpr> {
+        SessionContext::new()
+            .create_physical_expr(
+                filter.clone(),
+                &DFSchema::try_from(Arc::clone(schema)).expect("schema"),
+            )
+            .expect("plan the filter")
+    }
+
+    fn keeps_2020_and_later(schema: &Arc<Schema>, time: Expr) -> Arc<dyn PhysicalExpr> {
+        planned(schema, &is_2020_or_later(time))
+    }
+
+    fn shown_filter(schema: &Arc<Schema>, filter: &Expr) -> ShownFilter {
+        ShownFilter::plan(filter, |filter| {
+            Ok::<_, datafusion_common::DataFusionError>(Some(planned(schema, filter)))
+        })
+        .expect("plan the filter")
+        .expect("a filter")
+    }
+
+    /// The rows a delete counts by `filter`, from the filter asked of each row
+    /// alone: it is TRUE for the row, or fails.
+    fn counted_one_by_one(filter: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> BooleanArray {
+        let counted: Vec<bool> = (0..batch.num_rows())
+            .map(|row| {
+                let row = batch.slice(row, 1);
+                match filter.evaluate(&row).and_then(|value| value.into_array(1)) {
+                    Ok(value) => {
+                        let value = value.as_boolean();
+                        value.is_valid(0) && value.value(0)
+                    }
+                    Err(_) => true,
+                }
+            })
+            .collect();
+        BooleanArray::from(counted)
+    }
+
+    /// `count` times of every kind, in an order `seed` fixes.
+    fn mixed_times(seed: u64, count: usize) -> Vec<Option<&'static str>> {
+        const KINDS: [Option<&str>; 12] = [
+            Some("2031-05-01T12:00:00Z"),
+            Some("2020-01-01T00:00:00Z"),
+            Some("2019-12-31T23:59:59Z"),
+            Some("1999-05-01T12:00:00Z"),
+            None,
+            Some("not-a-date"),
+            Some("2020-02-30T00:00:00Z"),
+            Some("2031-13-01T00:00:00Z"),
+            Some("1abc"),
+            Some(""),
+            Some(" 2031-05-01T12:00:00Z"),
+            Some("yesterday"),
+        ];
+        let mut state = seed;
+        (0..count)
+            .map(|row| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                // Every kind is in the first rows, whatever the seed.
+                let kind = if row < KINDS.len() {
+                    row
+                } else {
+                    usize::try_from(state >> 33).expect("31 bits") % KINDS.len()
+                };
+                KINDS[kind]
+            })
+            .collect()
+    }
+
+    fn rows(times: &[Option<&str>]) -> RecordBatch {
+        rows_with(times, &vec![None; times.len()])
+    }
+
+    /// Rows of ids from 0, each with a `time` and an `other` text.
+    fn rows_with(times: &[Option<&str>], others: &[Option<&str>]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("time", DataType::Utf8, true),
+            Field::new("other", DataType::Utf8, true),
+        ]));
+        let ids: Vec<i64> = (0_i64..).take(times.len()).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(times.to_vec())),
+                Arc::new(StringArray::from(others.to_vec())),
+            ],
+        )
+        .expect("rows")
+    }
+
+    /// The answers for all of `batch`, after checking that each row asked
+    /// alone, and each part of the rows, has the same.
+    fn counted(filter: &ShownFilter, batch: &RecordBatch) -> BooleanArray {
+        let all = filter.counts(batch, &AtomicU64::new(0));
+        for row in 0..batch.num_rows() {
+            assert_eq!(
+                filter.counts(&batch.slice(row, 1), &AtomicU64::new(0)),
+                all.slice(row, 1),
+                "row {row} asked alone"
+            );
+            assert_eq!(
+                filter.counts(
+                    &batch.slice(row, batch.num_rows() - row),
+                    &AtomicU64::new(0)
+                ),
+                all.slice(row, batch.num_rows() - row),
+                "the rows from row {row}"
+            );
+        }
+        all
+    }
+
+    /// Each row is answered for itself, in row order: a row the filter fails
+    /// on counts, whatever the rows beside it, and a row the filter is FALSE or
+    /// NULL for does not. So it is for the filter asked of halves of the rows,
+    /// and for the filter asked in the form whose casts answer NULL.
+    #[test]
+    fn a_row_the_shown_filter_fails_on_counts_and_decides_no_other_row() {
+        const AFTER: &str = "2021-06-01T00:00:00";
+        const BEFORE: &str = "2019-06-01T00:00:00";
+        let cases: [(&[Option<&str>], &[bool]); 6] = [
+            (&[], &[]),
+            (&[Some("not-a-date")], &[true]),
+            (&[None], &[false]),
+            (&[Some(BEFORE), Some("not-a-date")], &[false, true]),
+            (
+                &[
+                    Some(BEFORE),
+                    Some(AFTER),
+                    None,
+                    Some(BEFORE),
+                    Some(AFTER),
+                    Some("2020-02-30T00:00:00"),
+                    Some(BEFORE),
+                    None,
+                    Some(AFTER),
+                ],
+                &[false, true, false, false, true, true, false, false, true],
+            ),
+            (
+                &[
+                    Some("yesterday"),
+                    Some(BEFORE),
+                    Some("2020-13-01T00:00:00"),
+                    Some("not-a-date"),
+                    Some(AFTER),
+                    None,
+                    Some("not-a-date"),
+                ],
+                &[true, false, true, true, true, false, true],
+            ),
+        ];
+        for (times, shown) in cases {
+            let batch = rows(times);
+            let filter = keeps_2020_and_later(&batch.schema(), col("time"));
+            assert_eq!(
+                rows_asked_in_halves(&filter, &batch, &AtomicU64::new(0)),
+                BooleanArray::from(shown.to_vec()),
+                "the rows of times {times:?}, asked in halves"
+            );
+            assert_eq!(
+                shown_filter(&batch.schema(), &is_2020_or_later(col("time")))
+                    .counts(&batch, &AtomicU64::new(0)),
+                BooleanArray::from(shown.to_vec()),
+                "the rows of times {times:?}"
+            );
+        }
+    }
+
+    /// One row that cannot be read among `n` costs about `2 * log2(n)` more
+    /// askings, and `n` rows that cannot be read cost `2 * n`.
+    #[test]
+    fn the_shown_filter_is_asked_of_halves_of_the_rows_it_fails_on() {
+        let asks = |times: &[Option<&str>]| {
+            let batch = rows(times);
+            let filter = keeps_2020_and_later(&batch.schema(), col("time"));
+            let evaluations = AtomicU64::new(0);
+            let shown = rows_asked_in_halves(&filter, &batch, &evaluations);
+            (shown.true_count(), evaluations.load(Ordering::Relaxed))
+        };
+        let readable = vec![Some("2021-06-01T00:00:00"); 8];
+        assert_eq!(asks(&readable), (8, 1));
+        let mut one = readable.clone();
+        one[5] = Some("not-a-date");
+        // All 8, no row, [0, 4), [4, 8), [4, 6), [4], [5], [6, 8).
+        assert_eq!(asks(&one), (8, 8));
+        // The 15 halves of 8 rows, and no row.
+        assert_eq!(asks(&[Some("not-a-date"); 8]), (8, 16));
+    }
+
+    /// A filter that fails whatever the rows are counts every row, and is
+    /// asked of no half of them.
+    #[test]
+    fn a_shown_filter_that_fails_with_no_row_counts_every_row() {
+        let batch = rows(&[Some("2019-06-01T00:00:00"), None, Some("not-a-date"), None]);
+        let filter = keeps_2020_and_later(&batch.schema(), lit("not-a-date"));
+        let evaluations = AtomicU64::new(0);
+        assert_eq!(
+            rows_asked_in_halves(&filter, &batch, &evaluations),
+            BooleanArray::from(vec![true; 4])
+        );
+        assert_eq!(evaluations.load(Ordering::Relaxed), 2);
+    }
+
+    /// A filter that fails on a cast is asked twice, however many rows it
+    /// fails on, and a filter that fails on no row once.
+    #[test]
+    fn a_shown_filter_that_fails_on_a_cast_is_asked_twice() {
+        let asks = |times: &[Option<&str>]| {
+            let batch = rows(times);
+            let filter = shown_filter(&batch.schema(), &is_2020_or_later(col("time")));
+            let evaluations = AtomicU64::new(0);
+            let shown = filter.counts(&batch, &evaluations);
+            (shown.true_count(), evaluations.load(Ordering::Relaxed))
+        };
+        let readable = vec![Some("2021-06-01T00:00:00"); 8];
+        assert_eq!(asks(&readable), (8, 1));
+        let mut one = readable.clone();
+        one[5] = Some("not-a-date");
+        assert_eq!(asks(&one), (8, 2));
+        assert_eq!(asks(&[Some("not-a-date"); 8]), (8, 2));
+        assert_eq!(
+            asks(&[Some("not-a-date"), None, Some("2019-06-01T00:00:00")]),
+            (1, 2)
+        );
+    }
+
+    /// The filter a retention period keeps rows by, on a time column of ISO
+    /// text, counts each row as the filter asked of that row alone does:
+    /// whatever rows are beside it, and however many of them cannot be read.
+    #[test]
+    fn the_shown_filter_of_a_text_time_counts_each_row_as_asked_alone() {
+        const SEED: u64 = 0x5eed_15_542;
+        let times = mixed_times(SEED, 300);
+        let batch = rows(&times);
+        let schema = batch.schema();
+        let keep = crate::TimeRetentionFilterBuilder::try_new("time", 3600, &schema)
+            .expect("retention builder")
+            .at(CUTOFF_NANOS + 3_600_000_000_000)
+            .keep_filter();
+        let alone = counted_one_by_one(&planned(&schema, &keep), &batch);
+        // The kinds, in the order `mixed_times` gives its first rows.
+        assert_eq!(
+            alone.slice(0, 12),
+            BooleanArray::from(vec![
+                true, true, false, false, true, true, true, true, false, false, false, true
+            ]),
+            "seed {SEED:#x}: a live time, the cutoff, two expired times, no time, three times that \
+             are no timestamp, and three texts that sort before every live time, then `yesterday`"
+        );
+        let filter = shown_filter(&schema, &keep);
+        assert_eq!(counted(&filter, &batch), alone, "seed {SEED:#x}");
+        for (start, length) in [(0, 300), (0, 12), (12, 288), (7, 1), (100, 64), (299, 1)] {
+            let part = batch.slice(start, length);
+            let evaluations = AtomicU64::new(0);
+            assert_eq!(
+                filter.counts(&part, &evaluations),
+                alone.slice(start, length),
+                "seed {SEED:#x}: rows {start}..{}",
+                start + length
+            );
+            assert!(
+                evaluations.load(Ordering::Relaxed) <= 2,
+                "seed {SEED:#x}: rows {start}..{} are asked at most twice",
+                start + length
+            );
+        }
+    }
+
+    /// A failure that is no cast's is found by asking halves of the rows, with
+    /// or without a cast in the filter: the row it fails on counts, and every
+    /// other row has its own answer.
+    #[test]
+    fn a_shown_filter_that_fails_on_no_cast_is_asked_of_halves() {
+        const AFTER: Option<&str> = Some("2021-06-01T00:00:00");
+        const BEFORE: Option<&str> = Some("2019-06-01T00:00:00");
+        const UNREADABLE: Option<&str> = Some("not-a-date");
+        let times = [
+            AFTER, AFTER, UNREADABLE, BEFORE, None, AFTER, AFTER, AFTER, AFTER, AFTER, AFTER,
+            AFTER, UNREADABLE,
+        ];
+        let batch = rows(&times);
+        let schema = batch.schema();
+        // `10 / id > 0` fails for id 0, is TRUE for ids 1 to 10 and FALSE over 10.
+        let divides = lit(10_i64).div(col("id")).gt(lit(0_i64));
+        let cases = [
+            (
+                divides.clone(),
+                [
+                    true, true, true, true, true, true, true, true, true, true, true, false, false,
+                ],
+            ),
+            // Id 2 cannot be read, id 3 is before 2020, id 4 has no time, and for id
+            // 12 the division is FALSE whatever its time is.
+            (
+                is_2020_or_later(col("time")).and(divides),
+                [
+                    true, true, true, false, false, true, true, true, true, true, true, false,
+                    false,
+                ],
+            ),
+        ];
+        for (filter, shown) in cases {
+            let planned = shown_filter(&schema, &filter);
+            assert_eq!(
+                counted(&planned, &batch),
+                BooleanArray::from(shown.to_vec()),
+                "`{filter}`"
+            );
+            let evaluations = AtomicU64::new(0);
+            planned.counts(&batch, &evaluations);
+            assert!(
+                evaluations.load(Ordering::Relaxed) > 2,
+                "`{filter}` is asked of halves"
+            );
+        }
+    }
+
+    /// A row whose time is read and is before the cutoff does not count beside
+    /// a row whose time cannot be read, which does.
+    #[test]
+    fn a_shown_filter_false_for_a_row_stays_false_beside_a_row_it_fails_on() {
+        let batch = rows(&[
+            Some("2019-06-01T00:00:00"),
+            Some("not-a-date"),
+            Some("2019-06-01T00:00:00"),
+            Some("2021-06-01T00:00:00"),
+            Some("2019-06-01T00:00:00"),
+        ]);
+        let filter = shown_filter(&batch.schema(), &is_2020_or_later(col("time")));
+        let evaluations = AtomicU64::new(0);
+        assert_eq!(
+            filter.counts(&batch, &evaluations),
+            BooleanArray::from(vec![false, true, false, true, false])
+        );
+        assert_eq!(evaluations.load(Ordering::Relaxed), 2);
+        counted(&filter, &batch);
+    }
+
+    /// Two casts, of two columns, that fail on different rows: each row counts
+    /// by its own values. The filter is `time` in 2020 or later AND `other`,
+    /// read as a number, over 5.
+    #[test]
+    fn a_shown_filter_with_two_casts_counts_each_row_by_its_own_values() {
+        const AFTER: Option<&str> = Some("2021-06-01T00:00:00");
+        const BEFORE: Option<&str> = Some("2019-06-01T00:00:00");
+        const UNREADABLE: Option<&str> = Some("not-a-date");
+        // (time, other, counted)
+        let cases = [
+            // Both read.
+            (AFTER, Some("7"), true),
+            (AFTER, Some("3"), false),
+            (BEFORE, Some("7"), false),
+            // One cast fails, and the answer rests on it.
+            (UNREADABLE, Some("7"), true),
+            (AFTER, Some("x"), true),
+            // Both fail.
+            (UNREADABLE, Some("x"), true),
+            // One cast fails, and the other half is FALSE whatever it would read.
+            (BEFORE, Some("x"), false),
+            (UNREADABLE, Some("3"), false),
+            // No time, with every value read: NULL, as a scan drops it.
+            (None, Some("7"), false),
+            // No time, beside a value that cannot be read: not TRUE whatever it would
+            // read, and counted, as the filter cannot tell that.
+            (None, Some("x"), true),
+        ];
+        let times: Vec<Option<&str>> = cases.iter().map(|(time, _, _)| *time).collect();
+        let others: Vec<Option<&str>> = cases.iter().map(|(_, other, _)| *other).collect();
+        let shown: Vec<bool> = cases.iter().map(|(_, _, shown)| *shown).collect();
+        let batch = rows_with(&times, &others);
+        let over_5 = cast(col("other"), DataType::Int64).gt(lit(5_i64));
+        let filter = shown_filter(&batch.schema(), &is_2020_or_later(col("time")).and(over_5));
+        let evaluations = AtomicU64::new(0);
+        assert_eq!(
+            filter.counts(&batch, &evaluations),
+            BooleanArray::from(shown)
+        );
+        assert_eq!(evaluations.load(Ordering::Relaxed), 2);
+        counted(&filter, &batch);
     }
 }

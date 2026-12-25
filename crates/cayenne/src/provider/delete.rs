@@ -53,7 +53,7 @@ pub(crate) use sink::ShownFilterAsks;
 pub(crate) use sink::file_based::FooterLookups;
 pub(crate) use sink::{
     CaptureLocks, DeleteScanSource, DeleteScanTable, DeletedRows, InlineRemoval,
-    PreparedDeletionPublish, file_based::FileBasedDeletionSink,
+    PreparedDeletionPublish, ShownFilter, file_based::FileBasedDeletionSink,
 };
 
 // Crate-internal types used by table.rs
