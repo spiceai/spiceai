@@ -116,7 +116,7 @@ static LOG_RECORDS_WRITTEN: LazyLock<Counter<u64>> = LazyLock::new(|| {
 });
 
 /// The resource attribute promoted to the `service_name` column.
-const SERVICE_NAME_ATTRIBUTE: &str = "service.name";
+pub(crate) const SERVICE_NAME_ATTRIBUTE: &str = "service.name";
 
 pub(crate) fn non_empty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)

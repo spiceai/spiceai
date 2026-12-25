@@ -4202,6 +4202,14 @@ pub struct CayenneTableProvider {
     /// in that window. Consumed on first fire.
     #[cfg(test)]
     test_post_inline_publish_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only: runs in an append once its files are written, before it hands
+    /// its rows to the catalog.
+    #[cfg(test)]
+    test_pre_catalog_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only: runs in an inline write once the catalog has its change,
+    /// before the write publishes it or leaves that to its scope's owner.
+    #[cfg(test)]
+    test_post_inline_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired by a pipelined staged append after it publishes its
     /// rows and before it queues their live-row delta. Consumed on first fire.
     #[cfg(test)]
@@ -11601,16 +11609,21 @@ impl CayenneTableProvider {
         // Held by the returned write until it is published, and the write runs
         // within it, so the writes it is made of are part of it.
         let permit = self.admit_write()?;
-        let result = permit
-            .within(
-                AppendMutationWriter::new(self, &self.context, task_context)
-                    .write_cdc_pipelined(normalized, write_guard),
-            )
-            .await
-            .map(|mut cdc_write| {
-                cdc_write.permit = Some(permit);
-                cdc_write
-            });
+        let table = self.clone_for_write();
+        let context = Arc::clone(task_context);
+        let write = async move {
+            permit
+                .within(
+                    AppendMutationWriter::new(&table, &table.context, &context)
+                        .write_cdc_pipelined(normalized, write_guard),
+                )
+                .await
+                .map(|mut cdc_write| {
+                    cdc_write.permit = Some(permit);
+                    cdc_write
+                })
+        };
+        let result = super::sink::run_append(write).await;
         // Feed the dynamic auto-tuner's rolling ingest accounting: the batch's row
         // count, its delete count (the delete-fraction signal), the real ingested
         // bytes (tallied above), and the full per-batch apply wall (lock-wait +
@@ -18268,6 +18281,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_post_inline_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_post_inline_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_pre_catalog_commit_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_post_staged_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_inline_publish_hook: Arc::new(ParkingMutex::new(None)),
@@ -19167,6 +19184,9 @@ impl CayenneTableProvider {
         let files = self
             .new_protected_snapshot_manifest(snapshot_id, sequence_number)
             .await?;
+        #[cfg(test)]
+        self.run_test_pre_catalog_commit_hook().await;
+        super::finish_when_dropped::commit_may_start();
         if !full_text_runs.is_empty() || !lookup_runs.is_empty() {
             self.catalog
                 .publish_protected_with_index_runs(
@@ -21455,6 +21475,10 @@ impl CayenneTableProvider {
             test_post_keyset_capture_hook: Arc::clone(&self.test_post_keyset_capture_hook),
             #[cfg(test)]
             test_post_inline_publish_hook: Arc::clone(&self.test_post_inline_publish_hook),
+            #[cfg(test)]
+            test_post_inline_commit_hook: Arc::clone(&self.test_post_inline_commit_hook),
+            #[cfg(test)]
+            test_pre_catalog_commit_hook: Arc::clone(&self.test_pre_catalog_commit_hook),
             #[cfg(test)]
             test_post_staged_publish_hook: Arc::clone(&self.test_post_staged_publish_hook),
             #[cfg(test)]
@@ -27586,6 +27610,7 @@ impl CayenneTableProvider {
 
         let delete_files: Vec<crate::metadata::DeleteFile> =
             results.iter().map(|r| r.delete_file.clone()).collect();
+        super::finish_when_dropped::commit_may_start();
         self.catalog
             .commit_on_conflict_deletions(
                 delete_files,
@@ -28923,6 +28948,7 @@ impl CayenneTableProvider {
         let delete_count = tombstone.delete_count;
         let ipc_bytes = tombstone.delete_ipc.len();
 
+        super::finish_when_dropped::commit_may_start();
         let inlined_id = self.catalog.add_inlined_delete(tombstone).await?;
 
         self.record_inline_tombstone_written(delete_count, ipc_bytes, delete_sequence, published);
@@ -47357,6 +47383,26 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only pre-catalog-commit hook, if one is
+    /// installed. See [`Self::test_pre_catalog_commit_hook`].
+    #[cfg(test)]
+    async fn run_test_pre_catalog_commit_hook(&self) {
+        let hook = self.test_pre_catalog_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only post-inline-commit hook, if one is
+    /// installed. See [`Self::test_post_inline_commit_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_post_inline_commit_hook(&self) {
+        let hook = self.test_post_inline_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only pre-inline-publish hook, if one is
     /// installed. See [`Self::test_pre_inline_publish_hook`].
     #[cfg(test)]
@@ -50660,6 +50706,18 @@ impl CayenneTableProvider {
         if has_file_deletions {
             self.wait_for_held_publishes().await?;
         }
+        // A write that commits here rather than with a scope's record publishes
+        // under the write lock, after every earlier write. A scope that has not
+        // sealed may need that lock again before it publishes. Waiting for it
+        // before the commit lets a caller that gives up drop this write, and
+        // release the lock.
+        if !crate::catalog::commit_left_to_scope_owner() {
+            let mut scopes = self.held_publishes.subscribe();
+            let _ready = scopes.wait_for(UnpublishedScopes::publishers_sealed).await;
+            // A scope that ended without publishing leaves changes that the
+            // rewrite below would miss.
+            self.ensure_publication_outcome_known()?;
+        }
 
         // Lever B2 + I5: allocate the file-deletion sequence and the inline-row
         // sequence from the SAME in-memory allocator as ONE contiguous block, so
@@ -50696,8 +50754,6 @@ impl CayenneTableProvider {
             )
             .await?;
         let removed_rows = rewrite.removed_rows;
-        let awaiting_publish = self.hold_replaced_inlined_entries(&rewrite.replaced);
-
         // The entry's id is assigned here rather than by the catalog, so the
         // publish can hand the inline cache the entry a reader would read back.
         let mut appended = InlinedData::pending_catalog_insert(
@@ -50738,34 +50794,35 @@ impl CayenneTableProvider {
         // background statistics record, or another write's record) can carry
         // the rows without them, and a crash then leaves both copies of each
         // replaced key, which replaying the change cannot repair.
-        let durable = async {
-            let delete_files = match delete_seq {
-                Some(delete_seq) => self
-                    .write_file_deletions_for_inlined_insert(
-                        file_deleted_pk_i64,
-                        file_deleted_row_keys,
-                        delete_seq,
-                    )
-                    .await
-                    .map_err(|err| Error::Catalog { source: err })?,
-                None => Vec::new(),
-            };
-            let inlined_commit = self
-                .commit_inlined_data_durable(
-                    rewrite,
-                    vec![appended],
-                    Some(inline_seq),
-                    delete_files,
+        let delete_files = match delete_seq {
+            Some(delete_seq) => self
+                .write_file_deletions_for_inlined_insert(
+                    file_deleted_pk_i64,
+                    file_deleted_row_keys,
+                    delete_seq,
                 )
-                .await?;
-            Ok::<_, Error>(inlined_commit)
-        }
-        .await;
+                .await
+                .map_err(|err| Error::Catalog { source: err })?,
+            None => Vec::new(),
+        };
+        #[cfg(test)]
+        self.run_test_pre_catalog_commit_hook().await;
+        // From here the write leaves state only its publish settles, and may
+        // commit. It runs to its end even if its caller is dropped; a write
+        // that cannot (its commit is its scope owner's) leaves the table's
+        // outcome unknown when it is dropped.
+        super::finish_when_dropped::commit_may_start();
+        let outcome = InlineCommitOutcome::begin(self);
+        let awaiting_publish = self.hold_replaced_inlined_entries(&rewrite.replaced);
+        let durable = self
+            .commit_inlined_data_durable(rewrite, vec![appended], Some(inline_seq), delete_files)
+            .await;
         let inlined_commit = match durable {
             Ok(commit) => commit,
             Err(error) => {
                 self.release_replaced_inlined_entries(&awaiting_publish);
-                return Err(error);
+                outcome.settle();
+                return Err(error.into());
             }
         };
         // An entry that failed to build leaves the rows to the readers, who
@@ -50785,7 +50842,7 @@ impl CayenneTableProvider {
             None
         };
         Ok(Some(InlinedWritePublish {
-            table: self.clone_for_write(),
+            outcome,
             total_rows,
             commit: inlined_commit,
             delete_seq,
@@ -59759,6 +59816,43 @@ impl CayenneTableProvider {
         bytes >= (limit / INLINE_VIEW_POOL_PART).max(1)
     }
 
+    /// Whether the write buffer is behind its flushes: it holds `caps` times
+    /// the rows that make a flush due, or its decoded rows fill their part of
+    /// the query memory pool ([`Self::inline_rows_fill_their_pool_part`]).
+    /// Read from the count this process keeps, without a lock or a catalog
+    /// round trip.
+    ///
+    /// One flush runs at a time, and it encodes rows whose writes were
+    /// answered already, so nothing slows the writes that outrun it. A staged
+    /// batch that would carry its rows into a buffer that is behind is written
+    /// as data files instead ([`Self::stage_append`]): its stager encodes it
+    /// before its exports are answered, several batches at a time, and that
+    /// wait is what bounds the buffer.
+    fn inline_backlog_is_behind(&self, caps: i64) -> bool {
+        let due = self.context.inline_flush_max_rows().max(1);
+        self.cached_inlined_row_count() >= due.saturating_mul(caps)
+            || self.inline_rows_fill_their_pool_part()
+    }
+
+    /// Whether this table stages no more batches carrying their rows until a
+    /// flush catches up: its buffer holds half the rows a read is given
+    /// without a reservation in the query memory pool
+    /// ([`INLINE_VIEW_ADMITTED_CAPS`]), which is twice what makes a flush
+    /// due, so a flush took in more rows than it moved out.
+    pub(crate) fn inline_backlog_stops_staged_rows(&self) -> bool {
+        self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS / 2)
+    }
+
+    /// Whether this table, as its dataset's writer, refuses a batch that
+    /// carries its rows: its buffer holds the rows a read is given without a
+    /// reservation ([`INLINE_VIEW_ADMITTED_CAPS`]). That is twice the backlog
+    /// at which it stops staging such batches itself, so the batches it staged
+    /// just before still commit, and another instance's stager, which cannot
+    /// see this buffer, is told to write data files.
+    pub(crate) fn inline_backlog_refuses_staged_rows(&self) -> bool {
+        self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS)
+    }
+
     /// Count an inline append of `rows` rows whose Arrow IPC stream is
     /// `ipc_len` bytes long.
     pub(crate) fn count_inline_append(&self, rows: u64, ipc_len: usize) {
@@ -66453,13 +66547,46 @@ struct CarriedInlinedCache {
     extended: ExtendedInlinedCache,
 }
 
+/// Spans an inline write from just before its catalog change until its publish
+/// has made that change visible. Dropped in between, it leaves rows that may
+/// commit, on their own or in another write's record, and that no query or key
+/// check sees. So the table refuses writes until it is reloaded from its
+/// catalog, as after any publication whose outcome is unknown.
+struct InlineCommitOutcome {
+    table: CayenneTableProvider,
+    settled: AtomicBool,
+}
+
+impl InlineCommitOutcome {
+    fn begin(table: &CayenneTableProvider) -> Self {
+        Self {
+            table: table.clone_for_write(),
+            settled: AtomicBool::new(false),
+        }
+    }
+
+    /// The table shows what committed, or the catalog refused the change.
+    fn settle(&self) {
+        self.settled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for InlineCommitOutcome {
+    fn drop(&mut self) {
+        if !self.settled.load(Ordering::Relaxed) {
+            self.table.mark_publication_outcome_unknown();
+            self.table.clear_cached_pk_keyset();
+        }
+    }
+}
+
 /// An inline write's in-memory publish: makes its rows visible and hides the
 /// rows it replaces, as one step under the scan fences. From
 /// [`CayenneTableProvider::try_inline_batches_with_inlined_deletions`]; run only
 /// once the write's catalog change has committed
 /// ([`CayenneTableProvider::publish_when_committed`]).
 pub(crate) struct InlinedWritePublish {
-    table: CayenneTableProvider,
+    outcome: InlineCommitOutcome,
     total_rows: usize,
     commit: Option<InlinedDurableCommit>,
     delete_seq: Option<i64>,
@@ -66483,8 +66610,10 @@ pub(crate) struct InlinedWritePublish {
 impl InlinedWritePublish {
     /// A write of no rows: nothing to publish.
     fn nothing(table: &CayenneTableProvider) -> Self {
+        let outcome = InlineCommitOutcome::begin(table);
+        outcome.settle();
         Self {
-            table: table.clone_for_write(),
+            outcome,
             total_rows: 0,
             commit: None,
             delete_seq: None,
@@ -66509,9 +66638,9 @@ impl InlinedWritePublish {
     /// Returns the statistics epoch the rows were published under.
     pub(crate) async fn run(self) -> u64 {
         if self.total_rows == 0 {
-            return self.table.statistics_epoch();
+            return self.outcome.table.statistics_epoch();
         }
-        let table = &self.table;
+        let table = &self.outcome.table;
         #[cfg(test)]
         table.run_test_pre_inline_publish_hook().await;
         let statistics_epoch;
@@ -66548,6 +66677,7 @@ impl InlinedWritePublish {
                     delete_seq,
                 );
             }
+            self.outcome.settle();
             if table.maintained_aggregates.supports_retraction()
                 || !(self.removed_rows > 0 || self.has_file_deletions)
             {
@@ -117651,6 +117781,7 @@ mod tests {
         );
     }
 
+    mod cancelled_inline_write;
     mod final_key_append_compaction;
     mod grouped_inline_checkpoint;
     mod grouped_write_publish;
