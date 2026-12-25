@@ -1179,15 +1179,19 @@ mod tests {
         ");
     }
 
-    /// A source that holds every row and is the only source reads the whole table with no
-    /// partition filter: every row, including rows of regions it does not list and NULL.
-    #[tokio::test]
-    async fn an_only_source_reading_unlisted_partitions_reads_unfiltered() {
+    /// The only source, serving `east` and NULL, of a table that also holds `west` and
+    /// `north` rows. The registered table is empty, so every row comes from the source
+    /// the rewrite reads: none would come back if the rewrite did not run. Returns the
+    /// optimized plan and the rows.
+    async fn read_through_only_source(shared: bool) -> (String, String) {
         use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
         use datafusion::datasource::MemTable;
 
         #[derive(Debug)]
-        struct OnlySource(Arc<dyn TableProvider>);
+        struct OnlySource {
+            table: Arc<dyn TableProvider>,
+            shared: bool,
+        }
 
         impl TablePartitionProvider for OnlySource {
             fn get_partitions(
@@ -1196,7 +1200,7 @@ mod tests {
                 _schema: &SchemaRef,
             ) -> Result<PartitionProviders> {
                 Ok(vec![(
-                    Arc::clone(&self.0),
+                    Arc::clone(&self.table),
                     vec![
                         HashMap::from([("region".to_string(), Some("'east'".to_string()))]),
                         HashMap::from([("region".to_string(), None)]),
@@ -1209,7 +1213,7 @@ mod tests {
             }
 
             fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
-                true
+                self.shared
             }
         }
 
@@ -1232,14 +1236,12 @@ mod tests {
         .expect("batch");
         let table: Arc<dyn TableProvider> =
             Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]]).expect("mem table"));
-        // The registered table is empty, so every row comes from the source the
-        // rewrite reads: none would come back if the rewrite did not run.
         let empty: Arc<dyn TableProvider> =
             Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("empty table"));
         let ctx = SessionContext::new();
         ctx.register_table("t", empty).expect("register");
         ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
-            Arc::new(OnlySource(table)),
+            Arc::new(OnlySource { table, shared }),
             &ctx,
         )));
 
@@ -1253,15 +1255,24 @@ mod tests {
             .expect("optimize")
             .display_indent()
             .to_string();
+        let rows = df.collect().await.expect("execute");
+        let rows = datafusion::arrow::util::pretty::pretty_format_batches(&rows)
+            .expect("format")
+            .to_string();
+        (plan, rows)
+    }
+
+    /// A shared copy that is the only source reads the whole table with no partition
+    /// filter: every row, including rows of regions it does not list and NULL.
+    #[tokio::test]
+    async fn an_only_source_reading_unlisted_partitions_reads_unfiltered() {
+        let (plan, rows) = read_through_only_source(true).await;
         assert!(
             !plan.contains("Filter"),
             "the only source should read with no partition filter:\n{plan}"
         );
-        let rows = df.collect().await.expect("execute");
         assert_eq!(
-            datafusion::arrow::util::pretty::pretty_format_batches(&rows)
-                .expect("format")
-                .to_string(),
+            rows,
             [
                 "+----+--------+",
                 "| id | region |",
@@ -1270,6 +1281,30 @@ mod tests {
                 "| 2  | west   |",
                 "| 3  |        |",
                 "| 4  | north  |",
+                "+----+--------+",
+            ]
+            .join("\n")
+        );
+    }
+
+    /// An only source with its own copy, which may hold rows of partitions it does not
+    /// serve, still reads through its partition filter: only the rows of the partitions it
+    /// lists.
+    #[tokio::test]
+    async fn an_only_source_with_its_own_copy_reads_only_its_partitions() {
+        let (plan, rows) = read_through_only_source(false).await;
+        assert!(
+            plan.contains("Filter"),
+            "the only source should read through its partition filter:\n{plan}"
+        );
+        assert_eq!(
+            rows,
+            [
+                "+----+--------+",
+                "| id | region |",
+                "+----+--------+",
+                "| 1  | east   |",
+                "| 3  |        |",
                 "+----+--------+",
             ]
             .join("\n")
