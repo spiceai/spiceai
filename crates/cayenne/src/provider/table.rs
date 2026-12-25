@@ -15439,8 +15439,21 @@ impl CayenneTableProvider {
                         boundary
                     }
                 };
-                let due = table.take_due_releases(boundary.as_ref());
+                let (due, fixed) = match table.take_due_releases(boundary.as_ref()) {
+                    Some((due, fixed)) => (Some(due), fixed),
+                    None => (None, false),
+                };
+                // Every cached scan view was pinned before the boundary just
+                // fixed, so one kept in use would hold these releases until
+                // their deadline, though a view captured after the publish
+                // lists none of their files. Later scans capture afresh.
+                let evicted = fixed
+                    .then(|| table.drop_scan_views_before_boundary())
+                    .flatten();
                 drop(boundary);
+                if let Some(evicted) = evicted {
+                    release_completed_scan_view(evicted);
+                }
                 let Some(due) = due else {
                     task.cleared = true;
                     return;
@@ -15496,10 +15509,11 @@ impl CayenneTableProvider {
     /// until the view is dropped. A check that could not take both locks fixes
     /// no boundary (see [`Self::pin_boundary_wanted`]); the deadline applies
     /// either way.
+    /// Also returns whether it fixed a boundary.
     fn take_due_releases(
         &self,
         boundary: Option<&PinBoundary>,
-    ) -> Option<HashSet<ObjectStorePath>> {
+    ) -> Option<(HashSet<ObjectStorePath>, bool)> {
         let mut releases = self.retired_releases.lock();
         if releases.waiting.is_empty() {
             releases.draining = false;
@@ -15509,12 +15523,14 @@ impl CayenneTableProvider {
         // Judged under the queue's lock, so no entry queued after the check is
         // released by it.
         let (next_pin, oldest_pin) = self.oldest_scan_pin();
+        let mut fixed = false;
         if boundary.is_some() && releases.retiring_publishes == 0 {
             for waiting in &mut releases.waiting {
                 if waiting.first_later_pin.is_none()
                     && now.duration_since(waiting.queued_at) >= Self::OLD_SCAN_POLL
                 {
                     waiting.first_later_pin = Some(next_pin);
+                    fixed = true;
                 }
             }
         }
@@ -15538,7 +15554,22 @@ impl CayenneTableProvider {
             }
             !ended
         });
-        Some(due)
+        Some((due, fixed))
+    }
+
+    /// Stop serving the cached scan views, every one pinned before the pin
+    /// boundary the caller just fixed and holds, and unpublish the latest,
+    /// returned for the caller to free off the async worker. A scan already
+    /// reading a view keeps it, and its pin, until it ends.
+    fn drop_scan_views_before_boundary(&self) -> Option<Arc<CompletedScanView>> {
+        self.notify_scan_input_change();
+        {
+            let mut in_flight = self.scan_view_cache.in_flight.lock();
+            self.scan_view_cache.drain_completed(&mut in_flight);
+        }
+        // Unpublished however recently it was served.
+        self.scan_view_cache
+            .evict_if_idle(Instant::now() + Duration::from_secs(1), Duration::ZERO)
     }
 
     /// `write_lock` and the listing fence, each taken only if free, for a

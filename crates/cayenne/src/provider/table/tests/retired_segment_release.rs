@@ -391,10 +391,13 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
     assert_eq!(scan_sum(&provider).await, expected_sum());
 }
 
-/// A scan view cached before the merge holds the release the same way, with
-/// no scan running, until the view is evicted.
+/// A scan view cached before the merge lists the files it retired, but no
+/// query is served from it once the release fixes its boundary: the boundary
+/// stops serving every cached view and unpublishes it. So it does not hold the
+/// release, and the next query captures afresh and reads none of the retired
+/// files, so nothing caches them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cached_scan_view_holds_the_release_of_files_it_lists() {
+async fn a_cached_scan_view_that_lists_retired_files_is_not_served_after_the_boundary() {
     let provider = create("held_by_view").await;
     let root = write_and_warm(&provider).await;
     assert!(
@@ -404,29 +407,21 @@ async fn a_cached_scan_view_holds_the_release_of_files_it_lists() {
 
     let retired = merge_and_observe(&provider, &root).await;
     assert_one_task_drains(&provider).await;
-    let before = cached_for(&retired).await;
     assert!(
-        before > 0,
+        cached_for(&retired).await > 0,
         "precondition: the retired files have cached segments"
     );
-    tokio::time::sleep(HELD_FOR).await;
-    assert!(
-        provider.scans_running(),
-        "precondition: the view cached before the merge is still cached"
-    );
-    assert_eq!(
-        cached_for(&retired).await,
-        before,
-        "the retired files' segments stay cached while a view that lists them is cached"
-    );
-
-    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    wait_for_release(&retired, "with only a view cached before the merge").await;
     assert!(
         !provider.scans_running(),
-        "precondition: nothing is pinned once the view is evicted"
+        "the view cached before the merge is no longer cached once the boundary is fixed"
     );
-    wait_for_release(&retired, "after the view was evicted").await;
     assert_eq!(scan_sum(&provider).await, expected_sum());
+    assert_eq!(
+        cached_for(&retired).await,
+        0,
+        "a query after the boundary reads none of the retired files"
+    );
 }
 
 /// A scan planned after a retirement does not hold that retirement's release,
@@ -985,4 +980,38 @@ async fn retired_in_hook(provider: &CayenneTableProvider) -> HashSet<ObjectStore
         .iter()
         .map(|key| CayenneTableProvider::retired_file_location(&root, key))
         .collect()
+}
+
+/// A scan view cached after a merge was published, but before the release
+/// fixed its boundary, lists none of the retired files. Queries that keep
+/// reusing it do not hold the release: the boundary drops it from the cache,
+/// and the next query builds a view of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_kept_in_use_after_a_published_merge_does_not_hold_its_release() {
+    let provider = create("hot_view_after_merge").await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let retired = merge_and_observe(&provider, &root).await;
+    // Cached before the release can fix its boundary, at least a poll after
+    // it was queued.
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+    assert!(
+        provider.scans_running(),
+        "premise: the view cached after the publish is pinned"
+    );
+    let deadline = Instant::now() + RELEASE_DEADLINE;
+    loop {
+        // A query load that keeps the view in use.
+        assert_eq!(scan_sum(&provider).await, expected_sum());
+        if cached_for(&retired).await == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a view cached after the merge was published, and kept in use, held the release \
+             for {RELEASE_DEADLINE:?}: {} segments of retired files still cached",
+            cached_for(&retired).await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
