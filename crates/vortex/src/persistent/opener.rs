@@ -36,7 +36,6 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
-use itertools::Itertools;
 use object_store::path::Path;
 use tracing::Instrument;
 use vortex::array::MaskFuture;
@@ -49,7 +48,6 @@ use vortex::array::scalar_fn::fns::binary::Binary;
 use vortex::array::scalar_fn::fns::operators::Operator as VortexOperator;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::DType;
-use vortex::dtype::FieldMask;
 use vortex::dtype::Nullability;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
@@ -63,7 +61,6 @@ use vortex::io::VortexReadAt;
 use vortex::layout::LayoutReader;
 use vortex::layout::layouts::FilterArrayPin;
 use vortex::layout::scan::scan_builder::ScanBuilder;
-use vortex::layout::scan::split_by::SplitBy;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -126,7 +123,7 @@ pub(crate) struct VortexOpener {
     /// a file reader the first time we read a file.
     pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
     /// Shared full-file natural split ranges keyed by file path.
-    pub natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
+    pub natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     /// Whether the query has output ordering specified
     pub has_output_ordering: bool,
 
@@ -440,44 +437,35 @@ impl FileOpener for VortexOpener {
             let mut layout_reader =
                 shared_layout_reader(&layout_reader, &file.object_meta.location, &vxf)?;
 
-            // Resolved before the filter below so that a split whose byte range covers no
-            // whole row group still short-circuits to an empty stream, rather than
-            // reporting a pushdown failure it will never act on.
-            let row_range = match file.range {
-                Some(file_range) => {
-                    let natural_split_ranges = natural_split_ranges_for_file(
-                        natural_split_ranges.as_ref(),
-                        &file.object_meta.location,
-                        &layout_reader,
-                    )?;
-                    let byte_range = Range {
-                        start: u64::try_from(file_range.start).map_err(|_| {
-                            exec_datafusion_err!("Vortex file range start is negative")
-                        })?,
-                        end: u64::try_from(file_range.end).map_err(|_| {
-                            exec_datafusion_err!("Vortex file range end is negative")
-                        })?,
-                    };
-
-                    let Some(row_range) = split_aligned_row_range(
-                        byte_range,
-                        file.object_meta.size,
-                        natural_split_ranges.as_ref(),
-                    ) else {
+            let byte_range = match &file.range {
+                Some(range) => {
+                    let start = u64::try_from(range.start)
+                        .map_err(|_| exec_datafusion_err!("Vortex file range start is negative"))?;
+                    let end = u64::try_from(range.end)
+                        .map_err(|_| exec_datafusion_err!("Vortex file range end is negative"))?;
+                    if start >= end || vxf.row_count() == 0 {
                         return Ok(stream::empty().boxed());
-                    };
-
-                    Some(row_range)
+                    }
+                    (start != 0 || end < file.object_meta.size).then_some(start..end)
                 }
                 None => None,
             };
+            // Once another partition has chosen the splits, a range that owns none returns
+            // before the filter is prepared, rather than reporting a pushdown failure it will
+            // never act on.
+            if let Some(byte_range) = &byte_range
+                && let Some(splits) = natural_split_ranges.get(&file.object_meta.location)
+                && split_aligned_row_range(byte_range.clone(), &splits).is_none()
+            {
+                return Ok(stream::empty().boxed());
+            }
 
             // An equality on the key column of a whole-file scan can only match inside
             // the file's key blocks that hold the key: none means the file has no match,
             // and a few are read directly below instead of scanned. A dynamic filter
             // changes after the file opens, so it keeps the scan.
             let planned_access_plan = file.extensions.get::<VortexAccessPlan>();
-            let key_ranges = match (key_column.as_ref(), filter.as_ref(), &row_range) {
+            let key_ranges = match (key_column.as_ref(), filter.as_ref(), &file.range) {
                 _ if early_key_ranges.is_some() => early_key_ranges,
                 // An index already chose the rows, so finding blocks would read the
                 // whole key column for nothing. A runtime plan does not count: it can
@@ -622,6 +610,27 @@ impl FileOpener for VortexOpener {
                 .map_err(|e| exec_datafusion_err!("Failed to create Vortex point read: {e}"))?
             } else {
                 let filter = bound_filter;
+                let (row_range, splits) = if let Some(byte_range) = byte_range {
+                    let splits = natural_split_ranges_for_file(&natural_split_ranges, &file, || {
+                        ScanBuilder::new(session.clone(), Arc::clone(&layout_reader))
+                            .with_projection(bound_scan_projection.clone())
+                            .with_some_filter(filter.clone())
+                            .full_file_splits()
+                    })?;
+                    let Some(rows) = split_aligned_row_range(byte_range, &splits) else {
+                        return Ok(stream::empty().boxed());
+                    };
+                    (Some(rows), Some(splits))
+                } else {
+                    // A whole file needs no alignment, but its evaluator may already have walked the layout.
+                    let splits = conjunct_evaluator.as_ref().and_then(|_| {
+                        natural_split_ranges
+                            .get(&file.object_meta.location)
+                            .map(|entry| Arc::clone(entry.value()))
+                    });
+                    (None, splits)
+                };
+
                 // Drop a split whose zones cannot satisfy the filter before the scan is
                 // built. Vortex prunes these same zones inside the scan, but only after
                 // `ScanBuilder::build` has optimized the projection and the filter
@@ -686,6 +695,10 @@ impl FileOpener for VortexOpener {
 
                 if let Some(row_range) = row_range {
                     scan_builder = scan_builder.with_row_range(row_range);
+                }
+                if let Some(splits) = splits {
+                    scan_builder = scan_builder
+                        .with_natural_splits(Arc::clone(&splits.row_boundaries));
                 }
 
                 // `DataFusion` pushes a limit into this scan only when no filter is left above
@@ -1147,22 +1160,47 @@ fn collect_vortex_pushdown_conjunct(
     Ok(())
 }
 
-pub(super) fn natural_split_ranges_for_file(
-    natural_split_ranges: &DashMap<Path, Arc<[Range<u64>]>>,
-    path: &Path,
-    layout_reader: &Arc<dyn LayoutReader>,
-) -> DFResult<Arc<[Range<u64>]>> {
-    if let Some(split_ranges) = natural_split_ranges.get(path) {
-        return Ok(Arc::clone(split_ranges.value()));
-    }
+#[derive(Debug)]
+pub(crate) struct NaturalSplits {
+    pub(super) row_boundaries: Arc<[u64]>,
+    assignment_bytes: Box<[u64]>,
+}
 
-    let split_ranges = compute_natural_split_ranges(layout_reader.as_ref())?;
+impl NaturalSplits {
+    fn new(row_boundaries: Vec<u64>, total_size: u64) -> Self {
+        let row_count = row_boundaries.last().copied().unwrap_or_default();
+        let assignment_bytes = row_boundaries
+            .array_windows()
+            .map(|&[start, end]| split_midpoint_to_byte(&(start..end), row_count, total_size))
+            .collect();
+        Self {
+            row_boundaries: row_boundaries.into(),
+            assignment_bytes,
+        }
+    }
+}
+
+// The first opener or conjunct evaluator chooses the fields. Every partition must use its
+// boundaries for the byte ranges to cover each row exactly once.
+pub(super) fn natural_split_ranges_for_file(
+    natural_split_ranges: &DashMap<Path, Arc<NaturalSplits>>,
+    file: &PartitionedFile,
+    compute: impl FnOnce() -> VortexResult<Vec<u64>>,
+) -> DFResult<Arc<NaturalSplits>> {
+    let path = &file.object_meta.location;
+    if let Some(splits) = natural_split_ranges.get(path) {
+        return Ok(Arc::clone(splits.value()));
+    }
 
     match natural_split_ranges.entry(path.clone()) {
         Entry::Occupied(entry) => Ok(Arc::clone(entry.get())),
         Entry::Vacant(entry) => {
-            entry.insert(Arc::clone(&split_ranges));
-            Ok(split_ranges)
+            let boundaries = compute().map_err(|e| {
+                exec_datafusion_err!("Failed to compute Vortex natural splits: {e}")
+            })?;
+            let splits = Arc::new(NaturalSplits::new(boundaries, file.object_meta.size));
+            entry.insert(Arc::clone(&splits));
+            Ok(splits)
         }
     }
 }
@@ -1173,47 +1211,15 @@ pub(super) fn contains_dynamic_filter(expr: &PhysicalExprRef) -> bool {
     DynamicFilterTracking::classify(expr).contains_dynamic_filter()
 }
 
-fn compute_natural_split_ranges(layout_reader: &dyn LayoutReader) -> DFResult<Arc<[Range<u64>]>> {
-    let row_count = layout_reader.row_count();
-    let row_range = 0..row_count;
-    let split_points: Vec<_> = SplitBy::Layout
-        .splits(layout_reader, &row_range, &[FieldMask::All])
-        .map_err(|e| exec_datafusion_err!("Failed to compute Vortex natural splits: {e}"))?
-        .into_iter()
-        .tuple_windows()
-        .map(|(s, e)| s..e)
-        .collect::<Vec<_>>();
-
-    Ok(split_points.into())
-}
-
-/// Translate a `DataFusion` byte range to the contiguous natural split ranges it owns.
-fn split_aligned_row_range(
-    byte_range: Range<u64>,
-    total_size: u64,
-    split_ranges: &[Range<u64>],
-) -> Option<Range<u64>> {
-    if byte_range.start >= byte_range.end {
-        return None;
-    }
-
-    let row_count = split_ranges.last().map(|split| split.end)?;
-    if row_count == 0 {
-        return None;
-    }
-
-    let mut owned_splits = split_ranges.iter().filter(|split_range| {
-        let midpoint_byte = split_midpoint_to_byte(split_range, row_count, total_size);
-        byte_range.contains(&midpoint_byte)
-    });
-
-    let first_split = owned_splits.next()?;
-    let mut row_range = first_split.start..first_split.end;
-    for split_range in owned_splits {
-        row_range.end = split_range.end;
-    }
-
-    Some(row_range)
+/// Midpoint bytes are nondecreasing, so equal midpoints stay in the same partition.
+fn split_aligned_row_range(byte_range: Range<u64>, splits: &NaturalSplits) -> Option<Range<u64>> {
+    let first = splits
+        .assignment_bytes
+        .partition_point(|&byte| byte < byte_range.start);
+    let end = splits
+        .assignment_bytes
+        .partition_point(|&byte| byte < byte_range.end);
+    (first < end).then(|| splits.row_boundaries[first]..splits.row_boundaries[end])
 }
 
 fn split_midpoint_to_byte(split_range: &Range<u64>, row_count: u64, total_size: u64) -> u64 {
@@ -1252,6 +1258,7 @@ mod tests {
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExpr;
+    use futures::future::BoxFuture;
     use insta::assert_snapshot;
     use itertools::Itertools;
     use object_store::ObjectStore;
@@ -1260,6 +1267,13 @@ mod tests {
     use roaring::RoaringTreemap;
     use rstest::rstest;
     use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
     use vortex::array::arrays::ChunkedArray;
@@ -1270,11 +1284,19 @@ mod tests {
     use vortex::file::WriteOptionsSessionExt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
+    use vortex::io::runtime::AbortHandle;
+    use vortex::io::runtime::AbortHandleRef;
+    use vortex::io::runtime::Executor;
+    use vortex::io::runtime::Handle;
+    use vortex::io::session::RuntimeSessionExt;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::scan::selection::Selection;
     use vortex::session::VortexSession;
 
     use super::*;
+    use crate::CachedTerm;
+    use crate::KnownRows;
+    use crate::RecordRows;
     use crate::VortexAccessPlan;
     use crate::convert::exprs::DefaultExpressionConvertor;
     use crate::persistent::reader::DefaultVortexReaderFactory;
@@ -1282,30 +1304,30 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
 
     #[rstest]
-    #[case(0..3, 10, vec![0..2, 2..5, 5..10], Some(0..2))]
-    #[case(3..7, 10, vec![0..2, 2..5, 5..10], Some(2..5))]
-    #[case(1..8, 10, vec![0..1, 1..9, 9..10], Some(1..9))]
-    #[case(1..4, 16, vec![0..1, 1..2, 2..3, 3..4], None)]
+    #[case(0..3, 10, vec![0, 2, 5, 10], Some(0..2))]
+    #[case(3..7, 10, vec![0, 2, 5, 10], Some(2..5))]
+    #[case(1..8, 10, vec![0, 1, 9, 10], Some(1..9))]
+    #[case(1..4, 16, vec![0, 1, 2, 3, 4], None)]
     fn test_split_aligned_row_range(
         #[case] byte_range: Range<u64>,
         #[case] total_size: u64,
-        #[case] split_ranges: Vec<Range<u64>>,
+        #[case] boundaries: Vec<u64>,
         #[case] expected: Option<Range<u64>>,
     ) {
         assert_eq!(
-            split_aligned_row_range(byte_range, total_size, &split_ranges),
+            split_aligned_row_range(byte_range, &NaturalSplits::new(boundaries, total_size)),
             expected
         );
     }
 
     #[test]
     fn test_split_aligned_ranges_cover_splits_exactly_once() {
-        let split_ranges = vec![0..1, 1..4, 4..10, 10..13];
+        let splits = NaturalSplits::new(vec![0, 1, 4, 10, 13], 16);
         let byte_ranges = [0..4, 4..8, 8..12, 12..16];
 
         let assigned = byte_ranges
             .into_iter()
-            .filter_map(|byte_range| split_aligned_row_range(byte_range, 16, &split_ranges))
+            .filter_map(|byte_range| split_aligned_row_range(byte_range, &splits))
             .collect::<Vec<_>>();
 
         assert_eq!(assigned, vec![0..4, 4..10, 10..13]);
@@ -1317,18 +1339,9 @@ mod tests {
             13
         );
 
-        let split_starts = split_ranges
-            .iter()
-            .map(|range| range.start)
-            .collect::<Vec<_>>();
-        let split_ends = split_ranges
-            .iter()
-            .map(|range| range.end)
-            .collect::<Vec<_>>();
-
         for range in &assigned {
-            assert!(split_starts.contains(&range.start));
-            assert!(split_ends.contains(&range.end));
+            assert!(splits.row_boundaries.contains(&range.start));
+            assert!(splits.row_boundaries.contains(&range.end));
         }
 
         for (left, right) in assigned.iter().tuple_windows() {
@@ -1357,11 +1370,11 @@ mod tests {
 
     /// Writes an ascending `i32` filter column plus a payload column, chunked.
     ///
-    /// Chunk boundaries are what `SplitBy::Layout` reports as natural splits,
+    /// Chunk boundaries of the columns a scan reads are its natural splits,
     /// and a byte range owns whole natural splits. The payload is what keeps
     /// those chunks apart: an ascending `i32` column alone compresses to a
-    /// couple of KiB, and the layout writer then emits the whole file as a
-    /// single split that no byte range can tile.
+    /// couple of KiB, and the layout writer then emits it as a single split
+    /// that no byte range can tile, so a scan must read the payload to see them.
     async fn write_chunked_ascending(
         object_store: Arc<dyn ObjectStore>,
         path: &str,
@@ -1561,6 +1574,48 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn projected_byte_partitions_return_every_row_once() -> anyhow::Result<()> {
+        use datafusion::arrow::datatypes::Int32Type;
+
+        const ROWS: i32 = 262_144;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "projected.vortex";
+        let batch = record_batch!(
+            ("id", Int32, (0..ROWS).collect::<Vec<_>>()),
+            (
+                "payload",
+                Utf8,
+                (0..ROWS)
+                    .map(|id| format!("payload-{id}"))
+                    .collect::<Vec<_>>()
+            )
+        )?;
+        let schema = TableSchema::from(batch.schema());
+        let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
+        let mut opener = make_opener(store, schema, None);
+
+        let whole =
+            PartitionedFile::new(path.to_string(), size).with_range(0, i64::try_from(size)?);
+        drop(opener.open(whole)?.await?);
+        assert!(opener.natural_split_ranges.is_empty());
+
+        let mut ids = Vec::new();
+        for (partition, file) in byte_splits(path, size, 2).into_iter().enumerate() {
+            opener.partition = partition;
+            let before = ids.len();
+            let mut stream = opener.open(file)?.await?;
+            while let Some(batch) = stream.try_next().await? {
+                assert_eq!(batch.num_columns(), 1);
+                ids.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+            }
+            assert!(ids.len() > before, "partition {partition} returned no rows");
+        }
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(0..ROWS));
+        Ok(())
+    }
+
     /// Zone pruning must never drop a row the filter matches, split by split.
     ///
     /// Pruning is applied to the split's own row range, so it is sound only
@@ -1569,12 +1624,11 @@ mod tests {
     /// so this tiles the file with byte-range splits the way `FileScanConfig`
     /// does, opens each, and aggregates.
     ///
-    /// 20,000 ascending rows close several zones (the writer ends one every
-    /// 8192 rows), which is what gives zones disjoint ranges and so actually
-    /// reaches the skip path. Byte thirds land one zone midpoint each, so every
-    /// needle is owned by exactly one split and provably absent from the other
-    /// two: the run asserts both halves, or a split silently returning nothing
-    /// would read as success.
+    /// 65,536 ascending rows in 4,096-row chunks give zones disjoint ranges,
+    /// which is what actually reaches the skip path. Every needle is owned by
+    /// exactly one of the four byte splits and provably absent from the other
+    /// three: the run asserts both halves, or a split silently returning
+    /// nothing would read as success.
     #[tokio::test]
     async fn zone_pruning_keeps_every_matching_row_across_byte_splits() -> anyhow::Result<()> {
         const CHUNKS: u32 = 16;
@@ -1617,11 +1671,13 @@ mod tests {
             take_scans_built();
             // One opener over every split, as a scan partition does: the layout
             // reader and its zone map are shared between them.
-            let opener = make_opener(
+            let mut opener = make_opener(
                 Arc::clone(object_store),
                 table_schema.clone(),
                 Some(predicate),
             );
+            // Only the payload has enough chunk boundaries to give all four partitions work.
+            opener.projection = ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
             let mut per_split = Vec::with_capacity(byte_splits.len());
             for split in byte_splits {
                 let rows: usize = opener
@@ -3583,12 +3639,20 @@ mod tests {
         matches: RoaringTreemap,
     }
 
+    /// One term of the conjunct, the rows known of it, and where to record the
+    /// rows a scan evaluates, unless the provider keeps none.
+    #[derive(Debug)]
+    struct Term {
+        expr: PhysicalExprRef,
+        known: Option<KnownRows>,
+        observed: Option<Arc<Mutex<Observed>>>,
+    }
+
     #[derive(Debug)]
     struct PartialProvider {
         conjunct: PhysicalExprRef,
         rows: u64,
-        known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
-        observed: Arc<Mutex<Observed>>,
+        terms: Vec<Term>,
     }
 
     #[async_trait::async_trait]
@@ -3599,20 +3663,25 @@ mod tests {
             _predicate: Option<&PhysicalExprRef>,
             _evaluator: &Arc<dyn VortexConjunctEvaluator>,
         ) -> Option<Arc<VortexAccessPlan>> {
-            let observed = Arc::clone(&self.observed);
             let expected_rows = self.rows;
-            VortexAccessPlan::cache_conjunct(
-                file,
-                &self.conjunct,
-                self.known.clone(),
-                move |rows, reused, covered, matches| {
-                    assert_eq!(rows, expected_rows);
-                    let mut observed = observed.lock();
-                    observed.reused += reused;
-                    observed.evaluated |= covered;
-                    observed.matches |= matches;
-                },
-            );
+            let terms = self
+                .terms
+                .iter()
+                .map(|term| CachedTerm {
+                    term: Arc::clone(&term.expr),
+                    known: term.known.clone(),
+                    record: term.observed.clone().map(|observed| -> RecordRows {
+                        Arc::new(move |rows, reused, covered, matches| {
+                            assert_eq!(rows, expected_rows);
+                            let mut observed = observed.lock();
+                            observed.reused += reused;
+                            observed.evaluated |= covered;
+                            observed.matches |= matches;
+                        })
+                    }),
+                })
+                .collect();
+            VortexAccessPlan::cache_conjunct(file, &self.conjunct, terms);
             None
         }
     }
@@ -3629,8 +3698,14 @@ mod tests {
         let provider = Arc::new(PartialProvider {
             conjunct: Arc::clone(predicate),
             rows,
-            known: known.map(|(covered, matches)| (Arc::new(covered), Arc::new(matches))),
-            observed: Arc::clone(&observed),
+            terms: vec![Term {
+                expr: Arc::clone(predicate),
+                known: known.map(|(covered, matches)| KnownRows {
+                    covered: Some(Arc::new(covered)),
+                    matches: Arc::new(matches),
+                }),
+                observed: Some(Arc::clone(&observed)),
+            }],
         });
         let kept = a_per_split(store, schema, splits, predicate, Some(provider)).await?;
         Ok((kept.concat(), std::mem::take(&mut *observed.lock())))
@@ -3660,12 +3735,18 @@ mod tests {
         opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
         opener.key_column = Some(Arc::from("a"));
         let observed = Arc::new(Mutex::new(Observed::default()));
-        let known = Arc::new([42].into_iter().collect());
+        let known: Arc<RoaringTreemap> = Arc::new([42].into_iter().collect());
         opener.runtime_access_plan_provider = Some(Arc::new(PartialProvider {
             conjunct: logical2physical(&like, &schema),
             rows: 24_576,
-            known: Some((Arc::clone(&known), known)),
-            observed: Arc::clone(&observed),
+            terms: vec![Term {
+                expr: logical2physical(&like, &schema),
+                known: Some(KnownRows {
+                    covered: Some(Arc::clone(&known)),
+                    matches: known,
+                }),
+                observed: Some(Arc::clone(&observed)),
+            }],
         }));
         take_point_reads();
         let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
@@ -3721,6 +3802,107 @@ mod tests {
         assert_eq!(observed.reused, 3);
         assert_eq!(observed.evaluated, [8, 4_104, 8_199].into_iter().collect());
         assert_eq!(observed.matches, [8_199].into_iter().collect());
+        Ok(())
+    }
+
+    /// Each branch of a disjunction is evaluated only over the selected rows it
+    /// is missing, a branch over a column the file lacks included, and a row is
+    /// kept when any branch is TRUE for it, whichever of the others are NULL.
+    #[tokio::test]
+    async fn partial_disjunction_evaluates_each_branch_where_it_is_missing() -> anyhow::Result<()> {
+        use vortex::scan::selection::Selection;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "branches.vortex";
+        let batch = record_batch!(
+            ("a", Int32, vec![0, 1, 2, 3, 4, 5, 6]),
+            (
+                "p",
+                Utf8,
+                vec![
+                    Some("x-a"),
+                    Some("x-a"),
+                    None,
+                    Some("x-c"),
+                    None,
+                    Some("x-a"),
+                    Some("x")
+                ]
+            ),
+            (
+                "q",
+                Utf8,
+                vec![
+                    None,
+                    None,
+                    Some("y-d"),
+                    Some("y"),
+                    None,
+                    Some("y-d"),
+                    Some("y-d")
+                ]
+            )
+        )?;
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("absent", DataType::Utf8, true)));
+        let schema = TableSchema::from(Arc::new(Schema::new(fields)));
+        let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
+        let mut file = PartitionedFile::new(path.to_string(), size);
+        let selected = [0, 2, 3, 4, 5, 6].into_iter().collect();
+        file.extensions.insert(
+            VortexAccessPlan::default().with_selection(Selection::IncludeRoaring(selected)),
+        );
+
+        let branches = [
+            col("p").like(lit("%-a%")),
+            col("q").like(lit("%-d%")),
+            col("absent").like(lit("%-z%")),
+            col("p").like(lit("%-c%")),
+        ];
+        let conjunct = branches
+            .iter()
+            .cloned()
+            .reduce(datafusion::logical_expr::Expr::or)
+            .expect("branches");
+        let conjunct = logical2physical(&conjunct, schema.table_schema());
+        let bitmap = |rows: &[u64]| Arc::new(rows.iter().copied().collect::<RoaringTreemap>());
+        let every_row = KnownRows {
+            covered: None,
+            matches: bitmap(&[0, 1, 5]),
+        };
+        let some_rows = KnownRows {
+            covered: Some(bitmap(&[0, 1, 2, 3])),
+            matches: bitmap(&[2]),
+        };
+        let observed: [_; 3] = std::array::from_fn(|_| Arc::new(Mutex::new(Observed::default())));
+        let terms = branches
+            .iter()
+            .zip([Some(every_row), Some(some_rows), None, None])
+            .enumerate()
+            .map(|(i, (branch, known))| Term {
+                expr: logical2physical(branch, schema.table_schema()),
+                known,
+                observed: observed.get(i).cloned(),
+            })
+            .collect();
+        let provider = Arc::new(PartialProvider {
+            conjunct: Arc::clone(&conjunct),
+            rows: 7,
+            terms,
+        });
+        let uncached = a_per_split(&store, &schema, &[file.clone()], &conjunct, None).await?;
+        let kept = a_per_split(&store, &schema, &[file], &conjunct, Some(provider)).await?;
+        assert_eq!(uncached, [[0, 2, 3, 5, 6]]);
+        assert_eq!(kept, uncached);
+
+        let seen = observed.map(|observed| std::mem::take(&mut *observed.lock()));
+        let rows = |rows: &RoaringTreemap| rows.iter().collect::<Vec<_>>();
+        assert_eq!(seen.each_ref().map(|seen| seen.reused), [6, 3, 0]);
+        assert_eq!(rows(&seen[0].evaluated), [0_u64; 0]);
+        assert_eq!(rows(&seen[1].evaluated), [4, 5, 6]);
+        assert_eq!(rows(&seen[1].matches), [5, 6]);
+        assert_eq!(rows(&seen[2].evaluated), [0, 2, 3, 4, 5, 6]);
+        assert_eq!(rows(&seen[2].matches), [0_u64; 0]);
         Ok(())
     }
 
@@ -4027,6 +4209,240 @@ mod tests {
             );
             assert_eq!(point_cache.hits() - hits_before, 2, "{label}");
         }
+        Ok(())
+    }
+
+    /// A task of [`SteppedExecutor`].
+    struct SteppedTask {
+        future: Mutex<Option<BoxFuture<'static, ()>>>,
+        queued: AtomicBool,
+        reads_file: bool,
+        executor: Weak<SteppedExecutor>,
+    }
+
+    impl Wake for SteppedTask {
+        fn wake(self: Arc<Self>) {
+            let Some(executor) = self.executor.upgrade() else {
+                return;
+            };
+            let reads_file = self.reads_file;
+            if !self.queued.swap(true, Ordering::SeqCst) {
+                executor.queue.lock().push_back(self);
+            }
+            if reads_file {
+                executor.finish_read_during_poll();
+            }
+        }
+    }
+
+    struct AbortStepped(Arc<SteppedTask>);
+
+    impl AbortHandle for AbortStepped {
+        fn abort(self: Box<Self>) {
+            let future = self.0.future.lock().take();
+            drop(future);
+        }
+    }
+
+    /// Runs spawned tasks on the test's thread, in one of the orders threads can run
+    /// them in: a read finishes while the scan task that asked for it is still being
+    /// polled, and every other scan task runs in the rest of that poll.
+    struct SteppedExecutor {
+        this: Weak<SteppedExecutor>,
+        queue: Mutex<VecDeque<Arc<SteppedTask>>>,
+        /// Whether spawned tasks read files rather than scan them.
+        opening: AtomicBool,
+        /// The scan task being polled, until a read finishes under it.
+        polling: Mutex<Option<Arc<SteppedTask>>>,
+        read_finished_during_poll: AtomicBool,
+    }
+
+    impl SteppedExecutor {
+        fn new() -> Arc<Self> {
+            Arc::new_cyclic(|this| Self {
+                this: Weak::clone(this),
+                queue: Mutex::default(),
+                opening: AtomicBool::new(false),
+                polling: Mutex::default(),
+                read_finished_during_poll: AtomicBool::new(false),
+            })
+        }
+
+        fn push(&self, future: BoxFuture<'static, ()>, reads_file: bool) -> AbortHandleRef {
+            let task = Arc::new(SteppedTask {
+                future: Mutex::new(Some(future)),
+                queued: AtomicBool::new(true),
+                reads_file,
+                executor: Weak::clone(&self.this),
+            });
+            self.queue.lock().push_back(Arc::clone(&task));
+            Box::new(AbortStepped(task))
+        }
+
+        fn next(&self, matches: impl Fn(&SteppedTask) -> bool) -> Option<Arc<SteppedTask>> {
+            let mut queue = self.queue.lock();
+            let index = queue.iter().position(|task| matches(task))?;
+            queue.remove(index)
+        }
+
+        fn poll(task: &Arc<SteppedTask>) {
+            task.queued.store(false, Ordering::SeqCst);
+            let waker = Waker::from(Arc::clone(task));
+            let mut future = task.future.lock();
+            if let Some(running) = future.as_mut()
+                && running
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+            {
+                *future = None;
+            }
+        }
+
+        fn finish_read_during_poll(&self) {
+            let Some(polling) = self.polling.lock().take() else {
+                return;
+            };
+            while let Some(task) = self.next(|task| task.reads_file) {
+                Self::poll(&task);
+            }
+            if polling.queued.load(Ordering::SeqCst) {
+                while let Some(task) = self.next(|task| !std::ptr::eq(task, &raw const *polling)) {
+                    Self::poll(&task);
+                }
+                self.read_finished_during_poll.store(true, Ordering::SeqCst);
+            } else {
+                *self.polling.lock() = Some(polling);
+            }
+        }
+
+        /// Runs scan tasks up to the end of the first poll a read finished under.
+        fn run_until_read_finishes_during_poll(&self) {
+            while !self.read_finished_during_poll.load(Ordering::SeqCst) {
+                let task = self.next(|_| true).expect("a scan task should read");
+                *self.polling.lock() = (!task.reads_file).then(|| Arc::clone(&task));
+                Self::poll(&task);
+                *self.polling.lock() = None;
+            }
+        }
+
+        /// Drives `future` and the spawned tasks. `None` once nothing is left to wake it.
+        fn run<F: Future>(&self, future: F) -> Option<F::Output> {
+            let mut future = std::pin::pin!(future);
+            let (waker, woken) = flag_waker();
+            loop {
+                let polled = future.as_mut().poll(&mut Context::from_waker(&waker));
+                if let Poll::Ready(output) = polled {
+                    return Some(output);
+                }
+                while let Some(task) = self.next(|_| true) {
+                    Self::poll(&task);
+                }
+                if !woken.swap(false, Ordering::SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// A waker and the flag it sets.
+    fn flag_waker() -> (Waker, Arc<AtomicBool>) {
+        struct Flag(Arc<AtomicBool>);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(AtomicBool::new(false));
+        (Waker::from(Arc::new(Flag(Arc::clone(&woken)))), woken)
+    }
+
+    impl Executor for SteppedExecutor {
+        fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandleRef {
+            self.push(future, self.opening.load(Ordering::SeqCst))
+        }
+
+        fn spawn_io(&self, future: BoxFuture<'static, ()>) -> AbortHandleRef {
+            self.push(future, true)
+        }
+
+        fn spawn_cpu(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+            self.push(async move { task() }.boxed(), false)
+        }
+
+        fn spawn_blocking_io(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+            self.push(async move { task() }.boxed(), true)
+        }
+    }
+
+    /// Two partitions scan byte ranges of one file that fall in one chunk of `a`, so they
+    /// share its read. The read finishes while the first partition polls it, the second
+    /// joins it during that poll, and the first is dropped before it is polled again, as
+    /// a satisfied `LIMIT` or a tightened `TopK` filter drops it. The second partition
+    /// still gets the chunk.
+    #[tokio::test]
+    async fn a_dropped_partition_does_not_strand_a_read_it_shares() -> anyhow::Result<()> {
+        // Exceed the scan's split row limit so both partitions read the same chunk of `a`.
+        const CHUNKS: u32 = 16;
+        const ROWS_PER_CHUNK: u32 = 8192;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "/path/shared.vortex";
+        let size = write_chunked_ascending(Arc::clone(&object_store), path, CHUNKS, ROWS_PER_CHUNK)
+            .await?;
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ])));
+
+        let executor = SteppedExecutor::new();
+        let runtime = Arc::clone(&executor) as Arc<dyn Executor>;
+        let session = VortexSession::default().with_handle(Handle::new(Arc::downgrade(&runtime)));
+        let layout_readers = Arc::<DashMap<Path, Weak<dyn LayoutReader>>>::default();
+        // Reading a footer also reads the end of the file, which can hold all of `a`.
+        let footers = datafusion::prelude::SessionContext::new()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        cache_footer(
+            &footers,
+            PartitionedFile::new(path.to_string(), size).object_meta,
+            Arc::new(CachedVortexMetadata::new(
+                &SESSION
+                    .open_options()
+                    .open_object_store(&object_store, Path::parse(path)?)
+                    .await?,
+            )),
+            "test",
+        );
+        let open = |start: u64, end: u64| -> anyhow::Result<_> {
+            let mut opener = make_opener(Arc::clone(&object_store), table_schema.clone(), None);
+            opener.session = session.clone();
+            opener.layout_readers = Arc::clone(&layout_readers);
+            opener.file_metadata_cache = Some(Arc::clone(&footers));
+            let file = PartitionedFile::new(path.to_string(), size)
+                .with_range(i64::try_from(start)?, i64::try_from(end)?);
+            executor.opening.store(true, Ordering::SeqCst);
+            let stream = executor
+                .run(opener.open(file)?)
+                .expect("the open should finish")?;
+            executor.opening.store(false, Ordering::SeqCst);
+            Ok(stream)
+        };
+        let mut first = open(0, size / 2)?;
+        let mut second = open(size / 2, size)?.try_collect::<Vec<_>>();
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.poll_next_unpin(&mut cx).is_pending());
+        assert!(second.poll_unpin(&mut cx).is_pending());
+        executor.run_until_read_finishes_during_poll();
+        drop(first);
+
+        let batches = executor
+            .run(second)
+            .expect("the second partition should not wait forever")?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, (CHUNKS * ROWS_PER_CHUNK / 2) as usize);
         Ok(())
     }
 }

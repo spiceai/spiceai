@@ -31,6 +31,8 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+mod native_fts_demo;
+
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -43,6 +45,7 @@ use super::delete::{
 };
 use super::inlined_cache::{
     self, DecodedInlinedEntry, InlinedCache, InlinedDurableCommit, InlinedViewEntry,
+    VisibleInlineRows, inline_entry_bytes,
 };
 use super::maintenance::{
     OutstandingLiveRowsDelta, PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT, PostWriteMaintenance,
@@ -86,7 +89,7 @@ use crate::catalog::{
     CatalogError, CatalogResult, ColdTombstoneKeep, DatalakeMoveRead, MemTierDurableCommit,
     MetadataCatalog, SnapshotSequenceCommit,
 };
-use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan};
+use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan, JsonKeyRows, JsonKeyRowsSource};
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
     CreateTableOptions, DictionaryColumn, InlinedData, InlinedDataStats, InlinedDelete,
@@ -197,6 +200,7 @@ use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
+
 /// The post-write maintenance debounce of a table in the state location. Each
 /// pass that persists statistics commits a record to the dataset's log, and the
 /// log takes one commit at a time, so on a steady change stream a 100 ms
@@ -799,6 +803,13 @@ impl CayenneCdcWrite {
         {
             return self.finish_in_one_record().await;
         }
+        if self.prepared_append.is_some()
+            && self.prepared_on_conflict.is_none()
+            && crate::catalog::same_record_scope_id().is_some()
+            && crate::catalog::commit_left_to_scope_owner()
+        {
+            return self.finish_append_in_scope().await;
+        }
         if let Some(prepared_append) = self.prepared_append {
             // Taken before the publish below, because the rows it makes visible
             // are described by a `num_rows` delta that only reaches the
@@ -1001,6 +1012,65 @@ impl CayenneCdcWrite {
         }
     }
 
+    /// [`Self::finish`] for an append into the current snapshot inside a
+    /// same-record scope, whose files are only buffered until the scope's owner
+    /// commits the record that names them.
+    ///
+    /// What scans assume of the snapshot's files is withdrawn now, since they
+    /// can list the files from that commit on: the sorted run, the exact row
+    /// count and the maintained aggregates. Until the commit they list the
+    /// snapshot without the files, and cache that listing. So once it lands, the
+    /// append expires the listing, and only then hands its row count on.
+    async fn finish_append_in_scope(mut self) -> Result<u64> {
+        let Some(mut prepared_append) = self.prepared_append.take() else {
+            return Ok(self.rows);
+        };
+        let table = self.table.clone_for_write_operations();
+        // Read before the files are buffered: from there until the step is left
+        // for the scope's owner, nothing may suspend, or a cancelled caller
+        // would drop it.
+        let record_seq = table.sequence_high_water().await;
+        let reserved_live_rows_delta = table.reserve_live_rows_delta();
+        let publish_start = Instant::now();
+        // Aggregates fed now would count rows no scan returns yet.
+        prepared_append.set_ivm_feed_batches(None);
+        let published_live_rows_delta =
+            reserved_live_rows_delta.published(prepared_append.apply_under_barrier().await?);
+        let rows = prepared_append.finish().await?;
+        record_cayenne_write_phase(table.table_name(), "publish", publish_start);
+        let retention_requested = table.has_retention_delete_filters();
+        if retention_requested {
+            table.clear_cached_pk_keyset();
+        } else {
+            table.record_file_pk_keys(&self.validated_file_keys, record_seq);
+        }
+        let stats = self.stats.take();
+        let run = {
+            let table = table.clone_for_write_operations();
+            Box::pin(async move {
+                table.expire_listing_after_commit();
+                table.schedule_post_write_maintenance(
+                    stats,
+                    false,
+                    retention_requested,
+                    i64::try_from(rows).unwrap_or(i64::MAX),
+                    published_live_rows_delta,
+                );
+            })
+        };
+        let abandon = Box::new(move || {
+            // The record may still commit, or may have: its fate is unknown
+            // here, so the table refuses work until it is reloaded from its
+            // catalog.
+            table.mark_publication_outcome_unknown();
+            table.clear_cached_pk_keyset();
+        });
+        if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
+            run.await;
+        }
+        Ok(rows)
+    }
+
     /// Commit a keyed write into a new protected snapshot, whose data files and
     /// deletion vectors are already at their final keys, in one record: the
     /// snapshot's file names, its sequence, the deletes that hide the rows it
@@ -1057,7 +1127,7 @@ impl CayenneCdcWrite {
                 prepared.snapshot_sequence,
             )
             .await;
-        let full_text_run = table
+        let full_text_runs = table
             .stage_full_text_run(
                 publish.prepared_append.staging_snapshot_id(),
                 &prepared.target_snapshot_id,
@@ -1096,7 +1166,7 @@ impl CayenneCdcWrite {
                 catalog.as_ref(),
                 &prepared,
                 &manifest_rows,
-                full_text_run.as_ref(),
+                &full_text_runs,
                 &lookup_runs,
             )
             .await
@@ -1167,7 +1237,7 @@ impl CayenneCdcWrite {
         tokio::spawn(async move {
             let _permit = permit;
             let commit_start = Instant::now();
-            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, full_text_run.as_ref(), &lookup_runs)
+            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, &full_text_runs, &lookup_runs)
                 .await
             {
                 Ok(()) => {
@@ -1222,7 +1292,7 @@ async fn commit_one_record(
     catalog: &dyn MetadataCatalog,
     prepared: &PreparedOnConflictDeletionPublish,
     files: &[SnapshotFile],
-    full_text_run: Option<&crate::metadata::IndexRunRecord>,
+    full_text_runs: &[crate::metadata::IndexRunRecord],
     lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> CatalogResult<()> {
     let Some(mut publication) = prepared.catalog_publication() else {
@@ -1232,7 +1302,7 @@ async fn commit_one_record(
         });
     };
     publication.files = files;
-    publication.full_text_run = full_text_run;
+    publication.full_text_runs = full_text_runs;
     publication.lookup_runs = lookup_runs;
     catalog
         .commit_publications(std::slice::from_ref(&publication))
@@ -1350,9 +1420,14 @@ pub(crate) const INLINE_FLUSH_MAX_BYTES: i64 = crate::metadata::DEFAULT_INLINE_F
 #[cfg(test)]
 pub(crate) const INLINE_MAX_BUFFER_BYTES: usize = crate::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES;
 
-/// Most bytes of decoded rows one inline flush holds when it reads the inline
-/// corpus from the catalog ([`CayenneTableProvider::capture_inline_flush_slice`]).
-const INLINE_FLUSH_SLICE_BYTES: usize = 1024 * 1024 * 1024;
+/// How many bytes of inline entries, decoded rows and stored payload, one inline
+/// flush of a position-based table takes, oldest writes first: what the sort of
+/// its file keeps in memory ([`util::stream_utils::write_sort_bytes_for`]). It
+/// takes writes whole, so its last one may end past this; a sort of more spills.
+const INLINE_FLUSH_SLICE_BYTES: usize = 256 * 1024 * 1024;
+const _: () = assert!(
+    INLINE_FLUSH_SLICE_BYTES as u64 * 2 <= util::stream_utils::MAX_MEASURED_WRITE_SORT_BYTES
+);
 
 /// About how many stored bytes of inline entries such a flush reads from the
 /// catalog and decodes at a time.
@@ -1370,11 +1445,17 @@ const INLINE_FLUSH_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// it grows only into memory the pool grants.
 const INLINE_VIEW_ADMITTED_CAPS: i64 = 4;
 
+/// The part of the query memory pool the decoded inline rows of a table without
+/// a primary key fill before a flush is due, whatever its flush caps allow:
+/// queries of the table need the rest.
+const INLINE_VIEW_POOL_PART: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InlineMemtablePressure {
     Rows,
     Segments,
     IpcBytes,
+    MemoryPool,
     Tombstones,
 }
 
@@ -1385,6 +1466,7 @@ impl InlineMemtablePressure {
             Self::Rows => "rows",
             Self::Segments => "segments",
             Self::IpcBytes => "ipc_bytes",
+            Self::MemoryPool => "memory_pool",
             Self::Tombstones => "inline_tombstones",
         }
     }
@@ -1812,7 +1894,7 @@ fn deserialize_ipc_to_batch(
 /// Decode an inline entry's stored payload ([`crate::inline_payload`]) to its
 /// batches, as the encoding the entry records: a raw IPC stream, or a
 /// compressed one.
-fn deserialize_inlined_entry(
+pub(super) fn deserialize_inlined_entry(
     entry: &InlinedData,
 ) -> std::result::Result<Vec<RecordBatch>, arrow::error::ArrowError> {
     deserialize_ipc_to_batch(&crate::inline_payload::ipc_stream(
@@ -2289,6 +2371,9 @@ struct RawScanInput {
     /// and counted here, so only a write that lands during the capture makes the
     /// version move past it.
     scan_input_version: u64,
+    /// Whether no change batch was partly visible while this was captured (see
+    /// [`BatchVisibility`]). One that was not is never served to later scans.
+    whole_batches: bool,
     /// Per-shard immutable mem-tier snapshots (`ArcSwap::load_full` per shard).
     /// Empty in file mode. At N==1 this is the single shard, matching the prior
     /// single `.tier().load_full()` capture.
@@ -2682,6 +2767,50 @@ impl CompletedScanView {
     fn last_access(&self) -> Instant {
         scan_view_instant_from_ns(self.last_access_ns.load(Ordering::Relaxed))
     }
+
+    /// Whether this view may serve a scan that asked at `requested_at`; see
+    /// [`ScanViewCache::try_serve_latest`].
+    fn serves(
+        &self,
+        reuse: ScanViewReuse,
+        current_input_only: bool,
+        (version_before, version_after): (u64, u64),
+        structural: u64,
+        requested_at: Instant,
+    ) -> bool {
+        // A live schema-evolution leaves the generation odd; never serve across it.
+        if structural & 1 == 1 {
+            return false;
+        }
+        match reuse {
+            ScanViewReuse::UntilInvalidated => {
+                version_before == version_after
+                    && self.order == version_after
+                    && self.view.structural_version == structural
+            }
+            ScanViewReuse::WithinLag(lag) => {
+                // Zero when the view was captured at or after the request.
+                requested_at.saturating_duration_since(self.captured_at) <= lag
+                    && self.view.structural_version == structural
+                    // An empty capture is reused only while nothing has been
+                    // published since. Otherwise a table's first load (a CDC
+                    // snapshot) stays invisible for up to `lag` after it lands,
+                    // and a dataset marked ready on that load answers with no
+                    // rows (#15038). Lag is an allowance for change, not for
+                    // missing the initial data; an empty view is cheap to
+                    // capture again. With `current_input_only` (a table
+                    // serving another instance's writes) every view is reused
+                    // only at the current input: one captured before this
+                    // instance's own acknowledged commit is stale at any age.
+                    && (!(self.view.captured_nothing || current_input_only)
+                        || (version_before == version_after && self.order == version_after))
+                    // A view never known current has no read deadline to meet, so a
+                    // replica's scan of it would stop at once (see `ReadDeadline`).
+                    && (!current_input_only
+                        || self.view.raw.scan_guard.current_at_boot_ns() != 0)
+            }
+        }
+    }
 }
 
 /// Drop `value` on Tokio's blocking pool when called from inside a runtime, or
@@ -2775,12 +2904,17 @@ type DrainPublishHook = Box<dyn FnOnce(&ScanViewCache) + Send>;
 /// ONE build (dedup / no thundering herd). Errors are carried as `Arc` because
 /// `Shared` requires a `Clone` output; an errored build is dropped (not poisoned)
 /// on drain, and the awaiting scan re-enters to start a fresh build.
-type ScanViewBuild = futures::future::Shared<
-    futures::future::BoxFuture<
-        'static,
-        std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
-    >,
+type ScanViewBuild = futures::future::Shared<ScanViewBuildWait>;
+
+/// Waits for one scan-view build.
+type ScanViewBuildWait = futures::future::BoxFuture<
+    'static,
+    std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
 >;
+
+/// A test hook that wraps the future the waiters of a scan-view build share.
+#[cfg(test)]
+type TestScanViewBuildWaitHook = Box<dyn FnOnce(ScanViewBuildWait) -> ScanViewBuildWait + Send>;
 
 /// What a rewrite of the current snapshot captured for its commit: its output
 /// stream and scope, the current-dir generation and statistics epoch before it,
@@ -2901,6 +3035,8 @@ struct ScanViewCache {
     /// the permit until it has published the view, so cancelling its caller
     /// cannot admit overlapping work and the next scan admitted sees the result.
     build_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Keeps queries from capturing part of a change batch.
+    batches: BatchVisibility,
     /// The previous build's merged (file ∪ mem-tier) deletion snapshot with the
     /// inputs it was computed from, so the next build folds in only the
     /// segments appended since instead of re-merging every resident tombstone.
@@ -2921,12 +3057,135 @@ struct ScanViewCache {
     after_drain_publish: ParkingMutex<Option<DrainPublishHook>>,
 }
 
+/// What queries read of a change batch whose parts (its deletes, then its
+/// upserts) become visible one after another: all of it or nothing. A query
+/// that captured the table in between would miss a row the batch deletes and
+/// inserts again.
+///
+/// Until a batch is wholly visible, queries read [`BeforeBatch`], the table as
+/// the batch found it. A query that cannot, because nothing was captured or the
+/// capture no longer serves it, waits for the batch holding `whole` for
+/// reading, which the batch holds for writing. It takes `whole` before
+/// `build_lock`: a rewrite waits for `build_lock` holding `write_lock`, which
+/// the batch may be waiting for. The batch's own scans read the table as it is
+/// ([`PartlyVisibleBatch::within`]).
+#[derive(Default)]
+struct BatchVisibility {
+    whole: Arc<tokio::sync::RwLock<()>>,
+    state: ParkingMutex<BatchVisibilityState>,
+}
+
+#[derive(Default)]
+struct BatchVisibilityState {
+    /// Batches of several parts shown so far, one being shown included.
+    shown: u64,
+    partly_visible: Option<PartlyVisible>,
+}
+
+/// The batch that is partly visible now.
+#[derive(Clone)]
+struct PartlyVisible {
+    /// When the table was last whole, and its write turnover then: while no
+    /// other write began or ended since, queries reuse a view that was fresh
+    /// enough then.
+    whole_at: Instant,
+    write_turnover: u64,
+    before: Option<Arc<BeforeBatch>>,
+}
+
+/// The table as a change batch found it, rows and deletions captured together
+/// ([`CayenneTableProvider::capture_before_batch`]).
+pub struct BeforeBatch {
+    raw: RawScanInput,
+    structural_version: u64,
+    order: u64,
+    captured_at: Instant,
+    /// The table's write turnover ([`super::hand_over::WriteAdmission::turnover`])
+    /// before the capture.
+    write_turnover: u64,
+}
+
+/// Where a query captures its view.
+enum CaptureFrom {
+    /// The table as it is, part of a batch included.
+    Table,
+    /// The table as it is, unless that turns out to hold part of a batch.
+    WholeTable,
+    /// The table as it is, which no batch can make partly visible meanwhile.
+    TableBetweenBatches(tokio::sync::OwnedRwLockReadGuard<()>),
+    /// The table before the batch that is partly visible.
+    BeforeBatch(Arc<BeforeBatch>),
+}
+
+impl BatchVisibility {
+    /// How long a query that has to waits for a batch to be wholly visible. A batch that
+    /// fails or is cancelled lets queries go at once; this bounds the wait for
+    /// one whose write stalls. The query then fails, since what it could read
+    /// is part of the batch.
+    const MAX_WAIT: Duration = Duration::from_secs(30);
+
+    /// The batches shown so far, and whether one is partly visible.
+    fn marker(&self) -> (u64, bool) {
+        let state = self.state.lock();
+        (state.shown, state.partly_visible.is_some())
+    }
+
+    fn partly_visible(&self) -> Option<PartlyVisible> {
+        self.state.lock().partly_visible.clone()
+    }
+}
+
+/// Held while the parts of one change batch become visible; see
+/// [`CayenneTableProvider::show_batch_whole`].
+#[must_use = "queries can read part of the batch once this is dropped"]
+pub struct PartlyVisibleBatch {
+    cache: Arc<ScanViewCache>,
+    table: String,
+    shown_at: Instant,
+    _whole: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+tokio::task_local! {
+    /// The scan-view cache of the table whose partly visible batch the running
+    /// task is part of ([`PartlyVisibleBatch::within`]).
+    static PART_OF_A_BATCH: Arc<ScanViewCache>;
+}
+
+impl PartlyVisibleBatch {
+    /// Run `work`, a part of the batch: its scans read the table as it is now,
+    /// with what the batch has written and published so far, instead of waiting
+    /// for the batch.
+    pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
+        PART_OF_A_BATCH.scope(Arc::clone(&self.cache), work).await
+    }
+}
+
+impl Drop for PartlyVisibleBatch {
+    fn drop(&mut self) {
+        let shown = self.cache.batches.state.lock().partly_visible.take();
+        // What it captured can hold the last reference to a large tombstone map.
+        release_off_async_worker(shown);
+        tracing::debug!(
+            target: "cayenne::batch_visibility",
+            table = self.table.as_str(),
+            elapsed_us = self.shown_at.elapsed().as_micros(),
+            "A change batch is wholly visible"
+        );
+    }
+}
+
+/// On a session's config, its scans capture the table as it is, a partly
+/// visible change batch included, for work that may run as part of that batch
+/// and would otherwise wait for itself.
+struct CapturePartOfABatch;
+
 impl Default for ScanViewCache {
     fn default() -> Self {
         Self {
             latest_complete: ArcSwapOption::empty(),
             in_flight: ParkingMutex::new(Vec::new()),
             build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            batches: BatchVisibility::default(),
             merged_deletions: ParkingMutex::new(None),
             visible_segments: ParkingMutex::new(None),
             #[cfg(test)]
@@ -3164,6 +3423,7 @@ impl ScanViewCache {
     /// Publish `view` as `latest_complete` if it is at least as new as the
     /// currently published slot (`order` is the scan-input version at capture).
     /// At the same version, retain the most recent validated capture time.
+    /// A view that holds part of a change batch is never published.
     /// Returns whether `view` was published; a view it replaces is released
     /// with [`release_completed_scan_view`].
     fn publish_completed(
@@ -3173,6 +3433,9 @@ impl ScanViewCache {
         captured_at: Instant,
         view: Arc<ScanView>,
     ) -> bool {
+        if !view.raw.whole_batches {
+            return false;
+        }
         let completed = Arc::new(CompletedScanView {
             key,
             order,
@@ -3229,40 +3492,14 @@ impl ScanViewCache {
         requested_at: Instant,
         candidate: Option<Arc<CompletedScanView>>,
     ) -> Option<Arc<ScanView>> {
-        // A live schema-evolution leaves the generation odd; never serve across it.
-        if structural & 1 == 1 {
-            return None;
-        }
         let current = candidate?;
-        let servable = match reuse {
-            ScanViewReuse::UntilInvalidated => {
-                version_before == version_after
-                    && current.order == version_after
-                    && current.view.structural_version == structural
-            }
-            ScanViewReuse::WithinLag(lag) => {
-                // Zero when the view was captured at or after the request.
-                requested_at.saturating_duration_since(current.captured_at) <= lag
-                    && current.view.structural_version == structural
-                    // An empty capture is reused only while nothing has been
-                    // published since. Otherwise a table's first load (a CDC
-                    // snapshot) stays invisible for up to `lag` after it lands,
-                    // and a dataset marked ready on that load answers with no
-                    // rows (#15038). Lag is an allowance for change, not for
-                    // missing the initial data; an empty view is cheap to
-                    // capture again. With `current_input_only` (a table
-                    // serving another instance's writes) every view is reused
-                    // only at the current input: one captured before this
-                    // instance's own acknowledged commit is stale at any age.
-                    && (!(current.view.captured_nothing || current_input_only)
-                        || (version_before == version_after && current.order == version_after))
-                    // A view never known current has no read deadline to meet, so a
-                    // replica's scan of it would stop at once (see `ReadDeadline`).
-                    && (!current_input_only
-                        || current.view.raw.scan_guard.current_at_boot_ns() != 0)
-            }
-        };
-        if !servable {
+        if !current.serves(
+            reuse,
+            current_input_only,
+            (version_before, version_after),
+            structural,
+            requested_at,
+        ) {
             return None;
         }
         current.touch(now);
@@ -3919,6 +4156,31 @@ pub struct CayenneTableProvider {
     /// reads a file.
     #[cfg(test)]
     test_fail_subset_rewrite: Arc<AtomicBool>,
+    /// Test-only: while non-zero, a subset rewrite splits its pick into up to this
+    /// many merge groups whatever the host's cores, CPU pressure and the groups'
+    /// bytes, so a test drives the grouped merge on any host and any file size.
+    #[cfg(test)]
+    test_merge_groups: Arc<AtomicUsize>,
+    /// Test-only: while set, a grouped subset rewrite plans every group but writes
+    /// all but the last, as a lost group would, so a test sees the pass refuse to
+    /// commit a merge missing rows.
+    #[cfg(test)]
+    test_drop_last_merge_group: Arc<AtomicBool>,
+    /// Test-only: once set, planning the next split pass's merge groups fails, as a
+    /// plan only the narrower groups cannot build would, and clears it, so a test
+    /// sees the failure was injected and the pass merged as one group instead of
+    /// failing.
+    #[cfg(test)]
+    test_fail_merge_group_planning: Arc<AtomicBool>,
+    /// Test-only: how many merge groups the last subset rewrite that reached its
+    /// encode wrote.
+    #[cfg(test)]
+    test_last_merge_group_count: Arc<AtomicUsize>,
+    /// Test-only: while set, a write records no statistics for its files, as when
+    /// their footer statistics cannot be computed, so the catalog records 0 rows
+    /// for them.
+    #[cfg(test)]
+    test_skip_file_statistics: Arc<AtomicBool>,
     /// Test-only: while set, position deletes close the subset rewrite whatever a
     /// pass picks, as they do on a primary-key table that records them, so a test
     /// can drive the whole-table pass of a table with no primary key.
@@ -3977,6 +4239,9 @@ pub struct CayenneTableProvider {
     /// One-shot pause inside the blocking scan-view build.
     #[cfg(test)]
     test_scan_view_build_hook: Arc<ParkingMutex<Option<TestScanViewBuildHook>>>,
+    /// One-shot wrapper of the future the waiters of a scan-view build share.
+    #[cfg(test)]
+    test_scan_view_build_wait_hook: Arc<ParkingMutex<Option<TestScanViewBuildWaitHook>>>,
     /// One-shot signal before a scan waits for build admission.
     #[cfg(test)]
     test_pre_scan_view_admission_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
@@ -4077,6 +4342,10 @@ pub struct CayenneTableProvider {
     /// Consumed on first fire.
     #[cfg(test)]
     test_after_inline_populate_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a read of the inline rows has built a view and
+    /// before it stores it in the shared inline cache. Consumed on first fire.
+    #[cfg(test)]
+    test_before_inline_store_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only bound on the rows a partitioned write holds for keys with no
     /// open file, in place of [`MAX_BUFFERED_PARTITION_BYTES`] when nonzero, so a
     /// test can reach the bound with a few rows.
@@ -4180,7 +4449,7 @@ pub struct CayenneTableProvider {
     table_memory: Arc<CayenneMemoryAccount>,
     /// The query memory pool's consumer for the inline view
     /// (`cayenne_inline_cache:{table}`). Holds nothing itself: each view entry
-    /// holds its own charge ([`InlinedViewEntry::_memory`]). `Arc`-shared with
+    /// holds its own charge ([`InlinedViewEntry::memory`]). `Arc`-shared with
     /// provider clones.
     inline_cache_memory: Arc<MemoryReservation>,
     /// Secondary indexes over the table's Vortex files, from the acceleration's
@@ -4208,6 +4477,9 @@ pub struct CayenneTableProvider {
     /// append-heavy inline CDC writes don't query the metastore after every
     /// burst just to decide whether to checkpoint.
     inlined_row_count: Arc<AtomicI64>,
+    /// The rows, and the bytes of their Arrow IPC streams, of all inline
+    /// appends since the open ([`Self::count_inline_append`]).
+    inline_appended: Arc<(AtomicU64, AtomicU64)>,
     /// Physical row count of the DURABLE inline corpus (`cayenne_inlined_data`)
     /// ONLY — unlike [`Self::inlined_row_count`], which also nets in resident
     /// mem-tier rows. Drives the zero-corpus fast path in
@@ -6983,7 +7255,7 @@ struct CheckpointCommitExtras {
     keep_file_statistics_of: Option<String>,
     /// See [`MemTierDurableCommit::manifest_files`].
     manifest_files: Vec<SnapshotFile>,
-    full_text_run: Option<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
@@ -7661,6 +7933,38 @@ fn merge_partition_key_groups<'a>(
             .collect(),
     )
 }
+
+/// Whether `plan` sorts rows anywhere: a `SortExec` in it or below it.
+fn plan_sorts(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>()
+        .is_some()
+        || plan.children().into_iter().any(plan_sorts)
+}
+
+/// Why a subset compaction was not committed when its merge groups wrote other
+/// than the rows its picked files hold.
+fn subset_rewrite_row_count_mismatch(
+    rows_written: u64,
+    picked_rows: u64,
+    positions_applied: u64,
+    rows_deleted_by_filters: u64,
+) -> String {
+    format!(
+        "A compaction wrote {rows_written} rows from files the catalog records as holding \
+         {picked_rows}, less {positions_applied} position-deleted and \
+         {rows_deleted_by_filters} key-deleted rows, so it was not committed and the table \
+         is unchanged"
+    )
+}
+
+/// A small-file subset rewrite's merge groups as planned: the plans to write,
+/// each group's deletion filter, and whether the key deletions those filters
+/// were planned from held any (see `CayenneTableProvider::plan_subset_merge_groups`).
+type PlannedMergeGroups = (
+    Vec<Arc<dyn ExecutionPlan>>,
+    Vec<Arc<dyn ExecutionPlan>>,
+    bool,
+);
 
 /// Rows the key deletion filters anywhere in `plan` removed, once it has run:
 /// what a reclaim's tombstones actually hid (see [`super::deletion_yield`]).
@@ -9262,18 +9566,6 @@ const fn rewrite_write_policy(is_sorted: bool) -> super::delta_encoding::WritePo
     } else {
         super::delta_encoding::WritePolicy::MAINTENANCE
     }
-}
-
-/// The bytes an append-only table's subset pass merges up to (see
-/// [`super::compaction::extend_candidate_to_bytes`]): four target files, 1 GiB at the default
-/// 256 MiB target file size.
-///
-/// A bulk load into such a table writes thousands of files of a few MiB or less. Each pass also
-/// links every file it does not merge into its new snapshot, so a pass that takes many of them
-/// drains the backlog in few passes for the same links, and it keeps up with the load where a
-/// pass of a few dozen files falls further behind.
-const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
-    tiers.target_file_size.saturating_mul(4)
 }
 
 /// Most files an append-only table's pass merges past the picker's candidate, so a pass over a
@@ -13996,7 +14288,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], false)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, &[], &[], false)
             .await
     }
 
@@ -14053,7 +14345,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         lookup_runs: &[crate::metadata::IndexRunRecord],
         requires_current: bool,
     ) -> Result<()> {
@@ -14067,7 +14359,7 @@ impl CayenneTableProvider {
             snapshot_id,
             crate::catalog::SnapshotManifest {
                 files: &rows,
-                full_text_run,
+                full_text_runs,
                 lookup_runs,
             },
             requires_current,
@@ -14081,7 +14373,7 @@ impl CayenneTableProvider {
         manifest: crate::catalog::SnapshotManifest<'_>,
         requires_current: bool,
     ) -> Result<()> {
-        let recorded = if manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty() {
+        let recorded = if !manifest.full_text_runs.is_empty() || !manifest.lookup_runs.is_empty() {
             self.catalog
                 .append_with_index_runs(snapshot_id, self.table_id(), manifest, requires_current)
                 .await
@@ -14118,7 +14410,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], true)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, &[], &[], true)
             .await
     }
 
@@ -14169,22 +14461,23 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Build the run over this publication's final file keys and upload it
-    /// before returning the record for the data commit.
+    /// Build the runs over this publication's final file keys and upload them
+    /// before returning their records for the data commit. Files are grouped into
+    /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
     pub(crate) async fn stage_full_text_run(
         &self,
         write_key: &str,
         snapshot_id: &str,
         files: &[(String, u64)],
-    ) -> Result<Option<crate::metadata::IndexRunRecord>> {
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
         let Some(config) = &self.full_text_write else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if files.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let result = self
-            .stage_observed_full_text_run(config, write_key, snapshot_id, files)
+            .stage_observed_full_text_runs(config, write_key, snapshot_id, files)
             .await;
         if result.is_err() {
             // Nothing has been published. Leave these files for orphan cleanup
@@ -14192,16 +14485,16 @@ impl CayenneTableProvider {
             self.uncommitted_files
                 .drop_files(write_key, files.iter().map(|(name, _)| name.as_str()));
         }
-        result.map(Some)
+        result
     }
 
-    async fn stage_observed_full_text_run(
+    async fn stage_observed_full_text_runs(
         &self,
         config: &Arc<crate::full_text_index::FullTextWrite>,
         write_key: &str,
         snapshot_id: &str,
         files: &[(String, u64)],
-    ) -> Result<crate::metadata::IndexRunRecord> {
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
         let table = self.table_name();
         let inputs = files
             .iter()
@@ -14220,43 +14513,85 @@ impl CayenneTableProvider {
                 Ok((self.data_file_key(snapshot_id, name), captured))
             })
             .collect::<Result<Vec<_>>>()?;
-        let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-        let worker_config = Arc::clone(config);
-        let (send, receive) = tokio::sync::oneshot::channel();
-        rayon::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::full_text_index::encode_observed(&worker_config, &inputs, &pool)
-            }))
-            .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
-            let _ = send.send(result);
-        });
-        let (run, _run_memory) = receive
-            .await
-            .map_err(|error| Error::Internal {
-                table: table.to_owned(),
-                message: format!("Full-text index encoding task did not finish: {error}"),
-            })?
-            .map_err(|message| Error::Internal {
-                table: table.to_owned(),
-                message,
-            })?;
-        let record =
-            crate::full_text_index::index_run_record(self.table_id(), &config.column(), &run);
+        let search_config = config.search_config();
+        let target_rows = search_config.run_target_rows.get();
+        // Consecutive files, about `target_rows` rows per group; a file is never split.
+        let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
+        let mut group_rows = 0_usize;
+        for input in inputs {
+            if groups.is_empty() || group_rows >= target_rows {
+                groups.push(Vec::new());
+                group_rows = 0;
+            }
+            group_rows = group_rows.saturating_add(input.1.row_count());
+            if let Some(group) = groups.last_mut() {
+                group.push(input);
+            }
+        }
         let url = ListingTableUrl::parse(Self::snapshot_dir_url(
             self.data_root(),
             self.table_id(),
             snapshot_id,
         ))?;
         let store = self.context.runtime_env().object_store(&url)?;
-        let path = crate::full_text_index::object_path(url.prefix(), &record);
-        crate::full_text_index::upload(&store, &path, run.bytes)
+        let encode_and_upload =
+            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
+                let pool = Arc::clone(&self.context.runtime_env().memory_pool);
+                let worker_config = Arc::clone(config);
+                let store = Arc::clone(&store);
+                let prefix = url.prefix().clone();
+                let table_id = self.table_id().to_owned();
+                let config = Arc::clone(config);
+                async move {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    rayon::spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err("Full-text index encoding task panicked".to_owned())
+                        });
+                        let _ = send.send(result);
+                    });
+                    let (run, run_memory) = receive
+                        .await
+                        .map_err(|error| Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text index encoding task did not finish: {error}"
+                            ),
+                        })?
+                        .map_err(|message| Error::Internal {
+                            table: table.to_owned(),
+                            message,
+                        })?;
+                    let record =
+                        crate::full_text_index::index_run_record(&table_id, &config.column(), &run);
+                    let path = crate::full_text_index::object_path(&prefix, &record);
+                    crate::full_text_index::upload(
+                        &store,
+                        &path,
+                        run.bytes,
+                        config.search_config().multipart,
+                    )
+                    .await
+                    .map_err(|source| Error::ObjectStore {
+                        operation: "write a full-text run",
+                        table: table.to_owned(),
+                        source,
+                    })?;
+                    drop(run_memory);
+                    Ok::<_, Error>(record)
+                }
+            };
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
+            .min(search_config.run_max_parallel.get());
+        futures::stream::iter(groups)
+            .map(encode_and_upload)
+            .buffered(parallelism)
+            .try_collect()
             .await
-            .map_err(|source| Error::ObjectStore {
-                operation: "write a full-text run",
-                table: table.to_owned(),
-                source,
-            })?;
-        Ok(record)
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -17913,6 +18248,16 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_fail_subset_rewrite: Arc::default(),
             #[cfg(test)]
+            test_merge_groups: Arc::default(),
+            #[cfg(test)]
+            test_drop_last_merge_group: Arc::default(),
+            #[cfg(test)]
+            test_fail_merge_group_planning: Arc::default(),
+            #[cfg(test)]
+            test_last_merge_group_count: Arc::default(),
+            #[cfg(test)]
+            test_skip_file_statistics: Arc::default(),
+            #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
             #[cfg(test)]
             test_fail_deletion_cache_refresh: Arc::default(),
@@ -17942,6 +18287,8 @@ impl CayenneTableProvider {
             test_pre_scan_view_admission_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_scan_input_validation_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_scan_view_build_wait_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
@@ -17976,6 +18323,8 @@ impl CayenneTableProvider {
             test_after_delete_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_before_inline_store_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_max_buffered_partition_bytes: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -18093,6 +18442,7 @@ impl CayenneTableProvider {
             inline_checkpoint_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             inline_flush_gates: Arc::default(),
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
+            inline_appended: Arc::default(),
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
             durable_inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
@@ -18808,14 +19158,14 @@ impl CayenneTableProvider {
         &self,
         snapshot_id: &str,
         sequence_number: i64,
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         lookup_runs: &[crate::metadata::IndexRunRecord],
     ) -> CatalogResult<()> {
         self.sync_local_snapshot_dir(snapshot_id).await?;
         let files = self
             .new_protected_snapshot_manifest(snapshot_id, sequence_number)
             .await?;
-        if full_text_run.is_some() || !lookup_runs.is_empty() {
+        if !full_text_runs.is_empty() || !lookup_runs.is_empty() {
             self.catalog
                 .publish_protected_with_index_runs(
                     snapshot_id,
@@ -18823,7 +19173,7 @@ impl CayenneTableProvider {
                     self.table_id(),
                     crate::catalog::SnapshotManifest {
                         files: &files,
-                        full_text_run,
+                        full_text_runs,
                         lookup_runs,
                     },
                 )
@@ -18949,7 +19299,7 @@ impl CayenneTableProvider {
         input_bytes: Option<u64>,
     ) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             super::compaction::compaction_runtime_env()
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
@@ -19087,12 +19437,12 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
-            observe_full_text,
             lookup_runs,
             max_shards,
             sorted_input,
             sort_input_bytes,
             marks_unsketched,
+            side_by_side_writes,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -19306,6 +19656,11 @@ impl CayenneTableProvider {
                 // `MAX_BUFFERED_PARTITION_BYTES`).
                 config.max_open_partition_files =
                     config.max_open_partition_files.min(partition_encoders);
+                // Writes of one pass that run side by side share one write's bound.
+                if side_by_side_writes > 1 && config.max_buffered_partition_bytes > 0 {
+                    config.max_buffered_partition_bytes =
+                        (config.max_buffered_partition_bytes / side_by_side_writes).max(1);
+                }
                 config.max_partition_encoders = config
                     .max_partition_encoders
                     .min(max_shards.unwrap_or(usize::MAX));
@@ -19465,10 +19820,12 @@ impl CayenneTableProvider {
                     table_name: self.table_name().to_string(),
                     unkeyed_files: std::sync::atomic::AtomicUsize::new(0),
                     sketch: marks_unsketched.then(|| Arc::clone(&stats_accumulator)),
+                    #[cfg(test)]
+                    test_skip_statistics: self.test_skip_file_statistics.load(Ordering::Acquire),
                 },
             ));
         }
-        if observe_full_text && let Some(config) = &self.full_text_write {
+        if let Some(config) = &self.full_text_write {
             observers.push(config.observer(
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
@@ -20166,7 +20523,7 @@ impl CayenneTableProvider {
         // `/health`, and paid per table on every tick.
         let Ok((bytes, count)) = tokio::task::spawn_blocking(move || {
             (
-                inlined_cache::resident_bytes(cache.batches()),
+                inlined_cache::resident_bytes(cache.batches(), cache.json_keys()),
                 cache.batches().count(),
             )
         })
@@ -20199,8 +20556,10 @@ impl CayenneTableProvider {
     #[doc(hidden)]
     #[must_use]
     pub fn inline_cache_resident_bytes(&self) -> u64 {
+        let cache = self.inlined_cache.load();
         u64::try_from(inlined_cache::resident_bytes(
-            self.inlined_cache.load().batches(),
+            cache.batches(),
+            cache.json_keys(),
         ))
         .unwrap_or(u64::MAX)
     }
@@ -21077,6 +21436,16 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_fail_subset_rewrite: Arc::clone(&self.test_fail_subset_rewrite),
             #[cfg(test)]
+            test_merge_groups: Arc::clone(&self.test_merge_groups),
+            #[cfg(test)]
+            test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
+            #[cfg(test)]
+            test_fail_merge_group_planning: Arc::clone(&self.test_fail_merge_group_planning),
+            #[cfg(test)]
+            test_last_merge_group_count: Arc::clone(&self.test_last_merge_group_count),
+            #[cfg(test)]
+            test_skip_file_statistics: Arc::clone(&self.test_skip_file_statistics),
+            #[cfg(test)]
             test_subset_rewrite_closed: Arc::clone(&self.test_subset_rewrite_closed),
             #[cfg(test)]
             test_fail_deletion_cache_refresh: Arc::clone(&self.test_fail_deletion_cache_refresh),
@@ -21110,6 +21479,8 @@ impl CayenneTableProvider {
             test_post_scan_input_validation_hook: Arc::clone(
                 &self.test_post_scan_input_validation_hook,
             ),
+            #[cfg(test)]
+            test_scan_view_build_wait_hook: Arc::clone(&self.test_scan_view_build_wait_hook),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
@@ -21151,6 +21522,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_after_inline_populate_hook: Arc::clone(&self.test_after_inline_populate_hook),
             #[cfg(test)]
+            test_before_inline_store_hook: Arc::clone(&self.test_before_inline_store_hook),
+            #[cfg(test)]
             test_max_buffered_partition_bytes: Arc::clone(&self.test_max_buffered_partition_bytes),
             #[cfg(test)]
             test_rewrite_capture_probe: Arc::clone(&self.test_rewrite_capture_probe),
@@ -21181,6 +21554,7 @@ impl CayenneTableProvider {
             inline_checkpoint_state: Arc::clone(&self.inline_checkpoint_state),
             inline_flush_gates: Arc::clone(&self.inline_flush_gates),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
+            inline_appended: Arc::clone(&self.inline_appended),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
             mem_tier_pending_superseded: Arc::clone(&self.mem_tier_pending_superseded),
             inlined_generation: Arc::clone(&self.inlined_generation),
@@ -21720,6 +22094,19 @@ impl CayenneTableProvider {
     /// [`Self::current_dir_generation`] (that aborts compaction).
     fn expire_cached_snapshot_listing(&self) {
         self.listing_cache_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Stop scans from answering out of what they captured before a commit that
+    /// added files to the current snapshot: the cached listing, the scan views,
+    /// and maintained aggregates rebuilt since the append withdrew them. Needs
+    /// no fence: a scan samples both versions before it lists the snapshot, so
+    /// what it captured without the files is not reused. Leaves
+    /// [`Self::current_dir_generation`] alone, so a rewrite that read the files
+    /// is not aborted.
+    fn expire_listing_after_commit(&self) {
+        self.expire_cached_snapshot_listing();
+        self.notify_scan_input_change();
+        self.mark_maintained_aggregates_stale();
     }
 
     /// The cached snapshot listing unless a refresh expired it: an expired one
@@ -27478,7 +27865,7 @@ impl CayenneTableProvider {
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
-                full_text_run: extras.full_text_run,
+                full_text_runs: extras.full_text_runs,
                 lookup_runs: extras.lookup_runs,
                 // The files are a protected snapshot's, which is not current.
                 requires_current_snapshot: None,
@@ -31253,8 +31640,13 @@ impl CayenneTableProvider {
     /// (no primary key) extends with its tier's next-smallest files under
     /// [`super::compaction::CompactionTiers::tiny_max_bytes`] (a larger small file is usually a
     /// merge output already, which waits for its tier's next pass rather than being rewritten
-    /// with every batch of new files), to [`append_only_merge_bytes`] and
+    /// with every batch of new files), to [`super::compaction::CompactionTiers::merge_bytes`] and
     /// [`APPEND_ONLY_MERGE_MAX_FILES`] ([`super::compaction::extend_candidate_to_bytes`]).
+    ///
+    /// A bulk load into such a table writes thousands of files of a few MiB or less. Each pass
+    /// also links every file it does not merge into its new snapshot, so a pass that takes many
+    /// of them drains the backlog in few passes for the same links, and it keeps up with the load
+    /// where a pass of a few dozen files falls further behind.
     fn append_only_merge_set<'a>(
         &self,
         candidate: CompactionCandidate<&'a str>,
@@ -31269,7 +31661,7 @@ impl CayenneTableProvider {
             files,
             &cfg.tiers,
             super::compaction::MergeBudget {
-                bytes: append_only_merge_bytes(&cfg.tiers),
+                bytes: cfg.tiers.merge_bytes(),
                 file_below_bytes: cfg.tiers.tiny_max_bytes(),
                 files: APPEND_ONLY_MERGE_MAX_FILES.min(cfg.max_merge_files),
             },
@@ -31734,9 +32126,9 @@ impl CayenneTableProvider {
         } else {
             self.snapshot_files_named(source_snapshot_id, &picked_list)
                 .await?
-                .map(|picked| (picked, Vec::new()))
+                .map(|picked| (picked, Vec::new(), None))
         };
-        let Some((source_picked, mut carried)) = named else {
+        let Some((source_picked, mut carried, picked_row_count)) = named else {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
@@ -31766,6 +32158,21 @@ impl CayenneTableProvider {
         }
         // Each picked file's captured vector length, by file name, for the commit check.
         let applied_lengths = picked_position_delete_lengths(&positions_at_capture, &picked_names);
+        // Whether any position delete was captured: the pass applies those of the
+        // files it picked, so only without one is no row dropped to them.
+        let captured_position_deletes = !positions_at_capture.is_empty();
+        // The picked files as the per-file aggregate cache names them: a pass
+        // that removes no row hands their cached states to the file it writes.
+        let picked_for_cache: Vec<(String, u64)> = source_picked
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file_name_of(file.object_meta.location.as_ref()).to_string(),
+                    file.object_meta.size,
+                )
+            })
+            .collect();
         // A non-flat table reads the picked files through links in a staging
         // directory, so a file-based retention delete that unlinks a source file
         // during the encode cannot pull it out from under the scan. A flat table
@@ -31800,7 +32207,7 @@ impl CayenneTableProvider {
         self.run_test_subset_rewrite_pre_scan_hook().await;
 
         // 3. Scan the candidates alone with deletion filter and re-encode into
-        //    the destination alongside the carried files.
+        //    the destination alongside the carried files, in merge groups.
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
         // The order the merged rows are written in. In the spicepod's sort order the
@@ -31819,79 +32226,6 @@ impl CayenneTableProvider {
             },
             None => SortedScanOrdering::None,
         };
-        let planned = self
-            .create_snapshot_scan_plan_with_config(
-                &state,
-                scan_snapshot_id,
-                None,
-                &[],
-                None,
-                state.config(),
-                scan_ordering,
-                None,
-                self.table_schema(),
-                false,
-                Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-                Some(&picked_files),
-                None,
-                None,
-                None,
-                &[],
-                None,
-            )
-            .await;
-        let plan = match planned {
-            Ok(p) => p,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
-        let deletion_snapshot = self.pk_deletion_snapshot();
-        let pk_indices = self.pk_column_indices.clone();
-        let with_deletes = match self.apply_deletion_filter(plan, &pk_indices, &deletion_snapshot) {
-            Ok(p) => p,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
-        let with_deletes_for_metrics = Arc::clone(&with_deletes);
-        // The merged rows are put in the order the table's files keep (see
-        // `Self::subset_rewrite_order`): in the spicepod's sort order each file
-        // this pass writes is a sorted run, and a partitioned table's clustering
-        // keeps each key's files in its order.
-        let to_write = match self.order_rewrite_plan(with_deletes, &order, &state.task_ctx()) {
-            Ok(p) => p,
-            Err(e) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(e);
-            }
-        };
-        let stream = match datafusion_physical_plan::execute_stream(to_write, state.task_ctx()) {
-            Ok(s) => s,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
-
         // A table with no primary key changes its files only by appends and by position
         // deletes. The commit below re-checks the deletes of the files this pass picked and
         // carries the others with their files, and it carries the files appended during
@@ -31904,13 +32238,187 @@ impl CayenneTableProvider {
         // writer, which keeps the sorted stream in order across the files it rolls. A
         // partitioned table's merge keeps its order under either shape: its write splits rows
         // by key in one sink, which keeps each key's rows in arrival order.
-        let (target_partitions, estimated_bytes, write_policy) = if append_only || sorted_run_output
-        {
-            let policy = super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL;
+        let one_writer = append_only || sorted_run_output;
+        // One writer encodes about a core's worth of input a second, whatever the pass
+        // picked, so a large pick is split into groups of whole files, each merged and
+        // encoded on its own writer, side by side, into this pass's snapshot. Each group
+        // is a merge of its files as the whole pick was, so each file it rolls is a
+        // sorted run where the pick's would be; the groups' files only overlap in key
+        // range, as the outputs of separate passes do. Groups past the first run only
+        // while the process has CPU to spare, so ingest keeps the cores it needs, and
+        // only as many as leave each group a Mid-tier file's worth of input, so no
+        // group's output lands back in the Small tier.
+        // Only a pass whose catalog records its picked files' rows is split: the row
+        // check below then shows the groups' merges together passed each of their
+        // rows to a writer once, so no group was dropped or read a file twice.
+        // A partitioned table's pass is split by key first: a key whose files fell in
+        // two groups would keep a file from each, so each key goes to one group whole,
+        // and only a key larger than a group's share is cut, into parts of at least a
+        // Mid-tier file's worth each.
+        let groups = if one_writer && picked_row_count.is_some() {
+            let sizes: Vec<u64> = picked_files
+                .files
+                .iter()
+                .map(|file| file.object_meta.size)
+                .collect();
+            // A sorted merge reads every run at once and cannot spill, and each group's
+            // scan checks its runs against the pool's free memory on its own, before
+            // any group runs. So groups split only a pick whose runs all fit one
+            // merge's allowance, as the single scan of the whole pick would check;
+            // a larger pick stays one scan, which sorts if it must.
+            let runs_fit_one_merge = !sorted_run_output || {
+                let runtime_env = super::compaction::compaction_runtime_env()
+                    .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+                picked_files.files.len()
+                    <= util::stream_utils::max_merge_runs(runtime_env.memory_pool.as_ref())
+            };
+            let max_groups = if runs_fit_one_merge && super::tuning::cpu_has_headroom() {
+                cpu_budget::cpu_budget().cayenne_compaction_merge_groups()
+            } else {
+                1
+            };
+            let min_group_bytes = self.context.compaction_picker_config().tiers.mid_max_bytes;
+            #[cfg(test)]
+            let (max_groups, min_group_bytes) = match self.test_merge_groups.load(Ordering::Acquire)
+            {
+                0 => (max_groups, min_group_bytes),
+                forced => (forced, 0),
+            };
+            if self.partition_key.is_some() {
+                let keys: Vec<Option<Arc<[String]>>> =
+                    picked_files.files.iter().map(file_partition_tags).collect();
+                super::compaction::partitioned_merge_groups(
+                    &keys,
+                    &sizes,
+                    max_groups,
+                    min_group_bytes,
+                )
+            } else {
+                super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes)
+                    .into_iter()
+                    .map(Iterator::collect)
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        // A group whose merge sorts (a clustered order, or runs a scan could not
+        // attest as sorted) sizes its sort to the pool's free memory when it is
+        // planned, as every other group does, and they all sort at once, so the pass
+        // is planned again as one merge, whose sort spills where it must.
+        let grouped = if groups.len() > 1 {
+            let group_count = groups.len();
+            let groups: Vec<CapturedSnapshotFiles> = groups
+                .iter()
+                .map(|group| {
+                    picked_files.narrowed_to(
+                        group
+                            .iter()
+                            .map(|index| picked_files.files[*index].clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            let planned = self
+                .plan_subset_merge_groups(&state, scan_snapshot_id, &scan_ordering, &order, &groups)
+                .await;
+            #[cfg(test)]
+            let planned = if self
+                .test_fail_merge_group_planning
+                .swap(false, Ordering::AcqRel)
+            {
+                Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "test: planning the merge groups failed".to_string(),
+                })
+            } else {
+                planned
+            };
+            match planned {
+                Ok((plans, _, _)) if plans.iter().any(plan_sorts) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        groups = group_count,
+                        "A merge group's rows need a sort, so the pass merges as one group"
+                    );
+                    None
+                }
+                Ok(planned) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        files = picked_files.files.len(),
+                        groups = group_count,
+                        "Splitting a small-file compaction pass into merge groups"
+                    );
+                    Some(planned)
+                }
+                // The whole pick is planned again as one merge, as when it is not
+                // split, so a plan only the narrower groups fail on does not fail
+                // the pass.
+                Err(e) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        groups = group_count,
+                        error = %e,
+                        "Planning a pass's merge groups failed, so the pass merges as one group"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let planned = match grouped {
+            Some(planned) => Ok(planned),
+            None => {
+                self.plan_subset_merge_groups(
+                    &state,
+                    scan_snapshot_id,
+                    &scan_ordering,
+                    &order,
+                    std::slice::from_ref(&picked_files),
+                )
+                .await
+            }
+        };
+        #[cfg_attr(not(test), expect(unused_mut, reason = "a test drops a planned group"))]
+        let (mut to_write, deletion_plans, key_deletions) = match planned {
+            Ok(planned) => planned,
+            Err(e) => {
+                self.cleanup_failed_subset_snapshots(
+                    &new_snapshot_id,
+                    staging_snapshot_id.as_deref(),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+        #[cfg(test)]
+        self.test_last_merge_group_count
+            .store(to_write.len(), Ordering::Release);
+        #[cfg(test)]
+        if to_write.len() > 1 && self.test_drop_last_merge_group.load(Ordering::Acquire) {
+            to_write.pop();
+        }
+
+        let (target_partitions, estimated_bytes, write_policy) = if one_writer {
             // One ordered stream written serially: each file holds a slice of
             // it, or a key's subsequence of it on a partitioned table, in the
             // sort columns' order, which the writer checks before the file
-            // records it.
+            // records it. Several groups each write such a stream, one writer
+            // apiece, which the caller runs side by side.
+            let policy = if to_write.len() > 1 {
+                super::delta_encoding::WritePolicy {
+                    fan_out: EncodeFanOut::PerCaller,
+                    side_by_side_writes: to_write.len(),
+                    ..super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
+                }
+            } else {
+                super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
+            };
             let policy = if sorted_run_output {
                 policy.with_sorted_input()
             } else {
@@ -31929,31 +32437,73 @@ impl CayenneTableProvider {
                 super::delta_encoding::WritePolicy::MAINTENANCE,
             )
         };
-        let write_result = self
-            .write_to_snapshot(
-                stream,
-                self.context.target_file_size_bytes(),
-                &new_snapshot_id,
-                target_partitions,
-                estimated_bytes,
-                write_policy,
-            )
-            .await;
+        let target_file_size = self.context.target_file_size_bytes();
+        let task_ctx = state.task_ctx();
+        // Every group's write runs to its end before any error is returned: a write
+        // dropped mid-file could leave its writer finishing files in the snapshot
+        // while the error path below removes it.
+        let write_results = futures::future::join_all(to_write.iter().map(|plan| {
+            let task_ctx = Arc::clone(&task_ctx);
+            let new_snapshot_id = new_snapshot_id.as_str();
+            async move {
+                let stream = datafusion_physical_plan::execute_stream(Arc::clone(plan), task_ctx)
+                    .map_err(|source| Error::DataFusion { source })?;
+                self.write_to_snapshot(
+                    stream,
+                    target_file_size,
+                    new_snapshot_id,
+                    target_partitions,
+                    estimated_bytes,
+                    write_policy,
+                )
+                .await
+            }
+        }))
+        .await;
 
         // The staging links are no longer needed after the encode.
         if let Some(staging) = &staging_snapshot_id {
             self.cleanup_failed_compaction_snapshot(staging).await;
         }
 
-        let (_total_rows, _ops, _stats) = match write_result {
-            Ok(r) => r,
-            Err(e) => {
+        let mut rows_written: u64 = 0;
+        for result in write_results {
+            match result {
+                Ok((rows, _ops, _stats)) => rows_written = rows_written.saturating_add(rows),
+                Err(e) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+        let rows_deleted_by_filters = deletion_plans
+            .iter()
+            .map(rows_deleted_by)
+            .fold(0, u64::saturating_add);
+        // Every row of the picked files that no delete hides is in exactly one group's
+        // output: the rows the catalog records for them, less the position deletes the
+        // scan applied and the rows the key-delete filter dropped. A table whose
+        // catalog does not record the picked files' rows is not checked.
+        if let Some(picked_rows) = picked_row_count {
+            let positions_applied: u64 = applied_lengths.values().sum();
+            let expected = picked_rows
+                .saturating_sub(positions_applied)
+                .saturating_sub(rows_deleted_by_filters);
+            if rows_written != expected {
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
-                return Err(e);
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: subset_rewrite_row_count_mismatch(
+                        rows_written,
+                        picked_rows,
+                        positions_applied,
+                        rows_deleted_by_filters,
+                    ),
+                });
             }
-        };
-
+        }
         if !is_s3 {
             let snapshot_dir = self.snapshot_dir_path_for(&new_snapshot_id);
             if let Err(e) = Self::sync_snapshot_dir(&snapshot_dir).await {
@@ -31964,8 +32514,37 @@ impl CayenneTableProvider {
             self.evict_compaction_output_pages(&new_snapshot_id).await;
         }
 
+        // The aggregate states the per-file cache holds for the picked files,
+        // merged into the states of a file holding all their rows. Built here,
+        // before the commit holds writers off, and kept at the flip below only
+        // for a pass whose output is that file. A pass that captured position
+        // deletes may have dropped rows to them, and one that ran beside a key
+        // deletion may have, so neither has any: a scan offers the cache under the
+        // same two rules.
+        let merged_states = if captured_position_deletes
+            || key_deletions
+            || picked_for_cache.len() != candidate.paths.len()
+        {
+            None
+        } else {
+            let picked: Vec<(&str, u64)> = picked_for_cache
+                .iter()
+                .map(|(name, size)| (name.as_str(), *size))
+                .collect();
+            Some(
+                self.context
+                    .file_aggregate_cache()
+                    .merged_states(&picked, &state.task_ctx())
+                    .await,
+            )
+        };
+
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
+
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
 
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. The picked
@@ -32047,6 +32626,8 @@ impl CayenneTableProvider {
         // tier's bound, when the manifest listed them.
         let mut new_snapshot_files = None;
         let mut new_snapshot_eligible = None;
+        // The new snapshot's files with their sizes, when the manifest listed them.
+        let mut new_snapshot_listed = None;
         let (manifest_authored, native_manifest) = match self
             .prepare_rewrite_manifest(
                 &new_snapshot_id,
@@ -32069,6 +32650,7 @@ impl CayenneTableProvider {
                         })
                         .count(),
                 );
+                new_snapshot_listed = Some(listed);
                 (true, manifest)
             }
             // A table in the object-native location scans only its manifest, so
@@ -32097,7 +32679,7 @@ impl CayenneTableProvider {
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_run: None,
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -32361,6 +32943,25 @@ impl CayenneTableProvider {
                 return Err(Error::Catalog { source: e });
             }
 
+            // A pass that built merged states dropped no row, so when it wrote one
+            // file it wrote exactly the picked files' rows into it, and their merged
+            // aggregate states are that file's states. They are kept before the
+            // flip, so no scan lists the file without them.
+            if let Some(states) = merged_states
+                && let Some(listed) = &new_snapshot_listed
+            {
+                let read: std::collections::HashSet<&str> =
+                    read_files.iter().map(|path| file_name_of(path)).collect();
+                let mut written = listed
+                    .iter()
+                    .filter(|(path, _)| !read.contains(file_name_of(path)));
+                if let (Some((path, size)), None) = (written.next(), written.next()) {
+                    self.context
+                        .file_aggregate_cache()
+                        .carry(states, file_name_of(path), *size);
+                }
+            }
+
             if native_manifest.is_some() {
                 self.uncommitted_files.forget(&new_snapshot_id);
             }
@@ -32376,7 +32977,7 @@ impl CayenneTableProvider {
             // As for a subset merge of protected snapshots: key tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
-                .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
+                .record_rows_removed_before_reclaim(rows_deleted_by_filters);
             // An append-only table keeps the compaction-eligible files this pass left
             // unmerged (excluding settled files at or above `mid_max_bytes` and newly
             // written outputs) on the trigger counter so remaining Small/Mid backlogs
@@ -32762,6 +33363,65 @@ impl CayenneTableProvider {
             .collect())
     }
 
+    /// Plans each of `groups`' merge for a small-file subset rewrite: its scan
+    /// of `scan_snapshot_id`, its deletion filter, and its rows put in `order`.
+    /// Returns the plans to write, apart from them each group's deletion filter,
+    /// whose metrics count the rows it dropped, and whether the key deletions
+    /// those filters were planned from held any: with none, no filter is planned
+    /// and the pass drops no row to a key deletion. The groups share the scan
+    /// parallelism one scan of the pick would use, so splitting a pass does not
+    /// multiply the reads it runs at once.
+    async fn plan_subset_merge_groups(
+        &self,
+        state: &datafusion::execution::SessionState,
+        scan_snapshot_id: &str,
+        scan_ordering: &SortedScanOrdering,
+        order: &RewriteOrder,
+        groups: &[CapturedSnapshotFiles],
+    ) -> Result<PlannedMergeGroups> {
+        let deletion_snapshot = self.pk_deletion_snapshot();
+        let pk_indices = self.pk_column_indices.clone();
+        let scan_config = state.config().clone().with_target_partitions(
+            (state.config().target_partitions() / groups.len().max(1)).max(1),
+        );
+        let mut to_write = Vec::with_capacity(groups.len());
+        let mut deletion_plans = Vec::with_capacity(groups.len());
+        for group in groups {
+            let plan = self
+                .create_snapshot_scan_plan_with_config(
+                    state,
+                    scan_snapshot_id,
+                    None,
+                    &[],
+                    None,
+                    &scan_config,
+                    scan_ordering.clone(),
+                    None,
+                    self.table_schema(),
+                    false,
+                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+                    Some(group),
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                )
+                .await
+                .map_err(|source| Error::DataFusion { source })?;
+            let with_deletes = self
+                .apply_deletion_filter(plan, &pk_indices, &deletion_snapshot)
+                .map_err(|source| Error::DataFusion { source })?;
+            deletion_plans.push(Arc::clone(&with_deletes));
+            // The merged rows are put in the order the table's files keep (see
+            // `Self::subset_rewrite_order`): in the spicepod's sort order each file
+            // this pass writes is a sorted run, and a partitioned table's clustering
+            // keeps each key's files in its order.
+            to_write.push(self.order_rewrite_plan(with_deletes, order, &state.task_ctx())?);
+        }
+        Ok((to_write, deletion_plans, deletion_snapshot.has_deletions()))
+    }
+
     /// For a flat table's subset compaction: the source snapshot's committed
     /// rows for `picked`, as the file set a scan of them reads where they are,
     /// and for `unpicked`, which the new snapshot names under their keys. `None`
@@ -32773,7 +33433,7 @@ impl CayenneTableProvider {
         source_snapshot_id: &str,
         picked: &[&str],
         unpicked: &[&str],
-    ) -> Result<Option<(CapturedSnapshotFiles, Vec<SnapshotFile>)>> {
+    ) -> Result<Option<(CapturedSnapshotFiles, Vec<SnapshotFile>, Option<u64>)>> {
         let table_id = self.table_metadata.table_id.as_str();
         let rows: HashMap<String, SnapshotFile> =
             self.snapshot_rows_by_name(source_snapshot_id).await?;
@@ -32783,6 +33443,16 @@ impl CayenneTableProvider {
         let (Some(picked_rows), Some(unpicked_rows)) = (named(picked), named(unpicked)) else {
             return Ok(None);
         };
+        // The rows the catalog records for the picked files, which their merge must
+        // account for; `None` when a count is unknown. A commit records 0 for a file
+        // whose footer statistics it could not read (`Self::file_record_to_commit`),
+        // so 0 is unknown, never an empty file.
+        let picked_row_count = picked_rows
+            .iter()
+            .map(|file| u64::try_from(file.row_count).ok().filter(|&rows| rows > 0))
+            .try_fold(0_u64, |total, rows| {
+                rows.map(|rows| total.saturating_add(rows))
+            });
         let url = Self::snapshot_listing_url(self.data_root(), table_id, source_snapshot_id)
             .map_err(|source| Error::DataFusion { source })?;
         let files = Self::manifest_files_as_partitioned_files(url.prefix(), picked_rows);
@@ -32794,6 +33464,7 @@ impl CayenneTableProvider {
                 self.pk_deletion_strategy.position_cache().load_full(),
             ),
             unpicked_rows,
+            picked_row_count,
         )))
     }
 
@@ -33847,30 +34518,39 @@ impl CayenneTableProvider {
     /// the files. Only the instance that writes the dataset does this, and
     /// [`Self::quiesce`] waits for it.
     ///
-    /// A write's files stay unsketched until a statistics record names them,
-    /// so finding any means the instance that wrote them may have stopped
-    /// before its row count was recorded too: the record can count fewer
-    /// rows than are live. The writer stops serving the count as exact
-    /// before it serves any query, and records that durably before the
-    /// sketch; a later `Set` (a compaction or overwrite) restores it. The
-    /// count is distrusted on any instance that finds them, not only one
-    /// whose writes are admitted now: a writer whose lease is suspended at
-    /// open writes again on renewal without opening again, and a reader has
-    /// no better count to trust.
+    /// A write's files stay unsketched until a statistics record names them, so
+    /// finding any means the instance that wrote them may have stopped before
+    /// its row count was recorded too: the record can count fewer rows than are
+    /// live. Rows a write inlined leave no such file, so the count is also
+    /// compared with the rows the entries hold
+    /// ([`MetadataCatalog::row_count_misses_rows`]). The writer stops serving
+    /// the count as exact before it serves any query, and marks the record, if
+    /// there is one, before the sketch; every record after it is inexact too,
+    /// until one sets the count anew (a compaction or overwrite that knows it).
+    /// The count is distrusted on any instance that finds them, not only one
+    /// whose writes are admitted now: a writer whose lease is suspended at open
+    /// writes again on renewal without opening again, and a reader has no
+    /// better count to trust.
     async fn schedule_unsketched_files_sketch(&self) {
         if !self.data_in_object_native_location() || self.is_maintenance_closed() {
             return;
         }
-        match self
-            .catalog
-            .unsketched_files(&self.table_metadata.table_id)
-            .await
+        let table_id = &self.table_metadata.table_id;
+        // Unknown is treated as found: the count is distrusted until a
+        // record proves it.
+        let unsketched = !matches!(
+            self.catalog.unsketched_files(table_id).await,
+            Ok(keys) if keys.is_empty()
+        );
+        if !unsketched
+            && matches!(
+                self.catalog.row_count_misses_rows(table_id).await,
+                Ok(false)
+            )
         {
-            Ok(keys) if keys.is_empty() => return,
-            // Unknown is treated as found: the count is distrusted until a
-            // record proves it.
-            Ok(_) | Err(_) => self.arm_row_count_taint_retry(),
+            return;
         }
+        self.arm_row_count_taint_retry();
         let table = self.clone_for_write();
         tokio::spawn(async move {
             let _running = MaintenanceTickRunning::enter(&table.maintenance_ticks_running);
@@ -36105,6 +36785,16 @@ impl CayenneTableProvider {
     /// The table's partition key; `None` when it is unpartitioned.
     pub(super) fn partition_key(&self) -> Option<&super::partition_key::PartitionKey> {
         self.partition_key.as_deref()
+    }
+
+    /// A strict time delete on the configured retention column, after the
+    /// runtime has simplified its timestamp casts.
+    pub(super) fn time_retention_cutoff(&self, filters: &[Expr]) -> Option<(String, ScalarValue)> {
+        let builder = self.time_retention_filter_builder.as_ref()?;
+        let [filter] = filters else { return None };
+        let (column, op, cutoff) =
+            super::retention::extract_retention_column_and_threshold(filter).ok()?;
+        (column == builder.column_name() && op == Operator::Lt).then_some((column, cutoff))
     }
 
     /// The record of files this table's writers put in snapshot directories
@@ -38755,13 +39445,16 @@ impl CayenneTableProvider {
             }
         };
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
         let native_manifest =
             native_manifest
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_run: None,
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -40418,9 +41111,12 @@ impl CayenneTableProvider {
         // session's `ColdScanFiles` extension supplies its cold branch no files,
         // so no existing cold file is read: each is carried forward as is.
         let ctx = self.create_compaction_session_context_with_config(
-            util::session_state::session_config().with_extension(Arc::new(
-                super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
-            )),
+            self.context
+                .session_config()
+                .clone()
+                .with_extension(Arc::new(super::cold_partition::ColdScanFiles(Arc::new(
+                    Vec::new(),
+                )))),
         );
         let (plan, replaced_snapshot_id, read) = self.rewrite_scan_plan(&ctx).await?;
         tracing::debug!(
@@ -42144,6 +42840,9 @@ impl CayenneTableProvider {
         // --- Phase 3: CAS commit. ---
         let phase2_rewrite_ms = phase2_start.elapsed().as_millis();
         let phase3_start = std::time::Instant::now();
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -42155,7 +42854,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: None,
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43173,6 +43872,9 @@ impl CayenneTableProvider {
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -43184,7 +43886,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: None,
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43756,6 +44458,31 @@ impl CayenneTableProvider {
         }
     }
 
+    async fn stage_compaction_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        let Some(config) = &self.full_text_write else {
+            return Ok(Vec::new());
+        };
+        // Carried files are absent from the writer's record. Their physical
+        // addresses are unchanged and remain covered by their existing runs.
+        let files = self.uncommitted_files.files(snapshot_id);
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self
+            .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
+            .await
+        {
+            Ok(runs) => Ok(runs),
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(snapshot_id).await;
+                Err(error)
+            }
+        }
+    }
+
     async fn cleanup_failed_compaction_snapshot(&self, new_snapshot_id: &str) {
         if let Err(e) = self.clear_snapshot_dir(new_snapshot_id).await {
             tracing::warn!(
@@ -43881,7 +44608,7 @@ impl CayenneTableProvider {
     /// `cayenne_upload_concurrency`.
     pub(crate) fn create_session_context(&self) -> SessionContext {
         SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             Arc::clone(self.context.runtime_env()),
         )
     }
@@ -43928,9 +44655,8 @@ impl CayenneTableProvider {
         })?;
         registry.register_store(&file_url, wrapped);
 
-        let runtime_env = RuntimeEnvBuilder::default()
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(shared)
             .with_object_store_registry(registry)
-            .with_memory_pool(Arc::clone(&shared.memory_pool))
             .build_arc()
             .map_err(|e| Error::Internal {
                 table: self.table_metadata.table_name.clone(),
@@ -43938,7 +44664,7 @@ impl CayenneTableProvider {
             })?;
 
         Ok(SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             runtime_env,
         ))
     }
@@ -44313,9 +45039,12 @@ impl CayenneTableProvider {
         }
 
         // A scan through this session captures the table as it is now, never a
-        // view reused across later writes.
+        // view reused across later writes. A checkpoint that makes room for a
+        // change batch rebuilds as part of that batch.
         let ctx = SessionContext::new_with_config_rt(
-            util::session_state::session_config().with_extension(Arc::new(CurrentScanView)),
+            util::session_state::session_config()
+                .with_extension(Arc::new(CurrentScanView))
+                .with_extension(Arc::new(CapturePartOfABatch)),
             Arc::clone(self.context.runtime_env()),
         );
         let session_state = Arc::new(ctx.state());
@@ -44610,7 +45339,7 @@ impl CayenneTableProvider {
     /// snapshot rewrite cannot starve concurrent queries. Falls back to the
     /// shared query environment when no dedicated compaction env is set.
     fn create_compaction_session_context(&self) -> SessionContext {
-        self.create_compaction_session_context_with_config(util::session_state::session_config())
+        self.create_compaction_session_context_with_config(self.context.session_config().clone())
     }
 
     /// [`Self::create_compaction_session_context`] with an explicit config —
@@ -44701,12 +45430,27 @@ impl CayenneTableProvider {
     /// The predicate is built with the querying session's `execution_props`, so
     /// scalar functions in it read that session's config options when they run,
     /// as they do in the post-scan `FilterExec`.
+    ///
+    /// `selective` says a selective scan built `plan`, with one partition (see
+    /// `memory_branch_partitions`). Its source and its filter are then the
+    /// forms that stay at one partition under the distribution rule (see
+    /// `selective_branch`), with or without scan filters.
     fn wrap_memory_branch_with_scan_filters(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         filters: &[Expr],
         execution_props: &ExecutionProps,
+        selective: bool,
     ) -> Arc<dyn ExecutionPlan> {
+        // A selective scan built this branch with one partition (see
+        // `memory_branch_partitions`), and its source and filter are the ones
+        // that keep it there. On an error the stock source stays, which costs
+        // the branch its one partition and nothing else.
+        let plan = if selective {
+            super::selective_branch::keep_memory_partitions(Arc::clone(&plan)).unwrap_or(plan)
+        } else {
+            plan
+        };
         if filters.is_empty() {
             return plan;
         }
@@ -44734,7 +45478,13 @@ impl CayenneTableProvider {
                     table = %self.table_metadata.table_name,
                     "Applied scan filters to in-memory CDC branch so the post-scan FilterExec can be dropped"
                 );
-                Arc::new(filter_exec)
+                if selective {
+                    Arc::new(super::selective_branch::SelectiveFilterExec::new(
+                        filter_exec,
+                    ))
+                } else {
+                    Arc::new(filter_exec)
+                }
             }
             Err(e) => {
                 tracing::trace!(
@@ -45104,12 +45854,13 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Whether a deletion hides rows that the files' own statistics still
-    /// describe: a key tombstone, or a position delete. A table with a primary
-    /// key can hold position deletes with no tombstone, which
-    /// [`Self::has_pending_deletions`] does not report.
+    /// The retention cutoff advances even on an idle table, so the files and
+    /// the cached aggregate sent to the coordinator can include hidden rows
+    /// without a single deletion. A keyed table can also hold position deletes
+    /// without a tombstone, which [`Self::has_pending_deletions`] misses.
     pub(crate) fn has_rows_hidden_from_file_statistics(&self) -> bool {
-        self.has_pending_deletions()
+        self.time_retention_filter_builder.is_some()
+            || self.has_pending_deletions()
             || !self.pk_deletion_strategy.position_cache().load().is_empty()
     }
 
@@ -49235,6 +49986,162 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Take the caller's turn in the order the table's inline writes publish
+    /// in, once every write that took its turn earlier has published or been
+    /// abandoned: an inline entry is published only once every entry of a
+    /// lower sequence is, which the readers' inline cache relies on. The turn
+    /// ends when the returned value is dropped.
+    ///
+    /// For a caller that holds the write lock, as the entries' sequences are
+    /// drawn under it, so it waits only for writes that publish without that
+    /// lock ([`Self::sealed_inline_writes_published`]). `None` when an
+    /// earlier write that has not published may still need the write lock: a
+    /// scope that has not sealed writes the table again before its record
+    /// commits, and waiting for it here would wait for ever. No turn is
+    /// taken then.
+    ///
+    /// Call it before taking the visibility lock or the listing fence: an
+    /// earlier write's publish takes both.
+    pub(crate) async fn inline_publish_turn_under_write_lock(&self) -> Option<InlinePublishTurn> {
+        if !self.sealed_inline_writes_published().await {
+            return None;
+        }
+        // Every earlier turn left is one its holder is about to end: its
+        // write has published, or runs under the write lock this caller
+        // holds. Bounded all the same, and a turn dropped unused ends.
+        let turn = PublishTurn::take(&self.publish_order);
+        tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, turn.wait())
+            .await
+            .ok()
+            .map(|()| InlinePublishTurn { _turn: turn })
+    }
+
+    /// Under the write lock, wait while every inline write that has not
+    /// published is one of a sealed scope ([`Self::seal_unpublished`]), which
+    /// publishes once its record commits and takes no lock of the table for
+    /// that; whether none is left. No scope adds a write while the lock is
+    /// held. `false` at once when a scope that has not sealed holds one, and
+    /// after [`STAGED_WRITE_DRAIN_TIMEOUT`] when the sealed ones have not
+    /// published.
+    pub(crate) async fn sealed_inline_writes_published(&self) -> bool {
+        let mut scopes = self.held_publishes.subscribe();
+        tokio::time::timeout(
+            STAGED_WRITE_DRAIN_TIMEOUT,
+            scopes.wait_for(|scopes| scopes.publishes == 0 || !scopes.publishers_sealed()),
+        )
+        .await
+        .is_ok_and(|scopes| scopes.is_ok_and(|scopes| scopes.publishes == 0))
+    }
+
+    /// Without the write lock, wait for at most `limit` until no scope that
+    /// has not sealed holds an inline write that has not published: each
+    /// has published, or sealed.
+    pub(crate) async fn wait_for_unsealed_inline_writes(&self, limit: Duration) {
+        let mut scopes = self.held_publishes.subscribe();
+        let _ = tokio::time::timeout(limit, scopes.wait_for(UnpublishedScopes::publishers_sealed))
+            .await;
+    }
+
+    /// Whether the inline cache could take a pure append's entry at its
+    /// publish ([`Self::inline_cache_extension_point`]): the table has no
+    /// primary key, and a scan or a flush has filled the cache for the
+    /// current generation. Read before an entry is recorded, to decide
+    /// whether the readers' view of it is worth building
+    /// ([`Self::recorded_inline_append`]).
+    pub(crate) fn inline_cache_may_take_append(&self) -> bool {
+        self.is_position_based()
+            && self.inlined_cache.load().generation
+                == self.inlined_generation.load(Ordering::Acquire)
+    }
+
+    /// An inline entry of `rows` rows a record added at `sequence`, which
+    /// stores `batches`, for its publish
+    /// ([`Self::publish_inline_appends_under_held_fence`]). The sequence is
+    /// registered as an inline append in flight until then. With `envelope`,
+    /// the entry as the catalog holds it, the readers' view of the entry is
+    /// built from `batches` on rayon meanwhile, as an inline append builds
+    /// its own ([`Self::spawn_own_append_view_entry`]), for the publish to
+    /// add to the inline cache.
+    pub(crate) fn recorded_inline_append(
+        &self,
+        rows: usize,
+        sequence: i64,
+        batches: Vec<RecordBatch>,
+        envelope: Option<InlinedData>,
+    ) -> RecordedInlineAppend {
+        let slot = InlineAppendSlot::register(&self.inline_appends_in_flight, sequence);
+        let view =
+            envelope.map(|envelope| self.spawn_own_append_view_entry(envelope, batches.clone()));
+        RecordedInlineAppend {
+            rows,
+            sequence,
+            slot,
+            batches,
+            view,
+        }
+    }
+
+    /// Make inline entries a committed record added visible, in sequence
+    /// order, as an inline append's publish does
+    /// ([`InlinedWritePublish::run`]): one step under the scan fence. The
+    /// entries replace no row and hide none. Each entry whose view was built
+    /// is added to the inline cache when the cache can take it
+    /// ([`Self::publish_inlined_mutation_with_own_append`]), so the scans and
+    /// the flush that follow do not read it back from the catalog.
+    ///
+    /// With `feeds_aggregates`, the entries' rows are prepared as an insert
+    /// for the maintained aggregates, which the caller feeds
+    /// ([`Self::feed_published_inline_appends`]); without it, the caller has
+    /// marked them stale.
+    ///
+    /// For a caller that holds the visibility lock and the listing fence, and
+    /// this write's turn ([`Self::inline_publish_turn_under_write_lock`]): the scan-state lock
+    /// is the only one taken here.
+    pub(crate) async fn publish_inline_appends_under_held_fence(
+        &self,
+        appended: Vec<RecordedInlineAppend>,
+        feeds_aggregates: bool,
+    ) -> PublishedInlineAppends {
+        if appended.is_empty() {
+            return PublishedInlineAppends(None);
+        }
+        // Built while the record committed. An entry whose view failed to
+        // build is left to the readers, who decode it.
+        let mut ready = Vec::with_capacity(appended.len());
+        for append in appended {
+            let view = match append.view {
+                Some(built) => built.await.ok().flatten(),
+                None => None,
+            };
+            ready.push((
+                append.rows,
+                append.sequence,
+                append.slot,
+                append.batches,
+                view,
+            ));
+        }
+        let _view_guard = self.scan_state_lock.write().await;
+        let mut stored = Vec::new();
+        for (rows, sequence, slot, batches, view) in ready {
+            self.publish_inlined_mutation_with_own_append(rows, 0, Some(sequence), view);
+            slot.release();
+            if feeds_aggregates {
+                stored.extend(batches);
+            }
+        }
+        PublishedInlineAppends(self.prepare_maintained_aggregate_insert_batches(Arc::new(stored)))
+    }
+
+    /// Feed the maintained aggregates the rows of the inline entries
+    /// `published` made visible. Call it under the write lock, which orders
+    /// the feed among the table's writes, and after releasing the visibility
+    /// lock and the listing fence: the feed may wait for the applier.
+    pub(crate) async fn feed_published_inline_appends(&self, published: PublishedInlineAppends) {
+        self.apply_maintained_aggregate_insert_batches(published.0)
+            .await;
+    }
+
     /// Count a change of `scope` whose publish waits for the scope's commit,
     /// until the returned hold is released.
     pub(crate) fn hold_unpublished(&self, scope: u64, kind: UnpublishedKind) -> HeldPublish {
@@ -49606,6 +50513,46 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Whether the inline tier takes an append of `rows` rows whose Arrow IPC
+    /// stream is `ipc_len` bytes long as one entry: the table keeps rows
+    /// inline at all, and the append is within its caps on an entry's rows
+    /// and stream length.
+    pub(crate) fn inline_tier_admits(&self, rows: usize, ipc_len: usize) -> bool {
+        let inline_max_rows = self.context.inline_max_rows();
+        let inline_max_bytes = self.context.inline_max_bytes();
+        inline_max_rows != 0
+            && inline_max_bytes != 0
+            && rows <= inline_max_rows
+            && ipc_len <= inline_max_bytes
+    }
+
+    /// The most rows, and the most bytes of rows in memory, of an append the
+    /// inline tier may take as one entry: its caps on an entry's rows, on what
+    /// an append's admission buffers, and on an entry's stream. `None` for a
+    /// table that keeps no rows inline.
+    pub(crate) fn inline_append_bound(&self) -> Option<(usize, usize)> {
+        let rows = self.context.inline_max_rows();
+        let bytes = self
+            .context
+            .inline_max_buffer_bytes()
+            .min(self.context.inline_max_bytes());
+        (rows != 0 && bytes != 0).then_some((rows, bytes))
+    }
+
+    /// A buffer that takes an append's batches while they are within what the
+    /// inline tier reads to judge an append: the caps an append's admission
+    /// buffers its stream under before it encodes anything.
+    pub(crate) fn inline_admission_buffer(
+        &self,
+        schema: SchemaRef,
+    ) -> super::mutation_writer::InlineBatchBuffer {
+        super::mutation_writer::InlineBatchBuffer::new(
+            schema,
+            self.context.inline_max_rows(),
+            self.context.inline_max_buffer_bytes(),
+        )
+    }
+
     /// Write small batches directly to the metastore, optionally atomically
     /// rewriting inline rows they replace. Returns `None` when the batches do
     /// not fit inline, and otherwise the write's publish, which makes its rows
@@ -49623,9 +50570,7 @@ impl CayenneTableProvider {
         if total_rows == 0 {
             return Ok(Some(InlinedWritePublish::nothing(self))); // nothing to write
         }
-        let inline_max_rows = self.context.inline_max_rows();
-        let inline_max_bytes = self.context.inline_max_bytes();
-        if inline_max_rows == 0 || inline_max_bytes == 0 || total_rows > inline_max_rows {
+        if !self.inline_tier_admits(total_rows, 0) {
             return Ok(None);
         }
         // A flush writes a partitioned table's inline rows to files by key, so
@@ -49685,9 +50630,10 @@ impl CayenneTableProvider {
             };
             (stored, ipc_bytes.len(), PayloadState::Raw(ipc_bytes))
         };
-        if ipc_len > inline_max_bytes {
+        if !self.inline_tier_admits(total_rows, ipc_len) {
             return Ok(None);
         }
+        self.count_inline_append(total_rows as u64, ipc_len);
         let stored_batches = may_extend_cache.then_some(stored);
 
         // --- Past this point, inlining WILL proceed (all size checks passed). ---
@@ -50030,12 +50976,11 @@ impl CayenneTableProvider {
     /// Writers bump the generation (with `Release` ordering) after every
     /// successful catalog commit, so a hit is one atomic load and one
     /// `Arc::clone`. On a miss this returns the cache built for that
-    /// generation, not the shared slot's: the slot may already hold another
-    /// reader's view of an older generation (the last store wins), and a caller
+    /// generation, not the shared slot's: the slot may already hold a
+    /// later generation's view ([`Self::store_inlined_cache`]), and a caller
     /// that acts on the rows, such as a flush that then clears them, must get
     /// the ones it read. Concurrent misses are safe: each produces identical
-    /// results for the same generation, and the last `ArcSwap::store` wins
-    /// without corrupting data.
+    /// results for the same generation.
     async fn materialize_inlined_cache(&self) -> Result<Arc<InlinedCache>> {
         let current_gen = self.inlined_generation.load(Ordering::Acquire);
         {
@@ -50128,8 +51073,8 @@ impl CayenneTableProvider {
     /// generation gate, the `Release`/`Acquire` ordering, and the
     /// `scan_state_lock` publish fence are all unchanged — only HOW the payload
     /// is computed differs. Concurrent misses stay idempotent: two threads for
-    /// the same generation read the same corpus and produce identical views; the
-    /// last `ArcSwap::store` wins. If a writer bumps the generation between the
+    /// the same generation read the same corpus and produce identical views, and
+    /// the slot keeps the latest one. If a writer bumps the generation between the
     /// caller's load and this store, the stored entry simply misses next read and
     /// is recomputed. A caller uses the view this returns, the one built for
     /// `generation`, never the shared slot, which another reader may have
@@ -50163,9 +51108,10 @@ impl CayenneTableProvider {
                 .await?
         };
 
-        // Store the materialized entry. Concurrent misses are safe — last store
-        // wins, and a stale store at an older generation only causes a correct
-        // miss-and-recompute on the next read (the generation gate). The pending
+        // Store the materialized entry. Concurrent misses are safe: the slot
+        // keeps the latest view, and one stored for a generation that is no
+        // longer live only causes a correct miss-and-recompute on the next read
+        // (the generation gate). The pending
         // tombstone-delta queue is NOT drained here: re-applying a removal to an
         // already-filtered base entry is an idempotent no-op, so a delta cache is
         // correct regardless of how far the queue has been pruned, and the
@@ -50174,8 +51120,42 @@ impl CayenneTableProvider {
         // bounded by `rebuild_inlined_cache_over_cap` and fully cleared at
         // checkpoint/overwrite/recovery.
         let built = Arc::new(new_cache);
-        self.inlined_cache.store(Arc::clone(&built));
+        #[cfg(test)]
+        {
+            let hook = self.test_before_inline_store_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        self.store_inlined_cache(&built);
+        // No append may follow on a quiet table to notice this. A replica reads
+        // the same rows and flushes none.
+        if self.inline_rows_fill_their_pool_part() && self.writes_dataset() {
+            self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
+        }
         Ok(built)
+    }
+
+    /// Share `built` with the readers that follow, unless the cache already holds
+    /// a view of a later structural epoch, generation or watermark: a reader that
+    /// started before a flush or an append published would otherwise put back the
+    /// view they replaced, and the next read would rebuild it.
+    fn store_inlined_cache(&self, built: &Arc<InlinedCache>) {
+        // The empty cache a table opens with is older than any view.
+        let age = |cache: &InlinedCache| {
+            (cache.generation != u64::MAX).then_some((
+                cache.structural_epoch,
+                cache.generation,
+                cache.materialized_through_sequence,
+            ))
+        };
+        self.inlined_cache.rcu(|held| {
+            if age(held) > age(built) {
+                Arc::clone(held)
+            } else {
+                Arc::clone(built)
+            }
+        });
     }
 
     /// Over-cap fallback for [`Self::populate_inlined_cache`] (cycle-5 TASK 1):
@@ -50218,7 +51198,7 @@ impl CayenneTableProvider {
             .drain_through(drain_through);
 
         let built = Arc::new(new_cache);
-        self.inlined_cache.store(Arc::clone(&built));
+        self.store_inlined_cache(&built);
         Ok(built)
     }
 
@@ -50700,19 +51680,30 @@ impl CayenneTableProvider {
         removal: &InlinedDeletionMaps,
         captured: Option<&PkDeletionSnapshot>,
     ) -> Result<DecodedInlinedEntry> {
-        let mut filtered_batches = Vec::with_capacity(entry.batches.len());
-        for batch in &entry.batches {
-            if let Some(filtered) = self.filter_inlined_batch_against(
-                batch.clone(),
+        let mut batches = Vec::with_capacity(entry.batches.len());
+        let mut json_keys = Vec::with_capacity(entry.batches.len());
+        for (batch, batch_keys) in entry.batches.iter().zip(&entry.json_keys) {
+            match self.inlined_rows_left(
+                batch,
                 entry.envelope.sequence_number,
                 removal,
                 captured,
             )? {
-                filtered_batches.push(filtered);
+                InlinedRowsLeft::NoRows => {}
+                InlinedRowsLeft::All => {
+                    batches.push(batch.clone());
+                    json_keys.push(Arc::clone(batch_keys));
+                }
+                InlinedRowsLeft::Only(selected) => {
+                    let visible = arrow::compute::filter_record_batch(batch, &selected)?;
+                    json_keys.push(Arc::new(batch_keys.of_selected_rows(&selected, &visible)?));
+                    batches.push(visible);
+                }
             }
         }
         Ok(DecodedInlinedEntry {
-            batches: filtered_batches,
+            batches,
+            json_keys,
             envelope: Arc::clone(&entry.envelope),
             statistics: Arc::clone(&entry.statistics),
         })
@@ -50867,6 +51858,15 @@ impl CayenneTableProvider {
             }
         }
         Ok(DecodedInlinedEntry {
+            // Counted with the table's inline rows, in the pool that counts them.
+            json_keys: filtered_batches
+                .iter()
+                .map(|_| {
+                    Arc::new(crate::json_shred::KeptJsonKeys::counted_in(
+                        &self.inline_cache_memory,
+                    ))
+                })
+                .collect(),
             batches: filtered_batches,
             envelope: Arc::new(entry),
             statistics,
@@ -51065,12 +52065,32 @@ impl CayenneTableProvider {
         inlined_deletions: &InlinedDeletionMaps,
         captured: Option<&PkDeletionSnapshot>,
     ) -> Result<Option<RecordBatch>> {
-        if batch.num_rows() == 0 || self.pk_deletion_strategy.is_position_based() {
-            return Ok((batch.num_rows() > 0).then_some(batch));
+        match self.inlined_rows_left(&batch, data_sequence, inlined_deletions, captured)? {
+            InlinedRowsLeft::All => Ok(Some(batch)),
+            InlinedRowsLeft::NoRows => Ok(None),
+            InlinedRowsLeft::Only(selected) => Ok(Some(arrow::compute::filter_record_batch(
+                &batch, &selected,
+            )?)),
+        }
+    }
+
+    /// Which rows of `batch` [`Self::filter_inlined_batch_against`] returns.
+    fn inlined_rows_left(
+        &self,
+        batch: &RecordBatch,
+        data_sequence: i64,
+        inlined_deletions: &InlinedDeletionMaps,
+        captured: Option<&PkDeletionSnapshot>,
+    ) -> Result<InlinedRowsLeft> {
+        if batch.num_rows() == 0 {
+            return Ok(InlinedRowsLeft::NoRows);
+        }
+        if self.pk_deletion_strategy.is_position_based() {
+            return Ok(InlinedRowsLeft::All);
         }
 
         let Some(pk_indices) = self.primary_key_indices()? else {
-            return Ok(Some(batch));
+            return Ok(InlinedRowsLeft::All);
         };
 
         let mut keep_mask = Vec::with_capacity(batch.num_rows());
@@ -51122,14 +52142,14 @@ impl CayenneTableProvider {
                         .int64_deleted_key_range()
                         .is_none_or(|(del_lo, del_hi)| batch_hi < del_lo || batch_lo > del_hi);
                     if file_disjoint && inline_disjoint {
-                        return Ok(Some(batch));
+                        return Ok(InlinedRowsLeft::All);
                     }
                 }
 
                 if pk_array.null_count() > 0 {
                     return Err(Error::DataValidation {
                         table: self.table_metadata.table_name.clone(),
-                        message: null_primary_key_message(&batch, std::slice::from_ref(&pk_index)),
+                        message: null_primary_key_message(batch, std::slice::from_ref(&pk_index)),
                     });
                 }
                 // Column sweep (see `DeletionIndex::get_batch`): bulk PK slice
@@ -51193,13 +52213,13 @@ impl CayenneTableProvider {
                     && !deleted_row_keys.has_deletions()
                     && inlined_deletions.row_keys.is_empty()
                 {
-                    return Ok(Some(batch));
+                    return Ok(InlinedRowsLeft::All);
                 }
 
                 if pk_has_nulls {
                     return Err(Error::DataValidation {
                         table: self.table_metadata.table_name.clone(),
-                        message: null_primary_key_message(&batch, &pk_indices),
+                        message: null_primary_key_message(batch, &pk_indices),
                     });
                 }
 
@@ -51237,14 +52257,13 @@ impl CayenneTableProvider {
         }
 
         if keep_mask.iter().all(|keep| *keep) {
-            return Ok(Some(batch));
+            return Ok(InlinedRowsLeft::All);
         }
         if keep_mask.iter().all(|keep| !*keep) {
-            return Ok(None);
+            return Ok(InlinedRowsLeft::NoRows);
         }
 
-        let filter = arrow::array::BooleanArray::from(keep_mask);
-        Ok(Some(arrow::compute::filter_record_batch(&batch, &filter)?))
+        Ok(InlinedRowsLeft::Only(BooleanArray::from(keep_mask)))
     }
 
     /// Merge the file-side `PkDeletionSnapshot` with the UNION of every captured
@@ -51399,6 +52418,7 @@ impl CayenneTableProvider {
         let listing_fence_wait_start = Instant::now();
         let _fence = self.listing_fence.read().await;
         self.record_listing_fence_wait_duration(listing_fence_wait_start.elapsed());
+        let batches_before = self.scan_view_cache.batches.marker();
         let scan_input_version = self.scan_input_version.load(Ordering::Acquire);
 
         // Capture EVERY shard's in-memory CDC tier with a per-shard atomic `ArcSwap`
@@ -51430,8 +52450,8 @@ impl CayenneTableProvider {
         let capture_wait_start = Instant::now();
         let mut capture_attempts: u32 = 0;
         // The view the last miss rebuilt, for its generation: on the final attempt
-        // this is what the scan takes, never the shared slot, which another reader
-        // may have overwritten with an older view since.
+        // this is what the scan takes, never the shared slot, which may hold another
+        // generation's by then.
         let mut rebuilt_view: Option<Arc<Vec<Arc<InlinedViewEntry>>>> = None;
         let (deletion_snapshot, protected_map, inlined_view) = loop {
             capture_attempts += 1;
@@ -51555,8 +52575,12 @@ impl CayenneTableProvider {
             )
         };
 
+        let (_, partly_visible_before) = batches_before;
+        let whole_batches =
+            !partly_visible_before && self.scan_view_cache.batches.marker() == batches_before;
         Ok(RawScanInput {
             scan_input_version,
+            whole_batches,
             mem_tier_shards,
             maintained_aggregate_epoch,
             deletion_snapshot,
@@ -51994,7 +53018,7 @@ impl CayenneTableProvider {
                 // a view kept only when younger than a whole period could be
                 // reused at one round and expire before the next.
                 provider
-                    .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true)
+                    .scan_view_confirming_head(ScanViewReuse::WithinLag(period / 2), true, false)
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string())
@@ -52146,8 +53170,13 @@ impl CayenneTableProvider {
                 .map(Arc::new)
                 .map_err(Arc::new)
         }
-        .boxed()
-        .shared();
+        .boxed();
+        #[cfg(test)]
+        let build = match self.test_scan_view_build_wait_hook.lock().take() {
+            Some(wrap) => wrap(build),
+            None => build,
+        };
+        let build = build.shared();
         // Independent driver: drives the shared build to completion and publishes
         // `latest_complete` even if the originating scan is cancelled, so the next
         // hit is wait-free (no drain of `in_flight` required). It owns the build
@@ -52216,7 +53245,212 @@ impl CayenneTableProvider {
         &self,
         reuse: ScanViewReuse,
     ) -> datafusion_common::Result<Arc<ScanView>> {
-        self.scan_view_confirming_head(reuse, false).await
+        self.scan_view_confirming_head(reuse, false, false).await
+    }
+
+    /// The view a query on `state` reads, given what [`Self::prepare_scan`]
+    /// returned for it. It holds no change batch in part, except for a scan a
+    /// batch may be waiting for: one under `write_lock` (an UPDATE rereading
+    /// its rows), one of the batch itself ([`PartlyVisibleBatch::within`]), or
+    /// one on a [`CapturePartOfABatch`] session.
+    async fn scan_view_for_query(
+        &self,
+        state: &dyn Session,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+    ) -> datafusion_common::Result<Arc<ScanView>> {
+        let part_of_the_batch = PART_OF_A_BATCH
+            .try_with(|cache| Arc::ptr_eq(cache, &self.scan_view_cache))
+            .unwrap_or(false);
+        let reuse = if part_of_the_batch {
+            // An older view can miss what the batch wrote.
+            ScanViewReuse::UntilInvalidated
+        } else {
+            reuse
+        };
+        let whole_batches = !part_of_the_batch
+            && !super::write_lock_held::holds(&self.write_lock)
+            && state
+                .config()
+                .get_extension::<CapturePartOfABatch>()
+                .is_none();
+        self.scan_view_confirming_head(reuse, confirm_head, whole_batches)
+            .await
+    }
+
+    /// Wait until no change batch is partly visible, and keep the next one from
+    /// becoming so while the returned guard is held.
+    async fn wait_for_whole_batches(
+        &self,
+    ) -> datafusion_common::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let whole = &self.scan_view_cache.batches.whole;
+        if let Ok(guard) = Arc::clone(whole).try_read_owned() {
+            return Ok(guard);
+        }
+        let started = Instant::now();
+        let waited =
+            tokio::time::timeout(BatchVisibility::MAX_WAIT, Arc::clone(whole).read_owned()).await;
+        tracing::debug!(
+            target: "cayenne::batch_visibility",
+            table = self.table_metadata.table_name.as_str(),
+            elapsed_us = started.elapsed().as_micros(),
+            "A query waited for a change batch to be wholly visible"
+        );
+        waited.map_err(|_| {
+            DataFusionError::Execution(format!(
+                "Failed to query table {}: a batch of source changes has been partly applied for more than {} s, and reading the table now would return only part of it. Retry the query. If this repeats, check the log for what holds up writes to this table.",
+                self.table_metadata.table_name,
+                BatchVisibility::MAX_WAIT.as_secs()
+            ))
+        })
+    }
+
+    /// Capture the table for the queries that arrive while the next change
+    /// batch is partly visible ([`Self::show_batch_whole`]), before that batch
+    /// changes anything.
+    ///
+    /// `None` when no query has read the table lately, so that a table nobody
+    /// queries does not pay for it, or when the table did not hold still for a
+    /// capture. Queries then wait for the batch.
+    pub async fn capture_before_batch(&self) -> Option<BeforeBatch> {
+        const ATTEMPTS: usize = 3;
+        let latest = self.scan_view_cache.latest_complete.load_full()?;
+        let write_turnover = self.write_admission.turnover();
+        let version = self.scan_input_version.load(Ordering::Acquire);
+        if let Some((structural, ())) = self.structural_version.read_validated(|| ())
+            && latest.serves(
+                ScanViewReuse::UntilInvalidated,
+                true,
+                (version, version),
+                structural,
+                Instant::now(),
+            )
+        {
+            return Some(BeforeBatch {
+                raw: latest.view.raw.clone(),
+                structural_version: latest.view.structural_version,
+                order: latest.order,
+                captured_at: latest.captured_at,
+                write_turnover,
+            });
+        }
+        drop(latest);
+        let started = Instant::now();
+        for _ in 0..ATTEMPTS {
+            let write_turnover = self.write_admission.turnover();
+            let captured_at = Instant::now();
+            let boot_ns = crate::boot_clock::now_ns();
+            let captured = self
+                .structural_version
+                .read_validated_async(|| self.capture_raw_scan_input())
+                .await;
+            match captured {
+                Some((structural_version, Ok(raw)))
+                    if raw.whole_batches
+                        && raw.scan_input_version
+                            == self.scan_input_version.load(Ordering::Acquire) =>
+                {
+                    raw.scan_guard.files_current_at(boot_ns);
+                    tracing::debug!(
+                        target: "cayenne::batch_visibility",
+                        table = self.table_metadata.table_name.as_str(),
+                        elapsed_us = started.elapsed().as_micros(),
+                        "Captured the table before a change batch"
+                    );
+                    return Some(BeforeBatch {
+                        order: raw.scan_input_version,
+                        raw,
+                        structural_version,
+                        captured_at,
+                        write_turnover,
+                    });
+                }
+                Some((_, Err(error))) => {
+                    tracing::debug!(
+                        table = self.table_metadata.table_name.as_str(),
+                        %error,
+                        "Could not capture the table before a change batch; queries wait for the batch"
+                    );
+                    return None;
+                }
+                Some((_, Ok(_))) | None => tokio::task::yield_now().await,
+            }
+        }
+        None
+    }
+
+    /// Whether a query that asked at `requested_at` may read `before` now. A
+    /// structural change can have removed its files. It holds every write but
+    /// the batch until another one begins or ends; after that, only a query
+    /// that may read a view of its age can use it.
+    fn serves_before_batch(
+        &self,
+        before: &BeforeBatch,
+        reuse: ScanViewReuse,
+        requested_at: Instant,
+    ) -> bool {
+        self.structural_version
+            .read_validated(|| ())
+            .is_some_and(|(structural, ())| structural == before.structural_version)
+            && (before.write_turnover == self.write_admission.turnover()
+                || matches!(
+                    reuse,
+                    ScanViewReuse::WithinLag(lag)
+                        if requested_at.saturating_duration_since(before.captured_at) <= lag
+                ))
+    }
+
+    /// Where a query that must not read part of a change batch captures its
+    /// view. With `between_batches`, it captures the table as it is only while
+    /// no batch can become partly visible.
+    async fn capture_from(
+        &self,
+        reuse: ScanViewReuse,
+        requested_at: Instant,
+        between_batches: bool,
+    ) -> datafusion_common::Result<CaptureFrom> {
+        match self.scan_view_cache.batches.partly_visible() {
+            Some(PartlyVisible {
+                before: Some(before),
+                ..
+            }) if self.serves_before_batch(&before, reuse, requested_at) => {
+                Ok(CaptureFrom::BeforeBatch(before))
+            }
+            None if !between_batches => Ok(CaptureFrom::WholeTable),
+            Some(_) | None => Ok(CaptureFrom::TableBetweenBatches(
+                self.wait_for_whole_batches().await?,
+            )),
+        }
+    }
+
+    /// Keep queries from reading part of the change batch about to be applied,
+    /// whose parts become visible one after another. Until the returned guard
+    /// is dropped, queries read `before`, or wait for the batch, up to
+    /// [`BatchVisibility::MAX_WAIT`], when they cannot.
+    ///
+    /// While the batch holds the guard, it scans the table only inside
+    /// [`PartlyVisibleBatch::within`]: any other scan of its own would wait for
+    /// the batch.
+    pub async fn show_batch_whole(&self, before: Option<BeforeBatch>) -> PartlyVisibleBatch {
+        let batches = &self.scan_view_cache.batches;
+        let whole = Arc::clone(&batches.whole).write_owned().await;
+        let write_turnover = self.write_admission.turnover();
+        let shown_at = Instant::now();
+        {
+            let mut state = batches.state.lock();
+            state.shown += 1;
+            state.partly_visible = Some(PartlyVisible {
+                whole_at: shown_at,
+                write_turnover,
+                before: before.map(Arc::new),
+            });
+        }
+        PartlyVisibleBatch {
+            cache: Arc::clone(&self.scan_view_cache),
+            table: self.table_metadata.table_name.clone(),
+            shown_at,
+            _whole: whole,
+        }
     }
 
     /// [`Self::scan_view_at_current_input`], and with `confirm_head` a view
@@ -52229,10 +53463,14 @@ impl CayenneTableProvider {
     /// it gave up. Only the query path and the
     /// replica's background refresh confirm: maintenance does not run on a
     /// replica, and may hold `write_lock`, which a reload takes.
+    ///
+    /// With `whole_batches`, the view holds no change batch in part (see
+    /// [`BatchVisibility`]).
     async fn scan_view_confirming_head(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
+        whole_batches: bool,
     ) -> datafusion_common::Result<Arc<ScanView>> {
         let requested_at = Instant::now();
         // A write that holds this table's `write_lock` and reads the table (an
@@ -52253,6 +53491,19 @@ impl CayenneTableProvider {
         if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
             return Ok(view);
         }
+        // While a batch is partly visible, a view that was fresh enough when
+        // the table was last whole still is, unless another write moved it.
+        if whole_batches
+            && let Some(partly_visible) = self.scan_view_cache.batches.partly_visible()
+            && partly_visible.write_turnover == self.write_admission.turnover()
+            && let Some(view) = self.try_reuse_scan_view(
+                reuse,
+                confirm_head,
+                requested_at.min(partly_visible.whole_at),
+            )
+        {
+            return Ok(view);
+        }
 
         #[cfg(test)]
         {
@@ -52262,26 +53513,35 @@ impl CayenneTableProvider {
             }
         }
         let mut attempts = 0;
+        let mut retry = false;
         loop {
+            let from = if whole_batches {
+                self.capture_from(reuse, requested_at, retry).await?
+            } else {
+                CaptureFrom::Table
+            };
             if let Some(view) = self
-                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts)
+                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts, from)
                 .await?
             {
                 return Ok(view);
             }
+            retry = true;
             self.structural_version.wait_until_stable().await;
         }
     }
 
-    /// Returns `None` to retry after a replica index load or a structural
-    /// mutation. A writer may need build admission, so the caller waits for
-    /// structural stability outside this scope.
+    /// Returns `None` to retry after a replica index load, a structural
+    /// mutation, or a capture that holds part of a change batch it must not. A
+    /// writer may need build admission, so the caller waits for structural
+    /// stability outside this scope.
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
         requested_at: Instant,
         attempts: &mut u32,
+        from: CaptureFrom,
     ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
         // current input after admission, and can reuse a view completed while
@@ -52318,7 +53578,19 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
-        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
+        let whole_table = matches!(from, CaptureFrom::WholeTable);
+        let (mut between_batches, before) = match from {
+            CaptureFrom::Table | CaptureFrom::WholeTable => (None, None),
+            CaptureFrom::TableBetweenBatches(guard) => (Some(guard), None),
+            CaptureFrom::BeforeBatch(before) => (None, Some(before)),
+        };
+        let fresh_at = match &before {
+            Some(before) if before.write_turnover == self.write_admission.turnover() => {
+                requested_at.min(before.captured_at)
+            }
+            _ => requested_at,
+        };
+        if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, fresh_at) {
             return Ok(Some(view));
         }
         // Keep the copy's catalog state stable across the reload and the raw
@@ -52347,6 +53619,7 @@ impl CayenneTableProvider {
             drop(reload_guard);
             if strict && let HeadConfirmation::Loading(completion) = confirmed {
                 drop(late_arrival_view.take());
+                drop(between_batches.take());
                 drop(build_permit);
                 Self::wait_replica_index(completion).await;
                 return Ok(None);
@@ -52369,13 +53642,18 @@ impl CayenneTableProvider {
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
             // completed in between pass for already included.
-            let captured_at = confirmed_at.map_or_else(Instant::now, |read| read.sent_at);
+            let captured_at = match &before {
+                Some(before) => before.captured_at,
+                None => confirmed_at.map_or_else(Instant::now, |read| read.sent_at),
+            };
             // When the captured files were known current: when a head read
             // that this capture follows was sent, or, on the instance that
             // writes the table, now, its own state being the head. A capture
             // of a table that serves another instance's writes without a head
             // read proves nothing.
             let files_current_at = match confirmed_at {
+                // Recorded when it was captured.
+                _ if before.is_some() => None,
                 Some(read) => read.boot_ns,
                 None if !self.serves_from_writer() => crate::boot_clock::now_ns(),
                 None => None,
@@ -52386,18 +53664,26 @@ impl CayenneTableProvider {
                 view.raw.scan_guard.files_current_at(files_current_at);
                 view
             };
-            let (structural_version, raw) = match self
-                .structural_version
-                .read_validated_async(|| async {
-                    let capture = self.capture_raw_scan_input();
-                    if confirm_head && let Some(view) = self.replica_catalog_view.load_full() {
-                        view.scope(capture).await
-                    } else {
-                        capture.await
-                    }
-                })
-                .await
-            {
+            let capture = async {
+                if let Some(before) = &before {
+                    // Build admission can take long enough for a write to
+                    // outdate the capture, or to remove its files.
+                    return self
+                        .serves_before_batch(before, reuse, requested_at)
+                        .then(|| (before.structural_version, Ok(before.raw.clone())));
+                }
+                self.structural_version
+                    .read_validated_async(|| async {
+                        let capture = self.capture_raw_scan_input();
+                        if confirm_head && let Some(view) = self.replica_catalog_view.load_full() {
+                            view.scope(capture).await
+                        } else {
+                            capture.await
+                        }
+                    })
+                    .await
+            };
+            let (structural_version, raw) = match capture.await {
                 Some((v0, Ok(raw))) => (v0, raw),
                 Some((_v0, Err(error))) => return Err(error),
                 None => {
@@ -52416,8 +53702,11 @@ impl CayenneTableProvider {
             #[cfg(test)]
             self.run_test_post_scan_input_capture_hook().await;
 
-            let order_after = self.scan_input_version.load(Ordering::Acquire);
-            if raw.scan_input_version != order_after {
+            let order_after = match &before {
+                Some(before) => before.order,
+                None => self.scan_input_version.load(Ordering::Acquire),
+            };
+            if before.is_none() && raw.scan_input_version != order_after {
                 if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
@@ -52437,7 +53726,11 @@ impl CayenneTableProvider {
                 }
             }
 
+            if whole_table && !raw.whole_batches {
+                return Ok(None);
+            }
             drop(late_arrival_view.take());
+            drop(between_batches.take());
             let key = raw.key(structural_version);
             let order = order_after;
 
@@ -52673,6 +53966,7 @@ impl CayenneTableProvider {
             pruning_predicate,
             &self.table_schema(),
         )
+        .map(|visible| visible.into_iter().map(|visible| visible.rows).collect())
     }
 
     /// `pruned_inlined_batches` over a PRECOMPUTED removal map — the scan path
@@ -52691,7 +53985,7 @@ impl CayenneTableProvider {
         captured: Option<&PkDeletionSnapshot>,
         pruning_predicate: Option<&Arc<dyn PhysicalExpr>>,
         schema: &SchemaRef,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<Vec<VisibleInlineRows>> {
         if view.is_empty() {
             return Ok(Vec::new());
         }
@@ -52701,27 +53995,37 @@ impl CayenneTableProvider {
             super::file_pruning::statistics_may_match(&stats, schema, predicate)
         });
 
-        let mut batches = Vec::new();
+        let mut visible = Vec::new();
         for (index, entry) in view.iter().enumerate() {
             if may_match.as_ref().is_some_and(|keep| !keep[index]) {
                 continue;
             }
-            let visible = if let Some(removal) = removal {
-                self.apply_tombstone_removal_to_entry(entry, removal, captured)?
-                    .batches
-            } else if entry.batches.is_empty() {
-                continue;
-            } else {
-                entry.batches.clone()
-            };
-
-            if visible.is_empty() {
-                continue;
+            for (batch, json_keys) in entry.batches.iter().zip(&entry.json_keys) {
+                let left = match removal {
+                    Some(removal) => self.inlined_rows_left(
+                        batch,
+                        entry.envelope.sequence_number,
+                        removal,
+                        captured,
+                    )?,
+                    None => InlinedRowsLeft::All,
+                };
+                let (rows, selected_from) = match left {
+                    InlinedRowsLeft::NoRows => continue,
+                    InlinedRowsLeft::All => (batch.clone(), None),
+                    InlinedRowsLeft::Only(selected) => (
+                        arrow::compute::filter_record_batch(batch, &selected)?,
+                        Some((batch.clone(), selected)),
+                    ),
+                };
+                visible.push(VisibleInlineRows {
+                    rows,
+                    selected_from,
+                    json_keys: Arc::clone(json_keys),
+                });
             }
-
-            batches.extend(visible);
         }
-        Ok(batches)
+        Ok(visible)
     }
 
     fn visible_mem_tier_batches(
@@ -54788,7 +56092,7 @@ impl CayenneTableProvider {
                     .stage_lookup_runs(&current_snapshot_id, &written)
                     .await?;
                 self.ensure_publication_outcome_known()?;
-                let full_text_run = self
+                let full_text_runs = self
                     .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
                     .await?;
                 if !written.is_empty() {
@@ -54800,7 +56104,7 @@ impl CayenneTableProvider {
                         &current_snapshot_id,
                         crate::catalog::SnapshotManifest {
                             files: &rows,
-                            full_text_run: full_text_run.as_ref(),
+                            full_text_runs: &full_text_runs,
                             lookup_runs: &lookup_runs,
                         },
                         true,
@@ -54904,7 +56208,7 @@ impl CayenneTableProvider {
             let manifest_files = self
                 .new_protected_snapshot_manifest(&new_snapshot_id, sequence_number)
                 .await?;
-            let full_text_run = self
+            let full_text_runs = self
                 .stage_full_text_run(
                     &new_snapshot_id,
                     &new_snapshot_id,
@@ -54991,7 +56295,7 @@ impl CayenneTableProvider {
                         table_statistics: table_statistics.clone(),
                         keep_file_statistics_of: Some(self.get_current_snapshot_id()),
                         manifest_files,
-                        full_text_run,
+                        full_text_runs,
                         lookup_runs,
                     },
                 )
@@ -56713,8 +58017,9 @@ impl CayenneTableProvider {
     }
 
     /// Shared tail of the mem-tier scan plan: apply the effective projection,
-    /// append `json_keys` computed from each batch's JSON columns, and wrap the
-    /// visible batches in a `MemorySourceConfig` exec.
+    /// then a scan of the visible batches that computes `json_keys` from each
+    /// batch's JSON columns as it reads them. Nothing keeps them for the next
+    /// query: what the tier holds is counted against its memory limit.
     fn finish_mem_tier_scan_plan(
         &self,
         visible_batches: Vec<RecordBatch>,
@@ -56744,44 +58049,31 @@ impl CayenneTableProvider {
             json_shred::schema_with_json_keys(&proj_schema, None, json_keys)?
         };
 
-        let projected_batches: Vec<RecordBatch> = visible_batches
-            .into_iter()
-            .map(|batch| {
-                let projected = if let Some(proj) = effective_projection {
-                    batch.project(proj).map_err(|e| {
-                        datafusion_common::DataFusionError::Execution(format!(
-                            "Failed to project in-memory CDC tier batch for table {}: {e}",
-                            self.table_metadata.table_name
-                        ))
-                    })?
-                } else {
-                    batch.clone()
-                };
-                // No-op cheap reschema when the projection has no string/binary
-                // columns; casts Utf8/Binary -> view otherwise.
-                let projected =
-                    arrow_tools::record_batch::try_cast_to(projected, Arc::clone(&proj_schema))
-                        .map_err(|e| {
-                            datafusion_common::DataFusionError::Execution(format!(
-                                "Failed to cast in-memory CDC tier batch to view read schema for table {}: {e}",
-                                self.table_metadata.table_name
-                            ))
-                        })?;
-                if json_keys.is_empty() {
-                    return Ok(projected);
-                }
-                json_shred::with_json_key_columns(
-                    &batch,
-                    &projected,
-                    json_keys,
-                    &output_schema,
-                )
-            })
-            .collect::<datafusion_common::Result<Vec<_>>>()?;
-
-        if projected_batches.is_empty() {
+        if visible_batches.is_empty() {
             return Ok(None);
         }
+        let project = |rows: &RecordBatch| -> datafusion_common::Result<RecordBatch> {
+            let projected = if let Some(proj) = effective_projection {
+                rows.project(proj).map_err(|e| {
+                    datafusion_common::DataFusionError::Execution(format!(
+                        "Failed to project in-memory CDC tier batch for table {}: {e}",
+                        self.table_metadata.table_name
+                    ))
+                })?
+            } else {
+                rows.clone()
+            };
+            // No-op cheap reschema when the projection has no string/binary
+            // columns; casts Utf8/Binary -> view otherwise.
+            arrow_tools::record_batch::try_cast_to(projected, Arc::clone(&proj_schema)).map_err(
+                |e| {
+                    datafusion_common::DataFusionError::Execution(format!(
+                        "Failed to cast in-memory CDC tier batch to view read schema for table {}: {e}",
+                        self.table_metadata.table_name
+                    ))
+                },
+            )
+        };
 
         // Fan the in-RAM batches across `target_partitions` so DataFusion
         // morsel-parallelizes the mem-tier scan instead of pinning it to one
@@ -56790,13 +58082,54 @@ impl CayenneTableProvider {
         // in `scan()` is gated off when scan filters are present). Correctness is
         // unaffected: every batch lands in exactly one partition, so the union of
         // partitions is the identical row set.
-        let partitions = Self::partition_memory_batches(projected_batches, target_partitions);
+        if !json_keys.is_empty() {
+            let batches = visible_batches
+                .into_iter()
+                .map(|rows| {
+                    Ok(JsonKeyRows {
+                        projected: project(&rows)?,
+                        rows,
+                        visible: None,
+                        kept: None,
+                    })
+                })
+                .collect::<datafusion_common::Result<Vec<_>>>()?;
+            return Ok(Some(Self::json_key_rows_exec(
+                batches,
+                target_partitions,
+                json_keys,
+                output_schema,
+            )));
+        }
+        let batches = visible_batches
+            .iter()
+            .map(project)
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let partitions = Self::partition_memory_batches(batches, target_partitions);
         Ok(Some(
             datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
                 &partitions,
                 output_schema,
                 None,
             )?,
+        ))
+    }
+
+    /// A scan of `batches`, spread over up to `target_partitions` partitions,
+    /// that computes `json_keys` as it reads them.
+    fn json_key_rows_exec(
+        batches: Vec<JsonKeyRows>,
+        target_partitions: usize,
+        json_keys: &[JsonKeyColumn],
+        schema: SchemaRef,
+    ) -> Arc<dyn ExecutionPlan> {
+        let partitions = Self::partition_by_rows(
+            batches,
+            |batch| batch.projected.num_rows(),
+            target_partitions,
+        );
+        datafusion::datasource::source::DataSourceExec::from_data_source(JsonKeyRowsSource::new(
+            partitions, json_keys, schema,
         ))
     }
 
@@ -56815,6 +58148,16 @@ impl CayenneTableProvider {
         batches: Vec<RecordBatch>,
         target_partitions: usize,
     ) -> Vec<Vec<RecordBatch>> {
+        Self::partition_by_rows(batches, RecordBatch::num_rows, target_partitions)
+    }
+
+    /// [`Self::partition_memory_batches`] for batches of which `rows` says how
+    /// many rows each holds.
+    fn partition_by_rows<B>(
+        batches: Vec<B>,
+        rows: impl Fn(&B) -> usize,
+        target_partitions: usize,
+    ) -> Vec<Vec<B>> {
         // Don't fan a trivially small tier across cores — the scheduling +
         // partial-aggregate merge overhead would dominate the saved scan time.
         const MIN_ROWS_PER_PARTITION: usize = 8192;
@@ -56825,21 +58168,21 @@ impl CayenneTableProvider {
         if n <= 1 {
             return vec![batches];
         }
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let total_rows: usize = batches.iter().map(&rows).sum();
         let effective_n = n.min((total_rows / MIN_ROWS_PER_PARTITION).max(1));
         if effective_n <= 1 {
             return vec![batches];
         }
         let mut sizes = vec![0usize; effective_n];
-        let mut partitions: Vec<Vec<RecordBatch>> = (0..effective_n).map(|_| Vec::new()).collect();
+        let mut partitions: Vec<Vec<B>> = (0..effective_n).map(|_| Vec::new()).collect();
         for batch in batches {
             // Assign to the currently least-loaded partition (greedy balance).
             let min_idx = sizes
                 .iter()
                 .enumerate()
-                .min_by_key(|&(_, &rows)| rows)
+                .min_by_key(|&(_, &size)| size)
                 .map_or(0, |(idx, _)| idx);
-            sizes[min_idx] = sizes[min_idx].saturating_add(batch.num_rows());
+            sizes[min_idx] = sizes[min_idx].saturating_add(rows(&batch));
             partitions[min_idx].push(batch);
         }
         partitions
@@ -57060,9 +58403,22 @@ impl CayenneTableProvider {
         );
         self.wait_for_held_publishes().await?;
         let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
-        let capture = match self.capture_inline_flush_slice(structural_epoch).await? {
+        let view_refused = !self.pool_admits_newer_inline_payload().await?;
+        let capture = match self
+            .capture_inline_flush_slice(structural_epoch, view_refused)
+            .await?
+        {
             Some(capture) => capture,
-            None => self.capture_inline_flush_view(structural_epoch).await?,
+            None => match self.capture_inline_flush_view(structural_epoch).await {
+                // The pool has no room to bring the cached view up to date.
+                // Only a flush shrinks that view, so it takes what a slice may
+                // hold instead: failing here would fail every flush after it.
+                Err(error) if error.is_resources_exhausted() => self
+                    .capture_inline_flush_slice(structural_epoch, true)
+                    .await?
+                    .ok_or(error)?,
+                capture => capture?,
+            },
         };
         if !capture.batches.is_empty() {
             return Ok(InlineFlushCaptured::Rows(capture));
@@ -57110,8 +58466,34 @@ impl CayenneTableProvider {
         }))
     }
 
+    /// Whether the query memory pool has room for the stored payload of the
+    /// entries the cached inline view does not hold. Bringing the view up to
+    /// date copies all of it before it decodes any.
+    async fn pool_admits_newer_inline_payload(&self) -> Result<bool> {
+        let cached = self.inlined_cache.load_full();
+        if !self.pk_deletion_strategy.is_position_based()
+            || cached.generation == self.inlined_generation.load(Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        let stored = self
+            .catalog
+            .get_inlined_data_stats(&self.table_metadata.table_id)
+            .await?;
+        if !self.inline_view_over_admitted_caps(stored) {
+            return Ok(true);
+        }
+        let held = inlined_view_stats(cached.view.iter().map(|entry| entry.envelope.as_ref()));
+        let newer = stored.ipc_bytes.saturating_sub(held.ipc_bytes).max(0);
+        Ok(self
+            .admit_inline_payload(stored, usize::try_from(newer).unwrap_or(usize::MAX))
+            .is_ok())
+    }
+
     /// The capture of [`Self::capture_inline_flush`] from the decoded inline
-    /// view: every entry readers see, and every inline tombstone.
+    /// view: on a primary-key table every entry readers see and every inline
+    /// tombstone, and on a position-based table, which has no tombstones, the
+    /// oldest entries up to [`INLINE_FLUSH_SLICE_BYTES`].
     async fn capture_inline_flush_view(&self, structural_epoch: u64) -> Result<InlineFlushCapture> {
         // The view built for the current generation, never an older one another
         // reader stored in the shared slot: the flush removes the entries of
@@ -57124,10 +58506,31 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
+        let limit = if self.pk_deletion_strategy.is_position_based() {
+            INLINE_FLUSH_SLICE_BYTES
+        } else {
+            usize::MAX
+        };
         let mut entry_ids = Vec::with_capacity(view.len());
         let mut stored_rows = 0_i64;
         let mut batches = Vec::new();
+        let mut entries = Vec::with_capacity(view.len());
+        let mut taken_bytes = 0_usize;
+        // The entries of one write share its sequence number, and a capture
+        // takes a write whole. The view holds them in sequence order.
+        let mut last_taken = None;
         for entry in view.iter() {
+            let sequence = entry.envelope.sequence_number;
+            taken_bytes = taken_bytes.saturating_add(inline_entry_bytes(
+                &entry.batches,
+                &entry.envelope,
+                &entry.statistics,
+            ));
+            if taken_bytes > limit && last_taken.is_some_and(|taken| taken != sequence) {
+                break;
+            }
+            last_taken = Some(sequence);
+            entries.push(Arc::clone(entry));
             entry_ids.push(entry.envelope.inlined_id.clone());
             stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
             batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
@@ -57157,8 +58560,8 @@ impl CayenneTableProvider {
                 .collect(),
             tombstone_bytes,
             structural_epoch,
-            partial: false,
-            _entries: (*view).clone(),
+            partial: entries.len() < view.len(),
+            _entries: entries,
         })
     }
 
@@ -57175,18 +58578,19 @@ impl CayenneTableProvider {
     /// `None` when the flush captures the view: on a primary-key table, whose
     /// tombstones span entries; when a cached view is current, or is brought
     /// current by decoding only the entries appended since it was built, so
-    /// it costs little more to hold; and while a write holds back entries it
-    /// replaced.
+    /// it costs little more to hold, unless `view_refused` says the pool has no
+    /// room for that; and while a write holds back entries it replaced.
     async fn capture_inline_flush_slice(
         &self,
         structural_epoch: u64,
+        view_refused: bool,
     ) -> Result<Option<InlineFlushCapture>> {
         let view_extends = {
             let cached = self.inlined_cache.load();
             cached.generation != u64::MAX && cached.structural_epoch == structural_epoch
         };
         if !self.pk_deletion_strategy.is_position_based()
-            || view_extends
+            || (view_extends && !view_refused)
             || !self.inlined_entries_awaiting_publish.lock().is_empty()
         {
             return Ok(None);
@@ -57309,14 +58713,13 @@ impl CayenneTableProvider {
         // a flush that read the view does. Readers then serve these rows until
         // the flush publishes its file, even if it stops after its commit.
         if !partial {
-            self.inlined_cache
-                .store(Arc::new(Self::assemble_inlined_cache(
-                    generation,
-                    structural_epoch,
-                    watermark,
-                    tombstone_delta_seq,
-                    view,
-                )));
+            self.store_inlined_cache(&Arc::new(Self::assemble_inlined_cache(
+                generation,
+                structural_epoch,
+                watermark,
+                tombstone_delta_seq,
+                view,
+            )));
         }
         Ok(Some(InlineFlushCapture {
             batches,
@@ -57336,8 +58739,10 @@ impl CayenneTableProvider {
     /// waits for its record's commit publishes first. Every change other than
     /// an append advances the inline structural epoch when it publishes.
     ///
-    /// A file written at its final key must also still target the current
-    /// snapshot: a compaction that ran while it encoded moved the table on.
+    /// A file written at its final key must also be one the current snapshot
+    /// takes ([`Self::inline_flush_file_commits_into`]): a replacement of the
+    /// snapshot it was written into, other than a rewrite the flush follows,
+    /// moved the table on.
     async fn inline_flush_capture_still_holds(
         &self,
         capture: &InlineFlushCapture,
@@ -57349,10 +58754,10 @@ impl CayenneTableProvider {
             StagedInlineFlushFile::Staged {
                 staging_snapshot_id,
                 ..
-            } => self
-                .uncommitted_files
-                .final_key_directory(staging_snapshot_id)
-                .is_some_and(|directory| directory != self.get_current_snapshot_id()),
+            } => !self.inline_flush_file_commits_into(
+                staging_snapshot_id,
+                &self.get_current_snapshot_id(),
+            ),
             StagedInlineFlushFile::ProtectedSnapshot { .. } => false,
         };
         Ok(
@@ -57360,6 +58765,27 @@ impl CayenneTableProvider {
                 && !self.inline_changes_unpublished()
                 && !target_moved,
         )
+    }
+
+    /// Whether the file the flush `staging_snapshot_id` staged may be committed
+    /// into `target_snapshot_id`, the current snapshot. A file staged under
+    /// `_staging/` is moved into whichever snapshot is current. One written at
+    /// its final key commits into the snapshot it was written into, or into one
+    /// a compaction rewrite published in that snapshot's place while the flush
+    /// encoded ([`Self::final_key_write_may_follow`]): the rewrite kept every
+    /// row of the snapshot and none of the inline rows, so the file's rows are
+    /// in the table exactly once either way.
+    fn inline_flush_file_commits_into(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> bool {
+        self.uncommitted_files
+            .final_key_directory(staging_snapshot_id)
+            .is_none_or(|directory| {
+                directory == target_snapshot_id
+                    || self.final_key_write_may_follow(staging_snapshot_id, target_snapshot_id)
+            })
     }
 
     /// Step 2 of [`Self::flush_inline_corpus`]: encode the captured rows into a
@@ -57384,12 +58810,25 @@ impl CayenneTableProvider {
         );
         let ctx = self.create_session_context();
         let target_partitions = ctx.state().config().target_partitions();
-        let mem_exec = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-            std::slice::from_ref(&capture.batches),
+        // Whole batches: a memory scan hands them on in slices, and a sort charges
+        // each slice for the memory of the batch it is cut from.
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
             self.table_schema(),
-            None,
-        )?;
-        let stream = datafusion_physical_plan::execute_stream(mem_exec, ctx.task_ctx())?;
+            futures::stream::iter(capture.batches.clone()).map(Ok),
+        ));
+        // The sort charges each batch on its own, so an allocation two entries
+        // share counts for both, unlike in the size of the write.
+        let sort_input_bytes = capture
+            .batches
+            .iter()
+            .map(|batch| {
+                datafusion::physical_plan::spill::get_record_batch_memory_size(batch) as u64
+            })
+            .sum();
+        let write_policy = super::delta_encoding::WritePolicy {
+            sort_input_bytes: Some(sort_input_bytes),
+            ..super::delta_encoding::WritePolicy::DELTA
+        };
         let target_size_bytes = self.context.target_file_size_bytes();
 
         if !self.pk_deletion_strategy.is_position_based() {
@@ -57408,7 +58847,7 @@ impl CayenneTableProvider {
                         &snapshot_id,
                         target_partitions,
                         estimated_bytes,
-                        super::delta_encoding::WritePolicy::DELTA,
+                        write_policy,
                     )
                     .await?;
                 // The files must be durable before the commit that makes them
@@ -57437,13 +58876,19 @@ impl CayenneTableProvider {
         // with no commit naming it, either way invisible to scans.
         let staging_snapshot_id = Self::new_staging_snapshot_id();
         let registration = InlineFlushStagingRegistration::register(self, &staging_snapshot_id);
-        // Pinned to the snapshot it writes into, whose compaction waits for it;
-        // its publish refuses a snapshot that was replaced meanwhile. The
-        // registration ends the write however the flush ends.
+        // Its publish reads the current snapshot when it applies, so on a table
+        // whose appends may ([`Self::appends_follow_rewrites`]) the write follows
+        // a rewrite of the snapshot it writes into: a compaction that commits
+        // while the file encodes neither yields to the flush nor costs it its
+        // file, and the flush publishes into the compaction's snapshot. On any
+        // other table it is pinned to the snapshot it writes into, whose
+        // compaction yields to it. Either way its publish refuses a snapshot
+        // replaced by anything but such a rewrite. The registration ends the
+        // write however the flush ends.
         let (_, final_key_write) = self
             .begin_append_into_current_snapshot(
                 &staging_snapshot_id,
-                super::uncommitted_files::FinalKeyTarget::Pinned,
+                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
             )
             .await;
         let final_key = final_key_write
@@ -57466,7 +58911,7 @@ impl CayenneTableProvider {
                     &staging_snapshot_id,
                     target_partitions,
                     estimated_bytes,
-                    super::delta_encoding::WritePolicy::DELTA,
+                    write_policy,
                 )
                 .await?;
             #[cfg(test)]
@@ -57624,7 +59069,7 @@ impl CayenneTableProvider {
             let manifest_files = self
                 .new_protected_snapshot_manifest(snapshot_id, sequence_number)
                 .await?;
-            let full_text_run = self
+            let full_text_runs = self
                 .stage_full_text_run(
                     snapshot_id,
                     snapshot_id,
@@ -57642,7 +59087,7 @@ impl CayenneTableProvider {
             });
             commit.insert_records = insert_records;
             commit.manifest_files = manifest_files;
-            commit.full_text_run = full_text_run;
+            commit.full_text_runs = full_text_runs;
             commit.lookup_runs = lookup_runs;
             self.catalog.commit_mem_tier_durable(commit).await?;
             self.catalog.commit_pending_for(&table_id).await?;
@@ -57775,11 +59220,10 @@ impl CayenneTableProvider {
         // the fence orders this publish with every other one.
         let fence = self.listing_fence.write().await;
         if self.get_current_snapshot_id() != target_snapshot_id
-            || final_key_directory
-                .as_ref()
-                .is_some_and(|directory| *directory != target_snapshot_id)
+            || !self.inline_flush_file_commits_into(staging_snapshot_id, &target_snapshot_id)
         {
-            // The snapshot the file was staged for is no longer current; the
+            // The snapshot the file was staged for is no longer current, and no
+            // rewrite the flush follows put the current one in its place; the
             // corpus is unchanged, and the next flush writes it again.
             self.discard_inline_flush_staging(staging_snapshot_id).await;
             return Err(Error::WriteConflict {
@@ -57789,7 +59233,7 @@ impl CayenneTableProvider {
 
         // The run over those files is uploaded before the publication begins, so
         // a failed upload leaves nothing to settle.
-        let full_text_run = self
+        let full_text_runs = self
             .stage_full_text_run(staging_snapshot_id, &target_snapshot_id, &final_key_files)
             .await?;
         let publication = InlineFlushPublication::begin(self);
@@ -57808,7 +59252,7 @@ impl CayenneTableProvider {
                 Err(error) => Err(error),
                 Ok(manifest_files) => {
                     commit.manifest_files = manifest_files;
-                    commit.full_text_run = full_text_run;
+                    commit.full_text_runs = full_text_runs;
                     commit.lookup_runs = lookup_runs;
                     let (buffered, after) = crate::catalog::with_same_record_commits(async {
                         self.catalog.commit_mem_tier_durable(commit).await?;
@@ -58160,7 +59604,7 @@ impl CayenneTableProvider {
             && carried.from_structural_epoch == previous_epoch
             && carried.extended.from_generation == previous_generation
         {
-            self.inlined_cache.store(Arc::new(carried.extended.cache));
+            self.store_inlined_cache(&Arc::new(carried.extended.cache));
         }
         drop(deltas);
     }
@@ -58172,12 +59616,15 @@ impl CayenneTableProvider {
     ///
     /// The full rebuild reads the entries left in the metastore up to the
     /// watermark and filters them against the tombstones left. The current
-    /// cache holds exactly the entries up to the watermark when it is current
-    /// (its generation, structural epoch and watermark are the live ones, and
-    /// no tombstone removal or held-back replacement is pending), and with no
-    /// tombstone in the capture and no primary key, filtering keeps every row
-    /// of an entry the flush left. So that cache without the removed entries is
-    /// the rebuild's view.
+    /// cache holds exactly the entries up to its own watermark when only
+    /// appends published since it was built (its structural epoch is the live
+    /// one, and no tombstone removal or held-back replacement is pending), and
+    /// with no tombstone in the capture and no primary key, filtering keeps
+    /// every row of an entry the flush left. So that cache without the removed
+    /// entries is the rebuild's view up to that watermark. One that is behind
+    /// the live watermark keeps its own and its generation, which no reader
+    /// takes as current: the next read adds the entries above it that the
+    /// catalog still holds ([`Self::extend_inlined_cache_delta`]).
     ///
     /// Called under the flush's listing fence, before its structural bump,
     /// holding the tombstone removal queue (`deltas`), once no publish holds
@@ -58193,16 +59640,15 @@ impl CayenneTableProvider {
         let generation = self.inlined_generation.load(Ordering::Acquire);
         let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
         let base = self.inlined_cache.load_full();
-        if base.generation != generation
-            || base.structural_epoch != structural_epoch
-            || base.materialized_through_sequence
-                != self.published_inlined_seq.load(Ordering::Acquire)
-        {
+        if base.generation == u64::MAX || base.structural_epoch != structural_epoch {
             return None;
         }
         if deltas.seq != base.tombstone_delta_seq || deltas.over_cap() {
             return None;
         }
+        let current = base.generation == generation
+            && base.materialized_through_sequence
+                == self.published_inlined_seq.load(Ordering::Acquire);
         let removed: HashSet<&str> = capture.entry_ids.iter().map(String::as_str).collect();
         let view: Vec<Arc<InlinedViewEntry>> = base
             .view
@@ -58215,7 +59661,11 @@ impl CayenneTableProvider {
             extended: ExtendedInlinedCache {
                 from_generation: generation,
                 cache: Self::assemble_inlined_cache(
-                    generation.saturating_add(1),
+                    if current {
+                        generation.saturating_add(1)
+                    } else {
+                        base.generation.min(generation.saturating_sub(1))
+                    },
                     structural_epoch.saturating_add(1),
                     base.materialized_through_sequence,
                     base.tombstone_delta_seq,
@@ -58282,8 +59732,40 @@ impl CayenneTableProvider {
         self.bump_inlined_structural_epoch();
     }
 
-    /// Whether the in-process row count alone proves the inline corpus under
-    /// every memtable-pressure threshold. The derivation is at the call in
+    /// Whether the decoded inline rows fill [`INLINE_VIEW_POOL_PART`] of the
+    /// query memory pool: as the current view holds them, or, while there is
+    /// none, as many bytes for each row as the appends since the open had.
+    fn inline_rows_fill_their_pool_part(&self) -> bool {
+        let limit = self.context.runtime_env().memory_pool.memory_limit();
+        let datafusion::execution::memory_pool::MemoryLimit::Finite(limit) = limit else {
+            return false;
+        };
+        if !self.pk_deletion_strategy.is_position_based() {
+            return false;
+        }
+        let cached = self.inlined_cache.load();
+        let bytes = if cached.generation == self.inlined_generation.load(Ordering::Acquire) {
+            cached.view.iter().map(|entry| entry.memory.size()).sum()
+        } else {
+            let (rows, bytes) = &*self.inline_appended;
+            let waiting = u128::try_from(self.cached_inlined_row_count()).unwrap_or(0);
+            let bytes = waiting * u128::from(bytes.load(Ordering::Relaxed))
+                / u128::from(rows.load(Ordering::Relaxed).max(1));
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        };
+        bytes >= (limit / INLINE_VIEW_POOL_PART).max(1)
+    }
+
+    /// Count an inline append of `rows` rows whose Arrow IPC stream is
+    /// `ipc_len` bytes long.
+    pub(crate) fn count_inline_append(&self, rows: u64, ipc_len: usize) {
+        let (all_rows, all_bytes) = &*self.inline_appended;
+        all_rows.fetch_add(rows, Ordering::Relaxed);
+        all_bytes.fetch_add(ipc_len as u64, Ordering::Relaxed);
+    }
+
+    /// Whether the in-process row count and the decoded rows' size prove the inline
+    /// corpus under every memtable-pressure threshold. The derivation is at the call in
     /// [`Self::checkpoint_inlined_data_if_memtable_pressure_exceeded`].
     fn inline_corpus_provably_under_caps(&self) -> bool {
         let cached_rows = self.inlined_row_count.load(Ordering::Relaxed);
@@ -58296,7 +59778,7 @@ impl CayenneTableProvider {
             self.context.inline_flush_max_rows(),
             self.context.inline_flush_max_segments(),
         );
-        cached_rows < safe_skip_threshold
+        cached_rows < safe_skip_threshold && !self.inline_rows_fill_their_pool_part()
     }
 
     /// Whether a checkpoint pass would flush or reclaim, read without
@@ -58325,13 +59807,21 @@ impl CayenneTableProvider {
             .catalog
             .get_inlined_data_stats(&self.table_metadata.table_id)
             .await?;
-        Ok(inline_memtable_pressure_with_thresholds(
+        Ok(self.inline_flush_due(stats).is_some())
+    }
+
+    /// What makes a flush of an inline tier of size `stats` due.
+    fn inline_flush_due(&self, stats: InlinedDataStats) -> Option<InlineMemtablePressure> {
+        inline_memtable_pressure_with_thresholds(
             stats,
             self.context.inline_flush_max_rows(),
             self.context.inline_flush_max_segments(),
             self.context.inline_flush_max_bytes(),
         )
-        .is_some())
+        .or_else(|| {
+            self.inline_rows_fill_their_pool_part()
+                .then_some(InlineMemtablePressure::MemoryPool)
+        })
     }
 
     /// Flush the inline level-0 memtable when accumulated entries would make reads or
@@ -58417,12 +59907,7 @@ impl CayenneTableProvider {
         self.inlined_tombstone_bytes
             .store(stats.tombstone_metastore_bytes(), Ordering::Relaxed);
 
-        let Some(pressure) = inline_memtable_pressure_with_thresholds(
-            stats,
-            self.context.inline_flush_max_rows(),
-            self.context.inline_flush_max_segments(),
-            self.context.inline_flush_max_bytes(),
-        ) else {
+        let Some(pressure) = self.inline_flush_due(stats) else {
             return Ok(InlineFlushOutcome::default());
         };
 
@@ -63819,68 +65304,78 @@ impl CayenneTableProvider {
                 json_shred::schema_with_json_keys(&proj_schema, None, json_keys)?
             };
 
-            let projected_batches: Vec<RecordBatch> = inlined_batches
-                .into_iter()
-                .map(|batch| {
-                    let projected = if let Some(ref proj) = effective_projection {
-                        batch.project(proj).map_err(|e| {
-                            datafusion_common::DataFusionError::Execution(format!(
-                                "Failed to project inlined batch for table {}: {e}",
-                                self.table_metadata.table_name
-                            ))
-                        })?
-                    } else {
-                        batch.clone()
-                    };
-                    // No-op cheap reschema when the projection has no
-                    // string/binary columns; casts Utf8/Binary -> view otherwise.
-                    let projected = arrow_tools::record_batch::try_cast_to(
-                        projected,
-                        Arc::clone(&proj_schema),
-                    )
-                    .map_err(|e| {
+            let project = |rows: &RecordBatch| -> datafusion_common::Result<RecordBatch> {
+                let projected = if let Some(ref proj) = effective_projection {
+                    rows.project(proj).map_err(|e| {
+                        datafusion_common::DataFusionError::Execution(format!(
+                            "Failed to project inlined batch for table {}: {e}",
+                            self.table_metadata.table_name
+                        ))
+                    })?
+                } else {
+                    rows.clone()
+                };
+                // No-op cheap reschema when the projection has no
+                // string/binary columns; casts Utf8/Binary -> view otherwise.
+                arrow_tools::record_batch::try_cast_to(projected, Arc::clone(&proj_schema)).map_err(
+                    |e| {
                         datafusion_common::DataFusionError::Execution(format!(
                             "Failed to cast inlined batch to view read schema for table {}: {e}",
                             self.table_metadata.table_name
                         ))
-                    })?;
-                    if json_keys.is_empty() {
-                        return Ok(projected);
-                    }
-                    json_shred::with_json_key_columns(&batch, &projected, json_keys, &output_schema)
-                })
-                .collect::<datafusion_common::Result<Vec<_>>>()?;
-
-            if projected_batches.is_empty() {
-                None
+                    },
+                )
+            };
+            // Fan the inline corpus across cores (same rationale as the
+            // mem-tier branch): a single-partition MemorySource pins the scan
+            // to one core, and the round-robin repartition in `scan()` is
+            // gated off whenever scan filters are present. One partition for a
+            // selective scan; see `memory_branch_partitions`.
+            let inline_exec: Arc<dyn ExecutionPlan> = if json_keys.is_empty() {
+                let batches = inlined_batches
+                    .iter()
+                    .map(|visible| project(&visible.rows))
+                    .collect::<datafusion_common::Result<Vec<_>>>()?;
+                datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                    &Self::partition_memory_batches(batches, memory_branch_partitions),
+                    output_schema,
+                    None,
+                )?
             } else {
-                // Fan the inline corpus across cores (same rationale as the
-                // mem-tier branch): a single-partition MemorySource pins the scan
-                // to one core, and the round-robin repartition in `scan()` is
-                // gated off whenever scan filters are present.
-                let inline_partitions = Self::partition_memory_batches(
-                    projected_batches,
-                    // One partition for a selective scan; see
-                    // `memory_branch_partitions`.
+                let batches = inlined_batches
+                    .into_iter()
+                    .map(|visible| {
+                        let projected = project(&visible.rows)?;
+                        let (rows, selected) = match visible.selected_from {
+                            Some((whole, selected)) => (whole, Some(selected)),
+                            None => (visible.rows, None),
+                        };
+                        Ok(JsonKeyRows {
+                            projected,
+                            rows,
+                            visible: selected,
+                            kept: Some(visible.json_keys),
+                        })
+                    })
+                    .collect::<datafusion_common::Result<Vec<_>>>()?;
+                Self::json_key_rows_exec(
+                    batches,
                     memory_branch_partitions,
-                );
-                let inline_exec: Arc<dyn ExecutionPlan> =
-                    datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-                        &inline_partitions,
-                        output_schema,
-                        None,
-                    )?;
-                // Pre-filter the inline branch with the query's scan filters so
-                // the post-scan FilterExec can be pushed away (this MemoryExec
-                // does not support filter pushdown on its own). The user filters
-                // are evaluated by a real FilterExec, so every returned inline
-                // row matches the predicate — correct under active inline CDC.
-                Some(self.wrap_memory_branch_with_scan_filters(
-                    inline_exec,
-                    filters,
-                    state.execution_props(),
-                ))
-            }
+                    json_keys,
+                    output_schema,
+                )
+            };
+            // Pre-filter the inline branch with the query's scan filters so
+            // the post-scan FilterExec can be pushed away (this MemoryExec
+            // does not support filter pushdown on its own). The user filters
+            // are evaluated by a real FilterExec, so every returned inline
+            // row matches the predicate — correct under active inline CDC.
+            Some(self.wrap_memory_branch_with_scan_filters(
+                inline_exec,
+                filters,
+                state.execution_props(),
+                is_pk_selective_scan,
+            ))
         };
 
         // Build a MemoryExec for the in-memory CDC tier from the view's precomputed
@@ -63911,6 +65406,7 @@ impl CayenneTableProvider {
                     mem_exec,
                     filters,
                     state.execution_props(),
+                    is_pk_selective_scan,
                 )
             });
         if lookup_index_explain.is_none() {
@@ -64065,7 +65561,7 @@ impl CayenneTableProvider {
             self.last_query_ns
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
-        let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
+        let scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view
         // captured on that fence may hold state the catalog no longer has.
@@ -64472,7 +65968,7 @@ impl TableProvider for CayenneTableProvider {
 
     async fn delete_from(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         self.ensure_writes_allowed()?;
@@ -64511,10 +66007,19 @@ impl TableProvider for CayenneTableProvider {
         // `InlineAwareDeletionSink::delete_from` rather than done here — a plan is
         // built and executed as two steps, and an apply landing between them was
         // invisible to sources frozen at build (#13828). See [`DeletionSinkSource`].
+        let source = if state
+            .config()
+            .get_extension::<util::session_state::TimeRetentionDelete>()
+            .is_some()
+        {
+            DeletionRequestSource::TimeRetention
+        } else {
+            DeletionRequestSource::User
+        };
         Ok(Arc::new(DeletionExec::new(self.user_delete_sink(
             Arc::new(InlineAwareDeletionSink {
                 table: self.clone_for_write(),
-                file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
+                file_sink: DeletionSinkSource::BuildAtExecution(source),
                 filters,
             }),
         ))))
@@ -64883,6 +66388,14 @@ impl InlineAppendSlot {
     }
 }
 
+/// Which rows of a batch of inline rows the table's deletes leave.
+enum InlinedRowsLeft {
+    All,
+    NoRows,
+    /// The rows this selects, which are neither all of them nor none.
+    Only(BooleanArray),
+}
+
 /// The inline cache an append's publish judged it may extend with the
 /// append's own entry ([`CayenneTableProvider::inline_cache_extension_point`]):
 /// `base`, current at `from_generation` and the live `schema`, plus the
@@ -65156,6 +66669,15 @@ impl UnpublishedScopes {
             .all(|scope| self.sealed.contains(scope))
     }
 
+    /// Whether every scope with an inline write not yet published writes no
+    /// more.
+    fn publishers_sealed(&self) -> bool {
+        self.by_scope
+            .iter()
+            .filter(|(_, own)| own.publishes > 0)
+            .all(|(scope, _)| self.sealed.contains(scope))
+    }
+
     /// Whether `scope` has a change not yet published.
     fn holds(&self, scope: u64) -> bool {
         self.by_scope.contains_key(&scope)
@@ -65198,6 +66720,40 @@ impl Default for PublishOrder {
             ended: tokio::sync::watch::Sender::new((0, std::collections::BTreeSet::new())),
         }
     }
+}
+
+/// An inline entry a committed record added, for a caller that publishes it
+/// under fences it holds
+/// ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
+pub(crate) struct RecordedInlineAppend {
+    rows: usize,
+    sequence: i64,
+    /// Registered from when the entry was recorded until its publish.
+    slot: InlineAppendSlot,
+    /// The batches the entry stores.
+    batches: Vec<RecordBatch>,
+    /// The readers' view of the entry, being built, when the inline cache
+    /// may take it at the publish.
+    view: Option<tokio::sync::oneshot::Receiver<Option<DecodedInlinedEntry>>>,
+}
+
+impl RecordedInlineAppend {
+    /// The sequence the entry was recorded at.
+    pub(crate) fn sequence(&self) -> i64 {
+        self.sequence
+    }
+}
+
+/// The insert a publish of inline entries prepared for the maintained
+/// aggregates ([`CayenneTableProvider::feed_published_inline_appends`]).
+#[must_use = "the maintained aggregates expect the insert this publish prepared"]
+pub(crate) struct PublishedInlineAppends(Option<PendingMaintainedAggregateInsert>);
+
+/// A write's turn to publish its inline entries, once every earlier turn has
+/// ended ([`CayenneTableProvider::inline_publish_turn_under_write_lock`]); ends
+/// when dropped.
+pub(crate) struct InlinePublishTurn {
+    _turn: PublishTurn,
 }
 
 /// One write's turn to publish; ends when dropped, published or abandoned, so
@@ -65340,12 +66896,7 @@ enum InlinedViewFor {
 pub(crate) enum DeletionRequestSource {
     User,
     Cdc,
-}
-
-impl DeletionRequestSource {
-    fn requires_exact_count(self) -> bool {
-        matches!(self, Self::User)
-    }
+    TimeRetention,
 }
 
 impl CayenneTableProvider {
@@ -65591,7 +67142,7 @@ impl CayenneTableProvider {
         .with_scan_input_version(Arc::clone(&self.scan_input_version))
         .with_capture_locks(capture_locks)
         .with_owner(self.clone_for_write())
-        .with_exact_count(source.requires_exact_count())
+        .with_request_source(source)
         .with_committed_files(committed_files.then(|| Arc::clone(&self.current_snapshot_id)));
 
         Ok(sink)
@@ -65825,9 +67376,7 @@ impl CayenneTableProvider {
 
         // Only use file-based path when the filter is a retention-pattern delete
         // on the configured retention column: `col < threshold`.
-        let is_retention_filter = filters.len() == 1
-            && super::retention::extract_retention_column_and_threshold(&filters[0])
-                .is_ok_and(|(col, op, _)| col == builder.column_name() && op == Operator::Lt);
+        let is_retention_filter = self.time_retention_cutoff(filters).is_some();
 
         if !is_retention_filter {
             tracing::debug!(
@@ -68811,6 +70360,16 @@ mod tests {
         assert_eq!(after.int64_pk.get(&4), Some(&300));
         assert!(!after.int64_pk.contains_key(&1), "drained deltas are gone");
         assert!(!after.int64_pk.contains_key(&3));
+    }
+
+    #[test]
+    fn subset_rewrite_row_count_mismatch_names_every_count() {
+        assert_eq!(
+            subset_rewrite_row_count_mismatch(90, 100, 6, 3),
+            "A compaction wrote 90 rows from files the catalog records as holding 100, less 6 \
+             position-deleted and 3 key-deleted rows, so it was not committed and the table is \
+             unchanged"
+        );
     }
 
     #[test]
@@ -83870,6 +85429,51 @@ mod tests {
             session_partitions, cores,
             "the writer session bounds the shards the sink builds"
         );
+    }
+
+    #[tokio::test]
+    async fn cayenne_maintenance_sessions_use_the_runtime_spill_settings() {
+        use datafusion::config::SpillCompression;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        let (mut provider, _temp_dir) = create_cayenne_table_with_config(
+            "spill_settings",
+            schema,
+            VortexConfig::default(),
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+        // The accelerator supplies the running engine's context on every open.
+        provider.context = CayenneContext::new(
+            &VortexConfig {
+                spill_compression: SpillCompression::Zstd,
+                ..provider.table_metadata.vortex_config.clone()
+            },
+            ctx.runtime_env(),
+            "spill_settings",
+        );
+        let writer = provider
+            .compaction_session_context(
+                crate::provider::compaction_writer::CompactionWriterConfig::for_ebs_tier(),
+                256 * 1024 * 1024,
+            )
+            .expect("custom compaction writer");
+        assert!(Arc::ptr_eq(
+            &writer.runtime_env().disk_manager,
+            &ctx.runtime_env().disk_manager
+        ));
+        for session in [
+            provider.create_session_context(),
+            provider.create_compaction_session_context(),
+            writer,
+        ] {
+            assert_eq!(
+                session.state().config().spill_compression(),
+                SpillCompression::Zstd
+            );
+        }
     }
 
     #[tokio::test]
@@ -101532,6 +103136,219 @@ mod tests {
         );
     }
 
+    /// While a change batch is partly visible, a scan the batch may be waiting
+    /// for reads the table as it is instead of waiting: one that holds
+    /// `write_lock`, and the maintained-aggregate rebuild a checkpoint runs to
+    /// make room for the batch. The view either captures is not reused.
+    #[tokio::test]
+    async fn scans_a_partly_visible_batch_may_wait_for_do_not_wait_for_it() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_maintained_aggregates(
+            "partly_visible_batch",
+            ctx.runtime_env(),
+            vec![id_count_sum_spec()],
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(schema, &[7], &[10])).await;
+
+        let partly_visible = provider.show_batch_whole(None).await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(schema, &[8], &[20])).await;
+        let limit = std::time::Duration::from_secs(15);
+        let write_guard = Arc::new(provider.write_lock_arc().lock_owned().await);
+        let under_the_lock =
+            crate::provider::write_lock_held::scope(write_guard, scan_id_values(&provider));
+        assert_eq!(
+            tokio::time::timeout(limit, under_the_lock)
+                .await
+                .expect("a scan under write_lock does not wait for the batch"),
+            vec![(7, 10), (8, 20)]
+        );
+        tokio::time::timeout(
+            limit,
+            provider.rebuild_maintained_aggregates_from_visible_state(),
+        )
+        .await
+        .expect("the rebuild does not wait for the batch")
+        .expect("rebuild");
+        let published = provider.scan_view_cache.latest_complete.load_full();
+        assert!(
+            published.is_none_or(|published| published.view.raw.whole_batches),
+            "a view captured while the batch was partly visible is not published"
+        );
+        drop(partly_visible);
+        assert_eq!(scan_id_values(&provider).await, vec![(7, 10), (8, 20)]);
+        assert!(
+            provider
+                .scan_view_cache
+                .latest_complete
+                .load_full()
+                .is_some(),
+            "a view captured afterwards is"
+        );
+    }
+
+    /// While a change batch is partly visible, queries read the table from
+    /// before it at once, and a user's write that is acknowledged meanwhile
+    /// makes them wait for the whole batch instead of missing it, unless they
+    /// may read a view of that age.
+    #[tokio::test]
+    async fn queries_read_the_table_from_before_a_partly_visible_batch() {
+        let lagged = ScanViewReuse::WithinLag(std::time::Duration::from_secs(600));
+        for reuse in [
+            ScanViewReuse::WithinLag(std::time::Duration::ZERO),
+            ScanViewReuse::UntilInvalidated,
+            lagged,
+        ] {
+            let ctx = SessionContext::new();
+            let (mut provider, _catalog, _tmp) =
+                create_append_only_table("before_batch", ctx.runtime_env()).await;
+            provider.scan_view_reuse = reuse;
+            let schema = Arc::clone(&provider.table_metadata.schema);
+            assert!(
+                provider.capture_before_batch().await.is_none(),
+                "nobody queries the table yet"
+            );
+            insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[7], &[10])).await;
+            assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+
+            let permit = provider.admit_write().expect("admit the batch");
+            let before = provider.capture_before_batch().await;
+            assert!(before.is_some(), "the table was just queried");
+            let shown = provider.show_batch_whole(before).await;
+            permit
+                .within(insert_batch(
+                    &provider,
+                    id_value_batch(Arc::clone(&schema), &[8], &[20]),
+                ))
+                .await;
+            let limit = std::time::Duration::from_secs(15);
+            for _ in 0..2 {
+                assert_eq!(
+                    tokio::time::timeout(limit, scan_id_values(&provider))
+                        .await
+                        .expect("a query does not wait for the batch"),
+                    vec![(7, 10)],
+                    "{reuse:?}"
+                );
+            }
+
+            insert_batch(&provider, id_value_batch(schema, &[9], &[30])).await;
+            if reuse == lagged {
+                assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+                provider.scan_view_cache.latest_complete.store(None);
+                assert_eq!(
+                    tokio::time::timeout(limit, scan_id_values(&provider))
+                        .await
+                        .expect("what the batch captured is not too old for this query"),
+                    vec![(7, 10)]
+                );
+            }
+            // What a transaction or a read of its own writes asks for.
+            let current = SessionContext::new_with_config(
+                util::session_state::session_config().with_extension(Arc::new(CurrentScanView)),
+            );
+            let state = if reuse == lagged { &current } else { &ctx }.state();
+            let mut waiting = std::pin::pin!(provider.scan(&state, None, &[], None));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(300), waiting.as_mut())
+                    .await
+                    .is_err(),
+                "{reuse:?}: a query after a user's write waits for the batch"
+            );
+            drop(shown);
+            let plan = waiting.await.expect("scan");
+            let rows = collect(plan, ctx.task_ctx()).await.expect("collect");
+            assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        }
+    }
+
+    /// What a change batch captures for the queries that arrive meanwhile holds
+    /// every write acknowledged before it, also when queries reuse older views,
+    /// and is not read once a structural change can have removed its files.
+    #[tokio::test]
+    async fn the_table_from_before_a_batch_is_current_and_not_read_without_its_files() {
+        let ctx = SessionContext::new();
+        let (mut provider, _catalog, _tmp) =
+            create_append_only_table("captured_before", ctx.runtime_env()).await;
+        provider.scan_view_reuse = ScanViewReuse::WithinLag(std::time::Duration::from_secs(600));
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[7], &[10])).await;
+        assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+        insert_batch(&provider, id_value_batch(schema, &[8], &[20])).await;
+
+        let before = provider.capture_before_batch().await.expect("captured");
+        assert_eq!(
+            before.order,
+            provider.scan_input_version.load(Ordering::Acquire),
+            "the capture holds the acknowledged write the reused view misses"
+        );
+        let shown = provider.show_batch_whole(Some(before)).await;
+        let current = SessionContext::new_with_config(
+            util::session_state::session_config().with_extension(Arc::new(CurrentScanView)),
+        );
+        let state = current.state();
+        let building = Arc::clone(&provider.scan_view_cache.build_lock)
+            .lock_owned()
+            .await;
+        let mut waiting = std::pin::pin!(provider.scan(&state, None, &[], None));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(provider.structural_version.begin_mutation());
+        drop(building);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), waiting.as_mut())
+                .await
+                .is_err(),
+            "the query waits for the batch instead of reading files that can be gone"
+        );
+        drop(shown);
+        let plan = waiting.await.expect("scan");
+        let rows = collect(plan, ctx.task_ctx()).await.expect("collect");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    }
+
+    /// A query waits for a partly visible batch only so long, and is let go as
+    /// soon as the batch is dropped, finished or not.
+    #[tokio::test]
+    async fn a_query_waits_for_a_stalled_batch_only_so_long() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_append_only_table("stalled_batch", ctx.runtime_env()).await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(&provider, id_value_batch(schema, &[7], &[10])).await;
+
+        let stalled = provider.show_batch_whole(None).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let error = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect_err("the query must not read part of the batch");
+        assert_eq!(started.elapsed().as_secs(), 30);
+        tokio::time::resume();
+        assert!(
+            error.to_string().contains(
+                "Failed to query table stalled_batch: a batch of source changes has been partly \
+                 applied for more than 30 s"
+            ),
+            "{error}"
+        );
+
+        let state = ctx.state();
+        let mut waiting = std::pin::pin!(provider.scan(&state, None, &[], None));
+        assert!(
+            futures::poll!(waiting.as_mut()).is_pending(),
+            "the query waits for the batch"
+        );
+        drop(stalled);
+        tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
+            .await
+            .expect("a dropped batch lets the query go")
+            .expect("scan");
+        assert_eq!(scan_id_values(&provider).await, vec![(7, 10)]);
+    }
+
     /// `write_cdc_pipelined` stages a `CurrentSnapshot` append and `finish`
     /// takes `write_lock` in `lock_current_snapshot_for_apply`. An outer hold
     /// (autocommit `UPDATE`) must reuse that lock via `acquire_or_share`.
@@ -115839,6 +117656,7 @@ mod tests {
     mod grouped_inline_checkpoint;
     mod grouped_write_publish;
     mod inline_backlog_drain;
+    mod inline_json_keys;
     mod layered_upsert_state;
     mod ndv_publish;
     mod object_native_append_during_compaction;
@@ -115862,4 +117680,106 @@ mod tests {
     mod staged_publish_drain;
     mod update_visibility;
     mod warm_tier_uncommitted_files;
+
+    /// A query is cancelled just after the scan-view build it waits for finished. The
+    /// task that drives the build started waiting during the query's last poll, and it
+    /// holds the table's build admission until it is woken, so later queries, refreshes,
+    /// compactions and, behind a compaction, writes depend on that wake-up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_cancelled_query_does_not_strand_the_scan_view_build_it_shares() {
+        use std::sync::mpsc::channel;
+        use std::task::Poll;
+
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_append_only_table("cancelled_scan_view", ctx.runtime_env()).await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let schema = provider.table_schema();
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish writing seed rows");
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let query_polled = Arc::clone(&polled);
+        *provider.test_scan_view_build_wait_hook.lock() = Some(Box::new(move |build| {
+            let runtime = tokio::runtime::Handle::current();
+            // The runtime's only worker stays busy, so the driver, which is spawned next,
+            // does not run before `release`.
+            let (busy, is_busy) = channel();
+            let (release, released) = channel::<()>();
+            runtime.spawn(async move {
+                let _ = busy.send(());
+                let _ = released.recv();
+            });
+            is_busy.recv().expect("the worker is busy");
+            let mut build = Some(build);
+            let mut result = None;
+            Box::pin(futures::future::poll_fn(move |cx| {
+                let Some(build) = build.take() else {
+                    return Poll::Ready(result.take().expect("polled once after the build"));
+                };
+                // The build finishes and wakes its waiters while the query polls it, and the
+                // driver starts waiting before that poll returns.
+                result = Some(futures::executor::block_on(build));
+                cx.waker().wake_by_ref();
+                let _ = release.send(());
+                let (ran, has_run) = channel();
+                runtime.spawn(async move {
+                    let _ = ran.send(());
+                });
+                has_run.recv().expect("the worker ran the driver");
+                query_polled.store(true, Ordering::SeqCst);
+                Poll::Pending
+            }))
+        }));
+        let state = ctx.state();
+        let mut query = provider.scan(&state, None, &[], None);
+        while !polled.load(Ordering::SeqCst) {
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::task::yield_now().await;
+        }
+        drop(query);
+
+        let mut stuck = Vec::new();
+        if tokio::time::timeout(LIMIT, provider.scan(&state, None, &[], None))
+            .await
+            .is_err()
+        {
+            stuck.push("query");
+        }
+        if tokio::time::timeout(LIMIT, provider.prepare_scan_view_for_reads())
+            .await
+            .is_err()
+        {
+            stuck.push("refresh");
+        }
+        let write = insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[3], &[30]));
+        if tokio::time::timeout(LIMIT, write).await.is_err() {
+            stuck.push("write");
+        }
+        let compacted = Arc::clone(&provider);
+        let mut compaction = tokio::spawn(async move { compacted.force_full_compaction().await });
+        match tokio::time::timeout(LIMIT, &mut compaction).await {
+            Ok(done) => assert!(
+                done.expect("compaction joins")
+                    .expect("compaction succeeds"),
+                "the compaction commits"
+            ),
+            Err(_) => stuck.push("compaction"),
+        }
+        let write = insert_batch(&provider, id_value_batch(schema, &[4], &[40]));
+        if tokio::time::timeout(LIMIT, write).await.is_err() {
+            stuck.push("write after a compaction");
+        }
+        assert!(stuck.is_empty(), "{stuck:?} wait forever");
+    }
 }

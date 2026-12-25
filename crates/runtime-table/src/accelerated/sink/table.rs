@@ -238,7 +238,7 @@ impl TableSink {
         &self,
         record_batch_stream: Pin<Box<dyn RecordBatchStream + Send>>,
         overwrite: InsertOp,
-        write: &super::RefreshWrite,
+        state: &datafusion::execution::SessionState,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
         let start = std::time::Instant::now();
         tracing::debug!(
@@ -246,8 +246,6 @@ impl TableSink {
             overwrite
         );
 
-        let ctx = util::session_state::session_context();
-        let state = write.state(&ctx.state());
         let target_schema = self.table_provider.schema();
         warn_on_narrowing_schema_cast(
             &self.dataset_name,
@@ -264,7 +262,7 @@ impl TableSink {
         let plan_start = std::time::Instant::now();
         let insertion_plan = match self
             .table_provider
-            .insert_into(&state, cast_plan, overwrite)
+            .insert_into(state, cast_plan, overwrite)
             .await
         {
             Ok(plan) => {
@@ -365,14 +363,13 @@ impl TableSink {
             .map(Arc::clone)
             .collect();
 
-        finalize_indexes(
+        let finalized = finalize_indexes(
             "TableSink",
             provider_indexes_after
                 .iter()
                 .chain(self.sink_indexes.iter()),
         )
-        .await
-        .map_err(retry_from_df_error)?;
+        .await;
 
         super::prepare_tables_for_reads(&providers_after_write).await;
 
@@ -381,7 +378,7 @@ impl TableSink {
             start.elapsed().as_secs_f64(),
             collect_start.elapsed().as_secs_f64()
         );
-        Ok(())
+        finalized.map_err(|error| super::after_commit(retry_from_df_error(error), overwrite))
     }
 }
 
@@ -477,9 +474,13 @@ mod tests {
             ("overwrite", InsertOp::Overwrite, vec![1, 2, 3]),
             ("append", InsertOp::Append, vec![4, 5]),
         ] {
-            sink.insert_into(stream(ids), op, &super::super::RefreshWrite::default())
-                .await
-                .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
+            sink.insert_into(
+                stream(ids),
+                op,
+                &util::session_state::session_context().state(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
             assert!(
                 table.scan_view_is_prepared(),
                 "a completed {write} must leave the table's scan view and listing built"
@@ -645,7 +646,7 @@ mod tests {
             sink.insert_into(
                 table.rows(&rows),
                 op,
-                &super::super::RefreshWrite::default(),
+                &util::session_state::session_context().state(),
             )
             .await
             .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
@@ -662,7 +663,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronized_refresh_write_prepares_every_partition_of_a_layered_cayenne_table() {
         let table = LayeredPartitionedCayenne::new().await;
-        let sink = super::super::multi::MultiSink::new(Arc::clone(&table.layered), vec![]);
+        let copy = LayeredPartitionedCayenne::new().await;
+        let (owner, _, _) = crate::accelerated::drain_tests::table().await;
+        let mut sink =
+            super::super::AccelerationSink::new(Arc::clone(&table.layered), "parent".into());
+        sink.add_synchronized_table(
+            crate::accelerated::synchronized_table::SynchronizedTable::from(
+                &owner,
+                Arc::clone(&copy.layered),
+                datafusion::common::TableReference::bare("copy"),
+            ),
+        );
 
         for (write, op, rows, partitions) in [
             (
@@ -681,10 +692,141 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
             assert_eq!(
+                copy.partitions_prepared().await,
+                vec![true; partitions],
+                "copy after {write}"
+            );
+            assert_eq!(
                 table.partitions_prepared().await,
                 vec![true; partitions],
                 "a completed {write} must leave every partition's scan view and listing built"
             );
+        }
+    }
+
+    /// A refresh resumes after the newest row stored, so rows it stored before it
+    /// failed would hide the older ones it had not read (#17495): while it reads,
+    /// and once its source fails, neither the dataset's own Cayenne table nor a
+    /// synchronized one holds any of its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_that_fails_part_way_stores_no_row_in_any_table() {
+        use crate::accelerated::synchronized_table::SynchronizedTable;
+        use arrow::array::{Int64Array, RecordBatch};
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+        use datafusion::error::DataFusionError;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        const PUBLISH_INTERVAL_MS: u64 = 100;
+
+        async fn rows(table: &Arc<dyn TableProvider>) -> usize {
+            util::session_state::session_context()
+                .read_table(Arc::clone(table))
+                .expect("read table")
+                .count()
+                .await
+                .expect("count")
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                dir.path().join("catalog.db").display()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("catalog init");
+        let schema = schema(vec![Field::new("id", DataType::Int64, false)]);
+        let batch = |ids: Vec<i64>| {
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                .expect("batch")
+        };
+
+        let mut tables: Vec<Arc<dyn TableProvider>> = Vec::new();
+        for name in ["events", "events_copy"] {
+            let table: Arc<dyn TableProvider> = Arc::new(
+                CayenneTableProviderBuilder::new(
+                    Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                    util::session_state::session_context().runtime_env(),
+                )
+                .create(CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: dir.path().join(name).to_string_lossy().to_string(),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        stream_publish_interval_ms: PUBLISH_INTERVAL_MS,
+                        ..VortexConfig::default()
+                    },
+                })
+                .await
+                .expect("create table"),
+            );
+            // A stored row: a first load is written whole whoever writes it.
+            TableSink::new(Arc::clone(&table), name.to_string())
+                .insert_into(
+                    Box::pin(RecordBatchStreamAdapter::new(
+                        Arc::clone(&schema),
+                        futures::stream::iter([Ok(batch(vec![100]))]),
+                    )),
+                    InsertOp::Append,
+                    &util::session_state::session_context().state(),
+                )
+                .await
+                .expect("seed");
+            tables.push(table);
+        }
+        let (parent, _, _) = crate::accelerated::drain_tests::table().await;
+        let mut sink =
+            super::super::AccelerationSink::new(Arc::clone(&tables[0]), "events".to_string());
+        sink.add_synchronized_table(SynchronizedTable::from(
+            &parent,
+            Arc::clone(&tables[1]),
+            datafusion::common::TableReference::bare("events_copy"),
+        ));
+
+        let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
+        source.send(Ok(batch(vec![1, 2]))).expect("source open");
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+        ));
+        let write = tokio::spawn(async move {
+            sink.insert_into(
+                input,
+                InsertOp::Append,
+                &super::super::RefreshWrite {
+                    as_one_write: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(PUBLISH_INTERVAL_MS * 10)).await;
+        for table in &tables {
+            assert_eq!(rows(table).await, 1, "no new row while the refresh reads");
+        }
+        source
+            .send(Err(DataFusionError::Execution(
+                "source connection closed".to_string(),
+            )))
+            .expect("source open");
+        let error = write.await.expect("join").expect_err("the source failed");
+        assert!(
+            matches!(
+                &error,
+                RetryError::Transient {
+                    err: crate::accelerated::Error::UnableToGetDataFromConnector { source },
+                    ..
+                } if source.to_string().contains("source connection closed")
+            ),
+            "unexpected refresh error: {error:?}"
+        );
+        for table in &tables {
+            assert_eq!(rows(table).await, 1, "no new row after the refresh failed");
         }
     }
 

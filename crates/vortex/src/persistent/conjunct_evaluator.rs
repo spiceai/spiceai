@@ -41,6 +41,7 @@ use vortex::layout::ArrayFuture;
 use vortex::layout::LayoutReader;
 use vortex::layout::RowSplits;
 use vortex::layout::SplitRange;
+use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::mask::AllOr;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
@@ -53,6 +54,7 @@ use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::persistent::opener::NaturalSplits;
 use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
 use crate::persistent::opener::natural_split_ranges_for_file;
@@ -64,39 +66,52 @@ use crate::persistent::segment_cache::SharedSegmentCache;
 /// A runtime provider registers its cache on this open's copy of the file.
 /// An immutable file can have many concurrent opens with different filters.
 #[derive(Default)]
-pub(super) struct ConjunctCaches(Mutex<Vec<(PhysicalExprRef, ConjunctCache)>>);
+pub(super) struct ConjunctCaches(Mutex<Vec<(PhysicalExprRef, Vec<CachedTerm>)>>);
 
-struct ConjunctCache {
-    known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
-    record: Arc<dyn Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync>,
+/// The rows of an immutable file one term is already evaluated for. All
+/// positions are absolute.
+#[derive(Clone, Debug)]
+pub struct KnownRows {
+    /// The positions evaluated, or `None` when every row of the file is.
+    pub covered: Option<Arc<RoaringTreemap>>,
+    /// The subset that were TRUE.
+    pub matches: Arc<RoaringTreemap>,
+}
+
+/// Receives the file's row count, the number of input rows reused, the newly
+/// evaluated positions and the subset that were TRUE.
+pub type RecordRows = Arc<dyn Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync>;
+
+/// One term of a conjunct whose rows a runtime plan provider keeps (see
+/// [`VortexAccessPlan::cache_conjunct`]).
+pub struct CachedTerm {
+    /// Deterministic, and written against the table schema.
+    pub term: PhysicalExprRef,
+    /// The rows already evaluated, if any.
+    pub known: Option<KnownRows>,
+    /// Called for each successful evaluation. On a hit both sets are empty.
+    /// Neither a skipped split nor a masked row is reported. `None` when the
+    /// provider keeps no rows of this term, which is then evaluated only where
+    /// no other term is known to be TRUE.
+    pub record: Option<RecordRows>,
 }
 
 impl VortexAccessPlan {
-    /// Reuse and extend a partial answer for a deterministic conjunct on an
-    /// immutable file. Called by a runtime plan provider while opening `file`.
+    /// Reuse and extend partial answers for a conjunct on an immutable file.
+    /// Called by a runtime plan provider while opening `file`.
     ///
-    /// `known` holds the positions already evaluated and the subset that were
-    /// TRUE. For each successful evaluation, `record` receives the file's row
-    /// count, the number of rows reused, the newly evaluated positions and the
-    /// TRUE subset. On a hit the latter two sets are empty. All positions
-    /// are absolute. Neither a skipped split nor a masked row is reported.
+    /// `conjunct` must be TRUE for exactly the rows at least one of `terms` is
+    /// TRUE for: they are the branches of a disjunction, or the conjunct alone.
     ///
     /// The conjunct stays in the filter. A scan that cannot match it to the
     /// bound Vortex expression simply evaluates it normally.
     pub fn cache_conjunct(
         file: &PartitionedFile,
         conjunct: &PhysicalExprRef,
-        known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
-        record: impl Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync + 'static,
+        terms: Vec<CachedTerm>,
     ) {
         if let Some(caches) = file.extensions.get::<ConjunctCaches>() {
-            caches.0.lock().push((
-                Arc::clone(conjunct),
-                ConjunctCache {
-                    known,
-                    record: Arc::new(record),
-                },
-            ));
+            caches.0.lock().push((Arc::clone(conjunct), terms));
         }
     }
 }
@@ -111,25 +126,48 @@ impl ConjunctCaches {
         convertor: &dyn ExpressionConvertor,
         rewrite: impl Fn(PhysicalExprRef) -> DFResult<PhysicalExprRef>,
     ) -> DFResult<Arc<dyn LayoutReader>> {
+        let bind = |adapted: &PhysicalExprRef| -> DFResult<_> {
+            let bound = convertor
+                .convert_predicate(adapted.as_ref())?
+                .bind(inner.dtype())
+                .map_err(|e| {
+                    exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
+                })?;
+            // Point reads optimize the bound predicate recursively.
+            // Ordinary scans may still pass the original expression.
+            let optimized = bound.try_optimize_recursive().ok().flatten();
+            Ok((bound, optimized))
+        };
         let pending = std::mem::take(&mut *self.0.lock());
         let mut caches = Vec::with_capacity(pending.len());
-        for (conjunct, cache) in pending {
+        for (conjunct, terms) in pending {
             if contains_dynamic_filter(&conjunct) {
                 continue;
             }
-            let adapted = rewrite(conjunct)?;
-            if pushed.contains(&adapted) {
-                let bound = convertor
-                    .convert_predicate(adapted.as_ref())?
-                    .bind(inner.dtype())
-                    .map_err(|e| {
-                        exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
-                    })?;
-                // Point reads optimize the bound predicate recursively.
-                // Ordinary scans may still pass the original expression.
-                let optimized = bound.try_optimize_recursive().ok().flatten();
-                caches.push((bound, optimized, cache));
+            let adapted = rewrite(Arc::clone(&conjunct))?;
+            if !pushed.contains(&adapted) {
+                continue;
             }
+            let (bound, optimized) = bind(&adapted)?;
+            let mut bound_terms = Vec::with_capacity(terms.len());
+            for term in terms {
+                let expr = if term.term.eq(&conjunct) {
+                    None
+                } else {
+                    let (bound, optimized) = bind(&rewrite(term.term)?)?;
+                    Some(optimized.unwrap_or(bound))
+                };
+                bound_terms.push(BoundTerm {
+                    expr,
+                    known: term.known,
+                    record: term.record,
+                });
+            }
+            caches.push(BoundConjunct {
+                bound,
+                optimized,
+                terms: bound_terms,
+            });
         }
         if caches.is_empty() {
             Ok(inner)
@@ -139,9 +177,22 @@ impl ConjunctCaches {
     }
 }
 
+struct BoundConjunct {
+    bound: BoundExpression,
+    optimized: Option<BoundExpression>,
+    terms: Vec<BoundTerm>,
+}
+
+struct BoundTerm {
+    /// `None` when the term is the whole conjunct.
+    expr: Option<BoundExpression>,
+    known: Option<KnownRows>,
+    record: Option<RecordRows>,
+}
+
 struct CachingReader {
     inner: Arc<dyn LayoutReader>,
-    caches: Vec<(BoundExpression, Option<BoundExpression>, ConjunctCache)>,
+    caches: Vec<BoundConjunct>,
 }
 
 /// Read the requested split from a shared bitmap. `Selection::IncludeRoaring`
@@ -210,60 +261,85 @@ impl LayoutReader for CachingReader {
     ) -> VortexResult<MaskFuture> {
         // The split task supplies a ready mask *after* row selection, zone
         // pruning and earlier conjuncts. An unresolved input is not coverage.
-        let (Some((_, _, cache)), Some(input)) = (
+        let (Some(cache), Some(input)) = (
             self.caches
                 .iter()
-                .find(|(bound, _, _)| bound == expr)
+                .find(|cache| &cache.bound == expr)
                 .or_else(|| {
                     self.caches
                         .iter()
-                        .find(|(_, optimized, _)| optimized.as_ref() == Some(expr))
+                        .find(|cache| cache.optimized.as_ref() == Some(expr))
                 }),
             mask.peek(),
         ) else {
             return self.inner.filter_evaluation(range, expr, mask);
         };
         let len = input.len();
-        let missing = match &cache.known {
-            Some((covered, _)) => input
-                .clone()
-                .bitand_not(&positions_mask(covered, range, len)?),
-            None => input.clone(),
-        };
-        let reused = (input.true_count() - missing.true_count()) as u64;
-        let hits = match &cache.known {
-            Some((_, matches)) if reused > 0 => {
+        let rows = self.row_count();
+        // A row TRUE in one term is TRUE in the conjunct, whatever the other
+        // terms are, NULL included. Any other row needs every term's answer.
+        let mut hits = Mask::new_false(len);
+        let mut inputs = Vec::with_capacity(cache.terms.len());
+        for term in &cache.terms {
+            let missing = match &term.known {
+                Some(KnownRows {
+                    covered: Some(covered),
+                    ..
+                }) => input
+                    .clone()
+                    .bitand_not(&positions_mask(covered, range, len)?),
+                Some(KnownRows { covered: None, .. }) => Mask::new_false(len),
+                None => input.clone(),
+            };
+            let reused = (input.true_count() - missing.true_count()) as u64;
+            if let Some(known) = &term.known
+                && reused > 0
+            {
                 // A provider's stray match outside coverage is not a hit.
-                (input & &positions_mask(matches, range, len)?).bitand_not(&missing)
+                let known =
+                    (input & &positions_mask(&known.matches, range, len)?).bitand_not(&missing);
+                hits = hits | &known;
             }
-            _ => Mask::new_false(len),
-        };
-        if missing.all_false() {
-            (cache.record)(
-                self.row_count(),
-                reused,
-                RoaringTreemap::new(),
-                RoaringTreemap::new(),
-            );
+            inputs.push((term, missing, reused));
+        }
+        // Every evaluation is requested before any is awaited, so terms over
+        // one column share its read.
+        let mut evaluations = Vec::with_capacity(inputs.len());
+        for (term, mut missing, reused) in inputs {
+            if term.record.is_none() {
+                missing = missing.bitand_not(&hits);
+            }
+            if missing.all_false() {
+                if let Some(record) = &term.record {
+                    record(rows, reused, RoaringTreemap::new(), RoaringTreemap::new());
+                }
+                continue;
+            }
+            let evaluated = self.inner.filter_evaluation(
+                range,
+                term.expr.as_ref().unwrap_or(expr),
+                MaskFuture::ready(missing.clone()),
+            )?;
+            evaluations.push((evaluated, missing, reused, term.record.clone()));
+        }
+        if evaluations.is_empty() {
             return Ok(MaskFuture::ready(hits));
         }
-        let mask = if reused == 0 {
-            mask
-        } else {
-            MaskFuture::ready(missing.clone())
-        };
-        let evaluated = self.inner.filter_evaluation(range, expr, mask)?;
         let range = range.clone();
-        let rows = self.row_count();
-        let record = Arc::clone(&cache.record);
         Ok(MaskFuture::new(len, async move {
-            let result = evaluated.await?;
-            let mut covered = RoaringTreemap::new();
-            let mut matches = RoaringTreemap::new();
-            insert_true_rows(&mut covered, &range, &missing);
-            insert_true_rows(&mut matches, &range, &result);
-            record(rows, reused, covered, matches);
-            Ok(result | &hits)
+            let mut result = hits;
+            for (evaluated, missing, reused, record) in evaluations {
+                let evaluated = evaluated.await?;
+                if let Some(record) = record {
+                    let mut covered = RoaringTreemap::new();
+                    let mut matches = RoaringTreemap::new();
+                    insert_true_rows(&mut covered, &range, &missing);
+                    insert_true_rows(&mut matches, &range, &evaluated);
+                    record(rows, reused, covered, matches);
+                }
+                result = result | &evaluated;
+            }
+            Ok(result)
         }))
     }
 
@@ -293,7 +369,7 @@ pub(crate) struct FileConjunctEvaluator {
     pub segment_cache: Option<Arc<SharedSegmentCache>>,
     pub object_store_url: Arc<str>,
     pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
-    pub natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
+    pub natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     pub expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
     /// The table schema without partition columns, which the scan's predicate
     /// is written against.
@@ -365,32 +441,29 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
 
         let layout_reader =
             shared_layout_reader(&self.layout_readers, &self.file.object_meta.location, &vxf)?;
-        let dtype = layout_reader.dtype();
-        let bound: Arc<[BoundExpression]> = bound_conjuncts(
-            &predicate
-                .bind(dtype)
-                .map_err(|e| {
-                    exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
-                })?
-                .optimize_recursive()
-                .map_err(|e| exec_datafusion_err!("Failed to optimize the Vortex filter: {e}"))?,
-        )
-        .into();
-        let ranges = natural_split_ranges_for_file(
-            &self.natural_split_ranges,
-            &self.file.object_meta.location,
-            &layout_reader,
-        )?;
+        let predicate = predicate
+            .bind(layout_reader.dtype())
+            .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}"))?
+            .optimize_recursive()
+            .map_err(|e| exec_datafusion_err!("Failed to optimize the Vortex filter: {e}"))?;
+        let bound: Arc<[BoundExpression]> = bound_conjuncts(&predicate).into();
+        let splits = natural_split_ranges_for_file(&self.natural_split_ranges, &self.file, || {
+            // The predicate is the only expression evaluated here. The default projection reads every field.
+            ScanBuilder::new(self.session.clone(), Arc::clone(&layout_reader))
+                .with_projection(predicate)
+                .full_file_splits()
+        })?;
 
         // Every natural split of the file, evaluated on the session's runtime as
         // the scan's own split tasks are, a bounded number at a time and in file
         // order so each split's positions extend the set at its end.
         let handle = self.session.handle();
+        let ranges = splits.row_boundaries.array_windows::<2>().copied();
         let mut evaluations = std::pin::pin!(
-            stream::iter(ranges.iter().cloned().map(|range| {
+            stream::iter(ranges.map(|[start, end]| {
                 handle.spawn(true_rows_in_range(
                     Arc::clone(&layout_reader),
-                    range,
+                    start..end,
                     Arc::clone(&bound),
                 ))
             }))

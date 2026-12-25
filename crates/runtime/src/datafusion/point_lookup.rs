@@ -107,6 +107,7 @@ pub(crate) const SKIPPABLE_RULES: &[&str] = &[
     "PushdownSort",
     "EmptyHashJoinExecPhysicalOptimization",
     "CayenneDynamicFilterSharing",
+    "CayenneTopKFileOrder",
     "CayenneMaintainedAggregateRewriter",
     "CayenneStatsAggregateRewriter",
     "CayenneFileAggregateCacheRewriter",

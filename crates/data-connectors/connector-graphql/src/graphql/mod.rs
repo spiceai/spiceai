@@ -90,15 +90,44 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "GraphQL JSON pointer could not be inferred. Specify a 'json_pointer' parameter in the dataset configuration."
+        "The `json_pointer` parameter is missing, and Spice infers it only for a query that selects `pageInfo`. Set it to the path of the rows in the response, for example `/data/items`. See: https://spiceai.org/docs/components/data-connectors/graphql"
     ))]
     NoJsonPointerFound {},
 
-    #[snafu(display("Invalid GraphQL 'json_pointer': '{pointer}'"))]
+    #[snafu(display(
+        "The GraphQL response has no data at '{pointer}'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`. See: https://spiceai.org/docs/components/data-connectors/graphql"
+    ))]
     InvalidJsonPointer { pointer: String },
+
+    /// The response has an `errors` entry and no data where the rows should be.
+    #[snafu(display("The GraphQL API returned errors and no data: {errors}"))]
+    ErrorsWithoutData { errors: String },
 
     #[snafu(display("Failed to process GraphQL response: {source}"))]
     ArrowInternal { source: ArrowError },
+
+    /// A row holds a value that the type inferred from the first response cannot hold.
+    #[snafu(display(
+        "Failed to read the GraphQL response for {dataset}: {source}. Column types are set from the values returned when the dataset loads. If the field was null or a whole number then, declare its type in `columns[*].type`, for example `Float64`. See: https://spiceai.org/docs/components/data-connectors/graphql#types"
+    ))]
+    ValueDoesNotFitColumn {
+        /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
+        dataset: String,
+        source: ArrowError,
+    },
+
+    /// The endpoint says more rows follow the ones read, but gives no way to request them.
+    #[snafu(display(
+        "Failed to read every row of {dataset} ({connector}): after {rows} rows the endpoint reported that more follow, but {stall}. Check the `pageInfo` the endpoint returns for this query. See: https://spiceai.org/docs/components/data-connectors/{connector}"
+    ))]
+    IncompletePages {
+        /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
+        dataset: String,
+        /// The connector whose documentation page the error links.
+        connector: &'static str,
+        rows: usize,
+        stall: client::PaginationStall,
+    },
 
     #[snafu(display("Invalid GraphQL object access: {message}"))]
     InvalidObjectAccess { message: String },

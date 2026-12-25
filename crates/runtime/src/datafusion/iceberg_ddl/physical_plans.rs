@@ -185,6 +185,11 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
         self.time_column.as_deref()
     }
 
+    fn native_full_text_column(&self) -> Option<&str> {
+        // A table created by DDL declares no full-text search columns.
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -1255,7 +1260,7 @@ fn build_forwarded_create_sql(
             .unwrap_or("cayenne")
             .to_string(),
     ));
-    options.push(option("acceleration.mode", acceleration.mode.to_string()));
+    options.push(option("acceleration.mode", acceleration.mode().to_string()));
     if let Some(refresh_mode) = &acceleration.refresh_mode {
         options.push(option(
             "acceleration.refresh_mode",

@@ -33,7 +33,13 @@ limitations under the License.
 //! failed: a publication that runs on in a task of its own, so that a
 //! cancelled caller cannot stop it halfway, holds a permit of its own until
 //! it ends, and the commit of changes a deferred scope buffered runs under
-//! the permit of the write that buffered them. Before it reads any of the
+//! the permit of the write that buffered them. A staged batch is admitted
+//! when it is sent for its commit, before it is checked or queued, and the
+//! round that commits it holds its permit until the batch is answered
+//! ([`super::table::CayenneTableProvider::commit_staged_files`]): its
+//! commit reaches the shared catalog itself, past this instance's
+//! [`FencedCatalog`], so the permit is what makes a replacement wait for it
+//! or refuse it. Before it reads any of the
 //! table's state, a replacement closes the admission of every instance opened
 //! over the same pins before it and waits until each has no admitted write
 //! left ([`HandOver::take_over`]), then waits for the catalog to finish any
@@ -114,6 +120,8 @@ struct AdmissionState {
     writes: usize,
     /// Catalog changes [`FencedCatalog`] let through that have not returned.
     changes: usize,
+    /// Moves when a write that is not nested in another begins or ends.
+    turnover: u64,
 }
 
 impl AdmissionState {
@@ -159,8 +167,10 @@ impl WriteAdmission {
             });
         }
         state.writes += 1;
+        state.turnover += u64::from(!nested);
         Ok(WritePermit {
             admission: Arc::clone(self),
+            nested,
         })
     }
 
@@ -179,9 +189,10 @@ impl WriteAdmission {
         })
     }
 
-    fn end_write(&self) {
+    fn end_write(&self, nested: bool) {
         let mut state = self.state.lock();
         state.writes -= 1;
+        state.turnover += u64::from(!nested);
         if state.closed && state.drained() {
             self.idle.notify_waiters();
         }
@@ -198,6 +209,12 @@ impl WriteAdmission {
     /// The writes admitted that have not ended.
     pub(crate) fn writes_running(&self) -> usize {
         self.state.lock().writes
+    }
+
+    /// Unchanged for as long as no write, other than one nested in a running
+    /// one, begins or ends.
+    pub(crate) fn turnover(&self) -> u64 {
+        self.state.lock().turnover
     }
 
     /// Whether a replacement has taken the table over from this instance.
@@ -250,6 +267,8 @@ impl WriteAdmission {
 #[must_use = "a write is admitted only while its permit is held"]
 pub struct WritePermit {
     admission: Arc<WriteAdmission>,
+    /// Whether it was admitted within another write of the same admission.
+    nested: bool,
 }
 
 tokio::task_local! {
@@ -286,7 +305,7 @@ impl WritePermit {
 
 impl Drop for WritePermit {
     fn drop(&mut self) {
-        self.admission.end_write();
+        self.admission.end_write(self.nested);
     }
 }
 
@@ -914,6 +933,10 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
         self.inner.unsketched_files(table_id).await
+    }
+
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.inner.row_count_misses_rows(table_id).await
     }
 
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {

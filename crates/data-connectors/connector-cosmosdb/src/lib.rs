@@ -179,7 +179,7 @@ const PARAMETERS: &[ParameterSpec] = &[
         .description("Maximum number of retries for transient errors.")
         .default("3"),
     ParameterSpec::runtime("backoff_method")
-        .description("Backoff strategy between schema-inference sampling retries.")
+        .description("Backoff strategy between retries of a request.")
         .one_of(&["exponential", "fibonacci"])
         .default("exponential"),
     ParameterSpec::runtime("disable_on_permanent_error")
@@ -414,6 +414,7 @@ impl DataConnector for CosmosDB {
 
         let mut config = CosmosDBTableProviderConfig::new(database, container, query)
             .with_schema_infer_max_records(schema_infer_max_records)
+            .with_declared_types(dataset.schema.clone())
             .with_resilience(resilience);
 
         if let Some(action) = self.unsupported_type_action {

@@ -207,22 +207,24 @@ async fn nested_projections_keep_every_layer() {
 }
 
 /// apache/datafusion#24958. A sort pushed below a `GlobalLimitExec` ignored its
-/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. The inner limit has no order,
-/// so which four rows it keeps is not fixed; how many it keeps is.
+/// `skip`, so `LIMIT 4 OFFSET 3` returned one row. A sort is pushed there only
+/// when it refines the sort directly below the limit, as `b, a` refines `b`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sort_over_limit_offset_keeps_every_row() {
     let ctx = spice_session(|_| {});
     run_statements(
         &ctx,
-        &["CREATE TABLE t1(a INT) AS VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)"],
+        &["CREATE TABLE t1(a INT, b INT) AS VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3), (7, 3), (8, 4)"],
     )
     .await;
-    let rows = answer(
-        &ctx,
-        "SELECT * FROM (SELECT a FROM t1 LIMIT 4 OFFSET 3) ORDER BY a",
-    )
-    .await;
-    assert_eq!(rows.map(|rows| rows.len()), Ok(4));
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT * FROM (SELECT a, b FROM t1 ORDER BY b LIMIT 4 OFFSET 3) ORDER BY b, a"
+        )
+        .await,
+        Ok(owned(&["4,2", "5,2", "6,3", "7,3"]))
+    );
 }
 
 /// apache/datafusion#24997. `COUNT` with `ORDER BY` counted only its first
@@ -2004,6 +2006,42 @@ async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
     );
 }
 
+/// spiceai/datafusion#355. `TRY_CAST` returns NULL for the year 2500, which
+/// nanoseconds cannot hold, and the filter drops that row. Limit pruning counted
+/// it as a match, read only the first row group and returned one row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT arrow_cast(arrow_cast(s, 'Timestamp(Second, None)'), \
+                 'Timestamp(Microsecond, None)') AS ts FROM (VALUES (1, 946684800), \
+                 (2, 16725225600), (3, 978307200), (4, 978393600)) v(i, s) ORDER BY i) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(TRY_CAST(ts AS TIMESTAMP(9))) FROM (SELECT ts FROM t WHERE \
+             TRY_CAST(ts AS TIMESTAMP(9)) <> TIMESTAMP '1970-01-01 00:00:00.0000001' LIMIT 2)"
+        )
+        .await,
+        Ok(owned(&["2"]))
+    );
+}
+
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in
@@ -2227,4 +2265,136 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
             );
         }
     }
+}
+
+/// The vendored `futures-util` (see `crates/vendor/futures-util/README.md`). The probe
+/// partitions of a collect-left hash join await one shared build of the hash table.
+/// A partition that starts waiting while another one polls that build, and just
+/// after the build's input was woken, must still be woken when the other one is
+/// dropped.
+#[tokio::test]
+async fn a_dropped_join_partition_does_not_strand_the_build_it_shares() {
+    use arrow::array::{Int32Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::common::{JoinType, NullEquality};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A build input that is woken during its first poll, and has `other` polled
+    /// between that wake-up and the end of the poll.
+    struct BuildInput {
+        batch: RecordBatch,
+        schema: SchemaRef,
+        other: Arc<Mutex<Option<SendableRecordBatchStream>>>,
+        other_waker: Waker,
+    }
+    impl std::fmt::Debug for BuildInput {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BuildInput")
+        }
+    }
+    impl PartitionStream for BuildInput {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let (other, other_waker) = (Arc::clone(&self.other), self.other_waker.clone());
+            let mut batch = Some(self.batch.clone());
+            let mut first_poll = true;
+            let input = futures::stream::poll_fn(move |cx| {
+                if !std::mem::take(&mut first_poll) {
+                    return Poll::Ready(batch.take().map(Ok));
+                }
+                cx.waker().wake_by_ref();
+                let mut other = other.lock().expect("lock is not poisoned");
+                let other = other.as_mut().expect("the other partition is running");
+                assert!(
+                    other
+                        .poll_next_unpin(&mut Context::from_waker(&other_waker))
+                        .is_pending(),
+                    "the other partition waits for the build"
+                );
+                Poll::Pending
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                input,
+            ))
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from_iter_values(0..10))],
+    )
+    .expect("batch matches its schema");
+    let waiting = Arc::new(Mutex::new(None));
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let build = StreamingTableExec::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(BuildInput {
+            batch: batch.clone(),
+            schema: Arc::clone(&schema),
+            other: Arc::clone(&waiting),
+            other_waker: Waker::from(Arc::clone(&woken)),
+        })],
+        None,
+        None,
+        false,
+        None,
+    )
+    .expect("build side builds");
+    let probe = MemorySourceConfig::try_new_exec(&[vec![batch.clone()], vec![batch]], schema, None)
+        .expect("probe side builds");
+    let join = HashJoinExec::try_new(
+        Arc::new(build),
+        probe,
+        vec![(Arc::new(Column::new("k", 0)), Arc::new(Column::new("k", 0)))],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .expect("join builds");
+
+    let ctx = spice_session(|_| {}).task_ctx();
+    let mut polling = join
+        .execute(0, Arc::clone(&ctx))
+        .expect("first partition runs");
+    let second = join.execute(1, ctx).expect("second partition runs");
+    *waiting.lock().expect("lock is not poisoned") = Some(second);
+    assert!(
+        futures::poll!(polling.next()).is_pending(),
+        "the build is not finished after one poll"
+    );
+    drop(polling);
+
+    assert!(
+        woken.0.load(Ordering::SeqCst),
+        "nothing wakes the second partition, so its query waits forever"
+    );
+    let second = waiting.lock().expect("lock is not poisoned").take();
+    let batches = datafusion::physical_plan::common::collect(second.expect("it is still running"))
+        .await
+        .expect("second partition finishes");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
 }

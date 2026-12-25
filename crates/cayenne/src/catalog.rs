@@ -940,8 +940,8 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
-    /// Full-text run for the Vortex files written by this checkpoint.
-    pub full_text_run: Option<IndexRunRecord>,
+    /// Full-text runs for the Vortex files written by this checkpoint.
+    pub full_text_runs: Vec<IndexRunRecord>,
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: Vec<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
@@ -1010,8 +1010,8 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
-    /// Full-text run covering the newly published data files.
-    pub full_text_run: Option<&'a IndexRunRecord>,
+    /// Full-text runs covering the newly published data files.
+    pub full_text_runs: &'a [IndexRunRecord],
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: &'a [IndexRunRecord],
 }
@@ -1502,16 +1502,22 @@ impl AfterCommit {
             .await
     }
 
-    /// Publish the writes' rows, in the order the writes left them, then send
+    /// Publish the writes' rows, in the order the writes left them. Call only
+    /// once the record holding the writes' changes has committed.
+    pub async fn publish(&self) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        for publish in publishes {
+            publish.run.await;
+        }
+    }
+
+    /// [`Self::publish`] what is not published yet, then send
     /// the deletes in the order they were left, stopping at the first that
     /// fails: a later delete may depend on an earlier one (a staging WAL goes
     /// only after the staged files it describes). Call only once the record
     /// holding the writes' changes has committed.
     pub async fn run(self) {
-        let publishes = std::mem::take(&mut *self.publishes.lock());
-        for publish in publishes {
-            publish.run.await;
-        }
+        self.publish().await;
         let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
         while let Some(delete) = pending.next() {
             if let Err(error) = delete.run.await {
@@ -1745,8 +1751,8 @@ pub enum TombstoneClear<'a> {
 pub struct SnapshotManifest<'a> {
     /// Physical files in the new snapshot.
     pub files: &'a [SnapshotFile],
-    /// The uploaded full-text run, when the table indexes text.
-    pub full_text_run: Option<&'a IndexRunRecord>,
+    /// The uploaded full-text runs, when the table indexes text.
+    pub full_text_runs: &'a [IndexRunRecord],
     /// Lookup runs uploaded for the manifest files in this commit.
     pub lookup_runs: &'a [IndexRunRecord],
 }
@@ -1755,7 +1761,7 @@ impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
     fn from(files: &'a [SnapshotFile]) -> Self {
         Self {
             files,
-            full_text_run: None,
+            full_text_runs: &[],
             lookup_runs: &[],
         }
     }
@@ -2413,6 +2419,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`TableStatistics::sketched_files`]). Empty for a metastore that does
     /// not track them.
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
+
+    /// Whether the table's statistics record claims an exact row count that the
+    /// rows of its files, cold files and inlined entries contradict. A table
+    /// without a record claims 0 rows, since its first record counts on from
+    /// there. `false` when the two cannot be compared: while deletions hide
+    /// rows the entries still list, when a file's unknown row count may be the
+    /// difference, and for a metastore that does not compare them.
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let _ = table_id;
+        Ok(false)
+    }
 
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(
