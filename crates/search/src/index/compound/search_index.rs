@@ -95,6 +95,16 @@ impl Index for CompoundSearchIndex {
         compound_required_columns(self.primary.as_ref(), self.secondary.as_ref())
     }
 
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        self.primary
+            .primary_key_columns()
+            .or_else(|| self.secondary.primary_key_columns())
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        self.primary.requires_external_sync() || self.secondary.requires_external_sync()
+    }
+
     async fn compute_index(
         &self,
         batches: Vec<RecordBatch>,
