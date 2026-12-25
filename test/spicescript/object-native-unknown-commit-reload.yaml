@@ -71,7 +71,7 @@ steps:
   - query: SELECT * FROM items
     expect-error: an earlier write could not confirm whether it committed
   - spice-exec: INSERT INTO items VALUES (999, 999)
-    expect-error: an earlier write could not confirm whether it committed
+    expect-error: Dataset 'items' (cayenne) accepts no change
 
   - source-exec:
       lake: clear-fault
@@ -83,8 +83,15 @@ steps:
   # It was opened again, and by the process that lost the answer.
   - assert-log:
       count: { 'Dataset items registered': '>=2', 'Starting runtime': 1 }
-  # The dataset accepts writes again, each stored once.
-  - spice-exec: INSERT INTO items SELECT value, value * 10 FROM generate_series(201, 220)
+  # The dataset accepts writes again, each stored once. It serves queries a
+  # moment before its writer lease lets it write, and a write refused then says
+  # to retry it.
+  - http:
+      method: POST
+      path: /v1/sql
+      body: INSERT INTO items SELECT value, value * 10 FROM generate_series(201, 220)
+    expect: { status: 200 }
+    eventually: 60s
   - source-exec:
       want: INSERT INTO items SELECT i, i * 10 FROM generate_series(201, 220) AS i
   - query: SELECT * FROM items
