@@ -366,7 +366,7 @@ async fn count_and_sum(provider: &CayenneTableProvider) -> (i64, i64) {
 
 /// Every seeded and racing row.
 fn every_row() -> (i64, i64) {
-    let rows = INLINE_TABLE_ROWS;
+    let rows = (SEEDED_WRITES + 1) * ROWS_PER_WRITE;
     (rows, (0..rows).map(|id| id * 10).sum())
 }
 
@@ -1997,7 +1997,7 @@ async fn cancelled_insert_publication_across_a_take_over(name: &'static str, sha
         "the replacement's open waits for the cancelled INSERT's publication"
     );
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_in(0..INLINE_TABLE_ROWS);
+    let expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
     assert_eq!(
         rows_on_open, expected,
         "the rows the replacement serves once it opens"
