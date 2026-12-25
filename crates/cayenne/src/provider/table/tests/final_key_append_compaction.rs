@@ -5844,7 +5844,12 @@ async fn assert_a_delete_of_every_row_records_its_position_after(
     // it, so the test sees where it stands: polled once, it has passed its
     // `PurgeWait` step and waits for the checkpoint's lock.
     let write = provider.write_lock_arc().lock_owned().await;
-    let mut deleting = Box::pin(provider.purge_mem_tier_all());
+    let mut deleting = Box::pin(async {
+        provider
+            .purge_mem_tier_rows(None)
+            .await
+            .map(|rows| rows.removed)
+    });
     let first_poll = futures::poll!(deleting.as_mut());
     let waiting_at_the_lock = first_poll.is_pending() && at_purge_wait.load(Ordering::Acquire);
     // A delete that does not wait for the checkpoint finishes, telling its
@@ -5967,7 +5972,12 @@ async fn assert_a_delete_of_every_row_waits_for_a_checkpoint_in_flight(
     // it, so the test sees where it stands: polled once, it has passed its
     // `PurgeWait` step and waits for the checkpoint's lock.
     let mut write = Some(provider.write_lock_arc().lock_owned().await);
-    let mut deleting = Box::pin(provider.purge_mem_tier_all());
+    let mut deleting = Box::pin(async {
+        provider
+            .purge_mem_tier_rows(None)
+            .await
+            .map(|rows| rows.removed)
+    });
     let first_poll = futures::poll!(deleting.as_mut());
     let waiting_at_the_lock = first_poll.is_pending() && at_purge_wait.load(Ordering::Acquire);
     // Later rows, written once the delete releases `write_lock`.
@@ -6152,7 +6162,12 @@ async fn a_delete_of_every_row_cancelled_while_it_waits_for_a_checkpoint_changes
     // `PurgeWait` step and waits for the checkpoint's lock, and dropping it
     // there cancels it.
     let write = provider.write_lock_arc().lock_owned().await;
-    let mut deleting = Box::pin(provider.purge_mem_tier_all());
+    let mut deleting = Box::pin(async {
+        provider
+            .purge_mem_tier_rows(None)
+            .await
+            .map(|rows| rows.removed)
+    });
     let first_poll = futures::poll!(deleting.as_mut());
     let waiting_at_the_lock = first_poll.is_pending() && at_purge_wait.load(Ordering::Acquire);
     // A delete that discards before it waits has emptied the tier at the first

@@ -171,6 +171,95 @@ fn bump_scan_input_version(version: Option<&AtomicU64>) {
     }
 }
 
+/// The rows a delete removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeletedRows {
+    /// Every stored row the delete removed.
+    pub(crate) removed: u64,
+    /// The rows of `removed` the delete's shown filter is TRUE for
+    /// ([`CayenneDeletionSink::with_shown_filter`]); all of them when the
+    /// delete has no such filter.
+    pub(crate) shown: u64,
+}
+
+impl DeletedRows {
+    /// The rows of both, or `None` when a count overflows.
+    pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            removed: self.removed.checked_add(other.removed)?,
+            shown: self.shown.checked_add(other.shown)?,
+        })
+    }
+}
+
+/// A delete's shown filter ([`CayenneDeletionSink::with_shown_filter`]),
+/// planned to be asked of the rows a scan of the delete returns.
+pub(super) struct ShownRows {
+    filter: Arc<dyn PhysicalExpr>,
+    /// How often this delete has asked the filter, and of how many rows.
+    evaluations: AtomicU64,
+    rows: AtomicU64,
+}
+
+/// How often one delete asked its shown filter, and of how many rows in all.
+/// It asks the filter of the rows it matched, many at a time, and of no other.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShownFilterAsks {
+    pub(crate) evaluations: u64,
+    pub(crate) rows: u64,
+}
+
+impl ShownRows {
+    /// `filter`, already coerced to the table's types, planned against
+    /// `schema`, the columns a scan returns; `None` for no filter.
+    fn plan(filter: Option<&Expr>, schema: &SchemaRef) -> super::super::Result<Option<Self>> {
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        let mut planned =
+            CayenneDeletionSink::build_physical_filters(std::slice::from_ref(filter), schema)?;
+        Ok(planned.pop().map(|filter| Self {
+            filter,
+            evaluations: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+        }))
+    }
+
+    /// How often the delete has asked the filter so far.
+    fn asks(&self) -> ShownFilterAsks {
+        ShownFilterAsks {
+            evaluations: self.evaluations.load(Ordering::Relaxed),
+            rows: self.rows.load(Ordering::Relaxed),
+        }
+    }
+
+    /// For each row of `batch`, whether the filter is TRUE for it. A row the
+    /// filter cannot judge (NULL) is not shown, as a scan's filter drops it.
+    fn of(
+        &self,
+        batch: &arrow::record_batch::RecordBatch,
+    ) -> super::super::Result<arrow::array::BooleanArray> {
+        self.evaluations.fetch_add(1, Ordering::Relaxed);
+        self.rows
+            .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+        let value = self.filter.evaluate(batch)?.into_array(batch.num_rows())?;
+        let shown = value
+            .as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(format!(
+                    "The shown filter of a delete did not evaluate to BooleanArray, got {:?}",
+                    value.data_type()
+                ))
+            })?;
+        Ok(if shown.null_count() == 0 {
+            shown.clone()
+        } else {
+            arrow::compute::prep_null_mask_filter(shown)
+        })
+    }
+}
+
 pub(crate) struct PreparedDeletionPublish {
     strategy: PkDeletionStrategyWithCache,
     table_memory: Arc<CayenneMemoryAccount>,
@@ -180,6 +269,10 @@ pub(crate) struct PreparedDeletionPublish {
     /// of the current snapshot instead of naming them in `delete_files`.
     removed_data_files: crate::catalog::RemovedDataFiles,
     deleted_count: u64,
+    /// The rows of `deleted_count` the delete's shown filter is TRUE for
+    /// ([`CayenneDeletionSink::with_shown_filter`]); `deleted_count` when the
+    /// delete has no such filter.
+    shown_count: u64,
     /// Whether this delete's key vectors name every key its filter names: the
     /// keys came from the filter itself (a `pk IN (...)` list), not from the rows
     /// a scan of the data files found. Such vectors hide the table's inline rows
@@ -302,6 +395,15 @@ impl PreparedDeletionPublish {
         self.deleted_count
     }
 
+    /// The rows this delete removes from the data files, with those of them
+    /// its shown filter is TRUE for.
+    pub(crate) fn deleted_rows(&self) -> DeletedRows {
+        DeletedRows {
+            removed: self.deleted_count,
+            shown: self.shown_count,
+        }
+    }
+
     /// The data files the delete's commit takes out of the current snapshot.
     pub(crate) fn removed_data_files(&self) -> &crate::catalog::RemovedDataFiles {
         &self.removed_data_files
@@ -357,6 +459,7 @@ impl PreparedDeletionPublish {
     #[must_use]
     pub(crate) fn with_sentinel_count(mut self) -> Self {
         self.deleted_count = 0;
+        self.shown_count = 0;
         self.names_every_filter_key = true;
         self
     }
@@ -718,8 +821,19 @@ impl DeleteScanTable {
             .map(ListingTableUrl::object_store)
     }
 
-    /// The snapshot's data files.
+    /// The snapshot's data files, for a delete to read.
     pub(crate) async fn files(
+        &self,
+        state: &dyn Session,
+    ) -> datafusion_common::Result<Vec<PartitionedFile>> {
+        let files = self.files_as_named(state).await?;
+        Ok(self.without_listed_versions(files))
+    }
+
+    /// The snapshot's data files as its committed state or its directory
+    /// listing names them. A listed file has the `ETag` its listing reported,
+    /// which the footer cache holds the file's footer under.
+    async fn files_as_named(
         &self,
         state: &dyn Session,
     ) -> datafusion_common::Result<Vec<PartitionedFile>> {
@@ -733,12 +847,19 @@ impl DeleteScanTable {
             .file_groups
             .into_iter()
             .flat_map(FileGroup::into_inner)
-            .map(|mut file| {
-                // A directory listing supplies no committed version to check.
-                file.object_meta.e_tag = None;
-                file
-            })
             .collect())
+    }
+
+    /// `files` with no `ETag` on those a directory listing found: a listing
+    /// reports a file's current `ETag`, which is no committed version for a
+    /// read of the file to require.
+    fn without_listed_versions(&self, mut files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        if self.committed_files.is_none() {
+            for file in &mut files {
+                file.object_meta.e_tag = None;
+            }
+        }
+        files
     }
 
     /// The snapshot's data files that may hold a row `filters` match: all of
@@ -749,11 +870,17 @@ impl DeleteScanTable {
         state: &dyn Session,
         filters: &[Expr],
     ) -> datafusion_common::Result<MatchingFiles> {
-        let files = self.files(state).await?;
-        Ok(match self.unmatched_files(state, filters) {
+        // A listed file's statistics are taken for its footer's only while the
+        // footer cache holds that footer for the object the listing found, its
+        // `ETag` included. So the files are decided on as the listing names
+        // them, and the ones left to read lose the listing's `ETag` after.
+        let files = self.files_as_named(state).await?;
+        let mut matching = match self.unmatched_files(state, filters) {
             Some(unmatched) => MatchingFiles::of(&unmatched, files).await,
             None => MatchingFiles { files, skipped: 0 },
-        })
+        };
+        matching.files = self.without_listed_versions(matching.files);
+        Ok(matching)
     }
 
     /// Decides the files a delete by `filters` need not read. The statistics of
@@ -1132,6 +1259,8 @@ pub struct CayenneDeletionSink {
     /// The owning table's current snapshot id, when the main source is read from
     /// its committed files; `None` lists the directory.
     committed_snapshot: Option<Arc<parking_lot::RwLock<String>>>,
+    /// See [`Self::with_shown_filter`].
+    shown: Option<Expr>,
 }
 
 /// The locks a coherent (listing, deletion index) capture holds, outer first.
@@ -1200,6 +1329,7 @@ impl CayenneDeletionSink {
             owner: None,
             dataset_storage,
             committed_snapshot: None,
+            shown: None,
         }
     }
 
@@ -1339,6 +1469,30 @@ impl CayenneDeletionSink {
     pub(crate) fn with_request_source(mut self, source: DeletionRequestSource) -> Self {
         self.source = source;
         self
+    }
+
+    /// Count, among the rows the delete removes, those `shown` is TRUE for
+    /// ([`PreparedDeletionPublish::deleted_rows`]): the filter every scan of
+    /// the table applies, so the rows a scan showed before the delete.
+    ///
+    /// The delete removes the same rows with or without it. Its scan returns
+    /// the filter's columns beside what it already reads, and the filter is
+    /// asked of the rows the delete's own filters matched. It selects no file
+    /// and no row: the files read are those the delete's filters read.
+    #[must_use]
+    pub(crate) fn with_shown_filter(mut self, shown: Option<Expr>) -> Self {
+        self.shown = shown;
+        self
+    }
+
+    /// [`Self::with_shown_filter`]'s filter with the table's types.
+    fn coerced_shown_filter(&self) -> super::super::Result<Option<Expr>> {
+        let Some(shown) = &self.shown else {
+            return Ok(None);
+        };
+        let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let mut rewriter = TypeCoercionRewriter::new(&df_schema);
+        Ok(Some(shown.clone().rewrite(&mut rewriter)?.data))
     }
 
     fn assigned_delete_sequence(
@@ -1584,7 +1738,7 @@ impl CayenneDeletionSink {
                         table_name,
                     )?;
                     return self
-                        .prepare_staged_pk_deletions(staged)
+                        .prepare_staged_pk_deletions(staged, None)
                         .map(|prepared| Some(prepared.with_sentinel_count()));
                 }
                 Some(ExtractedPkDeletes::RowKeys(row_keys)) => {
@@ -1611,17 +1765,22 @@ impl CayenneDeletionSink {
                         table_name,
                     )?;
                     return self
-                        .prepare_staged_pk_deletions(staged)
+                        .prepare_staged_pk_deletions(staged, None)
                         .map(|prepared| Some(prepared.with_sentinel_count()));
                 }
                 None => {}
             }
         }
 
-        // Read only the key and filter columns. Filters are pushed to the scan for
-        // pruning only and are re-applied exactly below.
-        let (scan_projection, scan_schema) = self.filtered_delete_projection(&coerced_filters)?;
+        // Read only the key and filter columns, and the shown filter's. Filters
+        // are pushed to the scan for pruning only and are re-applied exactly
+        // below; the shown filter is never pushed, so it selects no file.
+        let shown_filter = self.coerced_shown_filter()?;
+        let mut read_filters = coerced_filters.clone();
+        read_filters.extend(shown_filter.clone());
+        let (scan_projection, scan_schema) = self.filtered_delete_projection(&read_filters)?;
         let physical_filters = Self::build_physical_filters(&coerced_filters, &scan_schema)?;
+        let shown_rows = ShownRows::plan(shown_filter.as_ref(), &scan_schema)?;
         // Key columns lead the projected batch.
         let projected_pk_indices: Vec<usize> = (0..self.pk_column_indices.len()).collect();
 
@@ -1629,6 +1788,8 @@ impl CayenneDeletionSink {
             PkDeletionStrategyWithCache::Int64Pk { .. } => {
                 let mut pending_pk_values: Vec<i64> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
+                // The keys with a live matched row the shown filter is TRUE for.
+                let mut shown_pks: HashSet<i64> = HashSet::new();
                 let mut delete_sequence: Option<i64> = None;
                 let mut staged = StagedPkDelete::new(
                     &self.pk_deletion_strategy,
@@ -1655,11 +1816,23 @@ impl CayenneDeletionSink {
                         // that replaced it — which never matched the predicate — with it.
                         // One bloom-prefiltered probe per row: no second scan, and nothing
                         // held that the raw scan did not already hold.
-                        pending_pk_values.extend(
-                            self.extract_int64_pk_values(&batch, &projected_pk_indices)?
-                                .into_iter()
-                                .filter(|pk| self.is_live_int64_pk(*pk, source)),
-                        );
+                        let shown = shown_rows
+                            .as_ref()
+                            .map(|shown| shown.of(&batch))
+                            .transpose()?;
+                        for (row, pk) in self
+                            .extract_int64_pk_values(&batch, &projected_pk_indices)?
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if !self.is_live_int64_pk(pk, source) {
+                                continue;
+                            }
+                            if shown.as_ref().is_some_and(|shown| shown.value(row)) {
+                                shown_pks.insert(pk);
+                            }
+                            pending_pk_values.push(pk);
+                        }
 
                         if pending_pk_values.len() >= PK_DELETE_FLUSH_BATCH_SIZE {
                             let chunk_values = std::mem::take(&mut pending_pk_values);
@@ -1691,10 +1864,15 @@ impl CayenneDeletionSink {
                         table_name,
                     )?;
                 }
+                self.note_shown_filter_asks(shown_rows.as_ref());
                 if delete_sequence.is_none() {
                     return Ok(None);
                 }
-                self.prepare_staged_pk_deletions(staged).map(Some)
+                self.prepare_staged_pk_deletions(
+                    staged,
+                    shown_rows.is_some().then_some(shown_pks.len()),
+                )
+                .map(Some)
             }
             PkDeletionStrategyWithCache::RowConverterBased { .. } => {
                 let Some(row_converter) = self.pk_row_converter.as_ref() else {
@@ -1707,6 +1885,8 @@ impl CayenneDeletionSink {
 
                 let mut pending_row_keys: Vec<Box<[u8]>> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
+                // The keys with a live matched row the shown filter is TRUE for.
+                let mut shown_keys: HashSet<Box<[u8]>> = HashSet::new();
                 let mut delete_sequence: Option<i64> = None;
                 let mut staged = StagedPkDelete::new(
                     &self.pk_deletion_strategy,
@@ -1729,11 +1909,25 @@ impl CayenneDeletionSink {
 
                         // See the Int64 branch: this snapshot's threshold is what tells
                         // a superseded version from the row that replaced it.
-                        pending_row_keys.extend(
+                        let shown = shown_rows
+                            .as_ref()
+                            .map(|shown| shown.of(&batch))
+                            .transpose()?;
+                        for (row, key) in
                             Self::extract_row_keys(&batch, &projected_pk_indices, row_converter)?
                                 .into_iter()
-                                .filter(|key| self.is_live_row_key(key, source)),
-                        );
+                                .enumerate()
+                        {
+                            if !self.is_live_row_key(&key, source) {
+                                continue;
+                            }
+                            if shown.as_ref().is_some_and(|shown| shown.value(row))
+                                && !shown_keys.contains(&key)
+                            {
+                                shown_keys.insert(key.clone());
+                            }
+                            pending_row_keys.push(key);
+                        }
 
                         if pending_row_keys.len() >= PK_DELETE_FLUSH_BATCH_SIZE {
                             let chunk_keys = std::mem::take(&mut pending_row_keys);
@@ -1766,10 +1960,15 @@ impl CayenneDeletionSink {
                         table_name,
                     )?;
                 }
+                self.note_shown_filter_asks(shown_rows.as_ref());
                 if delete_sequence.is_none() {
                     return Ok(None);
                 }
-                self.prepare_staged_pk_deletions(staged).map(Some)
+                self.prepare_staged_pk_deletions(
+                    staged,
+                    shown_rows.is_some().then_some(shown_keys.len()),
+                )
+                .map(Some)
             }
             PkDeletionStrategyWithCache::PositionBased { .. } => {
                 unreachable!(
@@ -1906,6 +2105,25 @@ impl CayenneDeletionSink {
         Ok(scan.plan)
     }
 
+    /// Says how often a delete that has scanned its files asked its shown
+    /// filter, and of how many rows.
+    pub(super) fn note_shown_filter_asks(&self, shown: Option<&ShownRows>) {
+        let Some(shown) = shown else {
+            return;
+        };
+        let asks = shown.asks();
+        tracing::debug!(
+            table = %self.table_metadata.table_name,
+            evaluations = asks.evaluations,
+            rows = asks.rows,
+            "Delete asked its shown filter of the rows it matched"
+        );
+        #[cfg(test)]
+        if let Some(owner) = &self.owner {
+            owner.tally_delete_shown_filter_asks(asks);
+        }
+    }
+
     /// Count the files a delete reads and skips, for tests of the table that
     /// owns this sink.
     #[cfg(test)]
@@ -2009,17 +2227,26 @@ impl CayenneDeletionSink {
             .await
     }
 
+    /// The publish of `staged`. `shown_keys` is how many of its keys have a
+    /// live matched row the delete's shown filter is TRUE for, which is what a
+    /// scan showed of a key; `None` for a delete with no such filter, every key
+    /// of which counts.
     fn prepare_staged_pk_deletions(
         &self,
         mut staged: StagedPkDelete,
+        shown_keys: Option<usize>,
     ) -> super::super::Result<PreparedDeletionPublish> {
-        let deleted_count =
-            convert_to_u64_box(staged.new_count(), "deleted row count").map_err(|error| {
-                Error::Internal {
-                    table: self.table_metadata.table_name.clone(),
-                    message: error.to_string(),
-                }
-            })?;
+        let count = |rows: usize, what: &str| {
+            convert_to_u64_box(rows, what).map_err(|error| Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: error.to_string(),
+            })
+        };
+        let deleted_count = count(staged.new_count(), "deleted row count")?;
+        let shown_count = match shown_keys {
+            Some(shown) => count(shown, "deleted shown row count")?,
+            None => deleted_count,
+        };
         let (delete_files, publish) = match &mut staged {
             StagedPkDelete::Int64 {
                 new_pks,
@@ -2053,6 +2280,7 @@ impl CayenneDeletionSink {
             publish,
             removed_data_files: crate::catalog::RemovedDataFiles::default(),
             deleted_count,
+            shown_count,
             names_every_filter_key: false,
             cleanup_armed: true,
             commit_in_flight: None,

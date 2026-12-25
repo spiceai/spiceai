@@ -21,7 +21,7 @@ limitations under the License.
 //! ([`TombstoneDelta`], [`PendingTombstoneDeltas`]), and the protected-snapshot
 //! scan/update plumbing. The provider drives these from its insert/delete path.
 
-use super::delete::CayenneDeletionSink;
+use super::delete::{CayenneDeletionSink, DeletedRows};
 use super::pk_index::{
     CachedPkIndex, CheckedOutShardedPkIndex, PendingPkExistence, PkCheckoutGuard, PkDigestSet,
     PkExistenceRef,
@@ -479,102 +479,48 @@ pub(crate) struct InlineAwareDeletionSink {
 /// does. A hidden row left stored would return, although a statement deleted
 /// it, once a longer period is configured.
 ///
-/// So the statement runs as two deletes in one `write_lock` hold. The first
-/// removes the matching rows a scan does not show: the predicate and the rows
-/// the filter scans apply is not TRUE for
-/// ([`CayenneTableProvider::retention_keep_filter`],
-/// [`not_true`](super::retention::not_true)), built once. Its count is
-/// dropped. The second is the statement's delete as it is on any other table,
-/// predicate unchanged, so a key list or a delete of every row costs what it
-/// always did. Every stored row it can still match is one a scan shows, so its
-/// count is the statement's. A predicate that answers anew ([`answers_anew`])
-/// could match a hidden row the second time it is asked, so with one the
-/// second delete is narrowed to the rows a scan shows, and each row is asked
-/// once.
+/// So the statement is one delete with two counts
+/// ([`InlineAwareDeletionSink::delete_rows`]). The delete is the statement's
+/// as it is on any other table, predicate unchanged: it reads the files that
+/// predicate reads, once, and removes every stored row it matches. Beside each
+/// matched row it reads the columns of the filter scans apply
+/// ([`CayenneTableProvider::retention_keep_filter`], built once, inside the
+/// delete's `write_lock` hold) and counts the rows that filter is TRUE for.
+/// That count is the statement's. What the table records of the delete
+/// follows every row removed.
 ///
-/// When the first delete fails the statement fails and no scan sees a change.
-/// When the second fails, the hidden rows the first removed stay removed, which
-/// no scan can tell.
-///
-/// The second delete counts right only once the first is published. Inside
-/// [`crate::catalog::with_same_record_commits`] nothing is until the caller
-/// commits, so there the statement is refused before it changes anything.
+/// The predicate is asked once of each row, so one that answers anew each
+/// time (`random() < 0.5`) removes and counts the same rows.
 pub(crate) struct StatementDeletionSink {
     pub(crate) table: CayenneTableProvider,
     pub(crate) filters: Vec<Expr>,
-}
-
-impl StatementDeletionSink {
-    /// The statement's delete, narrowed to the rows `restriction` holds for
-    /// when there is one.
-    fn delete_where(&self, restriction: Option<Expr>) -> InlineAwareDeletionSink {
-        let mut filters = self.filters.clone();
-        filters.extend(restriction);
-        InlineAwareDeletionSink {
-            table: self.table.clone_for_write(),
-            file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
-            filters,
-        }
-    }
-
-    async fn delete_hidden_then_shown(
-        &self,
-        context: Arc<TaskContext>,
-    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        // A table without a primary key refuses a delete with no filter. It
-        // refuses before any row is removed: the hidden rows too stay stored.
-        if self.filters.is_empty() && self.table.pk_deletion_strategy().is_position_based() {
-            return self.delete_where(None).delete_from(context).await;
-        }
-        let shown = self.table.retention_keep_filter()?;
-        if let Some(shown) = &shown {
-            // Not TRUE, and not `NOT`: a row whose time the filter cannot judge
-            // is one a scan does not show, and the statement still deletes it.
-            self.delete_where(Some(super::retention::not_true(shown.clone())))
-                .delete_from(Arc::clone(&context))
-                .await?;
-        }
-        // A predicate that answers anew each time it is asked
-        // (`random() < 0.5`) would, left unchanged, match and count hidden
-        // rows the first delete had asked about and passed over. It is asked
-        // once of each row: of the hidden rows above, and here of the rows a
-        // scan shows.
-        let only_shown = shown.filter(|_| self.filters.iter().any(answers_anew));
-        self.delete_where(only_shown).delete_from(context).await
-    }
 }
 
 #[async_trait]
 impl DeletionSink for StatementDeletionSink {
     async fn delete_from(
         &self,
-        context: Arc<TaskContext>,
+        _context: Arc<TaskContext>,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        // Where the caller commits and publishes what the statement changes,
-        // the second delete would run before the first is published: it would
-        // count the rows the first removed. No statement runs there.
-        if crate::catalog::commit_left_to_scope_owner() {
-            return Err(Box::new(
-                datafusion_common::DataFusionError::NotImplemented(
-                    statement_delete_in_a_transaction(&self.table.metadata().table_name),
-                ),
-            ));
-        }
-        if super::write_lock_held::is_held() {
-            return self.delete_hidden_then_shown(context).await;
-        }
-        // One hold for both deletes, taken as each would take its own
-        // (`InlineAwareDeletionSink::delete_from`), so no write of this process
-        // lands between them.
-        let write_guard = Arc::new(if self.table.key_tombstones_wait_for_staged_appends() {
-            self.table
-                .lock_write_after_staged_appends("the delete or update")
-                .await?
-        } else {
-            self.table.write_lock_arc().lock_owned().await
-        });
-        super::write_lock_held::scope(write_guard, self.delete_hidden_then_shown(context)).await
+        let delete = InlineAwareDeletionSink {
+            table: self.table.clone_for_write(),
+            file_sink: DeletionSinkSource::BuildAtExecution(DeletionRequestSource::User),
+            filters: self.filters.clone(),
+        };
+        Ok(delete.delete_rows(CountedRows::ShownByScans).await?.shown)
     }
+}
+
+/// Which of the rows it removes a delete also counts apart
+/// ([`DeletedRows::shown`](super::delete::DeletedRows)).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountedRows {
+    /// Every row removed.
+    Removed,
+    /// The rows removed that the filter every scan of the table applies is
+    /// TRUE for ([`CayenneTableProvider::retention_keep_filter`]); every row
+    /// removed on a table whose scans apply none.
+    ShownByScans,
 }
 
 /// Whether `filter`, asked a second time of a row, could answer otherwise than
@@ -582,10 +528,10 @@ impl DeletionSink for StatementDeletionSink {
 ///
 /// It could when it calls, anywhere in its tree, a function that is not
 /// immutable: a volatile one (`random()`), or a stable one (`now()`), which
-/// each delete's plan would evaluate at its own instant. A statement's stable
-/// calls are folded to literals before its filters reach the table, so none is
-/// expected here. It could too when it holds a subquery, whose answer the
-/// first delete may change.
+/// each plan would evaluate at its own instant. A statement's stable calls are
+/// folded to literals before its filters reach the table, so none is expected
+/// here. It could too when it holds a subquery, whose answer a write may
+/// change.
 pub(crate) fn answers_anew(filter: &Expr) -> bool {
     use datafusion_common::tree_node::TreeNode;
 
@@ -603,16 +549,6 @@ pub(crate) fn answers_anew(filter: &Expr) -> bool {
             })
         })
         .unwrap_or(true)
-}
-
-/// The error of a `DELETE` statement on `table`, which has a retention period,
-/// whose changes its caller would commit with others in one record.
-fn statement_delete_in_a_transaction(table: &str) -> String {
-    format!(
-        "Failed to delete from table '{table}' (cayenne): a DELETE on a table with \
-         `retention_period` cannot run inside a transaction. Run the DELETE outside the \
-         transaction."
-    )
 }
 
 /// `true` when the delete targets every row — an empty filter list, or every
@@ -744,9 +680,10 @@ impl DeletionSink for PkKeysetInvalidatingDeletionSink {
                 Some(self.table.write_lock.lock().await)
             };
             deleted = deleted.saturating_add(
-                apply_mem_tier_delete(&self.table, &self.filters)
+                apply_mem_tier_delete(&self.table, &self.filters, None)
                     .await
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
+                    .removed,
             );
         }
 
@@ -819,15 +756,19 @@ impl DeletionSink for PkKeysetInvalidatingDeletionSink {
 /// reaches the position-based sink.
 ///
 /// The caller must hold the table `write_lock`.
+///
+/// `shown` is the delete's shown filter: the rows removed that it is TRUE for
+/// are counted beside every row removed.
 async fn apply_mem_tier_delete(
     table: &CayenneTableProvider,
     filters: &[Expr],
-) -> crate::provider::Result<u64> {
+    shown: Option<&Expr>,
+) -> crate::provider::Result<DeletedRows> {
     if is_delete_all(filters) {
-        table.purge_mem_tier_all().await
+        table.purge_mem_tier_rows(shown).await
     } else {
         table
-            .delete_mem_tier_rows_matching(filters)
+            .delete_mem_tier_rows(filters, shown)
             .await
             .map_err(|error| crate::provider::Error::DataFusion { source: error })
     }
@@ -839,6 +780,22 @@ impl DeletionSink for InlineAwareDeletionSink {
         &self,
         _context: Arc<TaskContext>,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.delete_rows(CountedRows::Removed).await?.removed)
+    }
+}
+
+impl InlineAwareDeletionSink {
+    /// Removes every stored row the filters match, from the data files, the
+    /// inline rows and the in-memory tier, and returns how many, with the
+    /// rows of them `counted` names.
+    ///
+    /// The delete is the same whichever rows are counted apart: the same
+    /// files are read, each once, and the same rows are removed. What the
+    /// table records of the delete follows every row removed.
+    pub(crate) async fn delete_rows(
+        &self,
+        counted: CountedRows,
+    ) -> std::result::Result<DeletedRows, Box<dyn std::error::Error + Send + Sync>> {
         let position_based = self.table.pk_deletion_strategy.is_position_based();
         // A key delete of an upserting table is ordered after the appends staged
         // before it (`key_tombstones_wait_for_staged_appends`).
@@ -862,6 +819,12 @@ impl DeletionSink for InlineAwareDeletionSink {
             // enumerate by key: a filter delete leaves no per-key stamps to trust.
             self.table.mark_pk_keyset_occ_degraded();
         }
+        // Built inside the hold, so the rows it shows are those a scan shows
+        // when the delete runs and not when it began to wait.
+        let shown = match counted {
+            CountedRows::Removed => None,
+            CountedRows::ShownByScans => self.table.retention_keep_filter()?,
+        };
 
         // Make the in-memory CDC tier durable and capture the scan sources inside
         // THIS hold, so no apply lands between the capture and the delete it is
@@ -870,6 +833,16 @@ impl DeletionSink for InlineAwareDeletionSink {
         // will scan. See [`DeletionSinkSource`].
         let built_at_execution;
         let file_sink = match &self.file_sink {
+            DeletionSinkSource::Prebuilt(_) if shown.is_some() => {
+                // A sink built by the caller does not count the rows a scan
+                // shows, and a count not taken is not reported.
+                return Err(Box::new(datafusion_common::DataFusionError::Internal(
+                    format!(
+                        "A delete of table '{}' that counts the rows a scan shows needs its sink built when it runs",
+                        self.table.metadata().table_name
+                    ),
+                )));
+            }
             DeletionSinkSource::Prebuilt(sink) => sink.as_ref(),
             DeletionSinkSource::BuildAtExecution(source) => {
                 // A no-op in `mode: memory`, which has no Vortex tier to checkpoint
@@ -879,7 +852,8 @@ impl DeletionSink for InlineAwareDeletionSink {
                 built_at_execution = self
                     .table
                     .build_deletion_vector_sink(&self.filters, None, *source)
-                    .await?;
+                    .await?
+                    .with_shown_filter(shown.clone());
                 &built_at_execution
             }
         };
@@ -900,15 +874,16 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .as_ref()
                 .is_some_and(|prepared| prepared.inline_removal().is_some());
         let (inline_rewrite, inlined_deleted) = if key_vectors_hide_inline_rows {
-            (InlinedDataRewrite::default(), 0)
+            (InlinedDataRewrite::default(), DeletedRows::default())
         } else {
             self.table
-                .prepare_inlined_rows_matching_filters(&self.filters)
+                .prepare_inlined_rows_matching_filters(&self.filters, shown.as_ref())
                 .await?
         };
-        let file_deleted = prepared_file_delete
-            .as_ref()
-            .map_or(0, super::delete::PreparedDeletionPublish::deleted_count);
+        let file_deleted = prepared_file_delete.as_ref().map_or_else(
+            DeletedRows::default,
+            super::delete::PreparedDeletionPublish::deleted_rows,
+        );
         // A table with no primary key writes each touched file's whole deletion
         // vector, which replaces the file's earlier ones in the same commit.
         let replaced_vectors = match &prepared_file_delete {
@@ -1045,25 +1020,31 @@ impl DeletionSink for InlineAwareDeletionSink {
             }
         }
 
-        let mut deleted = inlined_deleted.checked_add(file_deleted).ok_or_else(|| {
+        let overflowed = || {
             Box::new(datafusion_common::DataFusionError::Execution(
                 "Deleted row count overflowed u64".to_string(),
             )) as Box<dyn std::error::Error + Send + Sync>
-        })?;
+        };
+        let mut deleted = inlined_deleted
+            .checked_add(file_deleted)
+            .ok_or_else(overflowed)?;
 
         // The mem-tier is a tier this sink cannot see: the file/inline sink above
         // tombstones durable file rows and catalog-inlined data only, so rows
         // resident in RAM survive it. Runs under the `write_lock` held above, so
         // no concurrent apply mutates the tier between the decision and the swap.
-        deleted = deleted.saturating_add(
-            apply_mem_tier_delete(&self.table, &self.filters)
-                .await
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
-        );
+        deleted = deleted
+            .checked_add(
+                apply_mem_tier_delete(&self.table, &self.filters, shown.as_ref())
+                    .await
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
+            )
+            .ok_or_else(overflowed)?;
 
         // Rows the key vectors hid from the inline tier are deleted rows the
-        // count does not include.
-        if deleted > 0 || key_vectors_hide_inline_rows {
+        // count does not include. What the table records follows every row
+        // removed, whichever of them the delete counts apart.
+        if deleted.removed > 0 || key_vectors_hide_inline_rows {
             // Keyset clear-on-delete avoidance (cycle-4 incremental lever) — see
             // the detailed rationale on `PkKeysetInvalidatingDeletionSink::delete_from`.
             // This is a FILTER-based DELETE, so the deleted PK set is not in hand

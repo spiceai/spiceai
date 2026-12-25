@@ -48,10 +48,12 @@ pub(crate) mod vector_io;
 // Public API - re-exported in provider/mod.rs
 pub use sink::CayenneDeletionSink;
 #[cfg(test)]
-pub(crate) use sink::file_based::{FooterLookups, take_footer_lookups};
+pub(crate) use sink::ShownFilterAsks;
+#[cfg(test)]
+pub(crate) use sink::file_based::FooterLookups;
 pub(crate) use sink::{
-    CaptureLocks, DeleteScanSource, DeleteScanTable, InlineRemoval, PreparedDeletionPublish,
-    file_based::FileBasedDeletionSink,
+    CaptureLocks, DeleteScanSource, DeleteScanTable, DeletedRows, InlineRemoval,
+    PreparedDeletionPublish, file_based::FileBasedDeletionSink,
 };
 
 // Crate-internal types used by table.rs

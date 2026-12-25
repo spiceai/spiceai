@@ -1072,6 +1072,212 @@ async fn test_cold_tier_upsert_after_promotion_impl(
     Ok(())
 }
 
+test_with_backends!(test_cold_tier_statement_delete_counts_the_live_version_of_a_key_impl);
+
+/// A `DELETE` statement on a table with a retention period counts, of the keys
+/// it removes, those whose live row a scan showed, when the cold tier still
+/// holds an earlier row of a key: the earlier row is not the key's row any
+/// more, so it neither matches for the key nor decides whether it is counted.
+///
+/// Rows ("old" is two hours ago), first written and promoted to the cold tier
+/// by a table with no retention period, then two keys written again once the
+/// table has a period of one hour:
+///
+/// | id | cold tier | written again | a scan shows |
+/// |----|-----------|---------------|--------------|
+/// | 1  | old       | now           | yes          |
+/// | 2  | old       |               | no           |
+/// | 3  | now       | old           | no           |
+/// | 4  | now       |               | yes          |
+/// | 5  | old       |               | no           |
+/// | 6  | now       |               | yes          |
+async fn test_cold_tier_statement_delete_counts_the_live_version_of_a_key_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    use arrow::array::TimestampMicrosecondArray;
+    use arrow::datatypes::TimeUnit;
+    use datafusion::scalar::ScalarValue;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ]));
+    let cold_dir = fixture.temp_dir.path().join("cold");
+    std::fs::create_dir_all(&cold_dir)?;
+    let name = "statement_cold_t";
+    let options = cold_table_options_with_conflict(
+        &fixture,
+        name,
+        &schema,
+        &cold_dir,
+        300_000,
+        Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "id".to_string(),
+        ]))),
+    );
+    let catalog: Arc<dyn MetadataCatalog> =
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let ctx = SessionContext::new();
+    // The rows reach the cold tier while the table has no retention period,
+    // so the cold tier holds old rows too.
+    let without_period = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+        .create(options)
+        .await?;
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    let write = |rows: &[(i64, i64)]| {
+        let (ids, times): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+            ],
+        )
+    };
+    common::insert_batch(
+        &without_period,
+        write(&[
+            (1, old_us),
+            (2, old_us),
+            (3, now_us),
+            (4, now_us),
+            (5, old_us),
+            (6, now_us),
+        ])?,
+    )
+    .await?;
+    flush_warm(&without_period).await;
+    assert!(
+        without_period.promote_warm_to_cold().await?,
+        "promotion fires"
+    );
+    drop(without_period);
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_time_retention_filter_builder(
+                cayenne::TimeRetentionFilterBuilder::try_new("event_time", 3600, &schema)
+                    .expect("retention builder"),
+            )
+            .open(name)
+            .await?,
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    common::insert_batch(table.as_ref(), write(&[(1, now_us), (3, old_us)])?).await?;
+
+    let ids = |sql: String| {
+        let ctx = ctx.clone();
+        async move {
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            let mut ids = Vec::new();
+            for batch in &batches {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column Int64");
+                ids.extend(column.values().iter().copied());
+            }
+            ids.sort_unstable();
+            TestResult::Ok(ids)
+        }
+    };
+    let shown = || ids(format!("SELECT id FROM {name}"));
+    // The table opened with no retention period shows every stored row.
+    let stored = |view: &'static str| {
+        let (catalog, ctx, ids) = (Arc::clone(&catalog), ctx.clone(), &ids);
+        async move {
+            let opened = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+                .open(name)
+                .await?;
+            ctx.register_table(view, Arc::new(opened) as Arc<dyn TableProvider>)?;
+            ids(format!("SELECT id FROM {view}")).await
+        }
+    };
+    let statement = |filter: Expr| {
+        let table = Arc::clone(&table);
+        async move {
+            let ctx = SessionContext::new_with_config(util::session_state::with_statement_delete(
+                SessionConfig::new(),
+            ));
+            let plan = table.delete_from(&ctx.state(), vec![filter]).await?;
+            let results = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+            TestResult::Ok(
+                results
+                    .first()
+                    .and_then(|b| {
+                        b.column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::UInt64Array>()
+                    })
+                    .and_then(|a| a.values().first())
+                    .copied()
+                    .unwrap_or(0),
+            )
+        }
+    };
+    let an_hour_ago = lit(ScalarValue::TimestampMicrosecond(
+        Some(now_us - 3_600_000_000),
+        Some("UTC".into()),
+    ));
+
+    assert_eq!(shown().await?, vec![1, 4, 6], "the rows a scan shows");
+    assert_eq!(
+        stored("statement_cold_stored_1").await?,
+        vec![1, 2, 3, 4, 5, 6],
+        "the rows stored"
+    );
+
+    // Each filter matches only the row the cold tier holds for a key written
+    // again, which is not the key's row any more: nothing is removed.
+    assert_eq!(
+        statement(
+            col("id")
+                .eq(lit(1_i64))
+                .and(col("event_time").lt(an_hour_ago.clone()))
+        )
+        .await?,
+        0,
+        "key 1 is not old any more"
+    );
+    assert_eq!(
+        statement(
+            col("id")
+                .eq(lit(3_i64))
+                .and(col("event_time").gt_eq(an_hour_ago))
+        )
+        .await?,
+        0,
+        "key 3 is old now"
+    );
+    assert_eq!(shown().await?, vec![1, 4, 6], "the rows a scan still shows");
+    assert_eq!(
+        stored("statement_cold_stored_2").await?,
+        vec![1, 2, 3, 4, 5, 6],
+        "the rows still stored"
+    );
+
+    // Keys 1 and 4 are shown, keys 2 and 3 are not.
+    assert_eq!(
+        statement(col("id").lt_eq(lit(4_i64))).await?,
+        2,
+        "of keys 1 to 4 a scan shows keys 1 and 4"
+    );
+    assert_eq!(shown().await?, vec![6], "the rows a scan shows afterwards");
+    assert_eq!(
+        stored("statement_cold_stored_3").await?,
+        vec![5, 6],
+        "the rows stored afterwards"
+    );
+
+    Ok(())
+}
+
 test_with_backends!(test_cold_tier_upsert_range_precheck_impl);
 
 /// Total keys hidden by inline tombstones currently recorded for the table.

@@ -387,6 +387,13 @@ impl UnmatchedFiles {
         unmatched
     }
 
+    /// Whether the statistics of `file` prove the filters true for none of
+    /// its rows.
+    pub(crate) fn proves_unmatched(&self, file: &PartitionedFile) -> bool {
+        let statistics = [self.statistics(file).map(|footer| footer.bounds)];
+        self.unmatched(&statistics) == [true]
+    }
+
     /// For each of `statistics`, whether they prove the filters true for no
     /// row; `None` proves nothing.
     fn unmatched(&self, statistics: &[Option<Arc<Statistics>>]) -> Vec<bool> {

@@ -131,20 +131,30 @@ fn whole_file_expiry(
 ///
 /// The footer is the one the runtime's footer cache holds, where the listing
 /// that named the file put it when it read the file's statistics. It is read
-/// from the file only when the cache no longer holds it.
+/// from the file only when the cache no longer holds it. `lookups` counts
+/// which of the two this call was.
 async fn footer_counts_no_null_time(
     listing_table: &ListingTable,
     runtime_env: &RuntimeEnv,
     store: &Arc<dyn ObjectStore>,
     object: &ObjectMeta,
     time: &Field,
+    lookups: &mut FooterLookups,
 ) -> crate::provider::Result<bool> {
     let format: &dyn std::any::Any = listing_table.options().format.as_ref();
     let Some(format) = format.downcast_ref::<VortexFormat>() else {
         return Ok(false);
     };
-    #[cfg(test)]
-    tally_footer_lookup(runtime_env, object);
+    let in_cache = runtime_env
+        .cache_manager
+        .get_file_metadata_cache()
+        .get(&object.location)
+        .is_some_and(|entry| entry.is_valid_for(object));
+    if in_cache {
+        lookups.in_cache += 1;
+    } else {
+        lookups.read += 1;
+    }
     let footer = format.file_footer(runtime_env, store, object).await?;
     let null_count = footer
         .statistics()
@@ -156,41 +166,14 @@ async fn footer_counts_no_null_time(
     Ok(null_count == Some(Precision::Exact(0)))
 }
 
-/// The footers [`footer_counts_no_null_time`] asked for in this process.
-#[cfg(test)]
+/// The footers one retention pass over one listing asked
+/// [`footer_counts_no_null_time`] for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FooterLookups {
     /// Footers the runtime's footer cache held: no file was read for them.
     pub(crate) in_cache: u64,
     /// Footers the cache did not hold: each cost a read of its file.
     pub(crate) read: u64,
-}
-
-#[cfg(test)]
-static FOOTER_LOOKUPS: parking_lot::Mutex<FooterLookups> = parking_lot::Mutex::new(FooterLookups {
-    in_cache: 0,
-    read: 0,
-});
-
-/// Takes the tally of [`FooterLookups`] of this process.
-#[cfg(test)]
-pub(crate) fn take_footer_lookups() -> FooterLookups {
-    std::mem::take(&mut *FOOTER_LOOKUPS.lock())
-}
-
-#[cfg(test)]
-fn tally_footer_lookup(runtime_env: &RuntimeEnv, object: &ObjectMeta) {
-    let in_cache = runtime_env
-        .cache_manager
-        .get_file_metadata_cache()
-        .get(&object.location)
-        .is_some_and(|entry| entry.is_valid_for(object));
-    let mut tally = FOOTER_LOOKUPS.lock();
-    if in_cache {
-        tally.in_cache += 1;
-    } else {
-        tally.read += 1;
-    }
 }
 
 /// File-based deletion sink for time-based retention.
@@ -326,6 +309,7 @@ impl FileBasedDeletionSink {
         // Filter: file is eligible when every row in it is past the threshold
         let mut total_files: usize = 0;
         let mut eligible = Vec::new();
+        let mut footers = FooterLookups::default();
         for file_group in &file_groups {
             for file in file_group.iter() {
                 total_files += 1;
@@ -346,6 +330,7 @@ impl FileBasedDeletionSink {
                             object_store,
                             &file.object_meta,
                             time,
+                            &mut footers,
                         )
                         .await?
                     }
@@ -358,6 +343,17 @@ impl FileBasedDeletionSink {
                 }
             }
         }
+
+        if footers != FooterLookups::default() {
+            tracing::debug!(
+                table = %self.table_name,
+                footers_in_cache = footers.in_cache,
+                footers_read = footers.read,
+                "Retention pass asked data file footers whether a row has no time"
+            );
+        }
+        #[cfg(test)]
+        self.provider.tally_retention_footer_lookups(footers);
 
         Ok(DeletionCheckScanResult {
             all_matched: !eligible.is_empty() && eligible.len() == total_files,

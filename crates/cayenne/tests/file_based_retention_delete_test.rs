@@ -59,6 +59,9 @@ test_on_data_store!(test_statement_delete_counts_the_rows_a_scan_shows_impl);
 test_on_data_store!(test_keyed_statement_delete_counts_the_rows_a_scan_shows_impl);
 test_on_data_store!(test_statement_delete_counts_the_inline_rows_a_scan_shows_impl);
 test_on_data_store!(test_statement_delete_in_a_commit_scope_counts_the_rows_a_scan_shows_impl);
+test_on_data_store!(test_statement_delete_of_a_key_written_twice_counts_the_row_a_scan_shows_impl);
+test_on_data_store!(test_statement_delete_counts_a_row_written_before_the_time_column_impl);
+test_on_data_store!(test_keyed_statement_delete_counts_a_row_written_before_the_time_column_impl);
 
 // PK-based file retention tests
 test_with_backends!(test_pk_file_based_retention_main_table_only_impl);
@@ -355,15 +358,15 @@ async fn test_statement_delete_counts_the_inline_rows_a_scan_shows_impl(
 
 /// Test: a statement whose caller commits its changes later.
 ///
-/// Where the caller commits them at its next commit, each of the statement's
-/// two deletes is published as it ends, and the count is the rows a scan shows.
-/// Where the caller commits and publishes them in one record of its own, the
-/// second delete would not see what the first removed: the statement is
-/// refused, and changes nothing.
+/// The statement is one delete, so it counts the rows a scan shows and
+/// removes every row it matches wherever its changes are committed: by the
+/// caller in one record of its own, or by the caller at its next commit.
 ///
 /// Setup (1-hour retention, no primary key; "old" is two hours ago):
 ///   - file 1: id 1 old, id 2 now
 ///   - file 2: id 3 old, id 4 old
+///   - then, for the second statement, file 3: id 5 old, id 6 now,
+///     and file 4: id 7 old, id 8 old
 async fn test_statement_delete_in_a_commit_scope_counts_the_rows_a_scan_shows_impl(
     fixture: TestFixture,
 ) -> TestResult {
@@ -376,34 +379,310 @@ async fn test_statement_delete_in_a_commit_scope_counts_the_rows_a_scan_shows_im
     insert_rows(&table, &[(1, old_us), (2, now_us)]).await?;
     insert_rows(&table, &[(3, old_us), (4, old_us)]).await?;
 
-    let (refused, after_commit) = cayenne::catalog::with_same_record_commits(
+    let (count, after_commit) = cayenne::catalog::with_same_record_commits(
         execute_statement_delete(&table, col("id").lt_eq(lit(3_i64))),
     )
     .await;
-    let error = refused.expect_err("the statement is refused").to_string();
-    assert_eq!(
-        error,
-        "This feature is not implemented: Failed to delete from table 'statement_count_scope' \
-         (cayenne): a DELETE on a table with `retention_period` cannot run inside a \
-         transaction. Run the DELETE outside the transaction."
-    );
+    assert_eq!(count?, 1, "A scan shows id 2, and not id 1 or id 3");
     after_commit
         .commit_pending_for(table.catalog().as_ref(), table.table_id())
         .await?;
     after_commit.run().await;
-    assert_table_contents(&ctx, &table, table_name, &[2], "After the refusal").await?;
-    assert_stored(&fixture, &ctx, table_name, "refused", &[1, 2, 3, 4]).await?;
+    assert_table_contents(
+        &ctx,
+        &table,
+        table_name,
+        &[],
+        "After the statement in one record",
+    )
+    .await?;
+    assert_stored(&fixture, &ctx, table_name, "same_record", &[4]).await?;
 
+    insert_rows(&table, &[(5, old_us), (6, now_us)]).await?;
+    insert_rows(&table, &[(7, old_us), (8, old_us)]).await?;
     let count = cayenne::catalog::with_deferred_commits(execute_statement_delete(
         &table,
-        col("id").lt_eq(lit(3_i64)),
+        col("id").between(lit(5_i64), lit(7_i64)),
     ))
     .await?;
     table.catalog().commit_pending().await?;
-    assert_eq!(count, 1, "A scan shows id 2, and not id 1 or id 3");
+    assert_eq!(count, 1, "A scan shows id 6, and not id 5 or id 7");
     assert_table_contents(&ctx, &table, table_name, &[], "After the statement").await?;
-    assert_stored(&fixture, &ctx, table_name, "deferred", &[4]).await?;
+    assert_stored(&fixture, &ctx, table_name, "deferred", &[4, 8]).await?;
 
+    Ok(())
+}
+
+/// Test: a statement on a table that was given two rows for one key.
+///
+/// A table with a primary key holds one row for a key: the first one written
+/// when it keeps the row it holds, the last one when a write replaces it. That
+/// row is the one a scan may show, so it is the one a statement counts, whether
+/// the rows are in data files or inline and whether both came in one write or
+/// in two. A statement that matches only the row the table no longer holds
+/// removes nothing.
+///
+/// Setup (1-hour retention; "old" is two hours ago): key 1 written old and now,
+/// in either order, and key 2 now. Each case runs one of two statements on a
+/// table of its own: `id = 1 AND event_time < an hour ago`, and `id = 1`.
+async fn test_statement_delete_of_a_key_written_twice_counts_the_row_a_scan_shows_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    let ctx = SessionContext::new();
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    let batch_of = |rows: &[(i64, i64)]| {
+        let (ids, timestamps): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
+        RecordBatch::try_new(
+            retention_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC")),
+            ],
+        )
+    };
+    let mut case = 0;
+    for upsert in [false, true] {
+        for inline in [false, true] {
+            for one_write in [false, true] {
+                for old_first in [true, false] {
+                    for only_old in [true, false] {
+                        case += 1;
+                        let name = format!("key_twice_{case}");
+                        let what = format!(
+                            "upsert={upsert} inline={inline} one_write={one_write} old_first={old_first} only_old={only_old}"
+                        );
+                        let schema = retention_schema();
+                        let table_options = CreateTableOptions {
+                            table_name: name.clone(),
+                            schema: Arc::clone(&schema),
+                            primary_key: vec!["id".to_string()],
+                            on_conflict: upsert.then(|| {
+                                OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))
+                            }),
+                            base_path: fixture.data_store.base_path(&name),
+                            partition_column: None,
+                            vortex_config: if inline {
+                                cayenne::metadata::VortexConfig::default()
+                            } else {
+                                cayenne::metadata::VortexConfig {
+                                    inline_max_rows: 0,
+                                    ..cayenne::metadata::VortexConfig::default()
+                                }
+                            },
+                        };
+                        let retention_builder =
+                            TimeRetentionFilterBuilder::try_new("event_time", 3600, &schema)
+                                .expect("to create retention builder");
+                        let table = Arc::new(
+                            fixture
+                                .data_store
+                                .create_with(
+                                    Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                                    ctx.runtime_env(),
+                                    table_options,
+                                    |builder| {
+                                        builder
+                                            .with_time_retention_filter_builder(retention_builder)
+                                    },
+                                )
+                                .await?,
+                        );
+                        let (first, second) = if old_first {
+                            (old_us, now_us)
+                        } else {
+                            (now_us, old_us)
+                        };
+                        if one_write {
+                            common::insert_batch(
+                                &table,
+                                batch_of(&[(1, first), (1, second), (2, now_us)])?,
+                            )
+                            .await?;
+                        } else {
+                            common::insert_batch(&table, batch_of(&[(1, first), (2, now_us)])?)
+                                .await?;
+                            common::insert_batch(&table, batch_of(&[(1, second)])?).await?;
+                        }
+                        assert_eq!(
+                            count_vortex_files(&fixture, &table).await == 0,
+                            inline,
+                            "{what}: where the rows are kept"
+                        );
+
+                        // The row the table holds for key 1.
+                        let held = if upsert { second } else { first };
+                        let shown: &[i64] = if held == now_us { &[1, 2] } else { &[2] };
+                        assert_table_contents(&ctx, &table, &name, shown, &what).await?;
+                        assert_stored(&fixture, &ctx, &name, "before", &[1, 2]).await?;
+
+                        let key = col("id").eq(lit(1_i64));
+                        let filter = if only_old {
+                            key.and(col("event_time").lt(lit(ScalarValue::TimestampMicrosecond(
+                                Some(now_us - 3_600_000_000),
+                                Some("UTC".into()),
+                            ))))
+                        } else {
+                            key
+                        };
+                        // The statement matches the held row unless it asks
+                        // for an old row and the held one is not.
+                        let removed = !only_old || held == old_us;
+                        let counted = u64::from(removed && held == now_us);
+                        assert_eq!(
+                            execute_statement_delete(&table, filter).await?,
+                            counted,
+                            "{what}: the count"
+                        );
+                        let (shown_after, stored_after): (&[i64], &[i64]) = if removed {
+                            (&[2], &[2])
+                        } else {
+                            (shown, &[1, 2])
+                        };
+                        assert_table_contents(
+                            &ctx,
+                            &table,
+                            &format!("{name}_after"),
+                            shown_after,
+                            &what,
+                        )
+                        .await?;
+                        assert_stored(&fixture, &ctx, &name, "after", stored_after).await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Test: a statement on a table without a primary key whose time column was
+/// added after rows were written
+/// ([`statement_delete_counts_a_row_written_before_the_time_column`]).
+async fn test_statement_delete_counts_a_row_written_before_the_time_column_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    statement_delete_counts_a_row_written_before_the_time_column(fixture, false).await
+}
+
+/// Test: a statement on a table with a primary key whose time column was added
+/// after rows were written
+/// ([`statement_delete_counts_a_row_written_before_the_time_column`]).
+async fn test_keyed_statement_delete_counts_a_row_written_before_the_time_column_impl(
+    fixture: TestFixture,
+) -> TestResult {
+    statement_delete_counts_a_row_written_before_the_time_column(fixture, true).await
+}
+
+/// A row written before the time column existed has no time, so a scan shows
+/// it and a statement counts it.
+///
+/// Setup (1-hour retention on `event_time`, a column added after the first
+/// file; "old" is two hours ago):
+///   - file 1, written with `id` alone: ids 1, 2 and 3
+///   - file 2: id 4 old, id 5 now
+async fn statement_delete_counts_a_row_written_before_the_time_column(
+    fixture: TestFixture,
+    keyed: bool,
+) -> TestResult {
+    let ctx = SessionContext::new();
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000;
+    let narrow = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let wide = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    {
+        let name = format!("statement_added_time_{keyed}");
+        let what = format!("keyed={keyed}");
+        let primary_key = if keyed {
+            vec!["id".to_string()]
+        } else {
+            vec![]
+        };
+        let table_options = CreateTableOptions {
+            table_name: name.clone(),
+            schema: Arc::clone(&narrow),
+            primary_key: primary_key.clone(),
+            on_conflict: keyed
+                .then(|| OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))),
+            base_path: fixture.data_store.base_path(&name),
+            partition_column: None,
+            vortex_config: cayenne::metadata::VortexConfig {
+                inline_max_rows: 0,
+                ..cayenne::metadata::VortexConfig::default()
+            },
+        };
+        let catalog: Arc<dyn MetadataCatalog> =
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+        let narrow_table = fixture
+            .data_store
+            .create_with(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                table_options,
+                |builder| builder,
+            )
+            .await?;
+        common::insert_batch(
+            &narrow_table,
+            RecordBatch::try_new(
+                Arc::clone(&narrow),
+                vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+            )?,
+        )
+        .await?;
+        let plan = match arrow_tools::schema_evolution::classify(
+            &narrow,
+            &wide,
+            &arrow_tools::schema_evolution::EvolutionContext {
+                constraint_columns: &primary_key,
+            },
+        ) {
+            arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) => plan,
+            other => panic!("expected a widening classification, got {other:?}"),
+        };
+        narrow_table.evolve_schema_live(&plan).await?;
+        drop(narrow_table);
+
+        let retention_builder = TimeRetentionFilterBuilder::try_new("event_time", 3600, &wide)
+            .expect("to create retention builder");
+        let table = Arc::new(
+            fixture
+                .data_store
+                .open_with(catalog, ctx.runtime_env(), &name, |builder| {
+                    builder.with_time_retention_filter_builder(retention_builder)
+                })
+                .await?,
+        );
+        common::insert_batch(
+            &table,
+            RecordBatch::try_new(
+                Arc::clone(&wide),
+                vec![
+                    Arc::new(Int64Array::from(vec![4, 5])),
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![old_us, now_us]).with_timezone("UTC"),
+                    ),
+                ],
+            )?,
+        )
+        .await?;
+        assert_table_contents(&ctx, &table, &name, &[1, 2, 3, 5], &what).await?;
+
+        assert_eq!(
+            execute_statement_delete(&table, col("id").lt_eq(lit(4_i64))).await?,
+            3,
+            "{what}: a scan shows ids 1, 2 and 3, and not id 4"
+        );
+        assert_table_contents(&ctx, &table, &format!("{name}_after"), &[5], &what).await?;
+        assert_stored(&fixture, &ctx, &name, "after", &[5]).await?;
+    }
     Ok(())
 }
 

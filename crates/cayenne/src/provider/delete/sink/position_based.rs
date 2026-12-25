@@ -23,11 +23,12 @@ limitations under the License.
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
 use super::{
     CayenneDeletionSink, CommittedManifest, DeleteScanTable, DeletionRequestSource, MatchingFiles,
-    PreparedDeletionCache, PreparedDeletionPublish,
+    PreparedDeletionCache, PreparedDeletionPublish, ShownRows,
 };
 use crate::metadata::RecordedFileStatistics;
 use crate::provider::Error;
 use crate::provider::deletion_strategy::{PositionBitmap, PositionDeletionVector};
+use crate::provider::file_pruning::{FooterStatistics, UnmatchedFiles};
 use crate::provider::partition_key::{FilePartitionTags, RetentionPartition, RetentionPartitions};
 use crate::provider::utils::convert_to_u64_box;
 use crate::row_converter::{OwnedRow, RowConverter};
@@ -79,11 +80,139 @@ struct TimeRetention<'a> {
     partitions: Option<RetentionPartitions>,
     defer_partial: bool,
     deleted: Arc<PositionBitmap>,
+    /// For a delete with a shown filter, what a file's statistics say of it.
+    shown: Option<ShownByStatistics>,
 }
 
 enum FileDecision {
     Expire,
     Keep,
+}
+
+/// What the statistics a file's writer recorded say of a delete's shown filter
+/// ([`CayenneDeletionSink::with_shown_filter`]) for the rows of the file.
+///
+/// The statistics are read as delete file skipping reads them
+/// ([`FooterStatistics::Recorded`]): the footer as the writer computed it,
+/// with no deletion applied, laid out as the delete's schema. They describe
+/// every row the file stores, so what they prove of every row holds for the
+/// rows a delete has left.
+struct ShownByStatistics {
+    /// Proves the filter TRUE for no row of a file.
+    none: Option<UnmatchedFiles>,
+    /// Proves the filter TRUE for every row of a file: no row is one it is
+    /// not TRUE for ([`not_true`](crate::provider::retention::not_true)).
+    every: Option<UnmatchedFiles>,
+}
+
+/// The rows of a file a delete's shown filter is TRUE for.
+enum ShownRowsOfFile {
+    None,
+    Every,
+}
+
+impl ShownByStatistics {
+    fn new(schema: &SchemaRef, shown: &datafusion_expr::Expr) -> Self {
+        let proves_unmatched = |filter: datafusion_expr::Expr| {
+            UnmatchedFiles::new(schema, &[filter], FooterStatistics::Recorded)
+        };
+        Self {
+            none: proves_unmatched(shown.clone()),
+            every: proves_unmatched(crate::provider::retention::not_true(shown.clone())),
+        }
+    }
+
+    /// `None` when the statistics of `file` do not decide the filter for
+    /// every row: some rows may be shown and some not.
+    fn of(&self, file: &PartitionedFile) -> Option<ShownRowsOfFile> {
+        let proves = |unmatched: &Option<UnmatchedFiles>| {
+            unmatched
+                .as_ref()
+                .is_some_and(|unmatched| unmatched.proves_unmatched(file))
+        };
+        if proves(&self.none) {
+            Some(ShownRowsOfFile::None)
+        } else if proves(&self.every) {
+            Some(ShownRowsOfFile::Every)
+        } else {
+            None
+        }
+    }
+}
+
+/// The rows of one data file a delete matched, waiting to be asked its shown
+/// filter, and the positions of those it has been TRUE for.
+///
+/// The filter is asked of many rows at a time. One whose evaluation has a
+/// fixed cost, as the filter on an ISO 8601 text column has for the regular
+/// expressions it compiles, then pays it once for the few rows each of many
+/// chunks holds, and never for a chunk that holds none.
+struct ShownPositions<'a> {
+    shown: &'a ShownRows,
+    /// The scanned columns, a row's file-local position last.
+    schema: SchemaRef,
+    waiting: Vec<RecordBatch>,
+    waiting_rows: usize,
+    positions: Vec<u64>,
+}
+
+impl<'a> ShownPositions<'a> {
+    /// How many waiting rows the filter is asked of at once.
+    const ROWS_ASKED_AT_ONCE: usize = 8192;
+
+    fn new(shown: &'a ShownRows, schema: &SchemaRef) -> Self {
+        Self {
+            shown,
+            schema: Arc::clone(schema),
+            waiting: Vec::new(),
+            waiting_rows: 0,
+            positions: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, matched: RecordBatch, table: &str) -> crate::provider::Result<()> {
+        if matched.num_rows() == 0 {
+            return Ok(());
+        }
+        self.waiting_rows += matched.num_rows();
+        self.waiting.push(matched);
+        if self.waiting_rows >= Self::ROWS_ASKED_AT_ONCE {
+            self.ask(table)?;
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, table: &str) -> crate::provider::Result<()> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let rows = arrow::compute::concat_batches(&self.schema, &self.waiting)?;
+        self.waiting.clear();
+        self.waiting_rows = 0;
+        let shown = self.shown.of(&rows)?;
+        let positions = rows
+            .columns()
+            .last()
+            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| Error::Internal {
+                table: table.to_string(),
+                message: "Filtered deletion batch lost its position column".to_string(),
+            })?;
+        self.positions.extend(
+            positions
+                .values()
+                .iter()
+                .zip(shown.values().iter())
+                .filter_map(|(position, shown)| shown.then_some(*position)),
+        );
+        Ok(())
+    }
+
+    /// The positions of every row pushed that the filter is TRUE for.
+    fn finish(mut self, table: &str) -> crate::provider::Result<Vec<u64>> {
+        self.ask(table)?;
+        Ok(self.positions)
+    }
 }
 
 impl<'a> TimeRetention<'a> {
@@ -111,6 +240,10 @@ impl<'a> TimeRetention<'a> {
                 .partition_key()
                 .and_then(|key| key.retention_partitions(&name, &cutoff)),
             cutoff,
+            shown: sink
+                .shown
+                .as_ref()
+                .map(|shown| ShownByStatistics::new(&sink.schema, shown)),
         })
     }
 
@@ -127,6 +260,13 @@ impl<'a> TimeRetention<'a> {
                 RetentionPartition::Straddling => None,
             };
         }
+        self.whole_file_by_bounds(file)
+    }
+
+    /// [`Self::whole_file`] by the bounds the file's writer recorded alone:
+    /// `Expire` when they prove the delete's comparison TRUE for every row of
+    /// the file, its greatest time before the cutoff and no time NULL.
+    fn whole_file_by_bounds(&self, file: &PartitionedFile) -> Option<FileDecision> {
         let recorded = file.extensions.get::<RecordedFileStatistics>()?;
         if recorded.schema != self.identity? || recorded.rows <= 0 {
             return None;
@@ -180,7 +320,9 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<u64> {
-        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        let PositionMatches {
+            row_ids, removable, ..
+        } = self.scan_filtered_rows_position_based(ctx, tables).await?;
         self.persist_position_based_deletions_removing(row_ids, removable)
             .await
     }
@@ -193,8 +335,12 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
-        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
-        self.prepare_position_based_deletions(row_ids, removable)
+        let PositionMatches {
+            row_ids,
+            shown,
+            removable,
+        } = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        self.prepare_position_based_deletions(row_ids, shown, removable)
             .await
     }
 
@@ -221,7 +367,7 @@ impl CayenneDeletionSink {
         &self,
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
-    ) -> crate::provider::Result<(HashMap<String, Vec<u64>>, Option<RemovableFiles>)> {
+    ) -> crate::provider::Result<PositionMatches> {
         let table_name = &self.table_metadata.table_name;
 
         if self.filters.is_empty() {
@@ -233,6 +379,9 @@ impl CayenneDeletionSink {
         }
 
         let mut per_file_row_ids: HashMap<String, Vec<u64>> = HashMap::new();
+        // Of those, the positions the delete's shown filter is TRUE for.
+        let mut per_file_shown: Option<HashMap<String, Vec<u64>>> =
+            self.shown.is_some().then(HashMap::new);
         // The main source comes first; only its snapshot is the current one.
         let mut removable = tables
             .first()
@@ -242,6 +391,7 @@ impl CayenneDeletionSink {
                 row_counts: HashMap::new(),
                 expired: RemovedFiles::default(),
                 expired_rows: 0,
+                expired_shown_rows: 0,
             });
         let retention = removable
             .as_ref()
@@ -290,15 +440,19 @@ impl CayenneDeletionSink {
                 let position_filter = &position_filter;
                 scan_futures.push(async move {
                     let result = match position_filter {
-                        PositionFilter::Vortex(vortex_filter) => {
-                            self.scan_file_for_new_deletions(
+                        PositionFilter::Vortex(vortex_filter) => self
+                            .scan_file_for_new_deletions(
                                 &pf.object_meta,
                                 &vortex_session,
                                 &object_store,
                                 vortex_filter.as_ref(),
                             )
                             .await
-                        }
+                            .map(|(positions, rows)| FileMatches {
+                                positions,
+                                shown: None,
+                                rows,
+                            }),
                         PositionFilter::DataFusion(filter) => {
                             self.scan_file_for_filter_matches(
                                 &pf.object_meta,
@@ -319,7 +473,11 @@ impl CayenneDeletionSink {
             let mut table_files_scanned: usize = 0;
 
             while let Some((file_path, result)) = stream.next().await {
-                let (row_ids, row_count) = result?;
+                let FileMatches {
+                    positions: row_ids,
+                    shown,
+                    rows: row_count,
+                } = result?;
 
                 table_files_scanned += 1;
                 table_rows_matched += row_ids.len();
@@ -334,6 +492,19 @@ impl CayenneDeletionSink {
                         && let Some(removable) = &mut removable
                     {
                         removable.row_counts.insert(file_path.clone(), row_count);
+                    }
+                    if let Some(per_file_shown) = &mut per_file_shown {
+                        // A scan that matched rows and says nothing of which
+                        // are shown has not counted them.
+                        let shown = shown.ok_or_else(|| Error::Internal {
+                            table: table_name.clone(),
+                            message: format!(
+                                "The delete scan of data file '{file_path}' did not say which rows it matched a scan shows"
+                            ),
+                        })?;
+                        if !shown.is_empty() {
+                            per_file_shown.insert(file_path.clone(), shown);
+                        }
                     }
                     per_file_row_ids.insert(file_path, row_ids);
                 }
@@ -351,10 +522,17 @@ impl CayenneDeletionSink {
             );
         }
 
+        if let PositionFilter::DataFusion(filter) = &position_filter {
+            self.note_shown_filter_asks(filter.shown.as_ref());
+        }
         let expired = removable.as_ref().map_or(0, |files| files.expired_rows);
         if per_file_row_ids.is_empty() && expired == 0 {
             tracing::debug!("No new deletions to persist");
-            return Ok((per_file_row_ids, None));
+            return Ok(PositionMatches {
+                row_ids: per_file_row_ids,
+                shown: per_file_shown,
+                removable: None,
+            });
         }
 
         let expired_files = removable
@@ -372,7 +550,11 @@ impl CayenneDeletionSink {
             "Position-based delete: persisting deletions"
         );
 
-        Ok((per_file_row_ids, removable))
+        Ok(PositionMatches {
+            row_ids: per_file_row_ids,
+            shown: per_file_shown,
+            removable,
+        })
     }
 
     /// Delete rows by hash-probing key columns against a set of matched keys.
@@ -654,7 +836,10 @@ impl CayenneDeletionSink {
             }
         }
         let pushed = pushed.into_iter().reduce(vortex::expr::and);
-        if rest.is_empty() {
+        // The shown filter is asked of the rows the delete matched, and is no
+        // part of what selects them: it goes into no scan.
+        let shown = self.coerced_shown_filter()?;
+        if rest.is_empty() && shown.is_none() {
             tracing::debug!(
                 table = %table_name,
                 vortex_filter = ?pushed,
@@ -666,14 +851,19 @@ impl CayenneDeletionSink {
             table = %table_name,
             vortex_filter = ?pushed,
             datafusion_conjuncts = rest.len(),
+            counts_shown_rows = shown.is_some(),
             "Position-based delete filter evaluated by Vortex and DataFusion"
         );
-        let (_, schema) = self.filtered_delete_projection(&rest)?;
+        let mut read = rest.clone();
+        read.extend(shown.clone());
+        let (_, schema) = self.filtered_delete_projection(&read)?;
         let filters = Self::build_physical_filters(&rest, &schema)?;
+        let shown = ShownRows::plan(shown.as_ref(), &schema)?;
         Ok(PositionFilter::DataFusion(DataFusionPositionFilter {
             pushed,
             schema,
             filters,
+            shown,
         }))
     }
 
@@ -684,13 +874,17 @@ impl CayenneDeletionSink {
     /// returns each remaining row's `row_idx()` beside the columns `DataFusion` needs.
     /// A row matches where every conjunct is TRUE, as with a Vortex filter: a conjunct
     /// that is NULL for a row deletes nothing.
+    ///
+    /// The delete's shown filter is asked of the matched rows, and only of
+    /// them. A column of its that the file was written without is NULL in every
+    /// row, as a scan of the table reads it.
     async fn scan_file_for_filter_matches(
         &self,
         file: &ObjectMeta,
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         filter: &DataFusionPositionFilter,
-    ) -> crate::provider::Result<(Vec<u64>, u64)> {
+    ) -> crate::provider::Result<FileMatches> {
         use vortex::dtype::Nullability;
         use vortex::expr::{get_item, pack, root};
 
@@ -727,11 +921,25 @@ impl CayenneDeletionSink {
         while filter.schema.column_with_name(&position_name).is_some() {
             position_name.push('_');
         }
+        // The columns the file was written without: a column added to the
+        // table since. A scan of the table reads NULL for them.
+        let not_in_file: Vec<&str> = filter
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .filter(|name| {
+                vxf.dtype().as_struct_fields_opt().is_some_and(|stored| {
+                    !stored.names().iter().any(|stored| stored.as_ref() == *name)
+                })
+            })
+            .collect();
         let projection = pack(
             filter
                 .schema
                 .fields()
                 .iter()
+                .filter(|field| !not_in_file.contains(&field.name().as_str()))
                 .map(|field| {
                     (
                         field.name().clone(),
@@ -784,6 +992,10 @@ impl CayenneDeletionSink {
         let batch_schema = Arc::new(Schema::new(fields));
 
         let mut matching_positions: Vec<u64> = Vec::new();
+        let mut shown_positions = filter
+            .shown
+            .as_ref()
+            .map(|shown| ShownPositions::new(shown, &batch_schema));
         while let Some(chunk_result) = stream.next().await {
             let chunk = chunk_result.map_err(|e| Error::Vortex {
                 operation: "read vortex chunk for filtered deletion",
@@ -808,6 +1020,10 @@ impl CayenneDeletionSink {
 
             let mut columns = Vec::with_capacity(batch_schema.fields().len());
             for field in batch_schema.fields() {
+                if not_in_file.contains(&field.name().as_str()) {
+                    columns.push(arrow::array::new_null_array(field.data_type(), rows.len()));
+                    continue;
+                }
                 let column = rows
                     .column_by_name(field.name())
                     .ok_or_else(|| Error::Internal {
@@ -837,9 +1053,18 @@ impl CayenneDeletionSink {
                     message: "Filtered deletion batch lost its position column".to_string(),
                 })?;
             matching_positions.extend_from_slice(positions.values());
+            if let Some(shown_positions) = &mut shown_positions {
+                shown_positions.push(matched, table_name)?;
+            }
         }
 
-        Ok((matching_positions, row_count))
+        Ok(FileMatches {
+            positions: matching_positions,
+            shown: shown_positions
+                .map(|shown| shown.finish(table_name))
+                .transpose()?,
+            rows: row_count,
+        })
     }
 
     /// Scan a single Vortex file and find rows whose key columns match `matched_keys`.
@@ -1174,7 +1399,7 @@ impl CayenneDeletionSink {
         removable: Option<RemovableFiles>,
     ) -> crate::provider::Result<u64> {
         let Some(mut prepared) = self
-            .prepare_position_based_deletions(row_ids, removable)
+            .prepare_position_based_deletions(row_ids, None, removable)
             .await?
         else {
             return Ok(0);
@@ -1267,14 +1492,22 @@ impl CayenneDeletionSink {
     /// A file of `removable` the delete leaves no row in gets no vector: the
     /// publish names it as removed from the current snapshot, and the caller's
     /// commit takes it out together with its earlier vectors.
+    ///
+    /// `shown` holds, per data file, the positions of `row_ids` the delete's
+    /// shown filter is TRUE for; `None` for a delete with no such filter, every
+    /// new position of which counts as shown.
     pub(super) async fn prepare_position_based_deletions(
         &self,
         row_ids: HashMap<String, Vec<u64>>,
+        shown: Option<HashMap<String, Vec<u64>>>,
         mut removable: Option<RemovableFiles>,
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
         let table_name = &self.table_metadata.table_name;
 
         let mut new_deletion_count = removable.as_ref().map_or(0, |files| files.expired_rows);
+        let mut new_shown_count = removable
+            .as_ref()
+            .map_or(0, |files| files.expired_shown_rows);
         if row_ids.is_empty() && new_deletion_count == 0 {
             return Ok(None);
         }
@@ -1344,6 +1577,31 @@ impl CayenneDeletionSink {
                     table: table_name.clone(),
                     message: "New position-deletion count overflowed usize".to_string(),
                 })?;
+            // The shown positions are counted as the new ones are: once each,
+            // and only those no earlier delete holds.
+            let newly_shown_for_file = match &shown {
+                None => newly_added_for_file,
+                Some(shown) => shown.get(file_path).map_or(0, |shown| {
+                    let mut shown: Vec<u32> = shown
+                        .iter()
+                        .filter_map(|&id| u32::try_from(id).ok())
+                        .collect();
+                    shown.sort_unstable();
+                    shown.dedup();
+                    shown
+                        .iter()
+                        .filter(|&&id| {
+                            existing_deletion.is_none_or(|deletion| !deletion.contains(id))
+                        })
+                        .count()
+                }),
+            };
+            new_shown_count = new_shown_count
+                .checked_add(newly_shown_for_file)
+                .ok_or_else(|| Error::Internal {
+                    table: table_name.clone(),
+                    message: "New position-deletion count overflowed usize".to_string(),
+                })?;
 
             // Union existing + new into one bitmap, then derive the writer-bound
             // `Vec<u64>` from its monotone iterator — saves a separate
@@ -1391,27 +1649,32 @@ impl CayenneDeletionSink {
             .map(|result| result.delete_file.clone())
             .collect::<Vec<_>>();
         // Armed from here, so every exit below removes the files just written.
-        let prepared = PreparedDeletionPublish {
-            strategy: self.pk_deletion_strategy.clone(),
-            table_memory: Arc::clone(&self.table_memory),
-            delete_files,
-            publish: PreparedDeletionCache::Positions {
-                vectors: cache_updates,
-                removed: removed.cache_keys,
-            },
-            removed_data_files: removed.manifest,
-            deleted_count: convert_to_u64_box(new_deletion_count, "new deletion count").map_err(
-                |e| Error::Internal {
-                    table: table_name.clone(),
-                    message: e.to_string(),
+        let prepared =
+            PreparedDeletionPublish {
+                strategy: self.pk_deletion_strategy.clone(),
+                table_memory: Arc::clone(&self.table_memory),
+                delete_files,
+                publish: PreparedDeletionCache::Positions {
+                    vectors: cache_updates,
+                    removed: removed.cache_keys,
                 },
-            )?,
-            names_every_filter_key: false,
-            cleanup_armed: true,
-            commit_in_flight: None,
-            scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
-            storage: self.dataset_storage.clone(),
-        };
+                removed_data_files: removed.manifest,
+                deleted_count: convert_to_u64_box(new_deletion_count, "new deletion count")
+                    .map_err(|e| Error::Internal {
+                        table: table_name.clone(),
+                        message: e.to_string(),
+                    })?,
+                shown_count: convert_to_u64_box(new_shown_count, "new shown deletion count")
+                    .map_err(|e| Error::Internal {
+                        table: table_name.clone(),
+                        message: e.to_string(),
+                    })?,
+                names_every_filter_key: false,
+                cleanup_armed: true,
+                commit_in_flight: None,
+                scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
+                storage: self.dataset_storage.clone(),
+            };
         if results
             .iter()
             .any(|result| matches!(&result.identifiers, DeletionIdentifier::KeyBased(_)))
@@ -1433,11 +1696,21 @@ pub(super) struct RemovableFiles {
     row_counts: HashMap<String, u64>,
     expired: RemovedFiles,
     expired_rows: usize,
+    /// The rows of `expired_rows` the delete's shown filter is TRUE for; all
+    /// of them when the delete has no such filter.
+    expired_shown_rows: usize,
 }
 
 impl RemovableFiles {
     /// Newly expired rows when the file needs no scan. Earlier deletes
     /// already hid their positions, so they do not count a second time.
+    ///
+    /// A delete with a shown filter counts, of the rows it removes, those the
+    /// filter is TRUE for. It takes a file out unread only when the bounds
+    /// its writer recorded settle both questions for every row of the file:
+    /// the delete's comparison is TRUE for each (a partition's tag alone is
+    /// not taken for that), and the shown filter is TRUE for each or for none.
+    /// Any other file is scanned, which counts its rows one by one.
     fn apply_retention(
         &mut self,
         time: &TimeRetention<'_>,
@@ -1448,6 +1721,15 @@ impl RemovableFiles {
         if matches!(time.whole_file(file)?, FileDecision::Keep) {
             return Some(0);
         }
+        let shown_rows = match &time.shown {
+            None => ShownRowsOfFile::Every,
+            Some(shown) => {
+                if !matches!(time.whole_file_by_bounds(file)?, FileDecision::Expire) {
+                    return None;
+                }
+                shown.of(file)?
+            }
+        };
         let rows = usize::try_from(*rows).ok()?;
         let hidden = time
             .deleted
@@ -1457,6 +1739,11 @@ impl RemovableFiles {
         if matched == 0 {
             return None;
         }
+        let shown = match shown_rows {
+            ShownRowsOfFile::Every => matched,
+            ShownRowsOfFile::None => 0,
+        };
+        self.expired_shown_rows = self.expired_shown_rows.checked_add(shown)?;
         self.expired_rows = self.expired_rows.checked_add(matched)?;
         self.expired.add(&self.manifest, location, path);
         Some(matched)
@@ -1520,6 +1807,31 @@ struct DataFusionPositionFilter {
     schema: SchemaRef,
     /// The remaining conjuncts, planned against `schema`.
     filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// The delete's shown filter, planned against `schema`.
+    shown: Option<ShownRows>,
+}
+
+/// The rows of one data file a position delete matched.
+struct FileMatches {
+    /// Their file-local positions, leaving out rows a deletion vector already
+    /// hides.
+    positions: Vec<u64>,
+    /// The positions of `positions` the delete's shown filter is TRUE for;
+    /// `None` when the scan asked no such filter.
+    shown: Option<Vec<u64>>,
+    /// How many rows the file holds.
+    rows: u64,
+}
+
+/// What a position delete's scan of its tables found.
+struct PositionMatches {
+    /// The positions of the matched rows, by data file.
+    row_ids: HashMap<String, Vec<u64>>,
+    /// Of `row_ids`, the positions the delete's shown filter is TRUE for;
+    /// `None` for a delete with no such filter.
+    shown: Option<HashMap<String, Vec<u64>>>,
+    /// The files of the current snapshot the delete may take out whole.
+    removable: Option<RemovableFiles>,
 }
 
 /// Build a combined Vortex filter expression from `DataFusion` logical filters.
