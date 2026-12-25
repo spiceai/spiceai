@@ -2513,7 +2513,7 @@ async fn a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset() {
 async fn a_filter_on_parquet_local_times_read_in_a_time_zone_counts_the_offset() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let ctx = spice_session(|config| {
-        config.options_mut().execution.time_zone = Some("+02:00".to_string());
+        config.options_mut().execution.time_zone = Some("+02:00".parse().expect("time zone"));
     });
     write_parquet(
         &ctx,
