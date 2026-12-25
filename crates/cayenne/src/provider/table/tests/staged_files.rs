@@ -804,9 +804,13 @@ async fn a_batch_commits_into_the_snapshot_current_at_commit(
         }
     };
     let replaced_by = provider.get_current_snapshot_id();
-    assert_ne!(
-        replaced_by, staged_in,
-        "precondition: {replacement:?} replaced the snapshot the batches were staged in"
+    // A small-file pass on this table (object-native location, no primary key)
+    // commits in place, keeping the snapshot; the others replace it.
+    assert_eq!(
+        replaced_by == staged_in,
+        matches!(replacement, Replacement::SmallFileCompaction),
+        "precondition: {replacement:?} replaced the snapshot the batches were staged in, or, \
+         for a small-file pass, committed in place"
     );
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, name).await,
@@ -1151,10 +1155,13 @@ async fn compaction_and_bake_keep_committed_batches() {
         .compact_current_snapshot_small_files()
         .await
         .expect("compact the small files");
-    assert_ne!(
+    // The table is in the object-native location with no primary key, so the
+    // pass commits in place: the snapshot keeps its id, and the one file below
+    // shows the pass committed.
+    assert_eq!(
         provider.get_current_snapshot_id(),
         before_small,
-        "precondition: a small-file compaction committed"
+        "precondition: the small-file compaction committed in place"
     );
     assert_eq!(
         current_ranges(provider).await,
@@ -9508,13 +9515,16 @@ enum Racing {
     /// A full compaction that starts while the commit is held.
     FullCompaction,
     /// A small-file pass that has read and encoded its files when the commit
-    /// begins, and commits its snapshot after.
+    /// begins, and commits after it. The table has no primary key and is in
+    /// the object-native location, so the pass commits in place: the snapshot
+    /// keeps its id.
     SmallFilePass,
 }
 
 /// A compaction that meets a held commit waits for it without keeping any
-/// query waiting, then replaces the table's snapshot: every row is read once
-/// before, during and after, also after a restart.
+/// query waiting, then commits: a full compaction replaces the table's
+/// snapshot, and a small-file pass replaces its picked files in place. Every
+/// row is read once before, during and after, also after a restart.
 async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racing, at: HeldAt) {
     let store = StalledStore::new(
         name,
@@ -9550,7 +9560,7 @@ async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racin
     let a2 = rows_batch(provider, &[10, 11, 12], "a", 2, Some(STAGED_AT))
         .await
         .encode();
-    let replaced = provider.get_current_snapshot_id();
+    let source = provider.get_current_snapshot_id();
 
     let store = Arc::new(store);
     let (held, compacted) = match racing {
@@ -9597,14 +9607,16 @@ async fn a_compaction_races_a_held_rows_commit(name: &'static str, racing: Racin
         StagedCommit::Committed { rows: 3 }
     );
     ids.extend([10, 11, 12]);
-    let replaced_it = soon("the compaction finishes", compacted)
+    let committed = soon("the compaction finishes", compacted)
         .await
         .expect("the compaction's task")
         .expect("the compaction runs");
     let provider = store.provider();
-    assert!(
-        replaced_it && provider.get_current_snapshot_id() != replaced,
-        "{racing:?}: the compaction replaced the snapshot after the commit"
+    let replaces_the_snapshot = matches!(racing, Racing::FullCompaction);
+    assert_eq!(
+        (committed, provider.get_current_snapshot_id() != source),
+        (true, replaces_the_snapshot),
+        "{racing:?}: (the compaction committed after the commit, it replaced the snapshot)"
     );
     store.expect_rows(&ids, "after the compaction").await;
     assert_eq!(
@@ -10736,6 +10748,472 @@ async fn a_scan_between_a_rounds_commit_and_its_publish_keeps_order_by_correct()
         ordered_ids_on_a_cold_listing(provider, NAME).await,
         vec![10, 15, 20, 25, 30, 35, 40],
         "the ordered read after the publish"
+    );
+}
+
+/// A rebuild of the maintained count that takes the write lock ahead of a
+/// retention pass, and scans before the pass deletes, counts the rows it
+/// deletes. The pass marks the count stale once it holds the lock, so that
+/// rebuild installs nothing, and the next one counts the rows left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_aggregate_rebuild_ahead_of_a_retention_pass_installs_no_count_of_the_rows_it_deletes() {
+    use crate::maintained_aggregate::{MaintainedAggregateExpr, MaintainedAggregateFunction};
+    const NAME: &str = "retention_aggregate_rebuild";
+    let ctx = SessionContext::new();
+    let spec = MaintainedAggregateSpec {
+        group_by: Vec::new(),
+        aggregates: vec![MaintainedAggregateExpr {
+            function: MaintainedAggregateFunction::Count,
+            column: None,
+        }],
+        filter: None,
+    };
+    let fixture = Fixture::with_aggregates(
+        NAME,
+        &ctx,
+        VortexConfig {
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+        vec![spec.clone()],
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(
+        provider,
+        id_value_batch(schema(), &[10, 20, 30], &[1, 2, 3]),
+    )
+    .await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    let maintained_count = || {
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let epoch = provider.maintained_aggregate_epoch.load(Ordering::Acquire);
+        provider
+            .maintained_aggregates
+            .batch_for_spec(&spec, epoch, output)
+            .expect("read the maintained count")
+            .map(|served| {
+                served
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an Int64 count")
+                    .value(0)
+            })
+    };
+
+    // The rebuild holds what it scanned until the pass has deleted.
+    let (deleted, has_deleted) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_post_maintained_aggregate_scan_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            has_deleted.await.expect("the retention pass ran");
+        })
+    }));
+    let mut retained = provider.clone_for_write();
+    retained.retention_filters = vec![datafusion_expr::col("id").eq(datafusion_expr::lit(10_i64))];
+    let mut rebuild = std::pin::pin!(provider.rebuild_maintained_aggregates_from_visible_state());
+    let mut retention = std::pin::pin!(async {
+        let pass = retained.apply_retention_filters().await;
+        deleted.send(()).expect("the rebuild waits for the pass");
+        pass
+    });
+    // The write lock is granted in the order it was asked for: the rebuild, then
+    // the pass.
+    let held = provider.write_lock_arc().lock_owned().await;
+    assert!(futures::poll!(rebuild.as_mut()).is_pending());
+    assert!(futures::poll!(retention.as_mut()).is_pending());
+    drop(held);
+    let (outcome, pass) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(rebuild, retention)
+    })
+    .await
+    .expect("the rebuild and the pass end within a minute");
+    let _ = outcome.expect("the rebuild runs");
+    pass.expect("the retention pass runs");
+
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![20, 30],
+        "premise: the pass deleted a row"
+    );
+    assert_eq!(maintained_count(), None, "no count of the deleted row");
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild again");
+    assert_eq!(maintained_count(), Some(2));
+}
+
+/// A compaction committed in place writes the rows its inputs showed, without
+/// those a position delete hid, so the
+/// table's maintained count still describes it, and queries keep being answered
+/// from it. Only a rebuild, a scan of the whole table, brings back a count
+/// marked stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_keeps_the_maintained_aggregates_current() {
+    use crate::maintained_aggregate::{MaintainedAggregateExpr, MaintainedAggregateFunction};
+    const NAME: &str = "in_place_aggregates";
+    let ctx = SessionContext::new();
+    let spec = MaintainedAggregateSpec {
+        group_by: Vec::new(),
+        aggregates: vec![MaintainedAggregateExpr {
+            function: MaintainedAggregateFunction::Count,
+            column: None,
+        }],
+        filter: None,
+    };
+    let fixture = Fixture::with_aggregates(
+        NAME,
+        &ctx,
+        VortexConfig {
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+        vec![spec.clone()],
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[10, 20], [30, 40], [50, 60]] {
+        insert_batch(provider, id_value_batch(schema(), &ids, &ids)).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    // Hides a row of the first file, which the pass merges: the aggregate leaves
+    // it out before the pass, and the pass drops it.
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("id").eq(datafusion_expr::lit(10_i64))],
+        )
+        .await
+        .expect("plan the DELETE");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("DELETE");
+    assert!(
+        !provider
+            .pk_deletion_strategy
+            .position_cache()
+            .load()
+            .is_empty(),
+        "premise: a position delete"
+    );
+    let _ = provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild the maintained aggregates");
+    let maintained_count = || {
+        let output = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let epoch = provider.maintained_aggregate_epoch.load(Ordering::Acquire);
+        provider
+            .maintained_aggregates
+            .batch_for_spec(&spec, epoch, output)
+            .expect("read the maintained count")
+            .map(|served| {
+                served
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an Int64 count")
+                    .value(0)
+            })
+    };
+    assert_eq!(maintained_count(), Some(5), "premise: current before");
+
+    let snapshot = provider.get_current_snapshot_id();
+    // Named by UUIDv7, so in the order they were written.
+    let mut files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the snapshot's files");
+    files.sort();
+    assert_eq!(files.len(), 3, "precondition: one file per write");
+    let candidate = crate::provider::compaction::CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: vec![files[0].0.as_str(), files[1].0.as_str()],
+        total_bytes: files[0].1 + files[1].1,
+    };
+    let committed = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot,
+            provider.current_dir_generation.load(Ordering::Acquire),
+            provider
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire),
+        )
+        .await
+        .expect("the pass runs");
+    assert!(committed, "premise: the pass committed");
+    assert_eq!(provider.get_current_snapshot_id(), snapshot, "in place");
+    assert!(
+        provider
+            .pk_deletion_strategy
+            .position_cache()
+            .load()
+            .is_empty(),
+        "premise: the pass applied the position delete"
+    );
+    assert_eq!(maintained_count(), Some(5));
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![20, 30, 40, 50, 60]
+    );
+}
+
+/// A compaction committed in place is accepted before its publish, and a scan
+/// that lists the snapshot from the catalog's manifest in between reads the file
+/// it wrote in place of the two it merged. The table's files were one sorted
+/// run, and the pass merged the first and third, so its file overlaps the second:
+/// the claim that the snapshot is one sorted run is gone before the commit, so
+/// that scan sorts and returns its ids in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_compaction_in_place_and_its_publish_keeps_order_by_correct() {
+    const NAME: &str = "in_place_sorted_window";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        NAME,
+        &ctx,
+        VortexConfig {
+            sort_columns: vec!["id".to_string()],
+            sort_columns_origin: crate::metadata::SortColumnsOrigin::Inferred,
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[10, 20], [30, 40], [50, 60], [70, 80]] {
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let snapshot = provider.get_current_snapshot_id();
+    let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
+    // Named by UUIDv7, so in the order they were written.
+    let mut files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the snapshot's files");
+    files.sort();
+    assert_eq!(files.len(), 4, "precondition: one file per write");
+    // The files are disjoint ascending runs, which is what a sorted rewrite
+    // claims of its snapshot.
+    provider
+        .current_sorted_snapshot
+        .store(Arc::new(Some(snapshot.clone())));
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![10, 20, 30, 40, 50, 60, 70, 80],
+        "precondition: the sorted table reads in order"
+    );
+    let candidate = crate::provider::compaction::CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: vec![files[0].0.as_str(), files[2].0.as_str()],
+        total_bytes: files[0].1 + files[2].1,
+    };
+
+    let scanner = provider.clone_for_write();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = seen_tx.send(ordered_ids_on_a_cold_listing(&scanner, NAME).await);
+        })
+    }));
+    let committed = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate, &files, &snapshot, generation, credits,
+        ),
+    )
+    .await
+    .expect("the pass commits within a minute while a scan reads in its window")
+    .expect("the pass runs");
+    let ids = tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx)
+        .await
+        .expect("the pass reached its publish within a minute")
+        .expect("the hook scanned between the commit and the publish");
+    let expected = vec![10, 20, 30, 40, 50, 60, 70, 80];
+    assert_eq!(
+        (
+            committed,
+            provider.get_current_snapshot_id() == snapshot,
+            ids,
+            ordered_ids_on_a_cold_listing(provider, NAME).await,
+        ),
+        (true, true, expected.clone(), expected),
+        "(committed in place, the scan in the window, the ordered read after the publish)"
+    );
+}
+
+/// A scan plans from the sorted-run claim its view captured with its files. The
+/// table's four files are disjoint ascending runs, which is what a sorted rewrite
+/// claims of its snapshot. A view captured then holds the claim; a compaction
+/// committed in place then merges the first and third files under the same
+/// snapshot id, withdrawing the live claim. A plan from the held view still
+/// reads the four captured files, which are one sorted run, so it advertises
+/// the order, and each of its partitions returns its ids in that order. A scan
+/// that captures after the compaction has no claim and sorts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_view_plans_from_the_sorted_run_claim_it_captured() {
+    use arrow::array::Int64Array;
+    use futures::TryStreamExt as _;
+    const NAME: &str = "captured_sorted_claim";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        NAME,
+        &ctx,
+        VortexConfig {
+            sort_columns: vec!["id".to_string()],
+            sort_columns_origin: crate::metadata::SortColumnsOrigin::Inferred,
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[10, 20], [30, 40], [50, 60], [70, 80]] {
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let snapshot = provider.get_current_snapshot_id();
+    let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
+    // Named by UUIDv7, so in the order they were written.
+    let mut files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the snapshot's files");
+    files.sort();
+    assert_eq!(files.len(), 4, "precondition: one file per write");
+    provider
+        .current_sorted_snapshot
+        .store(Arc::new(Some(snapshot.clone())));
+
+    let mut config = datafusion::prelude::SessionConfig::new().with_target_partitions(4);
+    config
+        .options_mut()
+        .execution
+        .split_file_groups_by_statistics = true;
+    let session = SessionContext::new_with_config(config);
+    let state = session.state();
+    let (reuse, confirm_head) = provider
+        .prepare_scan(&state, &[])
+        .await
+        .expect("prepare the scan");
+    let view = provider
+        .scan_view_for_query(&state, reuse, confirm_head)
+        .await
+        .expect("capture the scan view");
+
+    let candidate = crate::provider::compaction::CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: vec![files[0].0.as_str(), files[2].0.as_str()],
+        total_bytes: files[0].1 + files[2].1,
+    };
+    let committed = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate, &files, &snapshot, generation, credits,
+        ),
+    )
+    .await
+    .expect("the pass commits within a minute")
+    .expect("the pass runs");
+    assert_eq!(
+        (
+            committed,
+            provider.get_current_snapshot_id() == snapshot,
+            provider
+                .current_sorted_snapshot
+                .load_full()
+                .as_deref()
+                .is_some(),
+        ),
+        (true, true, false),
+        "precondition: (committed in place, same snapshot id, live claim withdrawn)"
+    );
+
+    let plan = provider
+        .plan_scan_from_view(
+            &state,
+            None,
+            &[],
+            None,
+            Arc::clone(&view),
+            ViewScanFor::Query {
+                read_deadline: None,
+            },
+            &[],
+        )
+        .await
+        .expect("plan from the held view");
+    let ordered = plan.properties().output_ordering().is_some();
+    let mut partitions = Vec::new();
+    for partition in 0..plan.properties().partitioning.partition_count() {
+        let batches: Vec<RecordBatch> = plan
+            .execute(partition, session.task_ctx())
+            .expect("execute a partition")
+            .try_collect()
+            .await
+            .expect("read a partition");
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .expect("id column")
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        partitions.push(ids);
+    }
+    let every_partition_ascending = partitions
+        .iter()
+        .all(|ids| ids.windows(2).all(|pair| pair[0] <= pair[1]));
+    let mut all: Vec<i64> = partitions.into_iter().flatten().collect();
+    all.sort_unstable();
+    let expected = vec![10, 20, 30, 40, 50, 60, 70, 80];
+    assert_eq!(
+        (ordered, every_partition_ascending, all),
+        (true, true, expected.clone()),
+        "(the held view's plan advertises the captured claim's order, every partition \
+         returns its ids in that order, and it reads every captured row)"
+    );
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        expected,
+        "a scan that captures after the compaction returns its ids in order"
     );
 }
 

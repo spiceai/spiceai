@@ -186,6 +186,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self.for_table(table_id).commit_pending_for(table_id).await
     }
 
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_pending_for_joining(table_id, join_for)
+            .await
+    }
+
     async fn settle_changes(&self) -> CatalogResult<()> {
         // A dataset's changes apply to its in-process state before they are
         // written, and every table opened on this catalog reads that state, so
@@ -531,6 +541,18 @@ impl MetadataCatalog for ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction(table_id, replaced_snapshot_id, new_snapshot_id)
+            .await
+    }
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_replace_files(table_id, snapshot_id, inputs, applied_deletes, outputs)
             .await
     }
     async fn commit_compaction_fenced(

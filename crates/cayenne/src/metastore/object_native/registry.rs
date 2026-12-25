@@ -189,6 +189,10 @@ pub struct CacheableFiles {
     pub unpublished: Vec<String>,
     /// The keys of files that left the live set and are not deleted yet.
     pub retired: Vec<String>,
+    /// The commit at which the table's retired set last changed: no listing of
+    /// a live snapshot read at that commit or later names a file in
+    /// `retired`.
+    pub commit: u64,
 }
 
 /// Which log holds each table.
@@ -1685,9 +1689,9 @@ impl ObjectNativeCatalog {
     }
     /// The keys of `table_id`'s retired files that are not deleted yet, on the
     /// writer or a replica, for releasing what the caches hold of them; never
-    /// a license to delete one. `None` when [`Self::cacheable_files`] is, or
-    /// when the dataset's log is no longer at `revision`, the revision the
-    /// caller's table has loaded.
+    /// a license to delete one. With them, the commit at which the table's
+    /// retired set last changed: no listing of a live snapshot read at that
+    /// commit or later names one. `None` when [`Self::cacheable_files`] is.
     ///
     /// # Errors
     ///
@@ -1695,11 +1699,24 @@ impl ObjectNativeCatalog {
     pub async fn retired_files_to_release(
         &self,
         table_id: &str,
-        revision: u64,
-    ) -> CatalogResult<Option<Vec<String>>> {
+    ) -> CatalogResult<Option<(Vec<String>, u64)>> {
         self.for_table(table_id)
-            .retired_files_to_release(table_id, revision)
+            .retired_files_to_release(table_id)
             .await
+    }
+
+    /// [`crate::catalog::MetadataCatalog::retired_files`], with the commit at
+    /// which the table's retired set last changed (see
+    /// [`Self::retired_files_to_release`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_files_at(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<(Vec<String>, u64)>> {
+        self.for_table(table_id).retired_files_at(table_id).await
     }
 
     /// Read a table definition, following registrations that arrived after open.
@@ -1886,6 +1903,27 @@ impl ObjectNativeCatalog {
             .await
             .followed(0)
             .revision
+    }
+
+    /// The number of the last commit this process made to `table_id`'s dataset
+    /// log since its checkpoint, or 0 when it made none: one per head written,
+    /// unlike [`Self::dataset_revision`], which counts the changes applied.
+    #[cfg(test)]
+    pub(crate) async fn test_last_commit(&self, table_id: &str) -> u64 {
+        self.for_table(table_id)
+            .inner
+            .take()
+            .await
+            .since_floor
+            .last()
+            .map_or(0, |(commit, _)| *commit)
+    }
+
+    /// Whether a change buffered on `table_id`'s dataset log is waiting to join
+    /// another change's commit.
+    #[cfg(test)]
+    pub(crate) async fn test_joining(&self, table_id: &str) -> bool {
+        self.for_table(table_id).test_joining().await
     }
 
     /// Status of the copy's served state. The caller holds the publication
@@ -2132,7 +2170,10 @@ impl ObjectNativeCatalog {
         let domain = self.for_table(table_id);
         // Its outcome does not matter here: a change that failed will never
         // commit, and a log stopped by an unknown outcome is read back below.
-        if let Err(error) = domain.group_flush(Some(table_id)).await {
+        if let Err(error) = domain
+            .group_flush(Some(table_id), super::group_commit::Flush::All)
+            .await
+        {
             tracing::debug!(
                 table_id,
                 %error,

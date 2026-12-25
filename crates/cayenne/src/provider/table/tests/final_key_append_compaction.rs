@@ -57,9 +57,10 @@ limitations under the License.
 //! refuse queries until it reloads.
 //!
 //! An append staged before such a cancelled compaction must not then commit
-//! into the snapshot the catalog replaced, and an inline flush cancelled after
-//! its commit was accepted, in its commit or before it lists its files, must
-//! not leave scans missing the rows it moved.
+//! against the table's state from before the compaction, whether the catalog
+//! replaced the snapshot or changed its files in place, and an inline flush
+//! cancelled after its commit was accepted, in its commit or before it lists
+//! its files, must not leave scans missing the rows it moved.
 //!
 //! A checkpoint of the in-memory tier stages its record, publishes its snapshot
 //! in memory and clears the tier, and only then commits the record with the
@@ -508,6 +509,9 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -532,6 +536,7 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
             &files,
             &snapshot_id,
             generation,
+            credits,
         ),
         0..200,
         1_000..1_050,
@@ -632,6 +637,9 @@ async fn a_subset_rewrite_commits_while_a_staged_append_waits_to_publish_into_it
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -651,6 +659,7 @@ async fn a_subset_rewrite_commits_while_a_staged_append_waits_to_publish_into_it
             &files,
             &snapshot_id,
             generation,
+            credits,
         ),
         0..200,
         1_000..1_050,
@@ -674,6 +683,9 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -703,6 +715,7 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
                         &files,
                         &snapshot_id,
                         generation,
+                        credits,
                     )
                     .await
             });
@@ -742,18 +755,21 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
 /// A pinned append reads the snapshot it writes into and begins its write at
 /// final keys under the listing fence, which a compaction holds from its check
 /// for pinned writes through its flip. A compaction run between the append's
-/// read and its begin therefore cannot finish before the write begins, and
-/// once the write is open it declines, leaving the snapshot the append chose
-/// current. The subset rewrite of a table with a primary key takes no
+/// read and its begin therefore cannot finish before the write begins. Once the
+/// write is open the subset rewrite commits in place, which leaves the snapshot
+/// the append chose current. On a table with a primary key it takes no
 /// `write_lock`, so only the fence holds it off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_it_began_writing() {
+async fn a_compaction_keeps_the_snapshot_a_pinned_append_chose_before_it_began_writing() {
     let (provider, _uploads) = keyed_table("pinned_choice_and_begin").await;
     for i in 0..4 {
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -780,7 +796,7 @@ async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_i
                 };
                 compactor
                     .rewrite_current_snapshot_small_file_subset(
-                        &candidate, &files, &source, generation,
+                        &candidate, &files, &source, generation, credits,
                     )
                     .await
             });
@@ -825,7 +841,7 @@ async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_i
             current == snapshot_id,
             held_off,
         ),
-        (true, true, false, false, true, true),
+        (true, true, false, true, true, true),
         "(chose the current snapshot, compaction reached its commit, finished before the write \
          began, committed, snapshot unchanged, the pinned write holds it off)"
     );
@@ -1192,19 +1208,35 @@ async fn ids_after_reopen(provider: &CayenneTableProvider, name: &str) -> Vec<i6
     scan_sorted_ids(&reopened).await
 }
 
-/// Requires `compacted` (a pass run while `staged` was open) to have replaced
-/// `snapshot`, then publishes `staged` and requires every row once, now and
-/// after a reopen.
+/// The files the table's current snapshot names, by path.
+async fn current_files(provider: &CayenneTableProvider) -> std::collections::BTreeSet<String> {
+    provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Requires `compacted` (a pass run while `staged` was open) to have committed:
+/// it replaced `snapshot`, or, committed in place, kept it and changed its
+/// files from `files_before`. Then publishes `staged` and requires every row
+/// once, now and after a reopen.
 async fn assert_the_streamed_append_joins_the_compaction(
     provider: &CayenneTableProvider,
     name: &str,
     snapshot: &str,
+    files_before: &std::collections::BTreeSet<String>,
     compacted: bool,
     staged: CayenneCdcWrite,
 ) {
+    let replaced = provider.get_current_snapshot_id() != snapshot;
+    let changed_in_place = !replaced && current_files(provider).await != *files_before;
     assert!(
-        compacted && provider.get_current_snapshot_id() != snapshot,
-        "the compaction commits while the streamed append is open (committed: {compacted})"
+        compacted && (replaced || changed_in_place),
+        "the compaction commits while the streamed append is open (committed: {compacted}, \
+         snapshot replaced: {replaced}, its files changed in place: {changed_in_place})"
     );
     staged
         .finish()
@@ -1229,6 +1261,9 @@ async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -1239,15 +1274,23 @@ async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_
         paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
         total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
     };
+    let files_before = current_files(&provider).await;
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let compacted = provider
-        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot_id, generation)
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot_id,
+            generation,
+            credits,
+        )
         .await
         .expect("the compaction pass runs");
     assert_the_streamed_append_joins_the_compaction(
         &provider,
         NAME,
         &snapshot_id,
+        &files_before,
         compacted,
         staged,
     )
@@ -1262,6 +1305,7 @@ async fn a_full_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_op
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
     }
     let snapshot_id = provider.get_current_snapshot_id();
+    let files_before = current_files(&provider).await;
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let compacted = provider
         .rewrite_current_snapshot_for_compaction_tracked(None)
@@ -1271,6 +1315,7 @@ async fn a_full_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_op
         &provider,
         NAME,
         &snapshot_id,
+        &files_before,
         compacted,
         staged,
     )
@@ -1288,6 +1333,7 @@ async fn a_small_file_pass_on_a_keyless_table_runs_while_a_streamed_append_is_op
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
     }
     let snapshot_id = provider.get_current_snapshot_id();
+    let files_before = current_files(&provider).await;
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let trigger = provider.context.compaction_picker_config().trigger_files;
     provider
@@ -1301,6 +1347,7 @@ async fn a_small_file_pass_on_a_keyless_table_runs_while_a_streamed_append_is_op
         &provider,
         NAME,
         &snapshot_id,
+        &files_before,
         compacted,
         staged,
     )
@@ -1544,6 +1591,9 @@ async fn a_full_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
 async fn rewrite_the_first_two_files(provider: &CayenneTableProvider) -> Result<bool> {
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -1554,7 +1604,13 @@ async fn rewrite_the_first_two_files(provider: &CayenneTableProvider) -> Result<
         total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
     };
     provider
-        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot_id, generation)
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot_id,
+            generation,
+            credits,
+        )
         .await
 }
 
@@ -1567,7 +1623,9 @@ async fn a_subset_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
     .await;
 }
 
-/// Which pass replaces the current snapshot.
+/// Which pass compacts the current snapshot: a full rewrite replaces it; a
+/// subset pass replaces it, or, on a table in the object-native location,
+/// changes its files in place.
 #[derive(Clone, Copy, Debug)]
 enum Rewrite {
     Full,
@@ -1584,6 +1642,17 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
     rewrite: Rewrite,
 ) {
     let snapshot = provider.get_current_snapshot_id();
+    let catalog_files = async |snapshot: &str| -> std::collections::BTreeSet<String> {
+        provider
+            .catalog()
+            .get_snapshot_files(provider.table_id(), snapshot)
+            .await
+            .expect("read the snapshot's files from the catalog")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect()
+    };
+    let files_before = catalog_files(&snapshot).await;
     let held_before = *checkpoints.held.borrow();
     let mut held = checkpoints.held.subscribe();
     // Armed once the rewrite is about to commit, so the upload it holds is the
@@ -1627,15 +1696,29 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
             .is_err_and(tokio::task::JoinError::is_cancelled),
         "premise: the {rewrite:?} compaction was cancelled while its checkpoint uploaded: {outcome:?}"
     );
-    let in_catalog = provider
-        .catalog()
-        .get_table(name)
-        .await
-        .expect("read the table from its catalog")
-        .current_snapshot_id;
-    assert_ne!(
-        in_catalog, snapshot,
-        "premise: the catalog's current snapshot is the {rewrite:?} compaction's"
+    // Accepted: the catalog's current snapshot is the compaction's, or, for one
+    // committed in place, the same snapshot with the compaction's files. A read
+    // does not wait for a commit whose checkpoint is still finishing, so the
+    // commit may take a moment to show.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (replaced, changed_in_place) = loop {
+        let in_catalog = provider
+            .catalog()
+            .get_table(name)
+            .await
+            .expect("read the table from its catalog")
+            .current_snapshot_id;
+        let replaced = in_catalog != snapshot;
+        let changed_in_place = !replaced && catalog_files(&snapshot).await != files_before;
+        if replaced || changed_in_place || tokio::time::Instant::now() >= deadline {
+            break (replaced, changed_in_place);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert!(
+        replaced || changed_in_place,
+        "premise: the catalog holds the {rewrite:?} compaction's commit (snapshot replaced: \
+         {replaced}, its files changed in place: {changed_in_place})"
     );
 }
 
@@ -2118,9 +2201,11 @@ async fn keyless_table_checkpointing_each_commit(
 }
 
 /// A streamed append staged before a compaction that is cancelled once its
-/// commit is accepted publishes afterwards: it is refused, rather than
-/// committed into the snapshot the catalog replaced, where a reopen would not
-/// serve rows the append reported written.
+/// commit is accepted publishes afterwards: it is refused until the table
+/// reloads. The table no longer knows what its catalog holds: the snapshot the
+/// catalog replaced, where a reopen would not serve rows the append reported
+/// written, or, for a compaction in place, the same snapshot with files and
+/// deletes the table has not loaded.
 async fn assert_an_append_staged_before_a_cancelled_compaction_is_refused(
     name: &str,
     rewrite: Rewrite,
@@ -2136,7 +2221,7 @@ async fn assert_an_append_staged_before_a_cancelled_compaction_is_refused(
             .as_ref()
             .is_err_and(|error| error.to_string().contains(REFUSED_UNTIL_RELOAD)),
         "the append staged before the cancelled {rewrite:?} compaction is refused until the table reloads, \
-         not committed into the snapshot its catalog replaced: {published:?}; a reopen serves {} rows, \
+         not committed against the state its catalog changed: {published:?}; a reopen serves {} rows, \
          {} of them the append's",
         ids.len(),
         ids.iter().filter(|id| **id >= 1_000).count()
@@ -4530,6 +4615,11 @@ async fn inline_flush_open_over_four_files(
 /// Runs `rewrite` on `provider` while the flush of
 /// [`inline_flush_open_over_four_files`] is open, and requires the pass to
 /// commit rather than yield to the flush. Returns the pass's snapshot.
+///
+/// The table has no primary key and is in the object-native location, so a
+/// subset rewrite commits in place: its snapshot is the one the flush wrote
+/// into, with the picked files replaced by the output. A full rewrite publishes
+/// a new snapshot.
 async fn assert_the_rewrite_commits_over_the_open_flush(
     provider: &CayenneTableProvider,
     source: &str,
@@ -4545,17 +4635,18 @@ async fn assert_the_rewrite_commits_over_the_open_flush(
     }
     .map_err(|error| error.to_string());
     let replacement = provider.get_current_snapshot_id();
+    let replaces_the_snapshot = matches!(rewrite, Rewrite::Full);
     assert_eq!(
         (compacted, replacement != source),
-        (Ok(true), true),
+        (Ok(true), replaces_the_snapshot),
         "(the pass commits while the flush's file is unpublished, it replaced the snapshot)"
     );
     replacement
 }
 
-/// A pass that replaces the snapshot an inline flush wrote its file into
-/// commits rather than yield to the flush, and the flush ends as the pass
-/// leaves it: a subset rewrite leaves the inline rows alone, so the flush
+/// A pass over the snapshot an inline flush wrote its file into commits rather
+/// than yield to the flush, and the flush ends as the pass leaves it: a subset
+/// rewrite, committed in place, leaves the inline rows alone, so the flush
 /// commits its file into the pass's snapshot without encoding the rows again;
 /// a full rewrite flushes the inline rows itself before it reads the snapshot,
 /// so the flush finds its rows already in a file, discards its own, and has
@@ -4628,8 +4719,114 @@ async fn a_full_rewrite_commits_while_an_inline_flush_is_open() {
     .await;
 }
 
+/// A query that arrives while a change batch is partly visible reads the table
+/// as it was captured before the batch, until a compaction committed in place
+/// changes the table's files under the same snapshot id. From then on the
+/// capture names files the commit replaced, so a query waits for the batch to
+/// be wholly visible instead of reading it, and then reads every row once from
+/// the files the commit left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_committed_in_place_stops_queries_reading_a_capture_from_before_a_batch() {
+    const NAME: &str = "in_place_commit_beside_a_batch_capture";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (provider, _uploads) = table_in(
+        NAME,
+        vec![],
+        VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            inline_max_buffer_bytes: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&bucket),
+        bucket,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    hold_off_scheduled_compaction(&provider);
+    for i in 0..4 {
+        insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
+    }
+    let source = provider.get_current_snapshot_id();
+    let files_before = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the current snapshot")
+        .len();
+    // Expected rows come from the generated ids, never from the table.
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        (files_before, ids_served(&provider).await),
+        (4, Ok(expected.clone())),
+        "premise: (files the snapshot names, rows served before the batch)"
+    );
+
+    // What the change sink does before the first part of a batch with several
+    // parts becomes visible.
+    let before = provider.capture_before_batch().await;
+    assert!(
+        before.is_some(),
+        "premise: the table was queried, so it is captured before the batch"
+    );
+    let batch = provider.show_batch_whole(before).await;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), ids_served(&provider))
+        .await
+        .map_err(|_| "waited for the batch".to_string());
+    assert_eq!(
+        read,
+        Ok(Ok(expected.clone())),
+        "premise: while the batch is partly visible, a query reads the capture at once"
+    );
+
+    let compacted = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        rewrite_the_first_two_files(&provider),
+    )
+    .await
+    .expect("the pass does not wait for the batch")
+    .map_err(|error| error.to_string());
+    let files_after = provider
+        .list_snapshot_files_with_sizes(&source)
+        .await
+        .expect("list the current snapshot")
+        .len();
+    assert_eq!(
+        (
+            compacted,
+            provider.get_current_snapshot_id() == source,
+            files_after
+        ),
+        (Ok(true), true, 3),
+        "premise: (the pass committed, in place, files the snapshot names: its output and the \
+         two it left)"
+    );
+
+    let mut querying = tokio::spawn({
+        let provider = provider.clone_for_write();
+        async move { ids_served(&provider).await }
+    });
+    let read_the_capture =
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut querying).await;
+    assert!(
+        read_the_capture.is_err(),
+        "a query after the in-place commit read the capture from before it: {read_the_capture:?}"
+    );
+    drop(batch);
+    let after = tokio::time::timeout(std::time::Duration::from_secs(30), querying)
+        .await
+        .expect("the query ends once the batch is wholly visible")
+        .expect("the query's task");
+    assert_eq!(
+        after,
+        Ok(expected),
+        "every row once, from the files the in-place commit left"
+    );
+}
+
 /// What follows an inline flush that stops with its file written and
-/// unpublished, after a subset rewrite replaced the snapshot it wrote into.
+/// unpublished, after a subset rewrite committed in place in the snapshot it
+/// wrote into.
 #[derive(Clone, Copy)]
 enum AfterTheStoppedFlush {
     /// The table is opened again from its catalog, as after the process ends.

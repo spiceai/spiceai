@@ -72,6 +72,33 @@ fn schema() -> SchemaRef {
 /// themselves, so a view cached before a wait is still cached after it however
 /// long the steps before the wait take.
 async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
+    create_with(name, Keys::Keyed).await
+}
+
+/// The table [`create_with`] makes. A subset compaction of a table whose
+/// writes append to the current snapshot commits in place: the snapshot stays
+/// and only its files change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    /// A primary key, each write an upsert that publishes a protected snapshot.
+    Keyed,
+    /// A primary key and no conflict action: each write appends its file to
+    /// the current snapshot, and deletes are key tombstones.
+    KeyedAppends,
+    /// No primary key: each write appends its file to the current snapshot.
+    Keyless,
+}
+
+async fn create_with(name: &'static str, keys: Keys) -> Arc<CayenneTableProvider> {
+    create_in(name, keys).await.0
+}
+
+/// [`create_with`], with the store and data URL the table is in, for another
+/// instance to open.
+async fn create_in(
+    name: &'static str,
+    keys: Keys,
+) -> (Arc<CayenneTableProvider>, Arc<dyn ObjectStore>, String) {
     require_process_per_test("it installs the process-wide segment cache");
     // The cache `spiced` installs at startup, which Cayenne's scans share.
     vortex_datafusion::install_process_segment_cache(64 * 1024 * 1024);
@@ -102,15 +129,24 @@ async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                "id".to_string(),
-            ]))),
-            base_path: data_url,
+            primary_key: match keys {
+                Keys::Keyed | Keys::KeyedAppends => vec!["id".to_string()],
+                Keys::Keyless => vec![],
+            },
+            on_conflict: match keys {
+                Keys::Keyed => Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                Keys::KeyedAppends | Keys::Keyless => None,
+            },
+            base_path: data_url.clone(),
             partition_column: None,
             vortex_config: VortexConfig {
                 cdc_durability: CdcDurability::File,
-                deletion_mode: DeletionMode::Key,
+                deletion_mode: match keys {
+                    Keys::Keyed | Keys::KeyedAppends => DeletionMode::Key,
+                    Keys::Keyless => VortexConfig::default().deletion_mode,
+                },
                 compaction_background_interval_ms: 0,
                 inline_max_rows: 0,
                 inline_max_bytes: 0,
@@ -118,6 +154,8 @@ async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
                 // the writes publish.
                 compaction_trigger_protected_snapshots: usize::try_from(WRITES)
                     .expect("writes fit usize"),
+                // No append starts a pass over the current snapshot's files.
+                compaction_trigger_files: 1_000,
                 ..VortexConfig::default()
             },
         })
@@ -132,12 +170,15 @@ async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
         .weak_self
         .set(Arc::downgrade(&provider))
         .expect("precondition: nothing set the weak self-reference yet");
-    // No write-driven pass: the last write would start one, which can take the
-    // protected snapshots before the merge these tests run.
-    provider
-        .post_write_compaction_state
-        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
-    provider
+    // No write-driven pass on an upsert table: the last write would start one,
+    // which can take the protected snapshots before the merge these tests run.
+    // The other tables' tests start or wait for their passes themselves.
+    if keys == Keys::Keyed {
+        provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    }
+    (provider, bucket, data_url)
 }
 
 /// A value for `id` that does not compress: a multiplicative hash, below
@@ -153,20 +194,10 @@ fn value_of(id: i64) -> i64 {
 /// Upserts the keys of write `k`: `k * ROWS_PER_WRITE + 1 ..= (k + 1) *
 /// ROWS_PER_WRITE`, each with `v = value_of(id)`.
 async fn upsert_write(provider: &CayenneTableProvider, k: i64) {
-    let ids: Vec<i64> = (k * ROWS_PER_WRITE + 1..=(k + 1) * ROWS_PER_WRITE).collect();
-    let values: Vec<i64> = ids.iter().copied().map(value_of).collect();
-    let batch = RecordBatch::try_new(
-        schema(),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(Int64Array::from(values)),
-        ],
-    )
-    .expect("batch");
     let stream: SendableRecordBatchStream = Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             schema(),
-            futures::stream::iter([Ok(batch)]),
+            futures::stream::iter([Ok(write_rows(k))]),
         ),
     );
     let ctx = SessionContext::new();
@@ -177,6 +208,20 @@ async fn upsert_write(provider: &CayenneTableProvider, k: i64) {
         .finish()
         .await
         .expect("publish the upsert");
+}
+
+/// The rows of write `k`: see [`upsert_write`].
+fn write_rows(k: i64) -> RecordBatch {
+    let ids: Vec<i64> = (k * ROWS_PER_WRITE + 1..=(k + 1) * ROWS_PER_WRITE).collect();
+    let values: Vec<i64> = ids.iter().copied().map(value_of).collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
 }
 
 /// `sum(v % 1000)` through a full scan of `provider` itself, so the scan uses
@@ -289,18 +334,25 @@ async fn cached_for(paths: &HashSet<ObjectStorePath>) -> usize {
     vortex_datafusion::cached_segment_count(|path| paths.contains(path)).await
 }
 
-/// Waits until the queue has fixed which pins each queued release waits for,
-/// so a scan planned after this is one none of them waits for.
+/// Waits until the queue has fixed which scans each queued release waits for,
+/// so a scan planned after this is one none of them waits for: a release that
+/// carries the commit that retired its files, once no in-memory source a
+/// capture can read from is stamped below that commit, and a release without
+/// one, once it fixed its pin boundary.
 async fn wait_until_pins_fixed(provider: &CayenneTableProvider) {
     let deadline = Instant::now() + RELEASE_DEADLINE;
     loop {
+        let sources = provider.oldest_source_stamp().await;
         let fixed = {
             let releases = provider.retired_releases.lock();
             !releases.waiting.is_empty()
-                && releases
-                    .waiting
-                    .iter()
-                    .all(|waiting| waiting.first_later_pin.is_some())
+                && releases.waiting.iter().all(|waiting| {
+                    waiting
+                        .at_commit
+                        .map_or(waiting.first_later_pin.is_some(), |at_commit| {
+                            sources.is_some_and(|sources| sources >= at_commit)
+                        })
+                })
         };
         if fixed {
             return;
@@ -372,6 +424,109 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
     );
     wait_for_release(&retired, "after the scan ended").await;
     assert_eq!(scan_sum(&provider).await, expected_sum());
+}
+
+/// A compaction in place retires files and leaves the snapshot current. A scan
+/// planned before it still holds the release of the files it may read. A scan
+/// planned after it does not, even one planned before the queue fixed which
+/// scans it waits for, and even once an append adds a file to the snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_planned_before_a_compaction_in_place_holds_the_release_of_its_inputs() {
+    let provider = create_with("held_in_place", Keys::KeyedAppends).await;
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&provider) as Arc<dyn TableProvider>)
+        .expect("register");
+    for k in 0..WRITES {
+        ctx.read_batch(write_rows(k))
+            .expect("the write's rows")
+            .write_table("t", datafusion::dataframe::DataFrameWriteOptions::new())
+            .await
+            .expect("append");
+    }
+    provider.drain_in_flight_maintenance().await.expect("drain");
+    let snapshot = provider.get_current_snapshot_id();
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+    let root = provider
+        .snapshot_root_key_prefix()
+        .expect("the table's object prefix");
+
+    let before = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan before the compaction");
+    // Only the planned scan pins the snapshot from here on.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let generation = provider.current_dir_generation.load(Ordering::Relaxed);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the current snapshot");
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: files
+            .iter()
+            .take(2)
+            .map(|(path, _)| path.as_str())
+            .collect(),
+        total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate, &files, &snapshot, generation, credits,
+            )
+            .await
+            .expect("compact"),
+        "precondition: the compaction committed"
+    );
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        snapshot,
+        "precondition: the compaction committed in place"
+    );
+    let after = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan after the compaction");
+    ctx.read_batch(write_rows(WRITES))
+        .expect("the write's rows")
+        .write_table("t", datafusion::dataframe::DataFrameWriteOptions::new())
+        .await
+        .expect("append after the compaction");
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    provider.adopt_durable_retirements().await;
+    let retired: HashSet<ObjectStorePath> = provider
+        .catalog
+        .retired_files(&provider.table_metadata.table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the catalog keeps a retirement record")
+        .iter()
+        .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+        .collect();
+    let cached = cached_for(&retired).await;
+    assert!(
+        cached > 0,
+        "precondition: the retired files have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        cached,
+        "the retired files' segments stay cached while a scan that may read them runs"
+    );
+    wait_until_pins_fixed(&provider).await;
+
+    drop(before);
+    wait_for_release(&retired, "with only a scan planned after it running").await;
+    drop(after);
+    let appended: i64 = (WRITES * ROWS_PER_WRITE + 1..=(WRITES + 1) * ROWS_PER_WRITE)
+        .map(|id| value_of(id) % 1000)
+        .sum();
+    assert_eq!(scan_sum(&provider).await, expected_sum() + appended);
 }
 
 /// A scan view cached before the merge holds the release the same way, with
@@ -475,7 +630,7 @@ async fn a_release_is_made_at_its_deadline_when_the_fence_is_never_free() {
     let _captures = provider.listing_fence.read().await;
     {
         let _retention = crate::metastore_layout::test_retention::set(Duration::from_secs(2));
-        provider.release_after_stale_scans(retired.clone(), None);
+        provider.release_after_stale_scans(retired.clone(), None, None);
     }
     assert!(
         provider.stale_scans_running(),
@@ -515,23 +670,47 @@ fn hold_fence_with_overlapping_reads(
 }
 
 /// While scan captures overlap so the listing fence is never free to try,
-/// the queue waits for it, fixes the release's pin boundary, and releases the
-/// files once nothing pins a retired snapshot: long before the deadline.
+/// the queue waits for it, fixes the pin boundary of a release that carries no
+/// commit, and releases the files once nothing pins a retired snapshot: long
+/// before the deadline.
+///
+/// Only a release without a commit, of a retired snapshot directory on local
+/// disk, fixes its boundary under the fence; a merge's release carries the
+/// commit that retired its files and waits on none. So this queues one by
+/// hand, of the files live after a merge, which a scan cached: releasing a live
+/// file's cached segments costs a later scan only misses. The merge runs first,
+/// and its own release is made, so no later retirement releases those files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_waits_for_the_fence_while_captures_overlap() {
     let provider = create("fence_wait").await;
     let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let retired = merge_and_observe(&provider, &root).await;
+    wait_for_release(&retired, "the merge's own release").await;
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+    let mut paths = HashSet::new();
+    let mut snapshots = vec![provider.get_current_snapshot_id()];
+    snapshots.extend(provider.protected_snapshots.load().keys().cloned());
+    for snapshot in &snapshots {
+        for (key, _) in provider
+            .list_snapshot_files_with_sizes(snapshot)
+            .await
+            .expect("list a live snapshot")
+        {
+            paths.insert(CayenneTableProvider::retired_file_location(&root, &key));
+        }
+    }
     // No pin is left to hold the release once its boundary is fixed.
     provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
     let stop = Arc::new(AtomicBool::new(false));
     let captures =
         hold_fence_with_overlapping_reads(Arc::clone(&provider.listing_fence), Arc::clone(&stop));
-    let retired = merge_and_observe(&provider, &root).await;
-    let before = cached_for(&retired).await;
+    let before = cached_for(&paths).await;
     assert!(
         before > 0,
-        "precondition: the retired files have cached segments"
+        "precondition: the live files have cached segments"
     );
+    provider.release_after_stale_scans(paths.clone(), None, None);
     assert!(
         !provider.stale_scans_running(),
         "precondition: no pin holds the release"
@@ -539,11 +718,767 @@ async fn a_release_waits_for_the_fence_while_captures_overlap() {
     // Trying alone never gets the fence while the captures overlap.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(
-        cached_for(&retired).await,
+        cached_for(&paths).await,
         before,
         "precondition: the queue has not taken the fence by trying"
     );
-    wait_for_release(&retired, "with captures overlapping").await;
+    wait_for_release(&paths, "with captures overlapping").await;
     stop.store(true, Ordering::Release);
     captures.await.expect("the overlapping captures end");
+}
+
+/// Appends write `k` to a table with no primary key: ids `k * ROWS_PER_WRITE +
+/// 1 ..= (k + 1) * ROWS_PER_WRITE`, each with `v = value_of(id)`, one file.
+async fn append_write(provider: &CayenneTableProvider, k: i64) {
+    let ids: Vec<i64> = (k * ROWS_PER_WRITE + 1..=(k + 1) * ROWS_PER_WRITE).collect();
+    let values: Vec<i64> = ids.iter().copied().map(value_of).collect();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch");
+    insert_batch(provider, batch).await;
+}
+
+/// `(rows, sum(v % 1000))` of what `plan`, planned in `ctx`, returns.
+async fn rows_and_sum(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> (usize, i64) {
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("run the scan");
+    let mut rows = 0;
+    let mut sum = 0;
+    for batch in &batches {
+        rows += batch.num_rows();
+        let v = batch
+            .column_by_name("v")
+            .expect("the scan reads v")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("v is Int64");
+        sum += v
+            .iter()
+            .map(|v| v.expect("v is never null") % 1000)
+            .sum::<i64>();
+    }
+    (rows, sum)
+}
+
+/// A compaction committed in place keeps the snapshot current and changes
+/// only its files. A scan planned before it still lists the files it
+/// retired, so it holds their release just as a scan of a replaced snapshot
+/// does: their segments stay cached while it runs, it reads every row
+/// correctly across the commit, and they are released once it ends.
+/// A table with no primary key holding [`IN_PLACE_APPENDS`] appends, one file
+/// each, with scheduled compaction held off so a test runs the one compaction
+/// itself.
+struct InPlaceFixture {
+    provider: Arc<CayenneTableProvider>,
+    snapshot: String,
+    files: Vec<(String, u64)>,
+    /// The rows and `sum(v % 1000)` the appends wrote, from the generated
+    /// ids, never from the table.
+    expected: (usize, i64),
+}
+
+const IN_PLACE_APPENDS: i64 = 4;
+
+/// A scan a test hook planned, with the context it was planned in.
+type Planned = (SessionContext, Arc<dyn ExecutionPlan>);
+/// [`Planned`], with what the caches held of the retired files when it was.
+type PlannedCounted = (SessionContext, Arc<dyn ExecutionPlan>, usize);
+
+async fn in_place_fixture(name: &'static str) -> InPlaceFixture {
+    let provider = create_with(name, Keys::Keyless).await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for k in 0..IN_PLACE_APPENDS {
+        append_write(&provider, k).await;
+    }
+    let expected_rows = usize::try_from(IN_PLACE_APPENDS * ROWS_PER_WRITE).expect("rows fit usize");
+    let expected_sum: i64 = (1..=IN_PLACE_APPENDS * ROWS_PER_WRITE)
+        .map(|id| value_of(id) % 1000)
+        .sum();
+    let snapshot = provider.get_current_snapshot_id();
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the current snapshot");
+    assert_eq!(
+        files.len(),
+        usize::try_from(IN_PLACE_APPENDS).expect("appends fit usize"),
+        "premise: one file per append"
+    );
+    assert_eq!(
+        scan_sum(&provider).await,
+        expected_sum,
+        "premise: rows before the compaction"
+    );
+    InPlaceFixture {
+        provider,
+        snapshot,
+        files,
+        expected: (expected_rows, expected_sum),
+    }
+}
+
+impl InPlaceFixture {
+    /// The first two files: the inputs [`Self::compact`] rewrites.
+    fn inputs(&self) -> Vec<&str> {
+        self.files[..2]
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    /// Where the caches key [`Self::inputs`].
+    fn input_locations(&self) -> HashSet<ObjectStorePath> {
+        let root = self
+            .provider
+            .snapshot_root_key_prefix()
+            .expect("the table's object prefix");
+        self.inputs()
+            .iter()
+            .map(|name| CayenneTableProvider::retired_file_location(&root, name))
+            .collect()
+    }
+
+    /// The files the catalog's retirement record names.
+    async fn retired(&self) -> HashSet<ObjectStorePath> {
+        let root = self
+            .provider
+            .snapshot_root_key_prefix()
+            .expect("the table's object prefix");
+        self.provider
+            .catalog
+            .retired_files(&self.provider.table_metadata.table_id)
+            .await
+            .expect("read the retirement record")
+            .expect("the catalog keeps a retirement record")
+            .iter()
+            .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+            .collect()
+    }
+
+    /// Rewrite [`Self::inputs`] into one file, committed in place.
+    async fn compact(&self) {
+        let inputs = self.inputs();
+        let candidate = crate::provider::compaction::CompactionCandidate {
+            tier: crate::provider::compaction::Tier::Small,
+            paths: inputs.clone(),
+            total_bytes: self.files[..2].iter().map(|(_, size)| *size).sum(),
+        };
+        let committed = self
+            .provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &self.files,
+                &self.snapshot,
+                self.provider.current_dir_generation.load(Ordering::Acquire),
+                self.provider
+                    .new_files_since_last_compaction
+                    .load(Ordering::Acquire),
+            )
+            .await
+            .expect("the subset compaction runs");
+        assert!(
+            committed && self.provider.get_current_snapshot_id() == self.snapshot,
+            "premise: the compaction committed in place, the snapshot staying current"
+        );
+    }
+}
+
+/// A compaction committed in place keeps the snapshot current and changes
+/// only its files. A scan planned before it still lists the files it
+/// retired, so it holds their release just as a scan of a replaced snapshot
+/// does: their segments stay cached while it runs, it reads every row
+/// correctly across the commit, and they are released once it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_planned_before_an_in_place_compaction_holds_the_release_of_its_inputs() {
+    let fixture = in_place_fixture("in_place_held_by_scan").await;
+    let provider = &fixture.provider;
+    let ctx = SessionContext::new();
+    let running = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan before the compaction");
+    // Only the planned scan pins the files from here on.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+
+    fixture.compact().await;
+    provider.adopt_durable_retirements().await;
+    let retired = fixture.retired().await;
+    assert_eq!(
+        retired,
+        fixture.input_locations(),
+        "premise: the compaction retired its two inputs"
+    );
+    // The writer's own sweep, which the commit scheduled, queues the release.
+    assert_one_task_drains(provider).await;
+    let before = cached_for(&retired).await;
+    assert!(
+        before > 0,
+        "premise: the retired inputs have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        before,
+        "the retired inputs' segments stay cached while a scan planned before the in-place \
+         compaction runs"
+    );
+
+    assert_eq!(
+        rows_and_sum(&ctx, running).await,
+        fixture.expected,
+        "the scan planned before the in-place compaction reads every row once, across the commit"
+    );
+    wait_for_release(
+        &retired,
+        "after the scan planned before the compaction ended",
+    )
+    .await;
+    assert_eq!(
+        scan_sum(provider).await,
+        fixture.expected.1,
+        "rows after the compaction"
+    );
+}
+
+/// The writer commits a compaction in place, then publishes it in memory
+/// under the listing fence. A scan planned between the two still reuses the
+/// listing cached before the commit, which names the inputs, so it holds their
+/// release, however long the publish waits after the commit: the release waits
+/// for the scans listed below the commit that retired the inputs, and the
+/// queue does not count a capture as listing at or after that commit while
+/// the reusable listing is older.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_release() {
+    let fixture = in_place_fixture("in_place_commit_to_publish").await;
+    let provider = &fixture.provider;
+    // Only what the hook plans pins the files from here on.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let inputs = fixture.input_locations();
+    let input_names: Vec<String> = fixture
+        .inputs()
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+
+    // Run after the commit, before the publish.
+    let planned: Arc<parking_lot::Mutex<Option<PlannedCounted>>> = Arc::default();
+    let planned_in_hook = Arc::clone(&planned);
+    let table = Arc::clone(provider);
+    let inputs_in_hook = inputs.clone();
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // The release is queued from the committed retirement record...
+            table.adopt_durable_retirements().await;
+            assert!(
+                !table.retired_releases.lock().waiting.is_empty(),
+                "premise: the committed retirement is queued before the publish"
+            );
+            let cached = cached_for(&inputs_in_hook).await;
+            assert!(
+                cached > 0,
+                "premise: the retired inputs have cached segments"
+            );
+            // The queue polls several times with no scan pinned; a capture
+            // now would still reuse the listing cached before the commit.
+            tokio::time::sleep(HELD_FOR).await;
+            assert_eq!(
+                cached_for(&inputs_in_hook).await,
+                cached,
+                "the retired inputs' segments stay cached until the commit is published: a scan \
+                 planned before the publish still captures them"
+            );
+            let ctx = SessionContext::new();
+            let plan = table
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .expect("plan a scan between the commit and the publish");
+            *planned_in_hook.lock() = Some((ctx, plan, cached));
+        })
+    }));
+    fixture.compact().await;
+    let (ctx, running, before) = planned
+        .lock()
+        .take()
+        .expect("the hook planned a scan between the commit and the publish");
+    let listed = datafusion::physical_plan::displayable(running.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        input_names
+            .iter()
+            .all(|name| listed.contains(name.as_str())),
+        "premise: the scan planned before the publish lists the inputs:\n{listed}"
+    );
+    assert_eq!(
+        fixture.retired().await,
+        inputs,
+        "premise: the compaction retired its two inputs"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&inputs).await,
+        before,
+        "the retired inputs' segments stay cached while a scan planned between the commit and \
+         the publish runs"
+    );
+
+    assert_eq!(
+        rows_and_sum(&ctx, running).await,
+        fixture.expected,
+        "the scan planned between the commit and the publish reads every row once"
+    );
+    // Planning it also cached its view, which the publish made stale; the
+    // runtime's evictor drops a view left unserved for its idle window, and
+    // this table has no evictor.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert!(
+        !provider.scans_running(),
+        "precondition: nothing is pinned once the scan ended and its view is evicted"
+    );
+    wait_for_release(&inputs, "after the scan planned before the publish ended").await;
+    // A scan pinned after the boundary is planned from a listing without the
+    // inputs, though the listing cached before the commit, under the same
+    // snapshot id, named them.
+    let ctx = SessionContext::new();
+    let after = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan after the release");
+    let listed_after = datafusion::physical_plan::displayable(after.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        input_names
+            .iter()
+            .all(|name| !listed_after.contains(name.as_str())),
+        "a scan planned after the release lists none of the retired inputs:\n{listed_after}"
+    );
+    assert_eq!(
+        rows_and_sum(&ctx, after).await,
+        fixture.expected,
+        "the scan planned after the release reads every row once"
+    );
+}
+
+/// A merge of protected snapshots commits without `write_lock`, then publishes
+/// the merge in memory under the listing fence. A scan planned between the two
+/// still captures the protected snapshots the merge retired, so it holds their
+/// release: the catalog state no longer holds those snapshots live, so their
+/// listings carry no commit, and the queue does not count a capture as listing
+/// at or after the merge's commit while memory names a snapshot the catalog
+/// replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_planned_between_a_protected_merge_commit_and_its_publish_holds_the_release() {
+    let provider = create("protected_commit_to_publish").await;
+    let root = write_and_warm(&provider).await;
+    // Only what the hook plans pins the files from here on.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+
+    // Run after the merge's commit, before its publish.
+    let planned: Arc<parking_lot::Mutex<Option<Planned>>> = Arc::default();
+    let planned_in_hook = Arc::clone(&planned);
+    let table = Arc::clone(&provider);
+    *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            table.adopt_durable_retirements().await;
+            assert!(
+                !table.retired_releases.lock().waiting.is_empty(),
+                "premise: the committed retirement is queued before the publish"
+            );
+            let retired = retired_in_hook(&table).await;
+            let cached = cached_for(&retired).await;
+            assert!(
+                cached > 0,
+                "premise: the retired files have cached segments"
+            );
+            tokio::time::sleep(HELD_FOR).await;
+            assert_eq!(
+                cached_for(&retired).await,
+                cached,
+                "the retired files' segments stay cached until the merge is published: a scan \
+                 planned before the publish still captures them"
+            );
+            let ctx = SessionContext::new();
+            let plan = table
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .expect("plan a scan between the commit and the publish");
+            *planned_in_hook.lock() = Some((ctx, plan));
+        })
+    }));
+    let retired = merge_and_observe(&provider, &root).await;
+    let (ctx, running) = planned
+        .lock()
+        .take()
+        .expect("the hook planned a scan between the commit and the publish");
+    let listed = datafusion::physical_plan::displayable(running.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        retired.iter().any(|path| listed.contains(path.as_ref())),
+        "premise: the scan planned before the publish lists retired files:\n{listed}"
+    );
+    let before = cached_for(&retired).await;
+    assert!(
+        before > 0,
+        "premise: the retired files have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        before,
+        "the retired files' segments stay cached while a scan planned between the merge's \
+         commit and its publish runs"
+    );
+
+    let expected_rows = usize::try_from(WRITES * ROWS_PER_WRITE).expect("rows fit usize");
+    assert_eq!(
+        rows_and_sum(&ctx, running).await,
+        (expected_rows, expected_sum()),
+        "the scan planned between the commit and the publish reads every row once"
+    );
+    // Its view, which the publish made stale, is dropped as the runtime's
+    // evictor would drop it.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert!(
+        !provider.scans_running(),
+        "precondition: nothing is pinned once the scan ended and its view is evicted"
+    );
+    wait_for_release(&retired, "after the scan planned before the publish ended").await;
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+}
+
+/// The files the catalog's retirement record names, as the caches key them.
+async fn retired_in_hook(provider: &CayenneTableProvider) -> HashSet<ObjectStorePath> {
+    let root = provider
+        .snapshot_root_key_prefix()
+        .expect("the table's object prefix");
+    provider
+        .catalog
+        .retired_files(&provider.table_metadata.table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the catalog keeps a retirement record")
+        .iter()
+        .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+        .collect()
+}
+
+/// A scan view cached after a merge was published lists its files from a
+/// catalog state at or after the merge's commit, so none of the retired
+/// files. Queries that keep reusing it do not hold the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_kept_in_use_after_a_published_merge_does_not_hold_its_release() {
+    let provider = create("hot_view_after_merge").await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let retired = merge_and_observe(&provider, &root).await;
+    // Cached before the queue's first poll.
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+    assert!(
+        provider.scans_running(),
+        "premise: the view cached after the publish is pinned"
+    );
+    let deadline = Instant::now() + RELEASE_DEADLINE;
+    loop {
+        // A query load that keeps the view in use.
+        assert_eq!(scan_sum(&provider).await, expected_sum());
+        if cached_for(&retired).await == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a view cached after the merge was published, and kept in use, held the release \
+             for {RELEASE_DEADLINE:?}: {} segments of retired files still cached",
+            cached_for(&retired).await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A scan capture that started before a merge, and has not yet taken the
+/// listing fence, holds the merge's release with the unstamped pin it took
+/// when it started: once it takes the fence it may list from the state before
+/// the merge. It stops holding the release once it has captured, after the
+/// merge was published, a listing without the retired files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
+    let provider = create("held_by_parked_capture").await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_pre_scan_capture_fence_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            parked_tx
+                .send(())
+                .expect("the test waits for the capture to park");
+            resume_rx.await.expect("the test resumes the capture");
+        })
+    }));
+    let table = Arc::clone(&provider);
+    let capture = tokio::spawn(async move {
+        let ctx = SessionContext::new();
+        let plan = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("plan a scan whose capture parked before the merge");
+        (ctx, plan)
+    });
+    parked_rx
+        .await
+        .expect("the scan's capture parks before the listing fence");
+
+    let retired = merge_and_observe(&provider, &root).await;
+    let before = cached_for(&retired).await;
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        before,
+        "the retired files' segments stay cached while a capture begun before the merge waits \
+         for the listing fence"
+    );
+    assert!(provider.scans_running(), "the parked capture holds its pin");
+
+    resume_tx
+        .send(())
+        .expect("the parked capture waits to resume");
+    let (ctx, running) = capture.await.expect("the parked scan plans");
+    let listed = datafusion::physical_plan::displayable(running.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        retired.iter().all(|path| !listed.contains(path.as_ref())),
+        "premise: the capture resumed after the merge lists none of the retired files:\n{listed}"
+    );
+    assert!(
+        provider.scans_running(),
+        "precondition: the resumed scan is pinned"
+    );
+    wait_for_release(&retired, "with only a capture made after the merge running").await;
+    let expected_rows = usize::try_from(WRITES * ROWS_PER_WRITE).expect("rows fit usize");
+    assert_eq!(
+        rows_and_sum(&ctx, running).await,
+        (expected_rows, expected_sum())
+    );
+}
+
+/// A keyed table on a writer that merges protected snapshots only when told
+/// to, and the same table opened on a replica of the same location, in one
+/// process: both read through the process-wide segment cache.
+async fn writer_and_replica(
+    name: &'static str,
+) -> (Arc<CayenneTableProvider>, Arc<CayenneTableProvider>) {
+    let (writer, bucket, data_url) = create_in(name, Keys::Keyed).await;
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(&bucket),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        LOCATION,
+        crate::metastore::object_native::NativeCatalogConfig {
+            access: crate::metastore::object_native::Access::Replica,
+            ..crate::metastore::object_native::NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("open the replica's catalog");
+    catalog.init().await.expect("init the replica's catalog");
+    let ctx = SessionContext::new();
+    let replica = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: bucket,
+        })
+        .open(name)
+        .await
+        .expect("open the replica's table");
+    assert!(
+        replica.serves_from_writer(),
+        "precondition: the replica serves the writer's commits"
+    );
+    let replica = Arc::new(replica);
+    replica
+        .weak_self
+        .set(Arc::downgrade(&replica))
+        .expect("precondition: nothing set the weak self-reference yet");
+    (writer, replica)
+}
+
+/// The retired files' paths, and what the caches held of them when the
+/// release was queued and a while after.
+type ReleaseSeen = (HashSet<ObjectStorePath>, usize, usize);
+
+/// A replica reload reads the protected snapshots from the catalog, then
+/// publishes them in memory. A retirement of those snapshots that the
+/// replica's log follows in between is released only once nothing can still
+/// read their files: the reload is about to publish them, and a capture after
+/// that lists them, so the release waits for the reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
+    let (writer, replica) = writer_and_replica("held_by_replica_reload").await;
+    let root = write_and_warm(&writer).await;
+    // The writer's own release of what its merge retires waits for this scan,
+    // so only the replica's release can drop the files' cached segments.
+    let writer_ctx = SessionContext::new();
+    let writer_hold = writer
+        .scan(&writer_ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan on the writer before the merge");
+
+    let seen: Arc<parking_lot::Mutex<Option<ReleaseSeen>>> = Arc::default();
+    *replica.test_reload_before_publish_hook.lock() = Some({
+        let (writer, replica, seen) =
+            (Arc::clone(&writer), Arc::clone(&replica), Arc::clone(&seen));
+        Box::new(move || {
+            Box::pin(async move {
+                assert!(
+                    writer
+                        .compact_protected_snapshots_subset(usize::MAX)
+                        .await
+                        .expect("merge the protected snapshots"),
+                    "precondition: the merge committed"
+                );
+                let table_id = replica.table_metadata.table_id.clone();
+                replica
+                    .catalog
+                    .follow_commits(&table_id, 0)
+                    .await
+                    .expect("the replica's log follows the merge");
+                // As a replica reads them to release what it followed.
+                let (keys, at_commit) = replica
+                    .catalog
+                    .as_any()
+                    .downcast_ref::<ObjectNativeCatalog>()
+                    .expect("an object-native catalog")
+                    .retired_files_to_release(&table_id)
+                    .await
+                    .expect("read the retirement record")
+                    .expect("the replica's log holds the retirement record");
+                assert!(!keys.is_empty(), "precondition: the merge retired files");
+                let at_commit = Some(at_commit);
+                let paths: HashSet<ObjectStorePath> = keys
+                    .iter()
+                    .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+                    .collect();
+                let before = cached_for(&paths).await;
+                replica.release_after_stale_scans(paths.clone(), None, at_commit);
+                tokio::time::sleep(HELD_FOR).await;
+                let during = cached_for(&paths).await;
+                *seen.lock() = Some((paths, before, during));
+            })
+        })
+    });
+    replica
+        .follow_committed_revision()
+        .await
+        .expect("the replica follows the writes");
+    let (paths, before, during) = seen
+        .lock()
+        .take()
+        .expect("the hook ran in the replica's reload");
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    assert_eq!(
+        during, before,
+        "the retired files' segments stay cached while a replica reload that read their \
+         snapshots before the retirement has not published them"
+    );
+    // The reload published the snapshots it read, which the state its log
+    // follows no longer holds; the next one publishes that state, and the
+    // release is made.
+    replica
+        .follow_committed_revision()
+        .await
+        .expect("the replica follows the merge");
+    wait_for_release(
+        &paths,
+        "once the replica published the state after the merge",
+    )
+    .await;
+    drop(writer_hold);
+}
+
+/// Recovery of a committed write whose in-memory publication was cut short
+/// reads the protected snapshots from the catalog, then publishes them in
+/// memory. A merge of those snapshots that commits in between is released
+/// only once nothing can still read their files: the recovery is about to
+/// publish them, and a capture after that lists them, so the release waits
+/// for the recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
+    let provider = create("held_by_recovery_publish").await;
+    let root = write_and_warm(&provider).await;
+    // The view the warming scan cached pins the snapshots the merge retires;
+    // the runtime's evictor drops a view left unserved for its idle window,
+    // and this table has no evictor.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert!(
+        !provider.scans_running(),
+        "precondition: no scan or cached view pins a snapshot"
+    );
+
+    let seen: Arc<parking_lot::Mutex<Option<ReleaseSeen>>> = Arc::default();
+    *provider.test_recovery_before_publish_hook.lock() = Some({
+        let (provider, root, seen) = (Arc::clone(&provider), root.clone(), Arc::clone(&seen));
+        Box::new(move || {
+            Box::pin(async move {
+                let paths = merge_and_observe(&provider, &root).await;
+                let before = cached_for(&paths).await;
+                tokio::time::sleep(HELD_FOR).await;
+                let during = cached_for(&paths).await;
+                *seen.lock() = Some((paths, before, during));
+            })
+        })
+    });
+    provider
+        .publish_recovered_protected_snapshots()
+        .await
+        .expect("publish the recovered protected snapshots");
+    let (paths, before, during) = seen
+        .lock()
+        .take()
+        .expect("the hook ran in the recovery's publish");
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    assert_eq!(
+        during, before,
+        "the retired files' segments stay cached while a recovery that read their \
+         snapshots before the merge has not published them"
+    );
+    // The recovery published the snapshots it read, which the catalog no
+    // longer holds, so a capture may still list them: the release still
+    // waits.
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&paths).await,
+        before,
+        "the retired files' segments stay cached while memory names the snapshots the \
+         recovery read"
+    );
+    // The next recovery publishes the merge's, and the release is made.
+    provider
+        .publish_recovered_protected_snapshots()
+        .await
+        .expect("publish the protected snapshots after the merge");
+    wait_for_release(
+        &paths,
+        "once a recovery published the protected snapshots after the merge",
+    )
+    .await;
 }

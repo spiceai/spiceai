@@ -20,6 +20,7 @@ use super::{
     super::actions,
     Domain,
     domain::{BlobHold, Blobs, inline_table_stats, table_stats_action},
+    group_commit::Flush,
     invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
     validate_uuid,
@@ -52,11 +53,21 @@ impl MetadataCatalog for Domain {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.group_flush(None).await
+        self.group_flush(None, Flush::All).await
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.group_flush(Some(table_id)).await
+        self.group_flush(Some(table_id), Flush::Acknowledged).await
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        let begin_at = tokio::time::Instant::now() + join_for;
+        self.group_flush(Some(table_id), Flush::Joining(begin_at))
+            .await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
@@ -614,6 +625,52 @@ impl MetadataCatalog for Domain {
                 actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
             ])
             .await
+    }
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        validate_uuid("table_id", table_id)?;
+        validate_uuid("snapshot_id", snapshot_id)?;
+        for id in applied_deletes {
+            validate_uuid("delete file id", id)?;
+        }
+        if !outputs.full_text_runs.is_empty() && outputs.files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        if let Some(file) = outputs.files.iter().find(|f| f.table_id != table_id) {
+            return Err(invalid(format!(
+                "output {} of a compaction of table '{table_id}' names table '{}'",
+                file.file_path, file.table_id
+            )));
+        }
+        let Some(Kind::AddFiles(added)) =
+            actions::add_files(table_id, snapshot_id, outputs.files, false).kind
+        else {
+            return Err(invalid("an output manifest builds AddFiles".to_owned()));
+        };
+        let mut batch = vec![Action::new(Kind::ReplaceFiles(proto::ReplaceFiles {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            inputs: inputs.to_vec(),
+            outputs: added.files,
+            applied_deletes: applied_deletes.to_vec(),
+        }))];
+        for run in outputs.full_text_runs {
+            batch.push(super::publish::full_text_run_action(table_id, run)?);
+        }
+        super::publish::add_lookup_run_actions(
+            &mut batch,
+            table_id,
+            outputs.files,
+            outputs.lookup_runs,
+        )?;
+        let mut inner = self.inner.take().await;
+        inner.commit(batch).await
     }
     async fn commit_compaction_fenced(
         &self,
@@ -1613,16 +1670,10 @@ impl MetadataCatalog for Domain {
         )
     }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
-        let inner = self.inner.take().await;
-        // Only committed state may license a delete: a buffered change is applied
-        // here but may never commit, and a stopped log's last commit may not
-        // have landed, or a fenced one belongs to another writer.
-        if inner.stop.is_some() || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
-            return Ok(None);
-        }
-        Ok(Some(
-            inner.table(table_id)?.retired.iter().cloned().collect(),
-        ))
+        Ok(self
+            .retired_files_at(table_id)
+            .await?
+            .map(|(keys, _commit)| keys))
     }
     async fn committed_file_keys(
         &self,

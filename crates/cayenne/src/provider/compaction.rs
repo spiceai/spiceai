@@ -648,8 +648,9 @@ pub(crate) struct CompactionPickerConfig {
     pub trigger_files: usize,
     /// Maximum number of file paths retained in the candidate for tracing and
     /// selection. When the candidate is a proper subset of the current snapshot
-    /// (key-delete, no protected snapshots, no sort columns) — or any candidate of
-    /// an append-only table (no primary key, no position deletes) —
+    /// (key-delete, no inferred sort columns, and no protected snapshots unless the
+    /// table commits compactions in place) — or any candidate of an append-only
+    /// table (no primary key, no position deletes) —
     /// `compact_current_snapshot_small_files` rewrites only those paths and
     /// hard-links the rest; otherwise the runner falls back to a full-snapshot
     /// rewrite.

@@ -488,6 +488,38 @@ impl Domain {
             .collect()
     }
 
+    /// The files of `table_id`'s snapshot `snapshot_id`, and its index runs
+    /// when `with_index_runs`, with the commit of the state they were read
+    /// from ([`DatasetStateReader::commit`]) when that state holds the snapshot
+    /// live, `None` when it does not: a state can still resolve a snapshot it
+    /// replaced. The stamp comes from the same state as the files, never a
+    /// later read, which could be at a commit that retired some of them.
+    pub(super) async fn snapshot_listing(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        with_index_runs: bool,
+    ) -> CatalogResult<(
+        Vec<crate::metadata::SnapshotFile>,
+        Option<Vec<crate::metadata::IndexRunRecord>>,
+        Option<u64>,
+    )> {
+        let reader = self.read().await?;
+        let files = reader.get_snapshot_files(table_id, snapshot_id);
+        let runs = with_index_runs.then(|| reader.list_index_runs(table_id));
+        #[cfg(test)]
+        {
+            let pause = self.inner.after_listing_read.lock().take();
+            if let Some(pause) = pause {
+                pause.await;
+            }
+        }
+        let listed_at = reader
+            .is_live_snapshot(table_id, snapshot_id)
+            .then_some(reader.commit);
+        Ok((files, runs, listed_at))
+    }
+
     /// The state for a read: as of the last change that returned, without
     /// waiting for one in progress ([`StateSlot::published`]). While nothing is
     /// published it waits for the state ([`Self::take_serving`]).
@@ -798,7 +830,7 @@ impl Domain {
         location: super::ReplicatedLocation,
     ) -> CatalogResult<Self> {
         config.access = Access::Replica;
-        let (follower, state, opened) = super::late_arrival::LateArrivalFollower::open(
+        let (follower, (state, commit), opened) = super::late_arrival::LateArrivalFollower::open(
             Arc::clone(&store),
             prefix.clone(),
             anchor.clone(),
@@ -820,6 +852,10 @@ impl Domain {
                     state,
                     floor_state: DatasetState::default(),
                     since_floor: Vec::new(),
+                    commit,
+                    // Unknown: each table's retired set counts as changed at
+                    // `commit` ([`DatasetStateReader::retired_changed_at`]).
+                    retired_changed: cayenne_metastore_actions::state::SharedMap::new(),
                 },
             ),
         );
@@ -887,6 +923,8 @@ impl Domain {
                 in_commit_return: Mutex::new(None),
                 #[cfg(test)]
                 after_commit_return: Mutex::new(None),
+                #[cfg(test)]
+                after_listing_read: Mutex::new(None),
             }),
         }
     }
@@ -895,6 +933,12 @@ pub(super) struct Replayed {
     pub(super) state: DatasetState,
     floor_state: DatasetState,
     since_floor: Vec<(u64, Vec<Record>)>,
+    /// The commit of the last record `state` holds
+    /// ([`DatasetStateReader::commit`]).
+    commit: u64,
+    /// The commit at which each table's retired set last changed
+    /// ([`DatasetStateReader::retired_changed_at`]).
+    retired_changed: cayenne_metastore_actions::state::SharedMap<String, u64>,
 }
 /// Whether `carried`, the prepared attempt of a commit whose outcome is
 /// unknown, landed in `opened`, the history `reader` fetched from the head it
@@ -951,12 +995,28 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
             .map_err(invalid)?;
     }
     let floor_state = state.clone();
+    // The checkpoint holds every record up to the floor, and the records after
+    // it follow in commit order.
+    let commit = opened
+        .records
+        .last()
+        .map_or(opened.floor, |entry| entry.commit);
+    // What the checkpoint retired, it retired by the floor.
+    let mut retired_changed = cayenne_metastore_actions::state::SharedMap::new();
+    state_reader::note_retired_changes(
+        &mut retired_changed,
+        &DatasetState::default(),
+        &state,
+        opened.floor,
+    );
     let mut since_floor = Vec::with_capacity(opened.records.len());
     for entry in opened.records {
         let records = commit_records(entry.record.payload)?;
+        let before = state.clone();
         for record in &records {
             state.apply(record).map_err(invalid)?;
         }
+        state_reader::note_retired_changes(&mut retired_changed, &before, &state, entry.commit);
         since_floor.push((entry.commit, records));
     }
     if !state.unknown.is_empty() {
@@ -966,6 +1026,8 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         state,
         floor_state,
         since_floor,
+        commit,
+        retired_changed,
     })
 }
 
@@ -1364,8 +1426,29 @@ impl Inner {
             .iter()
             .all(|buffer| buffer.tables.is_disjoint(&tables));
         let (record, applied) = self.apply_next(actions, carry).await?;
-        // A refused record is a guard this catalog's own checks should have
-        // caught, so the log stops until the process restarts.
+        // A change that lost a race to one applied before it leaves the state
+        // as it was: its writer plans it again. Not when its scope buffered
+        // changes this log has not committed yet: those already apply to the
+        // state and would publish without this one, so the log stops as for
+        // any other refused record.
+        let applied = match applied {
+            Err(cayenne_metastore_actions::state::ApplyError::Lost {
+                table_id, guard, ..
+            }) if crate::catalog::scope_changes_due(&self.outcomes.changed, None).is_empty() => {
+                let table = self.reader.state.tables.get(&table_id).map_or_else(
+                    || format!("the table with id `{table_id}`"),
+                    |table| format!("table '{}'", table.name),
+                );
+                return Err(CatalogError::ChangeOvertaken {
+                    table_id,
+                    table,
+                    guard,
+                });
+            }
+            applied => applied,
+        };
+        // Any other refused record is a guard this catalog's own checks should
+        // have caught, so the log stops until the process restarts.
         if let Err(error) = applied {
             self.stop = Some(Stop::Refused);
             let message = refused_change_message(&self.dataset, &error.to_string());
@@ -1392,7 +1475,7 @@ impl Inner {
     ) -> CatalogResult<(Record, cayenne_metastore_actions::state::Result<()>)> {
         let (actions, applied) = if self.apply_bytes(&actions) < OFFLOAD_BYTES {
             let mut actions = actions;
-            let applied = self.reader.state.applied(&mut actions, carry);
+            let applied = self.reader.state.applied_written(&mut actions, carry);
             (actions, applied)
         } else {
             let state = self.reader.state.clone();
@@ -1401,7 +1484,7 @@ impl Inner {
                 let _ = send.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     move || {
                         let mut actions = actions;
-                        let applied = state.applied(&mut actions, carry);
+                        let applied = state.applied_written(&mut actions, carry);
                         (actions, applied)
                     },
                 )));
@@ -1494,27 +1577,47 @@ impl Inner {
     /// A commit of `record` was accepted: apply it to the committed state too.
     /// Once nothing applied here waits for a commit, the state is the
     /// committed one again.
-    pub(super) fn committed_record(&mut self, record: &Record) {
-        if let Some(committed) = self.committed.as_mut()
-            && let Err(error) = Arc::make_mut(committed).state.apply(record)
-        {
-            // The record applied to the state with every buffered change, and
-            // the log holds it now, so the committed state can no longer be
-            // told apart: stop, as a refused record does, until reopened.
-            self.stop = Some(Stop::Refused);
-            let message = refused_change_message(&self.dataset, &error.to_string());
-            tracing::error!("{message}");
-            return;
+    pub(super) fn committed_record(&mut self, commit: u64, record: &Record) {
+        if let Some(committed) = self.committed.as_mut() {
+            let committed = Arc::make_mut(committed);
+            let before = committed.state.clone();
+            if let Err(error) = committed.state.apply(record) {
+                // The record applied to the state with every buffered change, and
+                // the log holds it now, so the committed state can no longer be
+                // told apart: stop, as a refused record does, until reopened.
+                self.stop = Some(Stop::Refused);
+                let message = refused_change_message(&self.dataset, &error.to_string());
+                tracing::error!("{message}");
+                return;
+            }
+            committed.commit = commit;
+            committed.note_retired_changes(&before, commit);
         }
         if self.pending.is_empty() && self.in_flight.is_none() {
-            self.committed = None;
+            // Readers are served this state from here, which holds no change
+            // past the one `commit` carried.
+            let caught_up = self.committed.take();
+            let reader = Arc::make_mut(&mut self.reader);
+            reader.commit = commit;
+            match caught_up {
+                // The same records, so the same retired sets.
+                Some(committed) => reader.copy_retired_changes(&committed),
+                // The record was applied without a committed state to compare
+                // with: every table's retired set counts as changed by it.
+                None => reader.note_retired_changes(&DatasetState::default(), commit),
+            }
         }
     }
 
-    /// Replace the state with `state`, read back from the log.
-    fn replace_state(&mut self, state: DatasetState) {
+    /// Replace the state with `replayed`, read back from the log.
+    fn replace_state(&mut self, replayed: &Replayed) {
         self.committed = None;
-        self.reader = Arc::new(self.reader.with_state(state));
+        self.reader = Arc::new(
+            self.reader
+                .with_state(replayed.state.clone())
+                .at_commit(replayed.commit)
+                .with_retired_changes(replayed.retired_changed.clone()),
+        );
     }
 
     /// Set the commit time on the actions that keep one.
@@ -1591,36 +1694,53 @@ impl Domain {
             deletions,
             unpublished,
             retired: table.retired.iter().cloned().collect(),
+            commit: inner.readers_state().retired_changed_at(table_id),
         }))
     }
 
     /// The keys of `table_id`'s retired files that are not deleted yet, for
-    /// releasing what the caches hold of them. Answers on a replica too, which
-    /// `retired_files` does not: that read licenses deletes, while a release
-    /// only drops cached copies of files no committed snapshot names. `None`
-    /// under the same conditions as [`Self::cacheable_files`], and when the
-    /// log is no longer at `revision`, the revision the caller's table has
-    /// loaded: another table on the log can follow the writer further, and the
-    /// retired set of a later revision names files the caller's current
-    /// snapshot may still read.
+    /// releasing what the caches hold of them, with the commit at which the
+    /// table's retired set last changed in the state they were read from
+    /// ([`DatasetStateReader::retired_changed_at`]): no listing of a live
+    /// snapshot read at that commit or later names one.
+    /// Answers on a replica too, which `retired_files` does not: that read
+    /// licenses deletes, while a release only drops cached copies of files no
+    /// committed snapshot names. `None` under the same conditions as
+    /// [`Self::cacheable_files`].
     pub(super) async fn retired_files_to_release(
         &self,
         table_id: &str,
-        revision: u64,
-    ) -> CatalogResult<Option<Vec<String>>> {
+    ) -> CatalogResult<Option<(Vec<String>, u64)>> {
         let inner = self.inner.take().await;
         let stopped = !matches!(inner.stop, None | Some(Stop::Replica));
-        if stopped
-            || inner.reread
-            || inner.revision != revision
-            || inner.has_uncommitted(table_id)
-            || inner.reserved(table_id)
-        {
+        if stopped || inner.reread || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
             return Ok(None);
         }
-        Ok(Some(
+        Ok(Some((
             inner.table(table_id)?.retired.iter().cloned().collect(),
-        ))
+            inner.readers_state().retired_changed_at(table_id),
+        )))
+    }
+
+    /// The keys of `table_id`'s retired files, as
+    /// [`crate::catalog::MetadataCatalog::retired_files`] reads them, with the
+    /// commit at which the table's retired set last changed (see
+    /// [`Self::retired_files_to_release`]).
+    pub(super) async fn retired_files_at(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<(Vec<String>, u64)>> {
+        let inner = self.inner.take().await;
+        // Only committed state may license a delete: a buffered change is applied
+        // here but may never commit, and a stopped log's last commit may not
+        // have landed, or a fenced one belongs to another writer.
+        if inner.stop.is_some() || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
+            return Ok(None);
+        }
+        Ok(Some((
+            inner.table(table_id)?.retired.iter().cloned().collect(),
+            inner.readers_state().retired_changed_at(table_id),
+        )))
     }
 
     /// The runtime's bookkeeping value under `key` (a CDC position, a dataset
@@ -2916,6 +3036,8 @@ impl Inner {
             state,
             floor_state,
             since_floor,
+            commit,
+            retired_changed,
         } = replayed;
         let opened = OpenSummary {
             replayed: since_floor.len(),
@@ -2936,7 +3058,9 @@ impl Inner {
                 reader: Arc::new(
                     DatasetStateReader::from_state(state, store, prefix)
                         .with_anchor(anchor)
-                        .with_datasets(datasets),
+                        .with_datasets(datasets)
+                        .at_commit(commit)
+                        .with_retired_changes(retired_changed),
                 ),
                 head,
                 revision: 0,
@@ -2958,6 +3082,7 @@ impl Inner {
                 checkpoint_upload: None,
                 pending: Vec::new(),
                 in_flight: None,
+                joining: std::collections::BTreeMap::new(),
                 committed: None,
                 outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
@@ -3021,15 +3146,15 @@ impl Inner {
                 }
                 // A failed replay publishes none of the batch.
                 let published_ms = reader.published_ms();
-                let mut state = self.reader.state.clone();
-                let (oldest, latest) = match Self::apply_followed(&mut state, entries) {
+                let mut followed = DatasetStateReader::clone(&self.reader);
+                let (oldest, latest) = match Self::apply_followed(&mut followed, entries) {
                     Ok(times) => times,
                     Err(error) => {
                         self.reread = true;
                         return Err(error);
                     }
                 };
-                Arc::make_mut(&mut self.reader).state = state;
+                self.reader = Arc::new(followed);
                 self.revision += 1;
                 self.note_followed_revision(oldest.or(Some(published_ms)), latest);
                 // A replica's state is what the writer committed.
@@ -3113,8 +3238,16 @@ impl Inner {
         }
     }
 
-    pub(super) fn adopt_arrived_version(&mut self, state: DatasetState, committed_ms: Option<u64>) {
-        Arc::make_mut(&mut self.reader).state = state;
+    pub(super) fn adopt_arrived_version(
+        &mut self,
+        state: DatasetState,
+        commit: u64,
+        committed_ms: Option<u64>,
+    ) {
+        let reader = Arc::make_mut(&mut self.reader);
+        let before = std::mem::replace(&mut reader.state, state);
+        reader.commit = commit;
+        reader.note_retired_changes(&before, commit);
         self.committed = None;
         self.revision += 1;
         self.note_followed_revision(committed_ms, committed_ms);
@@ -3145,7 +3278,7 @@ impl Inner {
             .since_floor
             .last()
             .and_then(|(_, records)| commit_time(records));
-        self.replace_state(replayed.state);
+        self.replace_state(&replayed);
         self.revision += 1;
         self.note_followed_revision(oldest, latest);
         self.floor_state = replayed.floor_state;
@@ -3157,10 +3290,11 @@ impl Inner {
         Ok(landed)
     }
 
-    /// Apply records followed from the writer and retain the oldest and
-    /// newest commit times for lag reporting.
+    /// Apply records followed from the writer to `reader`, at each entry's
+    /// commit, and retain the oldest and newest commit times for lag
+    /// reporting.
     fn apply_followed(
-        state: &mut DatasetState,
+        reader: &mut DatasetStateReader,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
     ) -> CatalogResult<(Option<u64>, Option<u64>)> {
         let mut oldest: Option<u64> = None;
@@ -3171,9 +3305,12 @@ impl Inner {
             if let Some(time) = latest {
                 oldest = Some(oldest.map_or(time, |prior| prior.min(time)));
             }
+            let before = reader.state.clone();
             for record in &records {
-                state.apply(record).map_err(invalid)?;
+                reader.state.apply(record).map_err(invalid)?;
             }
+            reader.commit = entry.commit;
+            reader.note_retired_changes(&before, entry.commit);
         }
         Ok((oldest, latest))
     }
@@ -3310,6 +3447,383 @@ mod tests {
     };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
+
+    /// A table whose current snapshot holds `a`, `b` and `c`, on a new log.
+    async fn compaction_in_place_fixture() -> (Arc<dyn ObjectStore>, Domain, String, String) {
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        let table = uuid::Uuid::now_v7().to_string();
+        let snapshot = uuid::Uuid::now_v7().to_string();
+        domain
+            .commit_actions(vec![
+                Action::new(Kind::CreateTable(proto::CreateTable {
+                    table_id: table.clone(),
+                    name: "t".into(),
+                    path: "data".into(),
+                    current_snapshot_id: snapshot.clone(),
+                    ..proto::CreateTable::default()
+                })),
+                Action::new(Kind::AddFiles(proto::AddFiles {
+                    table_id: table.clone(),
+                    snapshot_id: snapshot.clone(),
+                    files: ["a", "b", "c"]
+                        .into_iter()
+                        .map(|name| proto::FileEntry {
+                            path: format!("data/{name}.vortex"),
+                            rows: 4,
+                            size: 100,
+                            min_seq: 1,
+                            max_seq: 1,
+                            ..proto::FileEntry::default()
+                        })
+                        .collect(),
+                    upsert: false,
+                })),
+            ])
+            .await
+            .expect("create the table");
+        (store, domain, table, snapshot)
+    }
+
+    fn position_delete(table: &str, source: &str, inline: bool) -> crate::metadata::DeleteFile {
+        let id = uuid::Uuid::now_v7().to_string();
+        crate::metadata::DeleteFile {
+            delete_file_id: String::new(),
+            table_id: table.to_string(),
+            source_data_file_path: Some(format!("tables/{table}/data/{source}.vortex")),
+            path: format!("data/deletions/delete_{id}.arrow"),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count: 1,
+            file_size_bytes: 8,
+            deletion_type: crate::metadata::DeletionType::PositionBased,
+            sequence_number: 2,
+            reinsert_sequence: None,
+            inline: inline.then(|| crate::metadata::InlineDeletes {
+                encoding: crate::metadata::InlineDeletesEncoding::SortedPositions,
+                payload: vec![1],
+            }),
+        }
+    }
+
+    fn compaction_output(table: &str, pass: &str) -> crate::metadata::SnapshotFile {
+        crate::metadata::SnapshotFile {
+            table_id: table.to_string(),
+            // Written for the pass; committed under the current snapshot.
+            snapshot_id: pass.to_string(),
+            file_path: format!("data/{pass}.vortex"),
+            row_count: 8,
+            file_size_bytes: 150,
+            min_sequence: 1,
+            max_sequence: 1,
+            digest: None,
+            e_tag: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
+        }
+    }
+
+    async fn current_files(domain: &Domain, table: &str) -> Vec<String> {
+        let state = domain.read().await.expect("the writer's state");
+        let table = &state.state.tables[table];
+        table
+            .snapshot_manifest(&table.current_snapshot_id)
+            .expect("the current snapshot resolves")
+            .keys()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// A compaction committed in place and a position delete on one of its
+    /// inputs never both land, in either order and with either form of
+    /// vector, and the one that loses changes nothing and leaves the log
+    /// accepting changes. The log replays as the writer applied it.
+    #[tokio::test]
+    async fn a_compaction_in_place_and_a_delete_on_its_input_never_both_land() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        for inline in [false, true] {
+            // The compaction first: the delete on its retired input loses.
+            let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+            let output = [compaction_output(&table, "m")];
+            // The replace is buffered by the compaction's own scope; the deletes
+            // come from other writers' scopes before it publishes.
+            crate::catalog::with_deferred_commits(domain.commit_replace_files(
+                &table,
+                &snapshot,
+                &inputs,
+                &[],
+                output[..].into(),
+            ))
+            .await
+            .expect("buffer the replace");
+            let lost = crate::catalog::with_deferred_commits(
+                domain.add_delete_files(vec![position_delete(&table, "a", inline)]),
+            )
+            .await;
+            assert!(
+                matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
+                    if guard.starts_with("the data file a.vortex that deletion vector")),
+                "inline {inline}: {lost:?}"
+            );
+            crate::catalog::with_deferred_commits(
+                domain.add_delete_files(vec![position_delete(&table, "c", inline)]),
+            )
+            .await
+            .expect("a delete on a live file");
+            domain.commit_pending().await.expect("publish");
+            assert_eq!(
+                current_files(&domain, &table).await,
+                ["data/c.vortex", "data/m.vortex"]
+            );
+            let written = domain.read().await.expect("the writer's state");
+            assert_eq!(written.state.tables[&table].delete_files.len(), 1);
+            let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+                .await
+                .expect("open the log from storage");
+            let replayed = replay_state(opened).expect("replay the log").state;
+            assert_eq!(
+                replayed, written.state,
+                "inline {inline}: replays as written"
+            );
+
+            // The delete first: the replace that did not apply it loses, and
+            // one that applied it lands.
+            let (_, domain, table, snapshot) = compaction_in_place_fixture().await;
+            domain
+                .add_delete_files(vec![position_delete(&table, "b", inline)])
+                .await
+                .expect("the delete");
+            let output = [compaction_output(&table, "m")];
+            let lost = domain
+                .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+                .await;
+            assert!(
+                matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
+                    if guard.ends_with("was added to an input after the compaction read it")),
+                "inline {inline}: {lost:?}"
+            );
+            let message = lost.as_ref().map_err(ToString::to_string).err();
+            assert!(
+                message.as_deref().is_some_and(|message| message.starts_with(
+                    "Failed to change table 't': another change to it landed first, so nothing was changed; retry the change. Cause: deletion vector "
+                )),
+                "the error names the table and what changed: {message:?}"
+            );
+            assert_eq!(
+                current_files(&domain, &table).await,
+                ["data/a.vortex", "data/b.vortex", "data/c.vortex"]
+            );
+            let applied: Vec<String> = domain.read().await.expect("state").state.tables[&table]
+                .delete_files
+                .keys()
+                .cloned()
+                .collect();
+            domain
+                .commit_replace_files(&table, &snapshot, &inputs, &applied, output[..].into())
+                .await
+                .expect("a replace that applied the delete");
+            let state = domain.read().await.expect("state");
+            assert!(state.state.tables[&table].delete_files.is_empty());
+            assert!(
+                state.state.tables[&table].retired.contains("data/b.vortex"),
+                "the input retires"
+            );
+        }
+    }
+
+    /// A change that loses a race inside a scope that already buffered a change
+    /// stops the log: the buffered change applies to the state, so answering
+    /// that only this one was overtaken would publish the other alone. Here an
+    /// append is buffered, then a delete on a file a replace retired loses; the
+    /// log stops and storage never holds the append.
+    #[tokio::test]
+    async fn a_lost_change_in_a_scope_that_buffered_another_stops_the_log() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let output = [compaction_output(&table, "m")];
+        domain
+            .commit_replace_files(
+                &table,
+                &snapshot,
+                &["data/a.vortex".to_string(), "data/b.vortex".to_string()],
+                &[],
+                output[..].into(),
+            )
+            .await
+            .expect("the replace");
+        let append = Action::new(Kind::AddFiles(proto::AddFiles {
+            table_id: table.clone(),
+            snapshot_id: snapshot.clone(),
+            files: vec![proto::FileEntry {
+                path: "data/d.vortex".to_string(),
+                rows: 4,
+                size: 100,
+                min_seq: 2,
+                max_seq: 2,
+                ..proto::FileEntry::default()
+            }],
+            upsert: false,
+        }));
+        let refused = crate::catalog::with_deferred_commits(async {
+            domain
+                .commit_actions(vec![append])
+                .await
+                .expect("buffer the append");
+            domain
+                .add_delete_files(vec![position_delete(&table, "a", false)])
+                .await
+        })
+        .await;
+        assert!(
+            matches!(&refused, Err(CatalogError::InvalidOperationNoSource { message })
+                if message.contains("stopped accepting changes")
+                    && message.contains("the data file a.vortex that deletion vector")),
+            "{refused:?}"
+        );
+        let next = domain
+            .add_delete_files(vec![position_delete(&table, "c", false)])
+            .await;
+        assert!(
+            matches!(&next, Err(CatalogError::InvalidOperationNoSource { message })
+                if message.contains("see the earlier error")),
+            "the log stops: {next:?}"
+        );
+        let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        let replayed = replay_state(opened).expect("replay the log").state;
+        let saved = &replayed.tables[&table];
+        let files: Vec<String> = saved
+            .snapshot_manifest(&saved.current_snapshot_id)
+            .expect("the current snapshot resolves")
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(files, ["data/c.vortex", "data/m.vortex"], "no append saved");
+    }
+
+    /// A replace planned before the snapshot was replaced loses, and the log
+    /// keeps accepting changes.
+    #[tokio::test]
+    async fn a_compaction_in_place_after_an_overwrite_loses() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let (_, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let next = uuid::Uuid::now_v7().to_string();
+        domain
+            .commit_actions(vec![Action::new(Kind::SetCurrentSnapshot(
+                proto::SetCurrentSnapshot {
+                    table_id: table.clone(),
+                    snapshot_id: next.clone(),
+                    expected_previous: None,
+                },
+            ))])
+            .await
+            .expect("overwrite");
+        let add_to = |snapshot_id: &str, name: &str| {
+            Action::new(Kind::AddFiles(proto::AddFiles {
+                table_id: table.clone(),
+                snapshot_id: snapshot_id.to_string(),
+                files: vec![proto::FileEntry {
+                    path: format!("data/{name}.vortex"),
+                    rows: 4,
+                    size: 100,
+                    min_seq: 1,
+                    max_seq: 1,
+                    ..proto::FileEntry::default()
+                }],
+                upsert: false,
+            }))
+        };
+        let output = [compaction_output(&table, "m")];
+        let lost = domain
+            .commit_replace_files(
+                &table,
+                &snapshot,
+                &["data/a.vortex".to_string(), "data/b.vortex".to_string()],
+                &[],
+                output[..].into(),
+            )
+            .await;
+        assert!(
+            matches!(&lost, Err(CatalogError::ChangeOvertaken { .. })),
+            "{lost:?}"
+        );
+        domain
+            .commit_actions(vec![add_to(&next, "d")])
+            .await
+            .expect("the log still accepts changes");
+        assert_eq!(current_files(&domain, &table).await, ["data/d.vortex"]);
+    }
+
+    /// Only a replace's race guards answer that the change was overtaken: a
+    /// replace that breaks any other guard is a defect of the writer's own
+    /// checks, so the log stops as for any other refused record, and later
+    /// changes are refused until the process restarts.
+    #[tokio::test]
+    async fn a_compaction_in_place_that_breaks_a_guard_other_than_a_race_stops_the_log() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        // An output that names an input, and a replace that names no input.
+        let mut names_an_input = compaction_output("", "m");
+        names_an_input.file_path = "data/a.vortex".to_string();
+        for (inputs, case) in [
+            (&inputs[..], "an output is an input"),
+            (&[][..], "no input"),
+        ] {
+            let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+            let mut output = names_an_input.clone();
+            output.table_id.clone_from(&table);
+            let refused = domain
+                .commit_replace_files(&table, &snapshot, inputs, &[], [output][..].into())
+                .await;
+            assert!(
+                matches!(&refused, Err(CatalogError::InvalidOperationNoSource { message })
+                    if message.contains("ReplaceFiles")),
+                "{case}: {refused:?}"
+            );
+            let next = domain
+                .add_delete_files(vec![position_delete(&table, "c", false)])
+                .await;
+            assert!(
+                matches!(&next, Err(CatalogError::InvalidOperationNoSource { message })
+                    if message.contains("see the earlier error")),
+                "{case}: the log stops: {next:?}"
+            );
+            // A stopped log answers no reads either, so what was saved is read
+            // back from storage.
+            let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+                .await
+                .expect("open the log from storage");
+            let replayed = replay_state(opened).expect("replay the log").state;
+            let saved = &replayed.tables[&table];
+            let files: Vec<String> = saved
+                .snapshot_manifest(&saved.current_snapshot_id)
+                .expect("the current snapshot resolves")
+                .keys()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(
+                files,
+                ["data/a.vortex", "data/b.vortex", "data/c.vortex"],
+                "{case}: nothing changed"
+            );
+        }
+    }
 
     /// A registration commits only while the dataset is unregistered and its
     /// bookkeeping is exactly what the create moved: not over another
@@ -3470,6 +3984,435 @@ mod tests {
                 Some(writer.state().head.commit.to_be_bytes().to_vec())
             );
         }
+    }
+
+    /// The commit the log's head names, read from storage: an oracle that
+    /// shares nothing with the state's own stamp.
+    async fn head_commit(store: &Arc<dyn ObjectStore>, prefix: &Path) -> u64 {
+        Reader::open(Arc::clone(store), prefix.clone())
+            .await
+            .expect("open the log from storage")
+            .0
+            .state()
+            .head
+            .commit
+    }
+
+    /// The state a writer serves carries the commit of the last record it
+    /// holds, and each table's retired set the commit that last changed it: a
+    /// commit that retires nothing leaves that commit where it is. The reads
+    /// that release cached files return it with the retired keys, and a replay
+    /// of the log rebuilds both.
+    #[tokio::test]
+    async fn the_served_state_carries_its_commit_and_when_its_retired_set_changed() {
+        use crate::catalog::MetadataCatalog;
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let created = head_commit(&store, &prefix).await;
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, created, "the table's creation is served");
+        assert_eq!(served.retired_changed_at(&table), created);
+
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![1]))])
+            .await
+            .expect("a commit that retires nothing");
+        let positioned = head_commit(&store, &prefix).await;
+        assert_eq!(positioned, created + 1, "premise: one commit");
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, positioned);
+        assert_eq!(
+            served.retired_changed_at(&table),
+            created,
+            "a commit that retires nothing leaves when the retired set changed"
+        );
+
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        let output = [compaction_output(&table, "m")];
+        domain
+            .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+            .await
+            .expect("compact in place");
+        let compacted = head_commit(&store, &prefix).await;
+        assert_eq!(compacted, positioned + 1, "premise: one commit");
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, compacted);
+        assert_eq!(served.retired_changed_at(&table), compacted);
+
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![2]))])
+            .await
+            .expect("a later commit that retires nothing");
+        let later = head_commit(&store, &prefix).await;
+        assert_eq!(later, compacted + 1, "premise: one commit");
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, later);
+        let retired = (inputs.to_vec(), compacted);
+        assert_eq!(
+            domain.retired_files_at(&table).await.expect("read"),
+            Some(retired.clone()),
+            "the retired keys come with the commit that retired them, not the head's"
+        );
+        assert_eq!(
+            domain.retired_files_to_release(&table).await.expect("read"),
+            Some(retired)
+        );
+        assert_eq!(
+            MetadataCatalog::retired_files(&domain, &table)
+                .await
+                .expect("read"),
+            Some(inputs.to_vec())
+        );
+
+        let replayed = replayed_from(&store).await;
+        assert_eq!(replayed.commit, later, "a replay holds every record");
+        assert_eq!(
+            replayed.retired_changed.get(&table),
+            Some(&compacted),
+            "a replay finds the commit that last changed the retired set"
+        );
+    }
+
+    /// A commit whose response is lost, and whose resolving read fails too, is
+    /// resolved from the head as accepted: the served state carries that one
+    /// commit, the head's, not a second one for the resolution.
+    #[tokio::test]
+    async fn a_commit_resolved_as_accepted_after_an_unknown_outcome_serves_its_commit() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let prefix = Path::from("catalog");
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![1]))])
+            .await
+            .expect("first commit");
+        let before = head_commit(&store, &prefix).await;
+        assert_eq!(domain.read().await.expect("state").commit, before);
+
+        let is_head = |path: &Path| path.as_ref() == "catalog/head";
+        faults.arm(Op::Cas, is_head, Fault::DropResponse);
+        faults.arm(Op::Get, is_head, Fault::Fail);
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![2]))])
+            .await
+            .expect("the unknown outcome resolves as accepted");
+        let head = head_commit(&store, &prefix).await;
+        assert_eq!(head, before + 1, "premise: the commit landed once");
+        let served = domain.read().await.expect("state");
+        assert_eq!(served.commit, head);
+        assert_eq!(value(&served), Some(vec![2]));
+    }
+
+    /// A listing is stamped with the commit of the state its files were read
+    /// from, even when a commit retiring some of them lands between reading
+    /// the files and stamping them: stamped at that commit, the listing would
+    /// name files retired at its own stamp, and hold no release of them.
+    #[tokio::test]
+    async fn a_listing_is_stamped_from_the_state_its_files_were_read_from() {
+        use crate::catalog::MetadataCatalog;
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let domain = Arc::new(domain);
+        let prefix = Path::from("catalog");
+        let before = head_commit(&store, &prefix).await;
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        *domain.inner.after_listing_read.lock() = Some({
+            let (domain, table, snapshot, inputs) = (
+                Arc::clone(&domain),
+                table.clone(),
+                snapshot.clone(),
+                inputs.clone(),
+            );
+            Box::pin(async move {
+                let output = [compaction_output(&table, "m")];
+                domain
+                    .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+                    .await
+                    .expect("compact in place between the read and the stamp");
+            })
+        });
+        let (files, _, listed_at) = domain
+            .snapshot_listing(&table, &snapshot, false)
+            .await
+            .expect("list the snapshot");
+        assert!(
+            domain.inner.after_listing_read.lock().is_none(),
+            "premise: the commit landed between the read and the stamp"
+        );
+        let compacted = head_commit(&store, &prefix).await;
+        assert_eq!(compacted, before + 1, "premise: one commit");
+        let mut listed: Vec<_> = files.iter().map(|file| file.file_path.clone()).collect();
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            ["data/a.vortex", "data/b.vortex", "data/c.vortex"],
+            "premise: the files were read before the compaction"
+        );
+        let (retired, boundary) = domain
+            .retired_files_at(&table)
+            .await
+            .expect("read")
+            .expect("the committed retirement");
+        assert_eq!((retired, boundary), (inputs.to_vec(), compacted));
+        assert_eq!(
+            listed_at,
+            Some(before),
+            "the listing is stamped from the state it was read from, below the commit that \
+             retired its inputs, so it holds their release"
+        );
+    }
+
+    /// A takeover that commits nothing moves only the head's lease, so the
+    /// state it replays serves the same commit.
+    #[tokio::test]
+    async fn a_takeover_with_no_commit_keeps_the_served_commit() {
+        let (store, domain, _table, _snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let head = head_commit(&store, &prefix).await;
+        assert_eq!(
+            domain.read().await.expect("the writer's state").commit,
+            head
+        );
+        let lease = Reader::open(Arc::clone(&store), prefix.clone())
+            .await
+            .expect("open the log from storage")
+            .0
+            .state()
+            .head
+            .lease;
+        domain
+            .take_over_at(lease + 1)
+            .await
+            .expect("take the log over again");
+        assert_eq!(
+            head_commit(&store, &prefix).await,
+            head,
+            "premise: the takeover committed nothing"
+        );
+        assert_eq!(
+            domain.read().await.expect("the writer's state").commit,
+            head
+        );
+    }
+
+    /// A writer fenced by another that committed reads the log back, and
+    /// serves the commit of the last record it read, not the one it served
+    /// before.
+    #[tokio::test]
+    async fn a_reload_serves_the_commit_of_the_last_record_it_read() {
+        use object_store_occ::headlog::{Outcome, Writer};
+        use prost::Message;
+        let (store, domain, _table, _snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let served = domain.read().await.expect("the writer's state").commit;
+        let config = NativeCatalogConfig::default();
+        let lease = Reader::open(Arc::clone(&store), prefix.clone())
+            .await
+            .expect("open the log from storage")
+            .0
+            .state()
+            .head
+            .lease;
+        let mut other =
+            Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, lease + 1)
+                .await
+                .expect("another writer takes the log over");
+        for value in 0..2_u8 {
+            let commit = other.state().head.commit + 1;
+            let record = super::Record {
+                committed_unix_ms: 1_000,
+                actions: vec![super::super::position(KEY, "", Some(vec![value]))],
+            };
+            let attempt = other
+                .prepare_group(vec![record.encode_to_vec().into()])
+                .await
+                .expect("prepare the record");
+            assert_eq!(
+                other.commit(&attempt).await.expect("publish the record"),
+                Outcome::Accepted { commit }
+            );
+        }
+        let head = head_commit(&store, &prefix).await;
+        assert_eq!(
+            head,
+            served + 2,
+            "premise: the other writer committed twice"
+        );
+
+        let mut inner = domain.inner.take().await;
+        inner
+            .reload_committed("fenced by another writer".to_string())
+            .await
+            .expect("read the log back");
+        assert_eq!(
+            inner.readers_state().commit,
+            head,
+            "a reload serves the commit of the last record it read"
+        );
+    }
+
+    /// Changes buffered together commit as one record: a compaction in place
+    /// behind a delete on another file. The retired set changed at the commit
+    /// that carried both, which is the head's, and a state read at it lists
+    /// none of the retired inputs, so it holds no release of them. While the
+    /// change is buffered, no retired keys are read for a release, and readers
+    /// keep the commit of the state the buffer was built on.
+    #[tokio::test]
+    async fn a_joined_commit_changes_the_retired_set_at_the_commit_that_carried_it() {
+        use crate::catalog::MetadataCatalog;
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let before = head_commit(&store, &prefix).await;
+        crate::catalog::with_deferred_commits(
+            domain.add_delete_files(vec![position_delete(&table, "c", false)]),
+        )
+        .await
+        .expect("buffer a delete on a file the compaction keeps");
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        let output = [compaction_output(&table, "m")];
+        crate::catalog::with_deferred_commits(domain.commit_replace_files(
+            &table,
+            &snapshot,
+            &inputs,
+            &[],
+            output[..].into(),
+        ))
+        .await
+        .expect("buffer the replace behind the delete");
+        assert_eq!(
+            domain.retired_files_at(&table).await.expect("read"),
+            None,
+            "nothing buffered is read for a release"
+        );
+        assert_eq!(
+            domain.read().await.expect("the writer's state").commit,
+            before,
+            "a buffered state keeps the commit it was built on"
+        );
+
+        domain.commit_pending().await.expect("publish both");
+        let carried = head_commit(&store, &prefix).await;
+        assert_eq!(
+            carried,
+            before + 1,
+            "premise: one commit carried both changes"
+        );
+        let (retired, boundary) = domain
+            .retired_files_at(&table)
+            .await
+            .expect("read")
+            .expect("the committed retirement");
+        assert_eq!(retired, inputs.to_vec());
+        assert_eq!(boundary, carried);
+        let served = domain.read().await.expect("the writer's state");
+        assert!(
+            served.commit >= boundary,
+            "a listing read now does not hold the release"
+        );
+        assert_eq!(
+            current_files(&domain, &table).await,
+            ["data/c.vortex", "data/m.vortex"],
+            "and lists none of the retired inputs"
+        );
+    }
+
+    /// A replica that follows several commits in one poll serves the commit of
+    /// the last, though its revision moves by one, and the commit at which a
+    /// table's retired set last changed among them.
+    #[tokio::test]
+    async fn a_replica_serves_the_commit_of_the_last_entry_it_followed() {
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        use object_store_occ::headlog::{HeadLog, Outcome, Writer};
+        use prost::Message;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let config = NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        };
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config.log)
+            .await
+            .expect("create the writer's log");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, 1)
+            .await
+            .expect("open the writer's log");
+        let replica = Domain::open_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            config,
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the replica");
+        let mut commit_one = async |actions: Vec<Action>| {
+            let commit = writer.state().head.commit + 1;
+            let record = super::Record {
+                committed_unix_ms: 1_000,
+                actions,
+            };
+            let attempt = writer
+                .prepare_group(vec![record.encode_to_vec().into()])
+                .await
+                .expect("prepare the record");
+            assert_eq!(
+                writer.commit(&attempt).await.expect("publish the record"),
+                Outcome::Accepted { commit }
+            );
+            commit
+        };
+        let table = "t";
+        let created = commit_one(vec![Action::new(Kind::CreateTable(proto::CreateTable {
+            table_id: table.into(),
+            name: "t".into(),
+            path: "data".into(),
+            current_snapshot_id: "s0".into(),
+            ..proto::CreateTable::default()
+        }))])
+        .await;
+        let retired_at = commit_one(vec![crate::metastore::actions::retire_files(
+            table,
+            &["data/gone.vortex".to_string()],
+        )])
+        .await;
+        let mut last = 0;
+        for value in 0..3_u8 {
+            last = commit_one(vec![super::super::position(KEY, "", Some(vec![value]))]).await;
+        }
+        assert_eq!(last, created + 4, "premise: five commits");
+        assert_eq!(head_commit(&store, &prefix).await, last);
+
+        let mut inner = replica.inner.take().await;
+        let followed = inner
+            .follow(0)
+            .await
+            .expect("follow every commit in one poll");
+        assert_eq!(
+            followed.revision, 1,
+            "premise: one poll moves the revision once"
+        );
+        assert_eq!(
+            inner.readers_state().commit,
+            last,
+            "the replica serves the commit of the last entry it followed"
+        );
+        assert_eq!(inner.readers_state().retired_changed_at(table), retired_at);
     }
 
     fn leased_config(identity: &'static str) -> NativeCatalogConfig {
@@ -4703,6 +5646,35 @@ mod tests {
         assert_eq!(
             replica.sidecar_value(KEY).await.expect("read writer state"),
             Some(LATEST_VALUE.to_vec())
+        );
+    }
+
+    /// A replica that takes over after another writer committed serves the
+    /// commit that writer's head names, and a takeover that commits nothing
+    /// moves no stamp.
+    #[tokio::test]
+    async fn a_takeover_serves_the_commit_of_the_head_it_took_over() {
+        let instances = replica_ready_to_take_over().await;
+        let replica = &instances.replica;
+        let before = replica.read().await.expect("the replica's state");
+        let (store, prefix) = (Arc::clone(&before.store), before.prefix.clone());
+        let replica_commit = before.commit;
+        drop(before);
+        let head = head_commit(&store, &prefix).await;
+        assert!(
+            replica_commit < head,
+            "premise: the writer committed after the replica's state"
+        );
+
+        take_over(replica).await;
+        assert_eq!(
+            replica.sidecar_value(KEY).await.expect("read writer state"),
+            Some(LATEST_VALUE.to_vec()),
+            "premise: the takeover finished"
+        );
+        assert_eq!(
+            replica.read().await.expect("the writer's state").commit,
+            head_commit(&store, &prefix).await
         );
     }
 

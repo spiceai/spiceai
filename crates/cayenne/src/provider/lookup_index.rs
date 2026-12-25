@@ -2578,6 +2578,15 @@ impl LookupIndexState {
         });
     }
 
+    /// Retires `files`, by name, which a commit has just removed from the
+    /// table without changing its snapshot (a compaction committed in place).
+    /// A reconcile retires only files it has seen live, so the runs of files
+    /// no reconcile has seen yet would otherwise stay until the grace runs
+    /// out, which on a table no one scans is never.
+    pub(crate) fn retire_files(&self, files: &[&str]) {
+        self.uncover_write(files);
+    }
+
     // Release coverage so the ordinary read-back path can rebuild this write.
     fn uncover_write(&self, files: &[&str]) {
         let _publishing = self.publish_lock.lock();

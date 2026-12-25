@@ -2882,6 +2882,21 @@ const INLINED_PAGE_SIZES: i64 = 4096;
 
 #[async_trait]
 impl MetadataCatalog for CayenneCatalog {
+    async fn commit_replace_files(
+        &self,
+        _table_id: &str,
+        _snapshot_id: &str,
+        _inputs: &[String],
+        _applied_deletes: &[String],
+        _outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "a compaction commits in place only in the object-native catalog; this \
+                      catalog commits a new snapshot instead"
+                .to_string(),
+        })
+    }
+
     async fn commit_pending(&self) -> CatalogResult<()> {
         // Every SQL transaction commits before its method returns.
         Ok(())
@@ -2889,6 +2904,15 @@ impl MetadataCatalog for CayenneCatalog {
 
     async fn commit_pending_for(&self, _table_id: &str) -> CatalogResult<()> {
         // Every SQL transaction commits before its method returns.
+        Ok(())
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        _table_id: &str,
+        _join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        // As for `commit_pending_for`: nothing is left to commit.
         Ok(())
     }
 
