@@ -452,7 +452,7 @@ fn noid_cases() -> Vec<Case> {
     vec![
         p("i32 = 2.5"),
         p("i32 IN (5000000000, 6000000000)"),
-        p("i32 = 30 AND NULL"),
+        Case::nothing("SELECT i32, s FROM {t} WHERE i32 = 30 AND NULL ORDER BY i32, s"),
         p("i32 IN (30, NULL)"),
         p("i32 = 30"),
     ]
