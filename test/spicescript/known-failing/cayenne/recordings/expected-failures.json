@@ -1355,8 +1355,8 @@
       "group": "cayenne",
       "with": {
         "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
-        "capture": "(?m)^ +(\\S+Z) ",
-        "cause-capture": "(?m)^ +(\\S+Z) "
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
       }
     },
     {
@@ -1392,8 +1392,8 @@
       "group": "cayenne",
       "with": {
         "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
-        "capture": "(?m)^ +(\\S+Z) ",
-        "cause-capture": "(?m)^ +(\\S+Z) "
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
       }
     },
     {
