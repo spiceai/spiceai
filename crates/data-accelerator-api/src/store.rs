@@ -156,6 +156,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// change committed, so nothing it had not saved can be saved any more.
     fn refuses_work_until_reload(&self) -> bool;
 
+    /// Whether this instance became the writer of the table's shared location
+    /// after the table opened: the table refuses every write until it is opened
+    /// again. No default, so every wrapper forwards it.
+    fn opened_before_takeover(&self) -> bool;
+
     /// Asks for the table's dataset to be reloaded from what its catalog
     /// committed, once that can be read, after a change the table could not
     /// store stopped the dataset's change stream; the reloaded table resumes
@@ -172,10 +177,10 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// a bounded time while it cannot be read: afterwards nothing of this
     /// table can still land, and a table that replaces it holds every change
     /// that committed. Returns whether it did: `false` where the engine
-    /// cannot, where the table's failures are not its catalog's being out of
-    /// reach, or once the catalog stays unreadable, so a failure to drain the
-    /// table must keep its dataset fenced. No default, so every wrapper
-    /// forwards it.
+    /// cannot, where the table's failures come neither from its catalog being
+    /// out of reach nor from a takeover ([`Self::opened_before_takeover`]), or
+    /// once the catalog stays unreadable, so a failure to drain the table must
+    /// keep its dataset fenced. No default, so every wrapper forwards it.
     async fn settle_before_replacement(&self) -> bool;
 
     /// Stages `data` for an atomic append.
