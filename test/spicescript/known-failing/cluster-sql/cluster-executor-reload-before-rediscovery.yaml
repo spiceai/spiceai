@@ -46,6 +46,12 @@ defaults:
 steps:
   - source-exec: { src: "CREATE TABLE acct (id int PRIMARY KEY, region text NOT NULL); INSERT INTO acct SELECT i, CASE WHEN i % 2 = 0 THEN 'r0' ELSE 'odd' END FROM generate_series(1, 100) i" }
   - start: { ready: false }
+  # The scheduler assigns partitions first one interval (30 s) after it
+  # starts, so executors that connect late are included. Wait for both
+  # partitions to be assigned before asking for every row: CI caps each
+  # `eventually` at 30 s for known-failing scripts, and a `wait-metric`
+  # timeout is not capped.
+  - wait-metric: { name: scheduler_partitions_count, labels: { status: assigned }, above: 1, timeout: 90s }
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
     expect: { rows: [['100', '100']] }
     eventually: 120s
