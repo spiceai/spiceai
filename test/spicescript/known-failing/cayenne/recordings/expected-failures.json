@@ -1285,16 +1285,6 @@
       "group": "cayenne"
     }
   ],
-  "object-native-data-file-damage": [
-    {
-      "run": "object-native-data-file-damage",
-      "who": "local",
-      "key": "query: SELECT * FROM facts #2",
-      "kind": "error",
-      "signature": "the query succeeded, but the script expected an error:",
-      "group": "cayenne"
-    }
-  ],
   "cayenne-full-refresh-repeated-keys": [
     {
       "run": "cayenne-full-refresh-repeated-keys",

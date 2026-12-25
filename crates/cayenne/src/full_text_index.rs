@@ -403,6 +403,7 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
         let Some(name) = path.filename() else {
             return;

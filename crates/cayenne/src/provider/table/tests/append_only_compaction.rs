@@ -981,14 +981,21 @@ async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
                 let held =
                     table.hold_unpublished(OTHER_SCOPE, super::super::UnpublishedKind::Publish);
                 table.seal_unpublished(OTHER_SCOPE);
-                let visibility = table.visibility_lock_arc();
+                let (write_lock, visibility_lock) =
+                    (table.write_lock_arc(), table.visibility_lock_arc());
+                let visibility = visibility_lock.lock().await;
                 drop(write);
-                // The change publishes under `visibility_lock`, once the pass that
-                // took it lets it go.
-                while visibility.try_lock().is_ok() {
+                // The pass keeps `write_lock` to its end, and stands in line for
+                // `visibility_lock` right after it takes it.
+                loop {
                     tokio::time::sleep(Duration::from_millis(1)).await;
+                    if write_lock.try_lock().is_err() {
+                        break;
+                    }
                 }
-                let _publishing = visibility.lock().await;
+                drop(visibility);
+                // Next in line: the change publishes once the pass lets the lock go.
+                let _publishing = visibility_lock.lock().await;
                 held.release();
             });
             is_locked.await.expect("the hook's task takes the lock");

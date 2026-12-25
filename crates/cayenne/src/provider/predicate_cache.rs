@@ -1125,6 +1125,7 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
         _footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
         let Some(positions) = self.files.lock().remove(file_path) else {
             return;
