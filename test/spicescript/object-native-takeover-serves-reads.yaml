@@ -91,8 +91,10 @@ steps:
 
   - background:
       id: reads
-      query: SELECT count(*) > 0 AS any FROM orders
-      expect: { any: 'true' }
+      # A committed only updates before its pause, and the rows inserted since
+      # reach B once it writes, which it cannot yet.
+      query: SELECT count(*) AS n FROM orders
+      expect: { n: '1000' }
       every: 200ms
       # Answers take milliseconds; one waiting for a takeover attempt takes the
       # attempt's 5 s lock wait, or two of them.
