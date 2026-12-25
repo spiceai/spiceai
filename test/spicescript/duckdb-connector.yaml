@@ -148,6 +148,26 @@ steps:
     contains: [VirtualExecutionPlan]
     omits: [score]
     only: federated
+  # A branch, a subquery and a join side with `WHERE FALSE` have no rows. DuckDB gets the filter,
+  # because a SELECT without a FROM would return one row.
+  - query: SELECT a FROM u UNION ALL SELECT 99 AS a FROM u WHERE FALSE
+  - query: SELECT a FROM u WHERE EXISTS (SELECT 1 FROM v WHERE FALSE)
+    expect-empty: true
+  - query: SELECT a FROM u WHERE a NOT IN (SELECT a FROM v WHERE FALSE) ORDER BY a
+  - query: SELECT u.a, w.a AS b FROM u LEFT JOIN (SELECT a FROM v WHERE FALSE) w ON u.a = w.a ORDER BY u.a
+  # These have no SQL that is sent to DuckDB, so they run in Spice above scans of the tables.
+  - query: >-
+      WITH big AS MATERIALIZED (SELECT a FROM u WHERE a > 1)
+        SELECT x.a, y.a AS b FROM big x JOIN big y ON x.a = y.a + 1 ORDER BY x.a
+    sent: [{ place: [federated], fragment: MATERIALIZED, sent: false }]
+  - query: SELECT x.a, y.a AS b FROM u x ASOF JOIN u y MATCH_CONDITION (x.a > y.a) ORDER BY x.a
+    oracle-sql: SELECT x.a, y.a AS b FROM u x ASOF LEFT JOIN u y ON x.a > y.a ORDER BY x.a
+    sent: [{ place: [federated], fragment: ASOF, sent: false }]
+  - query: SELECT u.a, g.value AS b FROM u CROSS JOIN LATERAL generate_series(4, u.a) AS g ORDER BY u.a, g.value
+    oracle-sql: SELECT u.a, g.b FROM u, LATERAL (SELECT unnest(generate_series(4, u.a)) AS b) g ORDER BY u.a, g.b
+    sent: [{ place: [federated], fragment: generate_series, sent: false }]
+  # Two columns of one name in the SQL that is sent.
+  - query: SELECT x.a, y.a FROM u x JOIN u y ON x.a + 1 = y.a ORDER BY x.a
   # The kernel's non-finite contract (#13787) is NULL. The CLI's raw
   # array_inner_product returns infinity/NaN, so this uses that explicit
   # contract rather than treating DuckDB's non-finite answers as the oracle.

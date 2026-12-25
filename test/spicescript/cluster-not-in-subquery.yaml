@@ -198,3 +198,14 @@ steps:
       json:
         - { pointer: /status, equals: SUCCEEDED }
     eventually: 60s
+
+  # A join in one branch of a UNION ALL whose sides are swapped once the job knows their sizes.
+  # Each row of the branch appears once.
+  - query: >-
+      SELECT count(*) AS n, sum(id) AS s, sum(v) AS sv FROM (
+        SELECT p.id, v.v FROM probes p LEFT JOIN vals v ON v.v > p.id WHERE p.id <= 2000
+        UNION ALL SELECT id, k FROM probes WHERE id <= 2) u
+  - query: >-
+      SELECT count(*) AS n, sum(id) AS s, sum(v) AS sv FROM (
+        SELECT p.id, v.v FROM probes p CROSS JOIN vals v WHERE p.id <= 2000
+        UNION ALL SELECT id, k FROM probes WHERE id <= 2) u
