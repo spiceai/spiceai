@@ -202,7 +202,7 @@ pub enum Error {
     #[snafu(display("The DuckLake metadata file '{}' was not found after it was attached", path.display()))]
     MissingMetadataFile { path: PathBuf },
     #[snafu(display(
-        "The DuckLake metadata path '{}' can name two files, because it has a `\` or a `..` after a link. Write the path without them. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
+        "The DuckLake metadata path '{}' can name two files, because it has a `\\` or a `..` after a link. Write the path without them. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
         path.display()
     ))]
     AmbiguousPath { path: PathBuf },
