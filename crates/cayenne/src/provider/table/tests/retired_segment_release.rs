@@ -1578,3 +1578,79 @@ async fn a_recovery_publish_overtaken_by_a_merge_keeps_every_row_readable() {
         "every row once after the sweep"
     );
 }
+
+async fn count_and_sum(
+    provider: &Arc<CayenneTableProvider>,
+) -> datafusion_common::Result<(i64, i64)> {
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(provider) as Arc<dyn TableProvider>)?;
+    let batches = ctx
+        .sql("SELECT count(*), coalesce(sum(v % 1000), 0) FROM t")
+        .await?
+        .collect()
+        .await?;
+    let value = |i: usize| {
+        batches[0]
+            .column(i)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    };
+    Ok((value(0), value(1)))
+}
+
+/// A scan of a snapshot memory names that the dataset's state no longer keeps
+/// fails, naming the dataset, rather than reading the snapshot as empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_of_a_snapshot_the_state_no_longer_keeps_fails_naming_the_dataset() {
+    const NAME: &str = "forgotten_snapshot_scan";
+    let (provider, _, _) = create_in(NAME, Keys::Keyed).await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let before_merge = provider.protected_snapshots.load_full();
+    merge_and_observe(&provider, &root).await;
+    provider.reclaim_retired_snapshots_now().await;
+    assert_eq!(
+        count_and_sum(&provider)
+            .await
+            .expect("scan after the merge"),
+        (WRITES * ROWS_PER_WRITE, expected_sum()),
+        "precondition: the merged table reads every row once"
+    );
+
+    // As a publisher that read the protected snapshots before the merge would.
+    provider.protected_snapshots.store(before_merge);
+    let error = count_and_sum(&provider)
+        .await
+        .expect_err("a scan of snapshots the state no longer keeps fails");
+    let query_read = match error.find_root() {
+        DataFusionError::External(source) => {
+            source.downcast_ref::<crate::dataset_storage::QueryReadError>()
+        }
+        _ => None,
+    };
+    let Some(crate::dataset_storage::QueryReadError::SnapshotNotKept { dataset, .. }) = query_read
+    else {
+        panic!("expected a SnapshotNotKept query read error, got: {error}");
+    };
+    assert_eq!(dataset, NAME);
+    assert_eq!(
+        query_read.map(ToString::to_string),
+        Some(crate::dataset_storage::snapshot_not_kept_message(NAME))
+    );
+}
+
+/// Control for the test above: a table with no rows, whose current snapshot the
+/// state keeps with no files, scans as empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_of_a_table_with_no_rows_returns_no_rows() {
+    let (provider, _, _) = create_in("empty_table_scan", Keys::Keyed).await;
+    assert_eq!(
+        count_and_sum(&provider)
+            .await
+            .expect("scan the empty table"),
+        (0, 0)
+    );
+}

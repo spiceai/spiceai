@@ -222,6 +222,14 @@ pub fn query_outlived_files_message(dataset: &str, retention: std::time::Duratio
     )
 }
 
+/// The message of [`QueryReadError::SnapshotNotKept`].
+#[must_use]
+pub fn snapshot_not_kept_message(dataset: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): this instance's view of the dataset names data its storage no longer keeps, so the query stopped rather than return incomplete results. Rerun the query; if it fails again, restart this instance to reload the dataset."
+    )
+}
+
 /// Why a query of a dataset in the object-native location stopped before it
 /// read the dataset's state or files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +252,14 @@ pub enum QueryReadError {
         /// How long files stay in storage after a commit removes them.
         retention: std::time::Duration,
     },
+    /// The scan was to read a snapshot the dataset's state no longer keeps
+    /// (see [`snapshot_not_kept_message`]).
+    SnapshotNotKept {
+        /// The dataset queried.
+        dataset: String,
+        /// The snapshot the scan was to read.
+        snapshot_id: String,
+    },
 }
 
 impl Display for QueryReadError {
@@ -256,6 +272,9 @@ impl Display for QueryReadError {
             } => f.write_str(&location_unreachable_message(dataset, location, cause)),
             Self::OutlivedFiles { dataset, retention } => {
                 f.write_str(&query_outlived_files_message(dataset, *retention))
+            }
+            Self::SnapshotNotKept { dataset, .. } => {
+                f.write_str(&snapshot_not_kept_message(dataset))
             }
         }
     }
