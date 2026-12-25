@@ -115,7 +115,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `e27b6ce50ef48501e43fdd8152e86238f968c88b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
+| [datafusion](#datafusion) | `182a9f6ed7f92e5db9d07469bb59583eb069c156` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
 | [datafusion-ballista](#datafusion-ballista) | `dcdc45a0a40fa155d51df54e6576616ace0b86fe` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `d97152b52daa63853779066b0370abbd568d454c` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `03c14342385a8b899f8a30edcada8ed0d044517a` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
