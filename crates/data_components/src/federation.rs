@@ -5657,4 +5657,355 @@ mod tests {
             "CAST('1994-06-15 12:30:00' AS DATETIME)"
         );
     }
+
+    /// Creates the same tables in `SQLite`, with these rows, and in `DataFusion`, empty.
+    async fn sqlite_and_datafusion(
+        setup: &[(&str, &str)],
+    ) -> (rusqlite::Connection, SessionContext) {
+        let sqlite = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let ctx = SessionContext::new();
+        for (table, rows) in setup {
+            sqlite
+                .execute_batch(&format!("CREATE {table}; {rows};"))
+                .unwrap_or_else(|error| panic!("SQLite refused {table}: {error}"));
+            ctx.sql(&format!("CREATE {table}"))
+                .await
+                .unwrap_or_else(|error| panic!("DataFusion refused {table}: {error}"));
+        }
+        (sqlite, ctx)
+    }
+
+    /// The rows `SQLite` returns for `sql`, sorted.
+    fn sqlite_answer(sqlite: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        let mut statement = sqlite
+            .prepare(sql)
+            .unwrap_or_else(|error| panic!("SQLite refused {sql}: {error}"));
+        let columns = statement.column_count();
+        let mut rows = statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|column| Ok(format!("{:?}", row.get_ref(column)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .unwrap_or_else(|error| panic!("SQLite failed on {sql}: {error}"))
+            .into_iter()
+            .map(|row| row.join(","))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// spiceai/datafusion#357. The optimizer plans `NOT IN` over nullable values as a
+    /// null-aware join, and its SQL dropped that flag, so the remote engine returned rows
+    /// that a NULL excludes. `SQLite` answers the query as it was written and as it is sent.
+    #[tokio::test]
+    async fn a_federated_not_in_keeps_the_null_rules() {
+        let (sqlite, ctx) = sqlite_and_datafusion(&[
+            (
+                "TABLE o (k INT, v INT)",
+                "INSERT INTO o VALUES (1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)",
+            ),
+            (
+                "TABLE i (k INT, v INT)",
+                "INSERT INTO i VALUES (1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)",
+            ),
+            (
+                "TABLE n (k INT, v INT)",
+                "INSERT INTO n VALUES (1, 10), (2, 30)",
+            ),
+        ])
+        .await;
+        for (predicate, rows) in [
+            ("o.v NOT IN (SELECT i.v FROM i)", 0),
+            ("o.v NOT IN (SELECT n.v FROM n)", 3),
+            ("o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)", 3),
+            ("o.v NOT IN (SELECT i.v FROM i WHERE i.k < o.k)", 2),
+            ("(o.k, o.v) NOT IN (SELECT i.k, i.v FROM i)", 0),
+            (
+                "o.k = 1 OR o.v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+                4,
+            ),
+        ] {
+            let query = format!("SELECT o.k, o.v FROM o WHERE {predicate}");
+            let plan = ctx
+                .sql(&query)
+                .await
+                .and_then(datafusion::dataframe::DataFrame::into_optimized_plan)
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"));
+            assert!(
+                plan.to_string().contains("null_aware"),
+                "the plan must have a null-aware join:\n{plan}"
+            );
+            let expected = sqlite_answer(&sqlite, &query);
+            assert_eq!(expected.len(), rows, "{query}");
+            let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// spiceai/datafusion#357. An operand lost its parentheses when it binds weaker than the
+    /// operator beside it: `(NOT a) IN (b)` was sent as `NOT a IN (b)`, and `-(-x)` as the
+    /// start of a comment. `SQLite` answers each expression as written and as it is sent.
+    #[tokio::test]
+    async fn a_federated_expression_keeps_the_parentheses_of_its_operands() {
+        let truth = ["0", "1", "NULL"];
+        let mut rows = Vec::new();
+        for a in truth {
+            for b in truth {
+                for c in truth {
+                    rows.push(format!(
+                        "({}, {a}, {b}, {c}, {})",
+                        rows.len(),
+                        rows.len() * 7
+                    ));
+                }
+            }
+        }
+        let (sqlite, ctx) = sqlite_and_datafusion(&[(
+            "TABLE t (id INT, a BOOLEAN, b BOOLEAN, c BOOLEAN, x INT)",
+            &format!("INSERT INTO t VALUES {}", rows.join(", ")),
+        )])
+        .await;
+        for expression in [
+            "(NOT a) IN (b)",
+            "(NOT a) IN (b, c)",
+            "(a = b) IN (c)",
+            "(a OR b) IN (c)",
+            "(NOT a) BETWEEN b AND c",
+            "(NOT a) = b",
+            "(a = b) = (NOT c)",
+            "(a IS NULL) = (b < c)",
+            "NOT ((a AND b) OR c)",
+            "(a OR b) AND c",
+            "(NOT a) IN (SELECT b FROM t AS s WHERE s.id = 4)",
+            "x - (id - 3) > 20",
+            "x - (id + 3) > 20",
+            "-(-x) > 20",
+            "x * (id - 3) > 20",
+        ] {
+            let query = format!("SELECT id FROM t WHERE {expression}");
+            let plan = ctx
+                .sql(&query)
+                .await
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"))
+                .into_unoptimized_plan();
+            let expected = sqlite_answer(&sqlite, &query);
+            assert!(!expected.is_empty(), "{query} must select rows");
+            let sent = unparse_with("sqlite", &SqliteDialect {}, &plan);
+            assert_eq!(sqlite_answer(&sqlite, &sent), expected, "{query}\n{sent}");
+        }
+    }
+
+    /// spiceai/datafusion#357. `PostgreSQL` has no `array_has`. Its `array_positions` lists where
+    /// an element is, and also finds a NULL, for which `array_has` is NULL.
+    #[tokio::test]
+    async fn array_has_is_written_with_a_function_that_postgres_has() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (items BIGINT[], x BIGINT)")
+            .await
+            .expect("create the table");
+        let plan = ctx
+            .sql("SELECT x FROM t WHERE array_has(items, x)")
+            .await
+            .expect("the query plans")
+            .into_unoptimized_plan();
+        let sent = unparse_with("postgres", &PostgreSqlDialect {}, &plan);
+        assert!(
+            sent.contains(
+                r#"CASE WHEN "t"."x" IS NOT NULL THEN cardinality(array_positions("t"."items", "t"."x")) > 0 END"#
+            ),
+            "{sent}"
+        );
+        assert!(!sent.contains("array_has"), "{sent}");
+    }
+
+    /// spiceai/datafusion#357. For a dialect that writes the arguments of a function through the
+    /// public API, as Spice's do, the search for the reason that an expression has no SQL started
+    /// again at each nested function, so planning time doubled with each level.
+    #[tokio::test]
+    async fn an_expression_without_sql_is_searched_once_for_the_reason() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use datafusion::sql::sqlparser::ast;
+
+        #[derive(Default)]
+        struct Counting(AtomicUsize);
+
+        impl Dialect for Counting {
+            fn identifier_quote_style(&self, _: &str) -> Option<char> {
+                Some('"')
+            }
+
+            fn scalar_function_to_sql_overrides(
+                &self,
+                unparser: &Unparser,
+                name: &str,
+                args: &[Expr],
+            ) -> DataFusionResult<Option<ast::Expr>> {
+                if name != "array_has" {
+                    return Ok(None);
+                }
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let args = args.iter().map(|arg| unparser.expr_to_sql(arg));
+                Ok(Some(ast::Expr::Tuple(
+                    args.collect::<DataFusionResult<_>>()?,
+                )))
+            }
+        }
+
+        const DEPTH: usize = 14;
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (flags BOOLEAN[], s VARCHAR)")
+            .await
+            .expect("create the table");
+        let nested = format!(
+            "{}CAST(s AS BYTEA) = CAST('a' AS BYTEA){}",
+            "array_has(flags, ".repeat(DEPTH),
+            ")".repeat(DEPTH)
+        );
+        let plan = ctx
+            .sql(&format!("SELECT {nested} AS r FROM t"))
+            .await
+            .expect("the query plans")
+            .into_unoptimized_plan();
+        let counting = Counting::default();
+        Unparser::new(&counting)
+            .plan_to_sql(&plan)
+            .expect_err("a cast to binary has no SQL");
+        // One for the error, and one for each pair of functions.
+        let renders = counting.0.load(Ordering::Relaxed);
+        assert!(
+            renders <= DEPTH + DEPTH * (DEPTH + 1) / 2,
+            "{renders} renders for {DEPTH} nested functions"
+        );
+    }
+
+    /// spiceai/datafusion#250. A mark that a projection over a join passes up is read in the
+    /// enclosing query. The mark join was dropped, so nothing defined the mark there.
+    #[test]
+    fn a_mark_read_through_a_projection_over_a_join_is_refused() {
+        let scan = |name: &str| {
+            LogicalPlanBuilder::scan(
+                name,
+                table_source(vec![Field::new("id", DataType::Int32, true)]),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("scan {name}: {error}"))
+        };
+        let join = |left: LogicalPlanBuilder, right: LogicalPlan, kind, on: (&str, &str)| {
+            left.join(right, kind, (vec![on.0], vec![on.1]), None)
+                .expect("join")
+        };
+        let build = |plan: LogicalPlanBuilder| plan.build().expect("build");
+        let marked = |columns: Vec<Expr>| {
+            let marked = join(
+                scan("b"),
+                build(scan("c")),
+                JoinType::LeftMark,
+                ("b.id", "c.id"),
+            );
+            build(marked.project(columns).expect("project"))
+        };
+
+        let passed_up = join(
+            scan("a"),
+            marked(vec![col("b.id"), col("c.mark")]),
+            JoinType::Left,
+            ("a.id", "b.id"),
+        );
+        let plan = build(
+            passed_up
+                .filter(!col("c.mark"))
+                .and_then(|plan| plan.project(vec![col("a.id")]))
+                .expect("read the mark"),
+        );
+        let error = Unparser::new(&DuckDBDialect::new())
+            .plan_to_sql(&plan)
+            .expect_err("nothing would define the mark");
+        assert!(error.to_string().contains("mark join"), "{error}");
+
+        let left_behind = join(
+            scan("a"),
+            marked(vec![col("b.id")]),
+            JoinType::Left,
+            ("a.id", "b.id"),
+        );
+        let plan = build(
+            left_behind
+                .project(vec![col("a.id"), col("b.id")])
+                .expect("project"),
+        );
+        let sql = unparse_with("duckdb", &DuckDBDialect::new(), &plan);
+        assert!(!sql.contains("mark"), "{sql}");
+    }
+
+    /// spiceai/datafusion#357. A decoded Substrait plan of `ROLLUP` reads the grouping id
+    /// through a projection, which the resolution of `grouping()` dropped, and a decoded
+    /// `NOT IN` lost its NULL rules. The rows are those of the queries in `SQLite`, whose
+    /// `UNION ALL` form stands in for the `ROLLUP` it does not have.
+    #[tokio::test]
+    async fn a_plan_sent_as_substrait_returns_the_same_rows() {
+        use datafusion_substrait::logical_plan::{
+            consumer::from_substrait_plan, producer::to_substrait_plan,
+        };
+
+        let ctx = SessionContext::new();
+        for table in [
+            "CREATE TABLE g(k INT, v INT) AS VALUES (1, 10), (1, 20), (2, 30)",
+            "CREATE TABLE o(k INT, v INT) AS VALUES (1, 10), (2, 20), (3, 40), (4, NULL), (NULL, 20)",
+            "CREATE TABLE i(k INT, v INT) AS VALUES (1, NULL), (1, 11), (2, 30), (3, 40), (NULL, 20)",
+        ] {
+            ctx.sql(table)
+                .await
+                .expect("the table plans")
+                .collect()
+                .await
+                .expect("the table is created");
+        }
+        for (sql, optimized, expected) in [
+            (
+                "SELECT k, sum(v), grouping(k) FROM g GROUP BY ROLLUP (k)",
+                false,
+                vec!["1,30,0", "2,30,0", "NULL,60,1"],
+            ),
+            (
+                "SELECT k, v FROM o WHERE v NOT IN (SELECT i.v FROM i WHERE i.k = o.k)",
+                true,
+                vec!["2,20", "4,NULL", "NULL,20"],
+            ),
+            (
+                "SELECT k, v FROM o WHERE v NOT IN (SELECT i.v FROM i)",
+                true,
+                vec![],
+            ),
+        ] {
+            let query = ctx.sql(sql).await.expect("the query plans");
+            let plan = if optimized {
+                let plan = query.into_optimized_plan().expect("the query optimizes");
+                assert!(plan.to_string().contains("null_aware"), "{sql}:\n{plan}");
+                plan
+            } else {
+                query.into_unoptimized_plan()
+            };
+            let sent = to_substrait_plan(&plan, &ctx.state())
+                .unwrap_or_else(|error| panic!("encode {sql}: {error}"));
+            let decoded = from_substrait_plan(&ctx.state(), &sent)
+                .await
+                .unwrap_or_else(|error| panic!("decode {sql}: {error}"));
+            let batches = datafusion::dataframe::DataFrame::new(ctx.state(), decoded)
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("run the decoded {sql}: {error}"));
+            let mut rows: Vec<String> = rows_of(&batches)
+                .into_iter()
+                .map(|row| {
+                    let values = row.into_iter().map(|value| value.unwrap_or("NULL".into()));
+                    values.collect::<Vec<String>>().join(",")
+                })
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
 }
