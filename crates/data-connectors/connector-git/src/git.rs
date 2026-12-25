@@ -846,8 +846,8 @@ impl GitClient {
 
     /// Fetch options for the configured remote. While the connector has an HTTP(S) user name
     /// and password or token, libgit2 follows no redirect to another host: it would answer that
-    /// host's authentication challenge with the remote's credentials. A redirect within the remote's host, such as a
-    /// renamed repository, is still followed.
+    /// host's authentication challenge with the remote's credentials. A redirect within the
+    /// remote's host, such as a renamed repository, is still followed.
     fn fetch_options<'cb>(
         callbacks: RemoteCallbacks<'cb>,
         credentials: &GitCredentials,
@@ -1045,8 +1045,8 @@ impl GitClient {
                 let mut offered_to = None;
                 callbacks.credentials(move |url, username_from_url, allowed_types| {
                     let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
-                    if let Some(origin) = http_origin(url)
-                        && offered_to.replace(origin.clone()) == Some(origin)
+                    if let Some(server) = http_server(url)
+                        && offered_to.replace(server.to_string()).as_deref() == Some(server)
                     {
                         return Err(rejected_credentials());
                     }
@@ -1766,10 +1766,15 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The scheme, host and port of an HTTP(S) URL. `None` for any other URL.
-fn http_origin(url: &str) -> Option<url::Origin> {
-    let url = Url::parse(url).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| url.origin())
+/// The part of an HTTP(S) URL before its path, as written. `None` for any other URL.
+///
+/// Compared as text because libgit2 does so when it decides whether a server has the credentials
+/// already: to it, `LOCALHOST` and `localhost` are two servers. It also writes an IPv6 address
+/// without brackets, which a URL parser refuses.
+fn http_server(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host_len = rest.find('/').unwrap_or(rest.len());
+    matches!(scheme, "http" | "https").then(|| &url[..scheme.len() + "://".len() + host_len])
 }
 
 /// The error for an HTTP server that asks for credentials twice in a row in one clone or fetch.
@@ -2527,6 +2532,21 @@ mod tests {
                 Err(Error::AuthenticationFailed { .. })
             ));
             assert_eq!(offers.load(Ordering::SeqCst), scan);
+        }
+    }
+
+    #[test]
+    fn http_server_is_the_url_before_its_path_as_written() {
+        for (url, server) in [
+            ("http://LOCALHOST:9418/r.git", Some("http://LOCALHOST:9418")),
+            ("http://localhost:9418/r.git", Some("http://localhost:9418")),
+            ("https://localhost/r.git", Some("https://localhost")),
+            ("http://::1:9418/r.git", Some("http://::1:9418")),
+            ("https://host", Some("https://host")),
+            ("ssh://git@host/r.git", None),
+            ("git@host:r.git", None),
+        ] {
+            assert_eq!(http_server(url), server, "{url}");
         }
     }
 
