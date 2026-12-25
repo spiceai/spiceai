@@ -1,5 +1,5 @@
 name: acceleration-dml-retention
-duration: 162s
+duration: 225s
 description: >
   On a writable Cayenne acceleration with a retention period, an UPDATE or
   DELETE whose predicate compares the time column with a literal changes the
@@ -30,7 +30,9 @@ description: >
   a table with the same rows whose period no row is older than, which reports
   every row it removes, as a table with no period does. An UPDATE changes and
   counts the rows a query shows. A DELETE inside a transaction is refused. A
-  DELETE by `random()` counts none of the rows no query shows.
+  DELETE with no predicate, which a table with no primary key refuses, removes
+  none of that table's rows, shown or not. A DELETE by `random()` counts none
+  of the rows no query shows.
   After a restart with a longer period, the rows no statement matched are
   read again and the rows the statements deleted are not.
 
@@ -525,6 +527,12 @@ steps:
   # A transaction refuses a DELETE, and changes nothing.
   - spice-exec: 'BEGIN; DELETE FROM hidden WHERE "Id" = 1; COMMIT;'
     expect-error: true
+  # A table with no primary key refuses a DELETE with no predicate, and
+  # removes no row for it: the rows no query shows stay stored as well, and
+  # return after the restart below.
+  - spice-exec: DELETE FROM hidden
+    expect-error: true
+    only: &no-key [none-file, none-partitioned-file, none-memory, none-object-native, none-object-native-s3, none-partitioned-object-native-s3]
   - source-exec: { src: "DELETE FROM stored_model WHERE \"Id\" IN (101, 106, 107, 108, 109, 112) OR (\"Region\" = 'us' AND \"EventTime\" <= '2100-01-01T00:00:00Z')" }
   - *hidden-rows
   - *shown-rows
@@ -553,7 +561,7 @@ steps:
   # where the table has a primary key; a table with none refuses that form.
   - flight-exec: DELETE FROM hidden_inline
     count: 3
-    except: &no-key [none-file, none-partitioned-file, none-memory, none-object-native, none-object-native-s3, none-partitioned-object-native-s3]
+    except: *no-key
   - flight-exec: DELETE FROM hidden_inline WHERE "Id" > 0
     count: 3
     only: *no-key
