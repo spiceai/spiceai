@@ -10138,6 +10138,9 @@ const COLD_GC_MARKS_SPARE_FACTOR: usize = 4;
 /// The length [`shrink_cold_gc_marks`] treats marks shorter than as this long.
 const COLD_GC_MARKS_SPARE_FLOOR: usize = 16;
 
+/// What one PK cache may hold however full the fleet's keyset budget is.
+const MIN_PK_CACHE_BYTES: usize = 256 * 1024;
+
 /// The line an operator reads when the datalake tier's cleanup could not
 /// delete an object no snapshot references any more.
 fn cold_gc_delete_failed_message(
@@ -22242,7 +22245,13 @@ impl CayenneTableProvider {
         // in keysets with zero over-budget events for exactly that reason.
         //
         // Unset (embedders, tests) leaves the per-table figure untouched.
+        //
+        // A cache that starts out while the fleet is full still gets a little: a
+        // filter of no size takes every key for a stored one, and a log of no size
+        // forgets the keys committed during a checkout, so either way each new row
+        // would write a delete.
         super::pk_keyset_budget::clamp_pk_keyset_budget(per_cache, own)
+            .max(per_cache.min(MIN_PK_CACHE_BYTES))
     }
 
     /// Publish the table-wide PK cache's resident bytes and refresh the sum.
@@ -25190,51 +25199,52 @@ impl CayenneTableProvider {
         }
 
         let converter = self.build_pk_converter(&pk_indices)?;
-        // The automatic primary-key index answers when it covers every stored
-        // row, and builds no keyset. Under `write_lock` it answers only while no
-        // shared keyset is cached: a cached one is kept, used and maintained.
-        // Otherwise off-lock staging must NOT take/store the shared cache (it
-        // runs without `write_lock`); it builds a private keyset every time, and
-        // so opens no checkout window. The ordinary path reuses the shared cache
-        // and carries the window it opened into the validation stream, which
-        // stores the keyset back and closes the window however the stream ends.
-        let indexed = if self.indexed_upsert_validation
-            && (offlock || self.pk_keyset_cache.lock().is_none())
-        {
-            self.capture_indexed_upsert_validation().await?
+        // The ordinary path checks the shared cache out and carries the window it
+        // opened into the validation stream, which stores the keyset back and closes
+        // the window however the stream ends. Off-lock staging must NOT take/store the
+        // shared cache (it runs without `write_lock`): it validates against the index
+        // or a private keyset, and so opens no checkout window.
+        //
+        // The window opens before the index's capture below, and stays open while the
+        // index answers: a key committed after the capture is in neither, and only the
+        // window's log shows it to this validation.
+        let (cached, pk_checkout) = if offlock {
+            (None, None)
         } else {
-            None
+            let (cached, checkout) = self.take_cached_pk_index();
+            (cached, Some(checkout))
         };
-        let (existing_keys, pk_checkout) = if let Some(indexed) = indexed {
-            (ValidationIndex::Indexed(Arc::new(indexed)), None)
-        } else if offlock {
-            (
+        // The automatic primary-key index answers when it covers every stored row,
+        // and builds no keyset. A cached exact keyset is preferred: it is as exact,
+        // and its stamps let a transaction's conflict check be per key. A cached
+        // Bloom filter is neither, so the index goes first, and the filter answers
+        // only when the index cannot.
+        let indexed =
+            if self.indexed_upsert_validation && !matches!(cached, Some(CachedPkIndex::Exact(_))) {
+                self.capture_indexed_upsert_validation().await?
+            } else {
+                None
+            };
+        let (existing_keys, unused_bloom) = match (indexed, cached) {
+            (Some(indexed), cached) => (ValidationIndex::Indexed(Arc::new(indexed)), cached),
+            (None, Some(existing_keys)) => {
+                tracing::trace!(
+                    "prepare_stream_for_insert: reused {} cached existing keys for table {}",
+                    existing_keys.len(),
+                    self.table_metadata.table_name
+                );
+                (ValidationIndex::Cached(existing_keys), None)
+            }
+            // Dropping `pk_checkout` on the way out closes the window the take
+            // opened: nothing will restore an index, and the keys it would hold
+            // are read from the table by the next validation's rebuild.
+            (None, None) => (
                 ValidationIndex::Cached(
                     self.load_pk_index_for_validation(&pk_indices, &converter)
                         .await?,
                 ),
                 None,
-            )
-        } else {
-            let (cached, checkout) = self.take_cached_pk_index();
-            let existing_keys = match cached {
-                Some(existing_keys) => {
-                    tracing::trace!(
-                        "prepare_stream_for_insert: reused {} cached existing keys for table {}",
-                        existing_keys.len(),
-                        self.table_metadata.table_name
-                    );
-                    existing_keys
-                }
-                // Dropping `checkout` on the way out closes the window the take
-                // opened: nothing will restore an index, and the keys it would hold
-                // are read from the table by the next validation's rebuild.
-                None => {
-                    self.load_pk_index_for_validation(&pk_indices, &converter)
-                        .await?
-                }
-            };
-            (ValidationIndex::Cached(existing_keys), Some(checkout))
+            ),
         };
 
         let on_conflict = self
@@ -25260,6 +25270,7 @@ impl CayenneTableProvider {
         } else {
             validation_stream
         };
+        let validation_stream = validation_stream.with_unused_bloom(unused_bloom);
 
         Ok(PreparedInsertStream::deferred(
             Box::pin(validation_stream) as SendableRecordBatchStream,
@@ -63213,6 +63224,7 @@ impl CayenneTableProvider {
     fn lookup_index_list_live(&self) -> super::lookup_index::ListLive {
         let provider = self.shared_handle();
         Box::new(move || {
+            let provider = Arc::clone(&provider);
             Box::pin(async move {
                 let _fence = provider.listing_fence.read().await;
                 let snapshot_id = provider.get_current_snapshot_id();
@@ -114466,6 +114478,114 @@ mod tests {
             vec![(1, 10), (7, 71)],
             "id=7 must have exactly one live row, carrying the upserted value"
         );
+    }
+
+    /// A write the primary-key index validates captures that index once, and its
+    /// batches are polled lazily after. It must supersede a key committed in
+    /// between, which only the checkout window's log shows it, as a write on the
+    /// keyset does. A cached Bloom filter set aside meanwhile regains that key when
+    /// the write fails.
+    #[tokio::test]
+    async fn an_indexed_write_supersedes_a_key_committed_after_its_capture() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _store) = create_object_native_test_table(
+            "indexed_checkout_window",
+            &ctx,
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                ..VortexConfig::default()
+            },
+            ["id", "value"],
+            Some("id"),
+            vec![vec!["id".to_owned()]],
+        )
+        .await;
+        let schema = provider.table_schema();
+        let pk_indices = provider
+            .primary_key_indices()
+            .expect("primary key indices resolve")
+            .expect("the table declares a primary key");
+        let converter = provider
+            .build_pk_converter(&pk_indices)
+            .expect("primary key converter");
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[10])).await;
+        // Validation runs under the write lock, as here. The first load warms the
+        // keyset in the background under it too.
+        let _write_guard = provider.write_lock().lock().await;
+
+        for (filter_cached, fails) in [(false, false), (true, false), (true, true)] {
+            let mut bloom = PkBloom::with_expected_keys(1_000, 1 << 20);
+            for key in pk_digest_set_for_ids(&converter, &[1]).iter() {
+                bloom.insert(key.as_ref());
+            }
+            *provider.pk_keyset_cache.lock() = filter_cached.then_some(CachedPkIndex::Bloom(bloom));
+            let indexed_before = provider.indexed_upsert_batches();
+            let committed = 7 + i64::from(filter_cached) + i64::from(fails);
+            let mut batches = vec![
+                Ok(id_value_batch(Arc::clone(&schema), &[1], &[11])),
+                Ok(id_value_batch(Arc::clone(&schema), &[committed], &[71])),
+            ];
+            if fails {
+                batches.push(Err(DataFusionError::Execution("the source failed".into())));
+            }
+            let mut prepared = provider
+                .prepare_stream_for_insert(Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&schema),
+                    futures::stream::iter(batches),
+                )))
+                .await
+                .expect("prepare the write");
+            prepared
+                .stream
+                .next()
+                .await
+                .expect("a first batch")
+                .expect("the first batch validates");
+
+            // Another write commits the second batch's key.
+            let keys = pk_digest_set_for_ids(&converter, &[committed]);
+            provider.record_file_pk_keys(&keys, 11);
+
+            prepared
+                .stream
+                .next()
+                .await
+                .expect("a second batch")
+                .expect("the second batch validates");
+            assert_eq!(
+                provider.indexed_upsert_batches() - indexed_before,
+                2,
+                "the index must answer for both batches"
+            );
+            let rest = prepared.stream.next().await;
+            let cached = provider.pk_keyset_cache.lock();
+            if fails {
+                assert!(rest.is_some_and(|rest| rest.is_err()));
+                let Some(CachedPkIndex::Bloom(bloom)) = cached.as_ref() else {
+                    panic!("a failed write puts the filter back");
+                };
+                assert!(
+                    keys.iter().all(|key| bloom.maybe_contains(key.as_ref())),
+                    "with the key committed while it was out"
+                );
+            } else {
+                assert!(rest.is_none());
+                assert!(cached.is_none(), "no filter is kept");
+                let validated = prepared.post_validation();
+                let validated = validated.lock();
+                let deletions = &validated
+                    .as_ref()
+                    .expect("the write validated")
+                    .on_conflict_deletions;
+                assert_eq!(
+                    deletions.deleted_pk_i64,
+                    vec![1, committed],
+                    "both stored keys must be superseded"
+                );
+            }
+        }
     }
 
     /// The per-shard index has the same checkout gap as the table-wide keyset

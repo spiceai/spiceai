@@ -24,7 +24,7 @@ use cayenne::provider::CayenneContext;
 use cayenne::{CayenneTableProvider, CayenneTransaction, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::execution::memory_pool::GreedyMemoryPool;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::dml::InsertOp;
@@ -90,6 +90,18 @@ impl Fixture {
             deletion_mode: DeletionMode::Auto,
             inline: false,
         })
+    }
+
+    /// Replaces the query memory pool with one of `bytes`, an eighth of which
+    /// one indexed validation may take. A refusal names the largest consumers.
+    pub fn limit_memory(&mut self, bytes: usize) -> TestResult {
+        self.runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(TrackConsumersPool::new(
+                GreedyMemoryPool::new(bytes),
+                std::num::NonZeroUsize::new(8).ok_or("no consumers to report")?,
+            )))
+            .build_arc()?;
+        Ok(())
     }
 
     pub async fn open(

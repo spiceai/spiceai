@@ -317,6 +317,15 @@ impl IndexRun {
                 .sum::<usize>()
     }
 
+    /// The most [`IndexView::run_heap_bytes`] can grow by when this run is
+    /// published: its own heap bytes and its keys' part of the filter over every
+    /// run.
+    #[must_use]
+    pub fn published_heap_bytes(&self) -> usize {
+        self.heap_bytes()
+            .saturating_add(SplitBlockBloomFilter::memory_bytes_for(self.keys()))
+    }
+
     /// Where word `word` is in `words`, if the run holds it.
     fn find(&self, word: u64) -> Option<usize> {
         let stretch = self.directory.partition_point(|&first| first <= word);
@@ -1446,14 +1455,21 @@ impl IndexView {
             .collect()
     }
 
-    /// Heap bytes of the runs and the filter over their keys.
+    /// Heap bytes of the runs and the filter over their keys. The filter counts
+    /// at the size a rebuild over these runs would give it when that is larger, so
+    /// a caller that sets memory aside for the runs has it for the rebuild too.
     #[must_use]
     pub fn run_heap_bytes(&self) -> usize {
         // With no run, the filter is the empty one a new index starts with.
         let filter = if self.layers.runs.is_empty() {
             0
         } else {
-            self.layers.filter.filter.memory_usage_bytes()
+            let keys = self.layers.runs.iter().map(|entry| entry.run.keys()).sum();
+            self.layers
+                .filter
+                .filter
+                .memory_usage_bytes()
+                .max(SplitBlockBloomFilter::memory_bytes_for(keys))
         };
         self.layers
             .runs

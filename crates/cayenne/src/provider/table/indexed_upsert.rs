@@ -31,7 +31,7 @@ use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
 use arrow::datatypes::UInt64Type;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use futures::StreamExt;
@@ -58,6 +58,19 @@ static VERIFY_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::de
 /// through a keyset rebuild instead, when each capture races a publish.
 const CAPTURE_ATTEMPTS: usize = 4;
 
+/// Why inline rows holding a NULL key decline indexed validation: the only
+/// reason [`CayenneTableProvider::inline_entry_keys`] gives that is not memory.
+const NULL_INLINE_KEY: &str = "NULL inline key";
+
+/// The share of the query memory pool one validation's working memory may take:
+/// the captured files, the inline rows' digests, and a batch's keys and
+/// candidates.
+const VALIDATION_POOL_SHARE: usize = 8;
+
+/// The most working memory one validation may take, whatever the pool's size,
+/// and what it may take of a pool that states no limit.
+const MAX_VALIDATION_BYTES: usize = 1024 * 1024 * 1024;
+
 /// The primary-key digests of inline rows, each with the number of digested
 /// entries that hold it, charged to the query memory pool for as long as any
 /// validation reads them.
@@ -80,6 +93,10 @@ impl InlineKeys {
 
     fn is_empty(&self) -> bool {
         self.live == 0
+    }
+
+    fn charged_bytes(&self) -> usize {
+        self.charge.as_ref().map_or(0, MemoryReservation::size)
     }
 }
 
@@ -348,10 +365,25 @@ pub(crate) struct IndexedUpsertValidation {
     /// The keys of staged appends still in flight, captured under that fence.
     staged_keys: Vec<Arc<PkDigestSet>>,
     store: Arc<dyn ObjectStore>,
+    /// The working memory left for a batch beside what the capture holds.
+    batch_budget: usize,
     _reservation: MemoryReservation,
 }
 
-pub(crate) type PreparedIndexedBatch = (RecordBatch, CachedPkIndex, Option<MemoryReservation>);
+pub(crate) enum PreparedIndexedBatch {
+    /// The index answered: `keys` are the batch's keys with a live stored row.
+    Indexed {
+        batch: RecordBatch,
+        keys: CachedPkIndex,
+        reservation: MemoryReservation,
+    },
+    /// The index could not answer within its memory. `rebuilt` is a keyset or Bloom
+    /// filter read from the table, when the caller asked for one.
+    Declined {
+        batch: RecordBatch,
+        rebuilt: Option<CachedPkIndex>,
+    },
+}
 
 /// Candidate row positions of hashed key words, by data file name.
 type HashedCandidates = BTreeMap<String, BTreeSet<u64>>;
@@ -392,7 +424,7 @@ impl IndexedUpsertValidation {
     }
 
     /// Reserves one input batch's probe memory: encoded rows, owned hit keys
-    /// and variable-length input bytes. `None` past the single-keyset budget.
+    /// and variable-length input bytes. `None` past the validation budget.
     fn admit(
         &self,
         batch: &RecordBatch,
@@ -404,8 +436,7 @@ impl IndexedUpsertValidation {
             .num_rows()
             .saturating_mul(pk_keyset_entry_overhead_bytes().saturating_add(128))
             .saturating_add(key_column_bytes(batch, &self.columns));
-        (bytes <= table.effective_single_keyset_budget() && reservation.try_grow(bytes).is_ok())
-            .then_some(reservation)
+        (bytes <= self.batch_budget && reservation.try_grow(bytes).is_ok()).then_some(reservation)
     }
 
     /// The incoming keys with a live stored row, for exact words: a key's
@@ -509,7 +540,7 @@ impl IndexedUpsertValidation {
         if candidates.is_empty() {
             return Ok(Some(CachedPkKeyset::with_capacity(0)));
         }
-        let budget = table.effective_single_keyset_budget();
+        let budget = self.batch_budget;
         let pool = &table.context.runtime_env().memory_pool;
         let incoming = (0..rows.num_rows())
             .map(|row| rows.row(row).data())
@@ -703,11 +734,22 @@ impl CayenneTableProvider {
         self.indexed_upsert_batches.load(Ordering::Relaxed)
     }
 
+    /// The working memory one indexed validation may take. It is temporary and
+    /// charged to the query memory pool, so it is bounded by that pool and not
+    /// by the keyset budget, which other tables' keysets can use up.
+    fn indexed_validation_budget(&self) -> usize {
+        match self.context.runtime_env().memory_pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => (bytes / VALIDATION_POOL_SHARE).min(MAX_VALIDATION_BYTES),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => MAX_VALIDATION_BYTES,
+        }
+    }
+
     pub(crate) async fn prepare_indexed_upsert_batch(
         &self,
         index: Arc<IndexedUpsertValidation>,
         batch: RecordBatch,
         converter: Arc<RowConverter>,
+        load_fallback: bool,
     ) -> Result<PreparedIndexedBatch> {
         if let Some((keys, reservation)) = self
             .indexed_upsert_keyset(&index, &batch, &converter)
@@ -719,12 +761,22 @@ impl CayenneTableProvider {
                 self.table_name(),
                 batch.num_rows()
             );
-            return Ok((batch, CachedPkIndex::Exact(keys), Some(reservation)));
+            return Ok(PreparedIndexedBatch::Indexed {
+                batch,
+                keys: CachedPkIndex::Exact(keys),
+                reservation,
+            });
         }
-        let keys = self
-            .load_pk_index_for_validation(&index.columns, &converter)
-            .await?;
-        Ok((batch, keys, None))
+        self.indexed_validation_refused("batch over budget");
+        let rebuilt = if load_fallback {
+            Some(
+                self.load_pk_index_for_validation(&index.columns, &converter)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok(PreparedIndexedBatch::Declined { batch, rebuilt })
     }
 
     /// The batch's keys that have a live stored row, or `None` when the probe
@@ -761,7 +813,7 @@ impl CayenneTableProvider {
         // size, so enumerating them leaves the async workers. Reading their
         // stored keys is async I/O and stays on this task: blocking a worker
         // on it could wait for the blocking pool the local store reads through.
-        let budget = self.effective_single_keyset_budget();
+        let budget = index.batch_budget;
         let (candidates, reservation) = {
             let index = Arc::clone(index);
             tokio::task::spawn_blocking(move || {
@@ -784,13 +836,24 @@ impl CayenneTableProvider {
         Ok(Some((keyset, reservation)))
     }
 
-    /// The key digests of `entries`' rows, digesting only the entries the last
+    /// The pool bytes the kept inline digests hold beside their map.
+    fn kept_inline_digest_bytes(&self) -> usize {
+        self.indexed_inline_keys
+            .state
+            .lock()
+            .reservation
+            .as_ref()
+            .map_or(0, MemoryReservation::size)
+    }
+
+    /// The key digests of `entries`' rows within `budget`, digesting only the entries the last
     /// call did not see, or why it cannot: a NULL inline key, or digests the
     /// memory pool refuses. The digesting runs on the blocking pool.
     async fn inline_entry_keys(
         &self,
         entries: &Arc<Vec<Arc<InlinedViewEntry>>>,
         columns: &[usize],
+        budget: usize,
     ) -> crate::provider::Result<Result<Arc<InlineKeys>, &'static str>> {
         // Take the kept state, so its counts are changed in place when no
         // validation still reads them; one running meanwhile counts from
@@ -798,7 +861,15 @@ impl CayenneTableProvider {
         let kept = {
             let mut state = self.indexed_inline_keys.state.lock();
             if state.holds(entries) {
-                return Ok(Ok(Arc::clone(&state.keys)));
+                let held = state
+                    .keys
+                    .charged_bytes()
+                    .saturating_add(state.digest_bytes());
+                return Ok(if held <= budget {
+                    Ok(Arc::clone(&state.keys))
+                } else {
+                    Err("inline keys over budget")
+                });
             }
             std::mem::take(&mut *state)
         };
@@ -880,7 +951,6 @@ impl CayenneTableProvider {
                 (None, charge, map_bytes)
             }
         };
-        let budget = self.effective_single_keyset_budget();
         // Shrinks to the view's digests only once the digesting has dropped
         // the kept ones.
         let digesting = kept_digest_bytes
@@ -920,7 +990,7 @@ impl CayenneTableProvider {
         .map_err(external)?;
         let Some((entries, keys)) = built? else {
             // The rebuild reports this; let it.
-            return Ok(Err("NULL inline key"));
+            return Ok(Err(NULL_INLINE_KEY));
         };
         if keys.charge.is_none() {
             return Ok(Err("inline keys over budget"));
@@ -950,6 +1020,23 @@ impl CayenneTableProvider {
         None
     }
 
+    /// Whether memory was refused to this table's secondary index lately, so it may
+    /// not answer the next write.
+    pub(crate) fn lookup_index_refused_memory(&self) -> bool {
+        self.lookup_index
+            .as_ref()
+            .is_some_and(|lookup| lookup.refused_memory())
+    }
+
+    /// Reports that memory kept the primary-key index from validating a write.
+    fn indexed_validation_refused(&self, reason: &'static str) -> Option<IndexedUpsertValidation> {
+        if let Some(lookup) = &self.lookup_index {
+            lookup.check_refused();
+            lookup.report_upsert_refusal(reason);
+        }
+        None
+    }
+
     pub(super) async fn capture_indexed_upsert_validation(
         &self,
     ) -> crate::provider::Result<Option<IndexedUpsertValidation>> {
@@ -972,8 +1059,21 @@ impl CayenneTableProvider {
             return Ok(self.indexed_validation_declined("key column type"));
         }
         // Without a configured index there is nothing to capture for.
-        if self.lookup_index.is_none() {
+        let Some(lookup) = &self.lookup_index else {
             return Ok(self.indexed_validation_declined("no lookup index"));
+        };
+        // Whatever can be told from memory is, before the capture below lists the
+        // table's files: a table that always declines pays this on every write.
+        // Both are checked again on the capture, which is what validation uses.
+        let key: Vec<(&str, &DataType)> = fields
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .collect();
+        if lookup.published().upsert_primary_key_shape(&key).is_none() {
+            return Ok(self.indexed_validation_declined("index shape"));
+        }
+        if !self.mem_tier.is_empty() {
+            return Ok(self.indexed_validation_declined("in-memory rows"));
         }
         // A publish that lands between the capture and the fence (a checkpoint,
         // a compaction, another write's files) advances the version; capture
@@ -1024,26 +1124,14 @@ impl CayenneTableProvider {
         let Some(index) = &input.lookup_index else {
             return Ok(self.indexed_validation_declined("no lookup index"));
         };
-        let key: Vec<(&str, &DataType)> = fields
-            .iter()
-            .map(|field| (field.name().as_str(), field.data_type()))
-            .collect();
         let Some((shape, exact)) = index.upsert_primary_key_shape(&key) else {
             return Ok(self.indexed_validation_declined("index shape"));
         };
         // Read under the fence still held, with the captured snapshot.
         let staged_keys = self.snapshot_inflight_staged_pk_keys();
-        // The inline rows a keyset rebuild folds in: while a write's inline rows
-        // are not yet published, the writer's view, so they are checked too.
-        let inlined = self.keyset_inlined_entries().await?;
         let reservation = MemoryConsumer::new("Cayenne indexed upsert files")
             .register(&self.context.runtime_env().memory_pool);
-        let budget = self.effective_single_keyset_budget();
-        // The kept digest set carries its own charge (`inline_entry_keys`).
-        let inline_keys = match self.inline_entry_keys(&inlined, &columns).await? {
-            Ok(keys) => keys,
-            Err(reason) => return Ok(self.indexed_validation_declined(reason)),
-        };
+        let budget = self.indexed_validation_budget();
         let mut files = HashMap::new();
         for (captured, id) in std::iter::once((&input.warm_files, None)).chain(
             input
@@ -1066,6 +1154,9 @@ impl CayenneTableProvider {
                 let name = file_name(path);
                 if !index.upsert_covers(shape, path) {
                     self.shared_handle().request_runtime_lookup_index_build();
+                    if lookup.refused_runs() {
+                        lookup.report_upsert_refusal("file not indexed");
+                    }
                     return Ok(self.indexed_validation_declined("file not indexed"));
                 }
                 if files.contains_key(name) {
@@ -1075,7 +1166,7 @@ impl CayenneTableProvider {
                 if reservation.size().saturating_add(file_bytes) > budget
                     || reservation.try_grow(file_bytes).is_err()
                 {
-                    return Ok(self.indexed_validation_declined("file set over budget"));
+                    return Ok(self.indexed_validation_refused("file set over budget"));
                 }
                 files.insert(
                     name.to_string(),
@@ -1087,6 +1178,21 @@ impl CayenneTableProvider {
                 );
             }
         }
+        // The inline rows a keyset rebuild folds in: while a write's inline rows
+        // are not yet published, the writer's view, so they are checked too.
+        let inlined = self.keyset_inlined_entries().await?;
+        // The kept digest set carries its own charge (`inline_entry_keys`).
+        let remaining = budget.saturating_sub(reservation.size());
+        let inline_keys = match self
+            .inline_entry_keys(&inlined, &columns, remaining)
+            .await?
+        {
+            Ok(keys) => keys,
+            Err(NULL_INLINE_KEY) => {
+                return Ok(self.indexed_validation_declined(NULL_INLINE_KEY));
+            }
+            Err(reason) => return Ok(self.indexed_validation_refused(reason)),
+        };
         let snapshot_url = Self::snapshot_dir_url(
             self.data_root(),
             &self.table_metadata.table_id,
@@ -1100,6 +1206,9 @@ impl CayenneTableProvider {
             shape,
             exact,
             columns,
+            batch_budget: remaining
+                .saturating_sub(inline_keys.charged_bytes())
+                .saturating_sub(self.kept_inline_digest_bytes()),
             inline_keys,
             staged_keys,
             store,

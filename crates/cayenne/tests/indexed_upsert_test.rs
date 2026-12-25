@@ -506,11 +506,14 @@ async fn indexed_upsert_string_budget_fallback_keeps_all_rows() -> TestResult {
     let changes = vec![("collision-1".to_string(), -1), ("new-key".to_string(), -2)];
     let mut model = initial.iter().cloned().collect::<BTreeMap<_, _>>();
     model.extend(changes.clone());
-    // The same history under the default budget takes the indexed path, so
-    // only the budget can turn the second table to the ordinary validator.
-    for (budget_mb, indexed) in [(None, true), (Some(1), false)] {
+    // The same history with the default memory takes the indexed path, so only
+    // the 1 MiB a validation may take of an 8 MiB pool can turn the second
+    // table to the ordinary validator.
+    for (pool_mb, indexed) in [(None, true), (Some(8), false)] {
         let mut fixture = Fixture::new().await?;
-        fixture.key_budget_mb = budget_mb;
+        if let Some(pool_mb) = pool_mb {
+            fixture.limit_memory(pool_mb * 1024 * 1024)?;
+        }
         let table = fixture
             .open_typed("budget", Arc::clone(&schema), false, true, Some(1), true)
             .await?;
@@ -520,7 +523,7 @@ async fn indexed_upsert_string_budget_fallback_keeps_all_rows() -> TestResult {
         assert_eq!(
             table.indexed_upsert_batches() > 0,
             indexed,
-            "budget {budget_mb:?}: candidate fanout must exceed only the 1 MiB budget"
+            "pool {pool_mb:?} MiB: candidate fanout must exceed only the 1 MiB budget"
         );
         assert_typed_model(&table, &model).await?;
     }
@@ -672,7 +675,8 @@ async fn indexed_upsert_inline_digests_charge_key_encoding() -> TestResult {
 async fn indexed_upsert_string_view_budget_counts_logical_key_bytes() -> TestResult {
     use arrow::array::{Array, Int64Array, StringViewBuilder};
     let mut fixture = Fixture::new().await?;
-    fixture.key_budget_mb = Some(1);
+    // One validation may take 1 MiB of it.
+    fixture.limit_memory(8 * 1024 * 1024)?;
     let schema = typed_schema(arrow_schema::DataType::Utf8View);
     let table = fixture
         .open_typed("shared_views", Arc::clone(&schema), false, true, None, true)

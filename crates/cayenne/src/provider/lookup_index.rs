@@ -87,7 +87,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::memory_account::{CayenneMemoryAccount, LookupIndexReservation};
+use super::memory_account::{CayenneMemoryAccount, IndexBuildReservation, LookupIndexReservation};
 use crate::catalog::{DataWriteGate, MetadataCatalog};
 use crate::metadata::IndexRunRecord;
 use arc_swap::ArcSwap;
@@ -97,7 +97,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, FieldRef};
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion_common::{ScalarValue, Statistics};
 use datafusion_datasource::{PartitionedFile, file_groups::FileGroup};
 use datafusion_physical_expr::expressions::{
@@ -1355,6 +1355,9 @@ pub struct LookupIndexCounters {
     /// Builds that ended without an index: refused by the memory pool, failed,
     /// or overtaken by a newer index.
     pub builds_unpublished: u64,
+    /// Upserts that looked for existing primary keys without the index because
+    /// memory kept it from answering.
+    pub upserts_refused: u64,
 }
 
 /// A problem that keeps recurring is logged at `warn` the first time, then
@@ -1398,6 +1401,7 @@ pub(crate) struct Counters {
     builds_started: AtomicU64,
     pub(crate) builds_published: AtomicU64,
     pub(crate) builds_unpublished: AtomicU64,
+    upserts_refused: AtomicU64,
 }
 
 impl Counters {
@@ -1414,6 +1418,7 @@ impl Counters {
             builds_started: self.builds_started.load(Ordering::Relaxed),
             builds_published: self.builds_published.load(Ordering::Relaxed),
             builds_unpublished: self.builds_unpublished.load(Ordering::Relaxed),
+            upserts_refused: self.upserts_refused.load(Ordering::Relaxed),
         }
     }
 
@@ -1439,6 +1444,9 @@ const BUILD_INTERVAL_MULTIPLE: u32 = 10;
 /// The longest a table waits between background builds, however many in a row
 /// ended without an index.
 const MAX_BUILD_INTERVAL: Duration = Duration::from_hours(1);
+
+/// How often a table may warn that memory keeps upserts from using its index.
+const UPSERT_REFUSAL_WARN_INTERVAL: Duration = Duration::from_hours(1);
 
 /// When a table's one background build may run.
 #[derive(Debug, Default)]
@@ -1472,6 +1480,23 @@ impl BuildSchedule {
             .min(MAX_BUILD_INTERVAL.max(interval));
         self.not_before = Some(now + backoff);
     }
+}
+
+/// When memory was last refused to a table's index. Each counts for
+/// [`MAX_BUILD_INTERVAL`], the longest wait between background builds.
+#[derive(Default)]
+struct MemoryRefusals {
+    /// To a run, until a background build started later covers every file. A run
+    /// that fits says nothing of the files refused before it, so unlike
+    /// [`LookupIndexState::refusal`] this outlasts one.
+    runs: Option<Instant>,
+    /// To an upsert's check.
+    check: Option<Instant>,
+}
+
+/// Whether a refusal `at` still counts.
+fn still_counts(at: Instant) -> bool {
+    at.elapsed() < MAX_BUILD_INTERVAL
 }
 
 /// A table's secondary indexes over its Vortex files: one tiered index per
@@ -1511,6 +1536,9 @@ pub(crate) struct LookupIndexState {
     published_once: AtomicBool,
     /// The pool's refusal of runs, reported once until runs fit again.
     refusal: WarnOnce,
+    memory_refused: Mutex<MemoryRefusals>,
+    /// When an upsert last warned that memory kept the index from answering it.
+    upsert_refusal_warned: Mutex<Option<Instant>>,
     /// Where the runs persist, when they do.
     persisted_runs: std::sync::OnceLock<Arc<PersistedRuns>>,
     /// A write that could not be indexed, reported once until runs publish
@@ -1569,6 +1597,8 @@ impl LookupIndexState {
             schedule: Mutex::new(BuildSchedule::default()),
             published_once: AtomicBool::new(false),
             refusal: WarnOnce::default(),
+            memory_refused: Mutex::default(),
+            upsert_refusal_warned: Mutex::new(None),
             persisted_runs: std::sync::OnceLock::new(),
             write_failure: WarnOnce::default(),
             counters: Counters::default(),
@@ -1623,7 +1653,7 @@ impl LookupIndexState {
                 })
                 .collect();
             self.shapes.store(Arc::new(shapes));
-            self.charge(self.run_bytes());
+            self.charge_held();
             self.repin();
         }
         if rebuilt.is_empty() {
@@ -1980,11 +2010,7 @@ impl LookupIndexState {
         // load. A scan visits only the immutable files in its own listing.
         self.index.store(Arc::new(LookupIndexView::of(shapes)));
         self.scan_input_version.fetch_add(1, Ordering::Release);
-        let settled = self.charge(self.run_bytes());
-        debug_assert!(
-            settled,
-            "published runs fit their admitted publication bounds"
-        );
+        self.charge_held();
         drop(publishing);
         self.report_coverage();
         self.maybe_merge();
@@ -1997,14 +2023,14 @@ impl LookupIndexState {
         let Some(mut reservation) = reservation else {
             return false;
         };
-        let Some(peak) = self
+        let Some(scratch) = self
             .run_bytes()
             .checked_mul(PUBLISH_SCRATCH_FACTOR)
-            .and_then(|scratch| reservation.bytes().checked_add(scratch))
+            .and_then(|scratch| reservation.scratch().checked_add(scratch))
         else {
             return false;
         };
-        if !reservation.try_resize(peak) {
+        if !reservation.try_resize_with_scratch(reservation.resident(), scratch) {
             return false;
         }
         let mut held = self.reservation.lock();
@@ -2041,11 +2067,7 @@ impl LookupIndexState {
             }
         }
         self.repin();
-        let settled = self.charge(self.run_bytes());
-        debug_assert!(
-            settled,
-            "published runs fit their admitted publication bounds"
-        );
+        self.charge_held();
         drop(publishing);
         self.report_coverage();
         true
@@ -2113,8 +2135,76 @@ impl LookupIndexState {
         }
     }
 
+    /// [`Self::charge`] for runs that replace files the index still covers. The runs
+    /// of those files are retired once the rewrite is visible, so what does not fit
+    /// the indexes' share until then is charged to the builds' share.
+    fn charge_overlapping(&self, bytes: usize) -> bool {
+        self.charge(bytes)
+            || self
+                .reservation
+                .lock()
+                .as_mut()
+                .is_some_and(|reservation| reservation.try_resize_overlapping(bytes))
+    }
+
+    /// Charges the runs held now, which are no more than was admitted when they were
+    /// published. What does not fit the indexes' share stays charged to the builds'
+    /// share.
+    fn charge_held(&self) {
+        self.charge_overlapping(self.run_bytes());
+    }
+
+    /// Whether memory was refused to the index lately, so it may not answer the
+    /// next write.
+    pub(crate) fn refused_memory(&self) -> bool {
+        self.refused_runs() || self.memory_refused.lock().check.is_some_and(still_counts)
+    }
+
+    /// Whether memory was refused to a run lately and no background build has
+    /// covered every file since, so a file without a run is not merely waiting for
+    /// its build.
+    pub(crate) fn refused_runs(&self) -> bool {
+        let refused = self.memory_refused.lock().runs;
+        // Until the next build may start, nothing covers the files refused.
+        refused
+            .is_some_and(|at| still_counts(at) || !self.schedule.lock().can_start(Instant::now()))
+    }
+
+    /// Records that memory was refused to an upsert's check, whatever the index
+    /// covers: a build does not make room for the next one.
+    pub(crate) fn check_refused(&self) {
+        self.memory_refused.lock().check = Some(Instant::now());
+    }
+
+    /// Reports an upsert that memory kept from using the index: at `warn` at most
+    /// once every [`UPSERT_REFUSAL_WARN_INTERVAL`], at `debug` otherwise. Writes
+    /// can alternate between fitting and not, so a success does not re-arm it.
+    pub(crate) fn report_upsert_refusal(&self, reason: &str) {
+        self.counters
+            .upserts_refused
+            .fetch_add(1, Ordering::Relaxed);
+        let message = format!(
+            "Dataset '{}' (cayenne): its primary-key index could not check a write for existing keys because of memory ({reason}), so the write used the primary-key cache instead. Writes may slow down, and rows that replace nothing may add delete records. Raise `runtime.query.memory_limit`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            self.table_name
+        );
+        let warn = {
+            let mut warned = self.upsert_refusal_warned.lock();
+            let due = warned.is_none_or(|at| at.elapsed() >= UPSERT_REFUSAL_WARN_INTERVAL);
+            if due {
+                *warned = Some(Instant::now());
+            }
+            due
+        };
+        if warn {
+            tracing::warn!(table = %self.table_name, "{message}");
+        } else {
+            tracing::debug!(table = %self.table_name, "{message}");
+        }
+    }
+
     /// Reports that the pool refused a run, once until runs fit again.
     fn report_refusal(&self) {
+        self.memory_refused.lock().runs = Some(Instant::now());
         self.counters
             .builds_unpublished
             .fetch_add(1, Ordering::Relaxed);
@@ -2127,11 +2217,15 @@ impl LookupIndexState {
     /// runs' files are then marked seen (a read-back of visible files).
     /// Without it the runs are for a write that is about to become visible.
     /// The runs are dropped, leaving their files uncovered, when the pool
-    /// cannot fit them. Returns whether they were published.
+    /// cannot fit them; `replaces` says that they are a rewrite's, whose replaced
+    /// files the index covers until it is visible. Returns whether they were
+    /// published.
     fn publish_runs(
         self: &Arc<Self>,
         runs: Vec<IndexRun>,
         live: Option<&HashSet<&str>>,
+        replaces: bool,
+        held: Option<IndexBuildReservation>,
         remember: impl FnOnce(Vec<WriteLookupRun>),
     ) -> bool {
         if runs.is_empty() {
@@ -2139,7 +2233,7 @@ impl LookupIndexState {
         }
         let rows = runs.first().map_or(0, IndexRun::len);
         let files = runs.first().map_or(0, |run| run.files().len());
-        let added: usize = runs.iter().map(IndexRun::heap_bytes).sum();
+        let added: usize = runs.iter().map(IndexRun::published_heap_bytes).sum();
         // The runs' keys go into each key's filter before `publish_lock` is
         // taken: a compaction's run covers millions of keys, and inserting them
         // under the lock held every other write's publication, and every scan
@@ -2154,7 +2248,14 @@ impl LookupIndexState {
         let mut writes = Vec::new();
         {
             let publishing = self.publish_lock.lock();
-            if !self.charge(self.run_bytes().saturating_add(added)) {
+            let bytes = self.run_bytes().saturating_add(added);
+            drop(held);
+            let fits = if replaces {
+                self.charge_overlapping(bytes)
+            } else {
+                self.charge(bytes)
+            };
+            if !fits {
                 drop(publishing);
                 self.report_refusal();
                 return false;
@@ -2181,7 +2282,7 @@ impl LookupIndexState {
             // A run over files that already left the set was dropped, as is a
             // run built under a key's previous encoding, so charge what is
             // actually held.
-            self.charge(self.run_bytes());
+            self.charge_held();
             self.repin();
         }
         self.refusal.reset();
@@ -2239,7 +2340,7 @@ impl LookupIndexState {
             {
                 let _publishing = state.publish_lock.lock();
                 // A merge only drops rows, so the charge shrinks or stays.
-                state.charge(state.run_bytes());
+                state.charge_held();
                 state.repin();
             }
             state.merging.store(false, Ordering::Release);
@@ -2284,7 +2385,7 @@ impl LookupIndexState {
             };
         }
         if changed {
-            self.charge(self.run_bytes());
+            self.charge_held();
             self.repin();
         }
         drop(publishing);
@@ -2436,15 +2537,16 @@ impl LookupIndexState {
                 );
             }
         };
-        self.publish_runs(runs, None, remembered);
-        observer.reservation.lock().free();
+        let held = held_until_published(&runs, observer.reservation.lock().take());
+        self.publish_runs(runs, None, replaces, Some(held), remembered);
     }
 
-    /// Keep the working memory reserved through sorting and publication.
+    /// Keep the working memory reserved through sorting, and the runs through
+    /// publication.
     fn finish_in_background(
         self: &Arc<Self>,
         builders: Vec<RunBuilder>,
-        reservation: MemoryReservation,
+        reservation: IndexBuildReservation,
     ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -2455,7 +2557,8 @@ impl LookupIndexState {
             let finishing = Instant::now();
             match finish_runs(builders).await {
                 Ok(runs) => {
-                    state.publish_runs(runs, None, |_| {});
+                    let held = held_until_published(&runs, reservation);
+                    state.publish_runs(runs, None, false, Some(held), |_| {});
                 }
                 Err(cause) => state.write_unindexed(&cause),
             }
@@ -2465,7 +2568,6 @@ impl LookupIndexState {
                 finish_ms = finishing.elapsed().as_millis(),
                 "Built a large write's secondary index runs in the background"
             );
-            drop(reservation);
         });
     }
 
@@ -2500,7 +2602,7 @@ impl LookupIndexState {
         for shape in self.shapes.load().iter() {
             shape.index.publish(Vec::new(), files);
         }
-        self.charge(self.run_bytes());
+        self.charge_held();
         self.repin();
     }
 
@@ -2531,16 +2633,13 @@ impl LookupIndexState {
         for group in &indexed {
             for WriteLookupRun { key, run } in &group.runs {
                 let trim = !run.files().iter().all(|name| names.contains(name.as_ref()));
-                let scratch = self.build_reservation();
+                let mut scratch = self.build_reservation();
                 let run_bytes = run.heap_bytes();
-                if scratch
-                    .try_resize(if trim {
-                        run_bytes.saturating_mul(4)
-                    } else {
-                        run_bytes.saturating_add(64)
-                    })
-                    .is_err()
-                {
+                if !scratch.try_resize(if trim {
+                    run_bytes.saturating_mul(4)
+                } else {
+                    run_bytes.saturating_add(64)
+                }) {
                     // The run is still useful to this writer. With no
                     // same-record registration, background sync can save it
                     // after the data commit releases its files.
@@ -2650,14 +2749,16 @@ impl LookupIndexState {
         self.counters.builds_started.fetch_add(1, Ordering::Relaxed);
         Some(BuildClaim {
             state: Arc::clone(self),
+            claimed: now,
             started: now,
             settled: false,
         })
     }
 
     /// Working memory for one build, reserved against the query pool.
-    fn build_reservation(&self) -> MemoryReservation {
-        MemoryConsumer::new(format!("cayenne_index_build:{}", self.table_name)).register(&self.pool)
+    fn build_reservation(&self) -> IndexBuildReservation {
+        self.account
+            .index_build_reservation(&self.table_name, &self.pool)
     }
 
     /// The index of the key these filters fully pin, if any. `values_for`
@@ -2936,7 +3037,7 @@ struct ObserverShared {
     /// One builder per key; `None` once taken, or dropped on a failure.
     builders: Mutex<Option<Vec<RunBuilder>>>,
     /// The builders' working memory.
-    reservation: Mutex<MemoryReservation>,
+    reservation: Mutex<IndexBuildReservation>,
     /// The first failure. The observer cannot return an error, and a run
     /// missing rows must never be published, so it is recorded and checked
     /// before publication.
@@ -3020,7 +3121,7 @@ impl ObserverShared {
         );
         if let Err(cause) = indexed {
             self.fail(ObserverFailure::Failed(cause));
-        } else if self.reservation.lock().try_resize(bytes).is_err() {
+        } else if !self.reservation.lock().try_resize(bytes) {
             self.fail(ObserverFailure::Refused);
         }
     }
@@ -4041,8 +4142,12 @@ impl PersistedRuns {
                 .ok_or(PersistedReadError::BudgetRefused)
         };
         let mut reservation = account
-            .try_reserve_lookup_index(reserved_bytes(registered_size)?)
+            .try_reserve_lookup_index(0)
             .ok_or(PersistedReadError::BudgetRefused)?;
+        // Download and decode memory is temporary, so only the pool bounds it.
+        if !reservation.try_resize_with_scratch(0, reserved_bytes(registered_size)?) {
+            return Err(PersistedReadError::BudgetRefused);
+        }
         let split_fetch = registered_size >= RUN_RANGE_BYTES * PARALLEL_RUN_RANGES as u64;
         let (result, size_bytes) = if split_fetch {
             let meta = store.head(path).await.map_err(PersistedReadError::store)?;
@@ -4058,7 +4163,7 @@ impl PersistedRuns {
         let size = usize::try_from(size_bytes).map_err(|_| PersistedReadError::BudgetRefused)?;
         // A collected buffer can coexist with the current stream chunk
         // or the ranged parts. Validate the actual object's size too.
-        if !reservation.try_resize(reserved_bytes(size_bytes)?) {
+        if !reservation.try_resize_with_scratch(0, reserved_bytes(size_bytes)?) {
             return Err(PersistedReadError::BudgetRefused);
         }
         let body = match result.map(|result| result.payload) {
@@ -4161,7 +4266,7 @@ impl PersistedRuns {
                 .capacity()
                 .checked_add(decoded)
                 .ok_or(PersistedReadError::BudgetRefused)?;
-            if !reservation.try_resize(peak) {
+            if !reservation.try_resize_with_scratch(0, peak) {
                 return Err(PersistedReadError::BudgetRefused);
             }
             let run = IndexRun::from_bytes(&bytes)
@@ -4173,7 +4278,10 @@ impl PersistedRuns {
                 .publication_memory_bound()
                 .map_err(|error| PersistedReadError::unreadable(error.to_string()))?;
             debug_assert!(publish <= decoded, "publication fits decode headroom");
-            reservation.try_resize(publish);
+            let resident = run.published_heap_bytes();
+            if !reservation.try_resize_with_scratch(resident, publish.saturating_sub(resident)) {
+                return Err(PersistedReadError::BudgetRefused);
+            }
             Ok((run, size_bytes, reservation))
         })
         .await
@@ -4403,7 +4511,10 @@ const DESCRIBE_FIRST_READ: u64 = 64 * 1024;
 
 /// Keeps serialization memory charged through background encoding and until
 /// the last reference to the upload payload is released.
-fn charge_encoded_run(bytes: Vec<u8>, scratch: MemoryReservation) -> Bytes {
+///
+/// They are charged to the pool alone, not to the builds' share of it: how long an
+/// upload holds its payload is up to the store.
+fn charge_encoded_run(bytes: Vec<u8>, scratch: IndexBuildReservation) -> Bytes {
     struct EncodedRun {
         bytes: Vec<u8>,
         _scratch: MemoryReservation,
@@ -4415,6 +4526,7 @@ fn charge_encoded_run(bytes: Vec<u8>, scratch: MemoryReservation) -> Bytes {
         }
     }
 
+    let scratch = scratch.into_pool_reservation();
     scratch.shrink(scratch.size().saturating_sub(bytes.capacity()));
     Bytes::from_owner(EncodedRun {
         bytes,
@@ -4455,7 +4567,7 @@ fn rebuilt_index_message(table_name: &str, labels: &[String]) -> String {
 /// What the warning says when the memory pool refuses to fit an index.
 fn refused_build_message(table_name: &str) -> String {
     format!(
-        "Dataset '{table_name}' (cayenne): its secondary index was not built because the query memory pool cannot fit it now, so lookups on it scan until a later attempt fits. Raise `runtime.query.memory_limit` or remove the entry from `indexes`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "Dataset '{table_name}' (cayenne): its secondary index was not built because it does not fit the query memory pool now, of which all secondary indexes together may hold half, so lookups on it scan until a later attempt fits. Raise `runtime.query.memory_limit` or remove the entry from `indexes`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -4466,13 +4578,25 @@ fn refused_build_message(table_name: &str) -> String {
 /// can never leave the table unindexed.
 pub(crate) struct BuildClaim {
     state: Arc<LookupIndexState>,
+    claimed: Instant,
+    /// `claimed`, later by any wait for the build's turn.
     started: Instant,
     settled: bool,
 }
 
 impl BuildClaim {
-    /// Ends a build that published its runs, or found nothing to index.
+    /// Ends a build that covered every file it was given.
     fn published(mut self) {
+        {
+            let mut refused = self.state.memory_refused.lock();
+            // A refusal since then is of a file this build may not have seen.
+            refused.runs = refused.runs.filter(|at| *at > self.claimed);
+        }
+        self.finish(true);
+    }
+
+    /// Ends a build that found nothing to index.
+    fn found_nothing(mut self) {
         self.finish(true);
     }
 
@@ -4509,19 +4633,30 @@ impl Drop for BuildClaim {
     }
 }
 
+/// `reservation`, a build's working memory, cut down to the bytes of the `runs` it
+/// finished, which it holds until they are published.
+fn held_until_published(
+    runs: &[IndexRun],
+    mut reservation: IndexBuildReservation,
+) -> IndexBuildReservation {
+    reservation.shrink_to(runs.iter().map(IndexRun::heap_bytes).sum());
+    reservation
+}
+
 /// Lists the files a reader can see now, for a build to publish against.
 /// `None` when they cannot be listed.
 pub(crate) type ListLive =
-    Box<dyn FnOnce() -> futures::future::BoxFuture<'static, Option<Vec<String>>> + Send>;
+    Box<dyn Fn() -> futures::future::BoxFuture<'static, Option<Vec<String>>> + Send + Sync>;
 
 /// Indexes `files` — the current snapshot's files no run covers — in the
-/// background by reading them back, and publishes the runs against the file
-/// set `list_live` reports once they are built, so a file that left the set
+/// background by reading them back, in groups whose working memory fits (see
+/// [`read_back`]), and publishes each group's runs against the file set
+/// `list_live` reports once they are built, so a file that left the set
 /// meanwhile is never covered. Failures leave those files read in full
 /// until the schedule allows another attempt. The returned handle finishes once
 /// the build has published or given up.
 pub(crate) fn spawn_build(
-    claim: BuildClaim,
+    mut claim: BuildClaim,
     store: Arc<dyn ObjectStore>,
     files: Vec<IndexedFile>,
     list_live: ListLive,
@@ -4530,51 +4665,111 @@ pub(crate) fn spawn_build(
         let state = Arc::clone(&claim.state);
         let table = state.table_name.clone();
         if files.is_empty() {
-            claim.published();
+            claim.found_nothing();
             return;
         }
         tracing::debug!(table = %table, files = files.len(), "Indexing files no secondary index run covers");
         let first_failure = state.schedule.lock().unpublished == 0;
-        let built = match read_back(&state, &store, &files).await {
-            Ok(Some(builders)) => finish_runs(builders).await.map(Some),
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
-        };
-        match built {
-            Ok(Some(runs)) => {
-                let Some(live) = list_live().await else {
+        let mut rest = files.as_slice();
+        let mut refused = false;
+        let mut alone = true;
+        while !rest.is_empty() {
+            let waiting = Instant::now();
+            let turn = if alone {
+                state.account.background_build_turn().await
+            } else {
+                None
+            };
+            // One wait is enough for a build that found the turn held throughout.
+            alone = turn.is_some();
+            // Only work counts toward the pause before the next build.
+            claim.started += waiting.elapsed();
+            let built =
+                match read_back(&state, &store, rest, state.account.background_build_bytes()).await
+                {
+                    Ok(Some(group)) => {
+                        rest = &rest[group.files..];
+                        finish_runs(group.builders).await.map(|runs| {
+                            let held = held_until_published(&runs, group.reservation);
+                            Some((runs, held))
+                        })
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                };
+            drop(turn);
+            match built {
+                Ok(Some((runs, held))) => {
+                    let Some(live) = list_live().await else {
+                        claim.unpublished();
+                        return;
+                    };
+                    let live: HashSet<&str> = live.iter().map(|path| file_name(path)).collect();
+                    if !state.publish_runs(runs, Some(&live), false, Some(held), |_| {}) {
+                        // `publish_runs` reported the pool's refusal, which counts it.
+                        // The indexes' share is used up, so reading back more files
+                        // would only repeat it.
+                        claim.refused();
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    // Nothing fits the next file, but smaller ones after it may.
+                    if !refused {
+                        state.report_refusal();
+                    }
+                    refused = true;
+                    rest = &rest[1..];
+                }
+                Err(error) => {
+                    if first_failure {
+                        tracing::warn!(
+                            table = %table,
+                            "Dataset '{table}' (cayenne): failed to build its secondary index, so lookups read its unindexed files in full until a later attempt succeeds. Cause: {error}"
+                        );
+                    } else {
+                        tracing::debug!(table = %table, %error, "Secondary index build failed again");
+                    }
                     claim.unpublished();
                     return;
-                };
-                let live: HashSet<&str> = live.iter().map(|path| file_name(path)).collect();
-                if state.publish_runs(runs, Some(&live), |_| {}) {
-                    claim.published();
-                } else {
-                    // `publish_runs` reported the pool's refusal, which counts it.
-                    claim.refused();
                 }
             }
-            Ok(None) => {
-                state.report_refusal();
-                claim.refused();
-            }
-            Err(error) => {
-                if first_failure {
-                    tracing::warn!(
-                        table = %table,
-                        "Dataset '{table}' (cayenne): failed to build its secondary index, so lookups read its unindexed files in full until a later attempt succeeds. Cause: {error}"
-                    );
-                } else {
-                    tracing::debug!(table = %table, %error, "Secondary index build failed again");
-                }
-                claim.unpublished();
-            }
+        }
+        if refused {
+            claim.refused();
+        } else {
+            claim.published();
         }
     })
 }
 
-/// One run builder per key over `files`, read back from the finished files.
-/// `None` when the pool refuses the builders' working memory.
+/// The first files of a list, read back into one run builder per key.
+struct ReadBack {
+    builders: Vec<RunBuilder>,
+    /// How many files from the start of the list the builders cover.
+    files: usize,
+    /// The builders' working memory, enough to finish them too.
+    reservation: IndexBuildReservation,
+}
+
+/// How reading back a group of files ended.
+enum Reading {
+    Done(ReadBack),
+    /// Memory was refused while the file at this place in the list was read.
+    RefusedAt(usize),
+}
+
+/// Working memory for each row of a key: a builder's 16-byte entry, and as much
+/// again to finish the run.
+const BUILD_BYTES_PER_ROW: usize = 32;
+
+/// Working memory a builder can hold past its rows' entries: the unused part of
+/// the last chunk of entries it allocated, and as much again to finish the run.
+const BUILD_BYTES_SPARE: usize = 2 << 20;
+
+/// One run builder per key over as many of `files`, from the first, as working
+/// memory allows without a further file taking it past `group_bytes`. `None` when
+/// the pool refuses even the first file's.
 ///
 /// Every position comes from Vortex's `row_idx()` rather than from counting the
 /// rows a scan returns, so this build shares no assumption about row order with
@@ -4584,24 +4779,39 @@ async fn read_back(
     state: &Arc<LookupIndexState>,
     store: &Arc<dyn ObjectStore>,
     files: &[IndexedFile],
-) -> Result<Option<Vec<RunBuilder>>, String> {
+    group_bytes: usize,
+) -> Result<Option<ReadBack>, String> {
     let (state, store, files) = (Arc::clone(state), Arc::clone(store), files.to_vec());
     let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || runtime.block_on(read_back_files(&state, &store, &files)))
-        .await
-        .map_err(|e| format!("index build task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            let mut files = files.as_slice();
+            loop {
+                match read_back_files(&state, &store, files, group_bytes).await? {
+                    Reading::Done(group) => return Ok(Some(group)),
+                    Reading::RefusedAt(0) => return Ok(None),
+                    // A file took more than its rows suggested, and its rows are
+                    // among those before it: read those files again without it.
+                    Reading::RefusedAt(read) => files = &files[..read],
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("index build task failed: {e}"))?
 }
 
 async fn read_back_files(
     state: &LookupIndexState,
     store: &Arc<dyn ObjectStore>,
     files: &[IndexedFile],
-) -> Result<Option<Vec<RunBuilder>>, String> {
+    group_bytes: usize,
+) -> Result<Reading, String> {
     use vortex::expr::{get_item, pack, root};
 
     let shapes = state.shapes.load_full();
     let mut builders: Vec<RunBuilder> = shapes.iter().map(|shape| shape.run_builder()).collect();
-    let reservation = state.build_reservation();
+    let mut reservation = state.build_reservation();
     // Every key column of every key, read once per file.
     let mut columns: Vec<&KeyColumn> = Vec::new();
     for shape in shapes.iter() {
@@ -4631,17 +4841,43 @@ async fn read_back_files(
         Nullability::NonNullable,
     );
 
-    for file in files {
+    let working_bytes = |builders: &[RunBuilder]| {
+        builders
+            .iter()
+            .map(RunBuilder::heap_bytes)
+            .sum::<usize>()
+            .saturating_mul(2)
+    };
+    for (read, file) in files.iter().enumerate() {
         let name = file_name(&file.path);
-        // Covered even when it holds no row, or only NULL keys.
-        for builder in &mut builders {
-            builder.add_file(name).map_err(|e| e.to_string())?;
-        }
         let vxf = session
             .open_options()
             .open_object_store(store, object_store::path::Path::from(file.path.as_str()))
             .await
             .map_err(|e| format!("open {}: {e}", file.path))?;
+        // End the group before a file it has no memory for: the files read so far
+        // are worth publishing. The first file is read as far as memory allows,
+        // since its rows with a NULL key take none.
+        let mut reserved = 0;
+        if read > 0 {
+            let rows = usize::try_from(vxf.row_count()).unwrap_or(usize::MAX);
+            let file_bytes = rows
+                .saturating_mul(BUILD_BYTES_PER_ROW)
+                .saturating_add(BUILD_BYTES_SPARE)
+                .saturating_mul(builders.len());
+            reserved = working_bytes(&builders).saturating_add(file_bytes);
+            if reserved > group_bytes || !reservation.try_resize(reserved) {
+                return Ok(Reading::Done(ReadBack {
+                    builders,
+                    files: read,
+                    reservation,
+                }));
+            }
+        }
+        // Covered even when it holds no row, or only NULL keys.
+        for builder in &mut builders {
+            builder.add_file(name).map_err(|e| e.to_string())?;
+        }
         let file_projection = projection
             .bind(vxf.dtype())
             .map_err(|e| format!("bind projection {}: {e}", file.path))?;
@@ -4676,17 +4912,16 @@ async fn read_back_files(
                     .add_batch_at(name, positions.values(), &key_columns)
                     .map_err(|e| e.to_string())?;
             }
-            let bytes = builders
-                .iter()
-                .map(RunBuilder::heap_bytes)
-                .sum::<usize>()
-                .saturating_mul(2);
-            if reservation.try_resize(bytes).is_err() {
-                return Ok(None);
+            if !reservation.try_resize(working_bytes(&builders).max(reserved)) {
+                return Ok(Reading::RefusedAt(read));
             }
         }
     }
-    Ok(Some(builders))
+    Ok(Reading::Done(ReadBack {
+        builders,
+        files: files.len(),
+        reservation,
+    }))
 }
 
 /// A diff of the published runs against a read-back of the files they cover.
@@ -4806,10 +5041,19 @@ pub(crate) async fn verify_against_read_back(
 ) -> Result<LookupIndexVerification, String> {
     let (covered, uncovered): (Vec<IndexedFile>, Vec<IndexedFile>) =
         files.into_iter().partition(|file| view.covers(&file.path));
-    let builders = read_back(state, store, &covered)
-        .await?
-        .ok_or_else(|| "the memory pool refused the read-back build".to_string())?;
-    let read = finish_runs(builders).await?;
+    // In groups, as a background build reads them, so that a table larger than the
+    // builds' share of the pool can be verified too.
+    let mut read: Vec<Vec<Arc<IndexRun>>> = vec![Vec::new(); view.shapes.len()];
+    let mut rest = covered.as_slice();
+    while !rest.is_empty() {
+        let group = read_back(state, store, rest, state.account.background_build_bytes())
+            .await?
+            .ok_or_else(|| "the memory pool refused the read-back build".to_string())?;
+        rest = &rest[group.files..];
+        for (runs, run) in read.iter_mut().zip(finish_runs(group.builders).await?) {
+            runs.push(Arc::new(run));
+        }
+    }
     // Decoding every entry of both is CPU work, like building them.
     tokio::task::spawn_blocking(move || {
         let names: HashSet<&str> = covered.iter().map(|file| file_name(&file.path)).collect();
@@ -4825,7 +5069,7 @@ pub(crate) async fn verify_against_read_back(
                 .runs_per_shape
                 .push(runs.iter().map(|run| run.file_name()).collect());
             let published = entries_of(&runs, &names);
-            let read = entries_of(&[Arc::new(read)], &names);
+            let read = entries_of(&read, &names);
             diff_entries(&key.label, &published, &read, &mut report);
         }
         report
@@ -4838,7 +5082,9 @@ pub(crate) async fn verify_against_read_back(
 mod tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, UnboundedMemoryPool,
+    };
 
     fn unbounded_pool() -> Arc<dyn MemoryPool> {
         Arc::new(UnboundedMemoryPool::default())
