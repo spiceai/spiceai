@@ -42,6 +42,14 @@ pub struct DynamodbStreamProducer {
     pub metrics_collector: Arc<MetricsCollector>,
 }
 
+/// One poll of every active shard: the records `GetRecords` returned, and the
+/// in-memory shard positions after that poll.
+///
+/// `checkpoint` is the poll position, not an applied position. `GetRecords`
+/// advances each shard iterator before this batch is converted or committed. A
+/// later empty poll still carries that advanced checkpoint. A consumer that
+/// fails to convert these records must not persist a later batch's checkpoint,
+/// or the failed records are skipped on restart.
 pub struct DynamoDBStreamBatch {
     pub records: Vec<Record>,
     pub checkpoint: Checkpoint,
@@ -167,7 +175,9 @@ impl DynamodbStreamProducer {
                     .fetch_add(1, Ordering::Relaxed);
             }
 
-            // Send batch even if it's empty
+            // Send even an empty batch: it still carries the last poll's
+            // checkpoint. Converting and committing that checkpoint is the
+            // consumer's decision — this producer cannot rewind `GetRecords`.
             if self.sender.send(batch).await.is_err() {
                 return;
             }

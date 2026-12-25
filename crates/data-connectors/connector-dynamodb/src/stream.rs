@@ -30,6 +30,7 @@ use data_components::schema_projection::SchemaProjection;
 use datafusion::error::DataFusionError;
 use dynamodb_streams::DynamoDBStreamBatch;
 use dynamodb_streams::checkpoint::Checkpoint;
+use futures::{Stream, StreamExt};
 use snafu::prelude::*;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -100,6 +101,25 @@ impl From<StreamError> for data_components::cdc::StreamError {
             source: Box::new(e),
         }
     }
+}
+
+/// Ends the stream after the first `Err`.
+///
+/// `DynamoDB` Streams advances its in-memory shard iterator when `GetRecords`
+/// returns, and a later empty poll still carries that advanced checkpoint. After
+/// a conversion failure the mapped stream must not yield that later batch, or
+/// applying it would persist the skip.
+pub(crate) fn fuse_after_error<S, T, E>(stream: S) -> impl Stream<Item = Result<T, E>>
+where
+    S: Stream<Item = Result<T, E>>,
+{
+    stream.scan(false, |failed, item| {
+        if *failed {
+            return futures::future::ready(None);
+        }
+        *failed = item.is_err();
+        futures::future::ready(Some(item))
+    })
 }
 
 /// Converts a scan `RecordBatch` into an `op="c"` (insert) change batch for the
@@ -485,6 +505,167 @@ mod tests {
                 nullable: true,
             });
             SchemaProjection::new(columns, &[]).expect("valid projection")
+        }
+
+        fn int64_qty_schema() -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new("qty", DataType::Int64, true),
+            ]))
+        }
+
+        fn insert_with_qty(id: &str, qty: &str) -> Record {
+            let mut new_image = HashMap::new();
+            new_image.insert("id".to_string(), StreamsAttributeValue::S(id.to_string()));
+            new_image.insert("qty".to_string(), StreamsAttributeValue::N(qty.to_string()));
+            create_test_record(OperationType::Insert, Some(new_image), None)
+        }
+
+        fn assert_number_does_not_fit(err: &StreamError, column: &str, value: &str) {
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("'{column}'"))
+                    && msg.contains(value)
+                    && msg.contains("Int64"),
+                "conversion error must name the attribute, value, and column type, got {msg}"
+            );
+        }
+
+        #[test]
+        fn process_batch_fitting_int64_number_succeeds() {
+            let table_schema = int64_qty_schema();
+            let primary_keys = vec!["id".to_string()];
+            let (change_batch, _, _) = process_batch(
+                create_stream_result(vec![insert_with_qty("1", "7")]),
+                &table_schema,
+                &primary_keys,
+                None,
+                TIME_FORMAT,
+                None,
+            )
+            .expect("an integer that fits Int64 must convert");
+            assert_eq!(change_batch.record.num_rows(), 1);
+            assert!(matches!(change_batch.op(0), ChangeOperation::Create));
+        }
+
+        #[test]
+        fn process_batch_fractional_number_in_int64_column_is_an_error() {
+            let table_schema = int64_qty_schema();
+            let primary_keys = vec!["id".to_string()];
+            let err = process_batch(
+                create_stream_result(vec![insert_with_qty("1", "12.345")]),
+                &table_schema,
+                &primary_keys,
+                None,
+                TIME_FORMAT,
+                None,
+            )
+            .expect_err("12.345 does not fit Int64");
+            assert_number_does_not_fit(&err, "qty", "12.345");
+        }
+
+        #[test]
+        fn process_batch_does_not_emit_rows_when_a_later_record_does_not_fit() {
+            let table_schema = int64_qty_schema();
+            let primary_keys = vec!["id".to_string()];
+            let err = process_batch(
+                create_stream_result(vec![
+                    insert_with_qty("1", "1"),
+                    insert_with_qty("2", "12.345"),
+                    insert_with_qty("3", "3"),
+                ]),
+                &table_schema,
+                &primary_keys,
+                None,
+                TIME_FORMAT,
+                None,
+            )
+            .expect_err("a page with one non-fitting number must fail as a whole");
+            assert_number_does_not_fit(&err, "qty", "12.345");
+        }
+
+        #[test]
+        fn process_batch_modify_fractional_number_is_an_error() {
+            let mut new_image = HashMap::new();
+            new_image.insert("id".to_string(), StreamsAttributeValue::S("1".to_string()));
+            new_image.insert(
+                "qty".to_string(),
+                StreamsAttributeValue::N("12.345".to_string()),
+            );
+            let table_schema = int64_qty_schema();
+            let primary_keys = vec!["id".to_string()];
+            let err = process_batch(
+                create_stream_result(vec![create_test_record(
+                    OperationType::Modify,
+                    Some(new_image),
+                    None,
+                )]),
+                &table_schema,
+                &primary_keys,
+                None,
+                TIME_FORMAT,
+                None,
+            )
+            .expect_err("MODIFY new_image 12.345 does not fit Int64");
+            assert_number_does_not_fit(&err, "qty", "12.345");
+        }
+
+        #[test]
+        fn process_batch_number_set_member_that_does_not_fit_is_an_error() {
+            let table_schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, true),
+                Field::new(
+                    "qty",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                    true,
+                ),
+            ]));
+            let mut new_image = HashMap::new();
+            new_image.insert("id".to_string(), StreamsAttributeValue::S("1".to_string()));
+            new_image.insert(
+                "qty".to_string(),
+                StreamsAttributeValue::Ns(vec!["1".to_string(), "2.5".to_string()]),
+            );
+            let primary_keys = vec!["id".to_string()];
+            let err = process_batch(
+                create_stream_result(vec![create_test_record(
+                    OperationType::Insert,
+                    Some(new_image),
+                    None,
+                )]),
+                &table_schema,
+                &primary_keys,
+                None,
+                TIME_FORMAT,
+                None,
+            )
+            .expect_err("2.5 in an Int64 number set does not fit");
+            assert_number_does_not_fit(&err, "qty", "2.5");
+        }
+
+        #[test]
+        fn process_batch_remove_key_that_does_not_fit_is_an_error() {
+            let table_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+            let mut keys = HashMap::new();
+            keys.insert(
+                "id".to_string(),
+                StreamsAttributeValue::N("12.345".to_string()),
+            );
+            let primary_keys = vec!["id".to_string()];
+            let err = process_batch(
+                create_stream_result(vec![create_test_record(
+                    OperationType::Remove,
+                    None,
+                    Some(keys),
+                )]),
+                &table_schema,
+                &primary_keys,
+                None,
+                TIME_FORMAT,
+                None,
+            )
+            .expect_err("REMOVE key 12.345 does not fit Int64");
+            assert_number_does_not_fit(&err, "id", "12.345");
         }
 
         #[test]
@@ -1757,5 +1938,37 @@ mod tests {
             let result = streams_to_dynamodb_item(item);
             assert!(result.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn fuse_after_error_ends_the_stream_after_the_first_err() {
+        use futures::StreamExt as _;
+
+        let items = [
+            Ok(1_i32),
+            Ok(2),
+            Err("conversion failed"),
+            Ok(3),
+            Err("later"),
+        ];
+        let out: Vec<_> = super::fuse_after_error(futures::stream::iter(items))
+            .collect()
+            .await;
+        assert_eq!(
+            out,
+            vec![Ok(1), Ok(2), Err("conversion failed")],
+            "items after the first error must not be yielded"
+        );
+    }
+
+    #[tokio::test]
+    async fn fuse_after_error_yields_all_ok_items() {
+        use futures::StreamExt as _;
+
+        let items: [Result<i32, &str>; 3] = [Ok(1), Ok(2), Ok(3)];
+        let out: Vec<_> = super::fuse_after_error(futures::stream::iter(items))
+            .collect()
+            .await;
+        assert_eq!(out, vec![Ok(1), Ok(2), Ok(3)]);
     }
 }

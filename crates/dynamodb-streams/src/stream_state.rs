@@ -680,6 +680,47 @@ mod tests {
             assert_eq!(active_shard.iterator, "new-iter");
         }
 
+        /// After a records poll advances `last_checkpoint`, an empty poll still
+        /// reports that advanced checkpoint. A consumer that failed to convert
+        /// the records must not persist the empty poll's checkpoint.
+        #[test]
+        fn empty_poll_after_records_reports_the_records_checkpoint() {
+            let mut state = StreamState::new("arn:aws:stream:test".to_string());
+            state.active.insert(
+                "shard-1".to_string(),
+                ActiveShard {
+                    shard_id: "shard-1".to_string(),
+                    parent_shard_id: None,
+                    iterator: "iter-1".to_string(),
+                    last_checkpoint: ShardCheckpoint {
+                        sequence_number: "100".to_string(),
+                        parent_id: None,
+                        updated_at: SystemTime::now(),
+                        position: CheckpointPosition::After,
+                    },
+                    current_watermark: None,
+                },
+            );
+
+            let records = state
+                .handle_poll_result(
+                    "shard-1",
+                    Some("iter-2".to_string()),
+                    vec![create_record("200")],
+                )
+                .expect("records poll");
+            assert_eq!(records.last_checkpoint.sequence_number, "200");
+
+            let empty = state
+                .handle_poll_result("shard-1", Some("iter-3".to_string()), vec![])
+                .expect("empty poll");
+            assert!(matches!(empty.outcome, PollOutcome::Empty));
+            assert_eq!(
+                empty.last_checkpoint.sequence_number, "200",
+                "an empty poll must not rewind the records poll's checkpoint, so applying it would skip those records"
+            );
+        }
+
         #[test]
         fn test_handle_poll_result_removes_exhausted_shard() {
             let mut state = StreamState::new("arn:aws:stream:test".to_string());
