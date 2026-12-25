@@ -1654,3 +1654,46 @@ async fn a_scan_of_a_table_with_no_rows_returns_no_rows() {
         (0, 0)
     );
 }
+
+/// An overwrite with no rows writes no file, so its new snapshot is neither in
+/// the state nor in this process's record of what it wrote while it resolves
+/// repeated keys: it still commits, and leaves the table with no rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_overwrite_of_a_keyed_table_commits_and_leaves_no_rows() {
+    let (provider, _, _) = create_in("empty_keyed_overwrite", Keys::Keyed).await;
+    upsert_write(&provider, 0).await;
+    assert_eq!(
+        count_and_sum(&provider)
+            .await
+            .expect("scan before the overwrite"),
+        (
+            ROWS_PER_WRITE,
+            write_rows(0)
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64")
+                .iter()
+                .map(|v| v.expect("not null") % 1000)
+                .sum::<i64>()
+        ),
+        "precondition: the write is readable"
+    );
+    let ctx = SessionContext::new();
+    let source =
+        datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![]], schema(), None)
+            .expect("empty overwrite source");
+    let plan = provider
+        .insert_into(&ctx.state(), source, InsertOp::Overwrite)
+        .await
+        .expect("overwrite plan");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("the empty overwrite commits");
+    assert_eq!(
+        count_and_sum(&provider)
+            .await
+            .expect("scan after the overwrite"),
+        (0, 0)
+    );
+}
