@@ -118,6 +118,23 @@ steps:
   - corpus: corpus/duckdb-connector-binary.sql
   - corpus: corpus/duckdb-connector-json.sql
   - corpus: corpus/duckdb-connector-regexp.sql
+  # DuckDB does not run the outer filter here, so each subquery is scanned on its own. The scan
+  # reads only the columns that the subquery uses, not every column of the table.
+  - query: SELECT id FROM diff_items WHERE price > (SELECT avg(price) FROM diff_items) ORDER BY id
+  - explain: SELECT id FROM diff_items WHERE price > (SELECT avg(price) FROM diff_items)
+    contains: [VirtualExecutionPlan]
+    omits: [score]
+    only: federated
+  - query: >-
+      SELECT region FROM diff_regions WHERE grp IN
+        (SELECT grp FROM diff_items WHERE length(arrow_typeof(id)) > 3) ORDER BY region
+    oracle-sql: SELECT region FROM diff_regions WHERE grp IN (SELECT grp FROM diff_items) ORDER BY region
+  - explain: >-
+      SELECT region FROM diff_regions WHERE grp IN
+        (SELECT grp FROM diff_items WHERE length(arrow_typeof(id)) > 3)
+    contains: [VirtualExecutionPlan]
+    omits: [score]
+    only: federated
   # The kernel's non-finite contract (#13787) is NULL. The CLI's raw
   # array_inner_product returns infinity/NaN, so this uses that explicit
   # contract rather than treating DuckDB's non-finite answers as the oracle.
