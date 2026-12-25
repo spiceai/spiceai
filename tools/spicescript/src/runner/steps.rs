@@ -539,9 +539,14 @@ async fn run_step(
                 .filter(|&n| instance.executors[n].is_paused())
                 .collect();
             ensure!(!paused.is_empty(), "no executor is paused");
+            // Every paused executor gets its resume, even after one fails.
+            let mut failed = Vec::new();
             for &n in &paused {
-                instance.executors[n].resume().await?;
+                if let Err(e) = instance.executors[n].resume().await {
+                    failed.push(format!("executor {n}: {e:#}"));
+                }
             }
+            ensure!(failed.is_empty(), "{}", failed.join("; "));
             return Ok(format!(
                 " executors {paused:?} ({:.1}s)",
                 started.elapsed().as_secs_f64()

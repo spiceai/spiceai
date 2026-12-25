@@ -895,8 +895,9 @@ impl Spiced {
     /// not exit within `timeout` (it is then killed) or exits unsuccessfully,
     /// since either is a shutdown that was not graceful.
     pub async fn stop(&mut self, timeout: Duration) -> Result<()> {
-        // A paused `spiced` could not act on SIGTERM.
-        self.resume_if_paused().await?;
+        // A paused `spiced` could not act on SIGTERM. A failed resume still
+        // lets the stop go on, which kills it after `timeout`.
+        self.resume_for_teardown().await;
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
@@ -935,7 +936,7 @@ impl Spiced {
         // again. `docker kill` refuses a paused container, which is unpaused
         // first and so may run briefly before it dies.
         if self.container.is_some() {
-            self.resume_if_paused().await?;
+            self.resume_for_teardown().await;
         }
         self.paused = false;
         let Some(mut child) = self.child.take() else {
@@ -958,17 +959,25 @@ impl Spiced {
     /// connections and leases but answers nothing until [`Self::resume`].
     pub async fn pause(&mut self) -> Result<()> {
         ensure!(!self.paused, "spiced is already paused");
+        let pid = if self.container.is_some() {
+            None
+        } else {
+            Some(
+                self.child
+                    .as_ref()
+                    .and_then(Child::id)
+                    .context("spiced is not running")?,
+            )
+        };
+        // Marked paused before freezing it: a `docker pause` that fails or is
+        // cancelled may still have frozen the container, and teardown resumes
+        // only what is marked paused.
+        self.paused = true;
         if let Some(run) = &self.container {
             docker_pause(&run.name, "pause").await?;
-        } else {
-            let pid = self
-                .child
-                .as_ref()
-                .and_then(Child::id)
-                .context("spiced is not running")?;
+        } else if let Some(pid) = pid {
             nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
         }
-        self.paused = true;
         Ok(())
     }
 
@@ -984,11 +993,17 @@ impl Spiced {
         Ok(())
     }
 
-    async fn resume_if_paused(&mut self) -> Result<()> {
-        if self.paused {
-            self.resume().await?;
+    /// Resumes a paused `spiced` before it is stopped or killed. A failed
+    /// resume is logged, not returned, so that it never keeps the process or
+    /// container from being stopped.
+    async fn resume_for_teardown(&mut self) {
+        if !self.paused {
+            return;
         }
-        Ok(())
+        if let Err(e) = self.resume().await {
+            eprintln!("could not resume paused spiced before stopping it: {e:#}");
+        }
+        self.paused = false;
     }
 
     /// Whether [`Self::pause`] froze it and nothing resumed it since.
