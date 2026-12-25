@@ -1670,16 +1670,10 @@ impl MetadataCatalog for Domain {
         )
     }
     async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>> {
-        let inner = self.inner.take().await;
-        // Only committed state may license a delete: a buffered change is applied
-        // here but may never commit, and a stopped log's last commit may not
-        // have landed, or a fenced one belongs to another writer.
-        if inner.stop.is_some() || inner.has_uncommitted(table_id) || inner.reserved(table_id) {
-            return Ok(None);
-        }
-        Ok(Some(
-            inner.table(table_id)?.retired.iter().cloned().collect(),
-        ))
+        Ok(self
+            .retired_files_at(table_id)
+            .await?
+            .map(|(keys, _commit)| keys))
     }
     async fn committed_file_keys(
         &self,

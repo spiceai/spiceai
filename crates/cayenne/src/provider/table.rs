@@ -1644,6 +1644,11 @@ pub(crate) struct ManifestCapture {
 struct SnapshotFileListing<F> {
     files: F,
     uncommitted: bool,
+    /// The commit of the catalog state the files were read from
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]);
+    /// `None` for a listing read from no catalog state, such as a directory
+    /// listing.
+    listed_at: Option<u64>,
 }
 
 /// The unpruned warm file set captured with a scan's inline and deletion views.
@@ -1668,6 +1673,11 @@ pub(crate) struct CapturedSnapshotFiles {
     /// still building ([`SnapshotFileListing::uncommitted`]): the writer's own
     /// view, never [`CayenneTableProvider::cached_snapshot_listing`].
     uncommitted: bool,
+    /// The commit of the catalog state `files` was listed from
+    /// ([`SnapshotFileListing::listed_at`]): a scan of them holds the release
+    /// of a file retired at a later commit (see
+    /// [`CayenneTableProvider::release_after_stale_scans`]).
+    listed_at: Option<u64>,
     /// These files with their statistics, built once for every scan that shares
     /// this capture — every scan of one [`ScanView`] — instead of once per scan.
     /// See [`CayenneTableProvider::snapshot_files_with_stats`].
@@ -1689,6 +1699,7 @@ impl CapturedSnapshotFiles {
             positions,
             whole_snapshot: true,
             uncommitted: false,
+            listed_at: None,
             with_statistics: Arc::default(),
         }
     }
@@ -1703,6 +1714,7 @@ impl CapturedSnapshotFiles {
     ) -> Self {
         Self {
             uncommitted: listing.uncommitted,
+            listed_at: listing.listed_at,
             ..Self::new(dir_generation, listing_epoch, listing.files, positions)
         }
     }
@@ -3447,6 +3459,10 @@ struct CachedSnapshotListing {
     dir_generation: u64,
     listing_epoch: u64,
     files: Arc<Vec<PartitionedFile>>,
+    /// The commit of the catalog state `files` was listed from
+    /// ([`SnapshotFileListing::listed_at`]), which a scan that reuses the
+    /// listing pins as its own.
+    listed_at: Option<u64>,
     /// Captured file set these statistics enrich, when built for a scan view.
     /// A query may reuse the enrichment only for that same immutable file set.
     /// Held weakly: it is an identity, and the listing keeps no older
@@ -5893,9 +5909,13 @@ struct RetiredRelease {
     deadline: Instant,
     /// When it was queued.
     queued_at: Instant,
-    /// The place of the next scan pin taken once the retirement was in
-    /// effect (see [`super::scan::SnapshotScanRefs::pins`]): only pins
-    /// taken before it can read the files. See
+    /// For files a catalog read retired, the commit of the state it read
+    /// them from: only scan pins listed below it can read them (see
+    /// [`CayenneTableProvider::release_after_stale_scans`]).
+    at_commit: Option<u64>,
+    /// Without `at_commit`, the place of the next scan pin taken once the
+    /// retirement was in effect (see [`super::scan::SnapshotScanRefs::pins`]):
+    /// only pins taken before it can read the files. See
     /// [`CayenneTableProvider::take_due_releases`] for when it is set.
     first_later_pin: Option<u64>,
     /// For files listed from a retired snapshot directory on local disk, that
@@ -13168,7 +13188,7 @@ impl CayenneTableProvider {
         match listed {
             Ok(listed) => {
                 for (id, paths) in listed {
-                    self.release_after_stale_scans(paths, Some(id));
+                    self.release_after_stale_scans(paths, Some(id), None);
                 }
             }
             Err(error) => tracing::debug!(
@@ -13184,6 +13204,31 @@ impl CayenneTableProvider {
     pub(super) fn schedule_retired_file_sweep(&self) {
         self.sweep_retired_snapshot_dirs();
         self.follow_up_retired_snapshot_dirs(Self::SNAPSHOT_CLEANUP_GRACE);
+    }
+
+    /// The table's committed retired set ([`MetadataCatalog::retired_files`]),
+    /// with, in the object-native metastore, the commit of the state it was
+    /// read from: the boundary of their cache release (see
+    /// [`Self::release_after_stale_scans`]).
+    async fn retired_files_at(
+        &self,
+    ) -> crate::catalog::CatalogResult<Option<(Vec<String>, Option<u64>)>> {
+        let table_id = &self.table_metadata.table_id;
+        if let Some(native) =
+            self.catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            return Ok(native
+                .retired_files_at(table_id)
+                .await?
+                .map(|(keys, commit)| (keys, Some(commit))));
+        }
+        Ok(self
+            .catalog
+            .retired_files(table_id)
+            .await?
+            .map(|keys| (keys, None)))
     }
 
     /// Adopt the catalog's durable retirement record on a background task: see
@@ -13210,13 +13255,9 @@ impl CayenneTableProvider {
             return;
         }
         let table_name = self.table_metadata.table_name.as_str();
-        match self
-            .catalog
-            .retired_files(&self.table_metadata.table_id)
-            .await
-        {
-            Ok(Some(keys)) => {
-                self.observe_retired_files(&keys).await;
+        match self.retired_files_at().await {
+            Ok(Some((keys, at_commit))) => {
+                self.observe_retired_files(&keys, at_commit).await;
             }
             Ok(None) => {}
             Err(error) => {
@@ -15242,11 +15283,12 @@ impl CayenneTableProvider {
         self.data_in_store() && self.catalog.keeps_retirement_record()
     }
 
-    /// Stop timing the files the record (`keys`, the committed retired set)
-    /// no longer names: forgotten, by this process or another. Then queue the
-    /// release of what the Vortex caches hold for the files this process has
-    /// not observed yet, and start their retention from when this call saw
-    /// them.
+    /// Stop timing the files the record (`keys`, the committed retired set,
+    /// read from the state at commit `at_commit` in the object-native
+    /// metastore) no longer names: forgotten, by this process or another. Then
+    /// queue the release of what the Vortex caches hold for the files this
+    /// process has not observed yet, and start their retention from when this
+    /// call saw them.
     ///
     /// No committed snapshot names a retired file, so only a scan that was
     /// already reading an older snapshot can still open one, and it reads the
@@ -15263,7 +15305,7 @@ impl CayenneTableProvider {
     /// timed before it is queued, so of the paths that observe retirements
     /// (the sweep, the disk-cache reconcile, a replica following the head)
     /// only the first to see a file queues it.
-    async fn observe_retired_files(&self, keys: &[String]) {
+    async fn observe_retired_files(&self, keys: &[String], at_commit: Option<u64>) {
         let now = Instant::now();
         let newly_retired: Vec<String> = {
             let mut timers = self.retired_file_timers.lock();
@@ -15281,14 +15323,6 @@ impl CayenneTableProvider {
         };
         if newly_retired.is_empty() {
             return;
-        }
-        // A writer records the removal where it publishes it. A replica learns of
-        // it here, after the reload that applied it took the listing fence: a
-        // scan that captured the earlier file set holds its pin already. One
-        // that captured the reloaded set just before this counts as earlier
-        // too, which only keeps the segments until it ends.
-        if self.serves_from_writer() {
-            self.snapshot_scan_refs.lock().note_files_removed();
         }
         let root = match self.snapshot_root_key_prefix() {
             Ok(root) => root,
@@ -15308,7 +15342,7 @@ impl CayenneTableProvider {
             .map(|key| Self::retired_file_location(&root, key))
             .collect();
         if self.weak_self.get().is_some() {
-            self.release_after_stale_scans(paths, None);
+            self.release_after_stale_scans(paths, None, at_commit);
         } else {
             // A provider never wrapped in an `Arc` (a unit-test path) releases
             // inline; it has no task to wait from.
@@ -15328,38 +15362,40 @@ impl CayenneTableProvider {
     /// fence that time out.
     const PIN_BOUNDARY_WAIT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-    /// Whether a live scan pin is stale (see [`Self::oldest_stale_scan_pin`]).
+    /// Whether a live scan pin names a snapshot that is neither current nor
+    /// protected now (see [`Self::oldest_stale_scan_pin`]).
     #[cfg(test)]
     fn stale_scans_running(&self) -> bool {
         self.oldest_stale_scan_pin().1.is_some()
     }
 
     /// Release `paths` once no scan that may still open them is running.
-    /// No committed snapshot names a retired file, so only a scan planned
-    /// before the retirement can open one. Released while such a scan runs, a
-    /// file is read from the store again and its segments cached again, the
-    /// scan paying the misses on the query path. Such a scan, or a cached scan
-    /// view built before the retirement, pins a snapshot the retirement took
-    /// out of the current and protected set, or was planned before the
-    /// retirement took files out of the current snapshot and left it current,
-    /// as a compaction in place and a delete do. So the release waits for the
-    /// stale pins ([`Self::oldest_stale_scan_pin`]) taken before the queue fixed
-    /// its pin boundary, about a poll after the retirement, and only for those:
-    /// scans planned after that do not hold it, so a steady query load does not
-    /// defer it. A scan planned between the retirement and that boundary holds
-    /// it, until the scan ends, only if a later removal makes its pin stale too,
-    /// or, on a replica, if it was planned before the replica observed the
-    /// retirement.
+    /// No committed snapshot names a retired file, so only a scan that listed
+    /// its files from a state before the retirement can open one. Released
+    /// while such a scan runs, a file is read from the store again and its
+    /// segments cached again, the scan paying the misses on the query path.
     ///
-    /// Which pins came before is fixed after the release was queued (see
-    /// [`Self::take_due_releases`]): the writer commits a compaction before it
-    /// takes the inputs out of its in-memory protected set, and a scan planned
-    /// in between pins inputs that still look protected. A publish that has
-    /// not even reached the listing fence a poll after its commit can still let
-    /// such a scan read the files after their release; it then reads them from
-    /// the store, what it caches stays until the sweep deletes the files, and
-    /// query results are unaffected either way. Waiting stops at the data-file
-    /// retention, when that sweep releases whatever is still cached.
+    /// In the object-native metastore, `at_commit` is the commit of the state
+    /// the retired keys were read from. Every scan pin carries the commit of
+    /// the catalog state its files were listed from, the lowest of the
+    /// listings it captured ([`super::scan::SnapshotScanRefs::oldest_listed_at`]),
+    /// and a listing read at `at_commit` or later names none of `paths`: a
+    /// later state of the log holds every record an earlier one holds. So the
+    /// release waits only for the live pins listed below `at_commit`, or from
+    /// no catalog state, whatever snapshot they name: a compaction committed
+    /// in place retires files and leaves the snapshot id current. Scans, and
+    /// cached scan views, whose files were listed later do not hold it, so a
+    /// steady query load does not defer it.
+    ///
+    /// Without `at_commit` (a retired snapshot directory on local disk), the
+    /// release waits for the pins taken before a boundary the queue fixes
+    /// that name a snapshot neither current nor protected now (see
+    /// [`Self::take_due_releases`]).
+    ///
+    /// A scan a release outlives reads the files from the store, and what it
+    /// caches stays until the sweep deletes them; query results are unaffected
+    /// either way. Waiting stops at the data-file retention, when that sweep
+    /// releases whatever is still cached.
     ///
     /// `snapshot_dir` names the retired snapshot directory on local disk the
     /// paths were listed from: a restore can return it to service, so its
@@ -15375,6 +15411,7 @@ impl CayenneTableProvider {
         &self,
         paths: HashSet<ObjectStorePath>,
         snapshot_dir: Option<String>,
+        at_commit: Option<u64>,
     ) {
         if paths.is_empty() {
             return;
@@ -15404,6 +15441,7 @@ impl CayenneTableProvider {
                 paths,
                 deadline,
                 queued_at: Instant::now(),
+                at_commit,
                 first_later_pin: None,
                 snapshot_dir,
             });
@@ -15493,13 +15531,18 @@ impl CayenneTableProvider {
     }
 
     /// The paths of every queued release that is due, removed from the
-    /// queue: a release is due once no scan pin taken before it was in effect
-    /// is stale (see [`Self::oldest_stale_scan_pin`]), or once
-    /// its deadline has passed. Files of a retired directory that is current
-    /// or protected again are dropped from the queue without being released.
-    /// `None` once the queue is empty, which also ends the draining task.
+    /// queue: a release is due once no live scan pin can still read its files,
+    /// or once its deadline has passed. Files of a retired directory that is
+    /// current or protected again are dropped from the queue without being
+    /// released. `None` once the queue is empty, which also ends the draining
+    /// task.
     ///
-    /// Which pins a release waits for is fixed at a later check than the one
+    /// A release with a commit holds while a live pin was listed below it
+    /// (see [`Self::release_after_stale_scans`]). A release without one holds
+    /// while a pin taken before its boundary names a snapshot that is neither
+    /// current nor protected now ([`Self::oldest_stale_scan_pin`]).
+    ///
+    /// That boundary is fixed at a later check than the one
     /// that finds it queued, at least [`Self::OLD_SCAN_POLL`] after it was
     /// queued, and only while the caller holds the listing fence exclusively
     /// (`fence_held`). A scan takes its pin at the end of a capture that holds
@@ -15523,9 +15566,11 @@ impl CayenneTableProvider {
         // Judged under the queue's lock, so no entry queued after the check is
         // released by it.
         let (next_pin, oldest_stale_pin) = self.oldest_stale_scan_pin();
+        let oldest_listed = self.snapshot_scan_refs.lock().oldest_listed_at();
         if fence_held {
             for waiting in &mut releases.waiting {
-                if waiting.first_later_pin.is_none()
+                if waiting.at_commit.is_none()
+                    && waiting.first_later_pin.is_none()
                     && now.duration_since(waiting.queued_at) >= Self::OLD_SCAN_POLL
                 {
                     waiting.first_later_pin = Some(next_pin);
@@ -15536,9 +15581,10 @@ impl CayenneTableProvider {
         let current = self.get_current_snapshot_id();
         let mut due = HashSet::new();
         releases.waiting.retain_mut(|waiting| {
-            let held = match waiting.first_later_pin {
-                None => true,
-                Some(first_later_pin) => {
+            let held = match (waiting.at_commit, waiting.first_later_pin) {
+                (Some(at_commit), _) => oldest_listed.is_some_and(|oldest| oldest < at_commit),
+                (None, None) => true,
+                (None, Some(first_later_pin)) => {
                     oldest_stale_pin.is_some_and(|oldest| oldest < first_later_pin)
                 }
             };
@@ -15574,7 +15620,7 @@ impl CayenneTableProvider {
         for waiting in releases
             .waiting
             .iter()
-            .filter(|waiting| waiting.first_later_pin.is_none())
+            .filter(|waiting| waiting.at_commit.is_none() && waiting.first_later_pin.is_none())
         {
             let queued_for = now.duration_since(waiting.queued_at);
             if may_wait && queued_for >= Self::PIN_BOUNDARY_TRY_FOR {
@@ -15603,15 +15649,14 @@ impl CayenneTableProvider {
     }
 
     /// The place the next scan pin will take, and the place of the oldest
-    /// live pin that is stale: it names a snapshot neither current nor
-    /// protected now, or was taken before files last left the current snapshot. Either way it is a scan, or a cached scan view, planned before a
-    /// retirement the in-memory state may since have applied.
+    /// live pin that names a snapshot neither current nor protected now: a
+    /// scan, or a cached scan view, planned before a retirement the in-memory
+    /// state has since applied.
     fn oldest_stale_scan_pin(&self) -> (u64, Option<u64>) {
-        let (next_pin, files_removed_at, pins): (u64, u64, Vec<(u64, Vec<String>)>) = {
+        let (next_pin, pins): (u64, Vec<(u64, Vec<String>)>) = {
             let refs = self.snapshot_scan_refs.lock();
             (
                 refs.next_pin(),
-                refs.files_removed_at(),
                 refs.pins().map(|(pin, ids)| (pin, ids.to_vec())).collect(),
             )
         };
@@ -15619,11 +15664,9 @@ impl CayenneTableProvider {
         let current = self.get_current_snapshot_id();
         let oldest = pins
             .iter()
-            .find(|(pin, ids)| {
-                *pin < files_removed_at
-                    || ids
-                        .iter()
-                        .any(|id| *id != current && !protected.contains_key(id))
+            .find(|(_, ids)| {
+                ids.iter()
+                    .any(|id| *id != current && !protected.contains_key(id))
             })
             .map(|(pin, _)| *pin);
         (next_pin, oldest)
@@ -15657,24 +15700,19 @@ impl CayenneTableProvider {
         else {
             return;
         };
-        // A replica follows the head and reloads under `write_lock`, and
-        // `loaded_revision` names the revision its current snapshot came from.
-        // Under the lock, a retired set read at that revision is of the state
-        // scans plan from; a reload in progress, or another table on the log
-        // that followed further, would otherwise pair a later head's
-        // retirements with snapshots that still name those files. Only the
-        // read holds it.
-        let read = {
-            let _reload_guard = self.write_lock.lock().await;
-            let revision = self.loaded_revision.load(Ordering::Acquire);
-            native
-                .retired_files_to_release(&self.table_metadata.table_id, revision)
-                .await
-        };
-        match read {
-            Ok(Some(keys)) => self.observe_retired_files(&keys).await,
-            // The head is not settled, or the log is past what this table
-            // loaded; the next head this table follows releases them.
+        // Read with the commit of the state it came from: a scan of this table
+        // that listed its files from an earlier state, as one planned before
+        // this table reloaded the head that retired them does, holds the
+        // release (see `release_after_stale_scans`).
+        match native
+            .retired_files_to_release(&self.table_metadata.table_id)
+            .await
+        {
+            Ok(Some((keys, at_commit))) => {
+                self.observe_retired_files(&keys, Some(at_commit)).await;
+            }
+            // The head is not settled; the next head this table follows
+            // releases them.
             Ok(None) => {}
             Err(error) => {
                 // The files stay cached until capacity evicts them.
@@ -15735,7 +15773,8 @@ impl CayenneTableProvider {
         // without `write_lock`, a reload in progress could pair the next head's
         // retirements with the previous head's current snapshot.
         if !self.serves_from_writer() {
-            self.observe_retired_files(&files.retired).await;
+            self.observe_retired_files(&files.retired, Some(files.commit))
+                .await;
         }
         let cache = disk_cache.binding.cache();
         let namespace = disk_cache.binding.namespace();
@@ -15903,8 +15942,8 @@ impl CayenneTableProvider {
     async fn delete_retired_files(&self) {
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
-        let keys = match self.catalog.retired_files(table_id).await {
-            Ok(Some(keys)) => keys,
+        let (keys, at_commit) = match self.retired_files_at().await {
+            Ok(Some(retired)) => retired,
             // A change to the table is applied but not committed, its last
             // commit's outcome is unknown, or a transaction reserves it: no
             // committed record licenses a delete yet, so come back later.
@@ -15931,7 +15970,7 @@ impl CayenneTableProvider {
                 return;
             }
         };
-        self.observe_retired_files(&keys).await;
+        self.observe_retired_files(&keys, at_commit).await;
         if keys.is_empty() {
             maintenance_metrics::track_maintenance(
                 table_name,
@@ -33642,7 +33681,6 @@ impl CayenneTableProvider {
             }
             // A removal evicts the cached listing rather than adding to it.
             drop(self.last_moved_snapshot_files.lock().take());
-            self.snapshot_scan_refs.lock().note_files_removed();
             // Also leaves the sorted-run claim withdrawn: the outputs overlap the
             // files the pass left.
             self.publish_current_snapshot_files_changed_under_held_fence();
@@ -49222,7 +49260,6 @@ impl CayenneTableProvider {
         drop(self.last_moved_snapshot_files.lock().take());
         // Files taken out of a sorted, non-overlapping run leave it one.
         let sorted = self.current_sorted_snapshot.load_full();
-        self.snapshot_scan_refs.lock().note_files_removed();
         self.publish_current_snapshot_files_changed_under_held_fence();
         self.current_sorted_snapshot.store(sorted);
     }
@@ -53374,10 +53411,19 @@ impl CayenneTableProvider {
             let mut ids = Vec::with_capacity(protected_map.len() + 1);
             ids.push(current_snapshot_id.clone());
             ids.extend(protected_map.keys().cloned());
+            // The lowest commit the warm listings were read at: a file a later
+            // commit retired may be in one of them. The cold tier's files are
+            // never retired by a commit (`TableState::live_keys`).
+            let listed_at = std::iter::once(&warm_files)
+                .chain(protected_files.values())
+                .try_fold(u64::MAX, |lowest, captured| {
+                    captured.listed_at.map(|commit| lowest.min(commit))
+                });
             SnapshotScanRef::for_scan(
                 Arc::clone(&self.snapshot_scan_refs),
                 ids,
                 Arc::clone(&inlined_view),
+                listed_at,
             )
         };
 
@@ -53428,6 +53474,7 @@ impl CayenneTableProvider {
             SnapshotFileListing {
                 files: Arc::clone(&cached.files),
                 uncommitted: false,
+                listed_at: cached.listed_at,
             }
         } else {
             let ctx = self.create_session_context();
@@ -53529,6 +53576,7 @@ impl CayenneTableProvider {
         Ok(SnapshotFileListing {
             files: Arc::new(listing.files.try_collect().await?),
             uncommitted: listing.uncommitted,
+            listed_at: listing.listed_at,
         })
     }
 
@@ -62958,6 +63006,7 @@ impl CayenneTableProvider {
     ) -> DataFusionResult<Option<SnapshotFileListing<Vec<PartitionedFile>>>> {
         let mut index_runs = None;
         let mut uncommitted = false;
+        let mut listed_at = None;
         // The manifest carries no partition values; let directory listing own
         // partitioned tables (it derives the values from the object path).
         if !request.options.listing.table_partition_cols.is_empty() {
@@ -62968,8 +63017,9 @@ impl CayenneTableProvider {
         let manifest = match self
             .snapshot_files_and_index_runs(request.snapshot_id)
             .await
-            .map(|(rows, runs)| {
+            .map(|(rows, runs, commit)| {
                 index_runs = runs;
+                listed_at = commit;
                 rows
             }) {
             // A snapshot this process is still building (a compaction's input or
@@ -63030,6 +63080,7 @@ impl CayenneTableProvider {
                 index_runs.as_ref(),
             ),
             uncommitted,
+            listed_at,
         }))
     }
 
@@ -63043,35 +63094,41 @@ impl CayenneTableProvider {
     }
 
     /// The manifest rows of `snapshot_id` and, in the object-native metastore,
-    /// the table's index runs, read together from one committed state of the
-    /// log. A scan captures both with its files and reads only them afterwards:
-    /// a compaction committed in place changes the file set under the same
-    /// snapshot id, so a later read by that id can name other files.
+    /// the table's index runs and the commit of the state they were read from,
+    /// read together from one committed state of the log. A scan captures them
+    /// with its files and reads only them afterwards: a compaction committed in
+    /// place changes the file set under the same snapshot id, so a later read
+    /// by that id can name other files.
     async fn snapshot_files_and_index_runs(
         &self,
         snapshot_id: &str,
     ) -> crate::catalog::CatalogResult<(
         Vec<SnapshotFile>,
         Option<Arc<[crate::metadata::IndexRunRecord]>>,
+        Option<u64>,
     )> {
         let table_id = &self.table_metadata.table_id;
-        // Only native text search reads the runs back from a capture; other
-        // tables skip copying them into every listing.
-        if self.full_text_write.is_some()
-            && let Some(native) =
-                self.catalog
-                    .as_any()
-                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        if let Some(native) =
+            self.catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
         {
-            let (files, runs) = native
-                .snapshot_files_and_index_runs(table_id, snapshot_id)
+            // Only native text search reads the runs back from a capture; other
+            // tables skip copying them into every listing.
+            let (files, runs, commit) = native
+                .snapshot_files_and_index_runs(
+                    table_id,
+                    snapshot_id,
+                    self.full_text_write.is_some(),
+                )
                 .await?;
-            return Ok((files, Some(runs.into())));
+            return Ok((files, runs.map(Into::into), Some(commit)));
         }
         Ok((
             self.catalog
                 .get_snapshot_files(table_id, snapshot_id)
                 .await?,
+            None,
             None,
         ))
     }
@@ -63339,6 +63396,7 @@ impl CayenneTableProvider {
             return Ok(SnapshotFileListing {
                 files: stream::iter(listing.files.into_iter().map(Ok)).boxed(),
                 uncommitted: listing.uncommitted,
+                listed_at: listing.listed_at,
             });
         }
         Ok(SnapshotFileListing {
@@ -63352,6 +63410,7 @@ impl CayenneTableProvider {
             )
             .await?,
             uncommitted: false,
+            listed_at: None,
         })
     }
 
@@ -63515,17 +63574,19 @@ impl CayenneTableProvider {
         });
         let raw_statistics = ParkingMutex::new(HashMap::new());
 
-        let (file_list, uncommitted): (
+        let (file_list, uncommitted, listed_at): (
             futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>>,
             bool,
+            Option<u64>,
         ) = if let Some(captured) = request.captured_files {
             (
                 stream::iter(captured.files.iter().cloned().map(Ok)).boxed(),
                 captured.uncommitted,
+                captured.listed_at,
             )
         } else {
             let listing = self.snapshot_file_list(request, &store).await?;
-            (listing.files, listing.uncommitted)
+            (listing.files, listing.uncommitted, listing.listed_at)
         };
 
         let files = file_list
@@ -63613,6 +63674,7 @@ impl CayenneTableProvider {
                     dir_generation,
                     listing_epoch,
                     files: Arc::clone(&files),
+                    listed_at,
                     source_files: request
                         .captured_files
                         .map(|captured| Arc::downgrade(&captured.files)),

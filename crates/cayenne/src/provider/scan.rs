@@ -208,11 +208,19 @@ impl datafusion_execution::RecordBatchStream for ReadDeadlineStream {
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotScanRefs {
     pub(crate) snapshots: HashMap<String, usize>,
-    /// Each live guard's snapshot ids, by the order the guards were taken in.
-    pins: std::collections::BTreeMap<u64, Vec<String>>,
+    /// Each live guard, by the order the guards were taken in.
+    pins: std::collections::BTreeMap<u64, ScanPin>,
     next_pin: u64,
-    /// `next_pin` when files last left the current snapshot.
-    files_removed_at: u64,
+}
+
+/// What a live [`SnapshotScanRef`] read its files from.
+#[derive(Debug)]
+struct ScanPin {
+    snapshot_ids: Vec<String>,
+    /// The lowest catalog commit its files were listed at, `None` when some
+    /// were listed from no catalog state
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]).
+    listed_at: Option<u64>,
 }
 
 impl SnapshotScanRefs {
@@ -222,48 +230,54 @@ impl SnapshotScanRefs {
         self.next_pin
     }
 
-    /// Record that files left the current snapshot under the same snapshot id.
-    /// The caller holds the listing fence exclusively, or the reload that
-    /// applied the removal held it before this call, so every scan that captured the earlier file set already holds
-    /// its guard.
-    pub(crate) fn note_files_removed(&mut self) {
-        self.files_removed_at = self.next_pin;
-    }
-
-    /// The place of the first guard taken since
-    /// [`Self::note_files_removed`]: an older one may read files the current
-    /// snapshot no longer names.
-    pub(crate) fn files_removed_at(&self) -> u64 {
-        self.files_removed_at
-    }
-
     /// Each live guard's place and snapshot ids, oldest first.
     pub(crate) fn pins(&self) -> impl Iterator<Item = (u64, &[String])> {
-        self.pins.iter().map(|(pin, ids)| (*pin, ids.as_slice()))
+        self.pins
+            .iter()
+            .map(|(pin, held)| (*pin, held.snapshot_ids.as_slice()))
+    }
+
+    /// The lowest catalog commit a live guard's files were listed at, `0`
+    /// while a guard of files listed from no catalog state is live, and
+    /// `None` while no guard is. A file retired by the state at commit `c` is
+    /// in no listing read at `c` or later, so only a guard below `c` can read
+    /// it.
+    pub(crate) fn oldest_listed_at(&self) -> Option<u64> {
+        self.pins
+            .values()
+            .map(|held| held.listed_at.unwrap_or(0))
+            .min()
     }
 }
 
 impl SnapshotScanRef {
     /// Increment the in-flight-scan ref-count for each snapshot id and return
     /// a guard that releases the references on drop.
+    /// A guard of files listed from no catalog state, which holds every
+    /// release of a retired file while it lives
+    /// ([`SnapshotScanRefs::oldest_listed_at`]).
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
-        Self::pinned(refs, snapshot_ids, None)
+        Self::pinned(refs, snapshot_ids, None, None)
     }
 
     /// As [`Self::new`], for a scan that also reads `inline_rows`: the guard
-    /// holds them for as long as it pins the files.
+    /// holds them for as long as it pins the files. `listed_at` is the lowest
+    /// catalog commit the scan's files were listed at, `None` when some were
+    /// listed from no catalog state.
     pub(crate) fn for_scan(
         refs: Arc<Mutex<SnapshotScanRefs>>,
         snapshot_ids: Vec<String>,
         inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
+        listed_at: Option<u64>,
     ) -> Arc<Self> {
-        Self::pinned(refs, snapshot_ids, Some(InlineRows(inline_rows)))
+        Self::pinned(refs, snapshot_ids, Some(InlineRows(inline_rows)), listed_at)
     }
 
     fn pinned(
         refs: Arc<Mutex<SnapshotScanRefs>>,
         snapshot_ids: Vec<String>,
         inline_rows: Option<InlineRows>,
+        listed_at: Option<u64>,
     ) -> Arc<Self> {
         let pin = {
             let mut map = refs.lock();
@@ -272,7 +286,13 @@ impl SnapshotScanRef {
             }
             let pin = map.next_pin;
             map.next_pin += 1;
-            map.pins.insert(pin, snapshot_ids.clone());
+            map.pins.insert(
+                pin,
+                ScanPin {
+                    snapshot_ids: snapshot_ids.clone(),
+                    listed_at,
+                },
+            );
             pin
         };
         Arc::new(Self {

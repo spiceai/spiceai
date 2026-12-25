@@ -165,7 +165,7 @@ impl LateArrivalFollower {
         anchor: Option<Arc<str>>,
         dataset: &str,
         location: ReplicatedLocation,
-    ) -> CatalogResult<(Self, DatasetState, OpenSummary)> {
+    ) -> CatalogResult<(Self, (DatasetState, u64), OpenSummary)> {
         let (reader, opened) = Reader::open_with_late_arrival(Arc::clone(&store), prefix.clone())
             .await
             .map_err(|error| match error {
@@ -232,7 +232,8 @@ impl LateArrivalFollower {
                     waiting_warning: None,
                 }),
             },
-            state,
+            // The commit queries are served at: none until the first ready one.
+            (state, served),
             summary,
         ))
     }
@@ -448,7 +449,7 @@ impl LateArrivalFollower {
         let _publish = self.publication.write().await;
         let mut inner = domain.inner.take().await;
         let switched_at = now();
-        inner.adopt_arrived_version(target.commit.state, committed_ms);
+        inner.adopt_arrived_version(target.commit.state, target.commit.number, committed_ms);
         drop(inner);
         let was_ready = self.ready.swap(true, Ordering::Release);
         if !was_ready {

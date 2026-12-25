@@ -52,6 +52,13 @@ pub(crate) struct DatasetStateReader {
     /// where its new blobs go ([`blob_dir`]). `None` for a reader of no catalog's
     /// log, which names no new blob.
     pub(crate) datasets: Option<Path>,
+    /// The number of the log commit that carried the last record this state
+    /// holds. A state at a later commit of the same log holds every record one
+    /// at an earlier commit holds, so a file a record retired is in no listing
+    /// read from a state at that record's commit or later. A writer's state
+    /// with changes not committed yet keeps the number of the state it was
+    /// built on. `0` for a state built from no commit.
+    pub(crate) commit: u64,
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -143,7 +150,14 @@ impl DatasetStateReader {
             prefix,
             anchor: None,
             datasets: None,
+            commit: 0,
         }
+    }
+
+    /// This reader as the state the log holds at commit `commit`.
+    pub(crate) fn at_commit(mut self, commit: u64) -> Self {
+        self.commit = commit;
+        self
     }
 
     /// This reader with relative data paths resolved against `anchor`.
@@ -159,7 +173,9 @@ impl DatasetStateReader {
         self
     }
 
-    /// A reader over `state` of the same log as this one.
+    /// A reader over `state` of the same log as this one. It keeps this
+    /// reader's [`Self::commit`] (a state that `state` holds every record of),
+    /// unless the caller sets the commit `state` is at ([`Self::at_commit`]).
     pub(crate) fn with_state(&self, state: DatasetState) -> Self {
         Self {
             state,
@@ -168,6 +184,7 @@ impl DatasetStateReader {
             prefix: self.prefix.clone(),
             anchor: self.anchor.clone(),
             datasets: self.datasets.clone(),
+            commit: self.commit,
         }
     }
 
