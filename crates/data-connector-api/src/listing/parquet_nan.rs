@@ -369,7 +369,8 @@ fn is_float_leaf(column: &ColumnDescriptor) -> bool {
 /// Whether a leaf column has bounds in another order than its type. The
 /// deprecated `min` and `max`, all that a file of an old writer has, compare as
 /// signed: "é" is less than "a", and 4294967295 is -1. For booleans both orders
-/// are the same.
+/// are the same. `DataFusion` does not use such bounds of a row group either,
+/// but it does use those that the page index has for unsigned integers.
 fn has_bounds_in_another_order(metadata: &ParquetMetaData, index: usize) -> bool {
     let column = metadata.file_metadata().schema_descr().column(index);
     column.sort_order() != SortOrder::SIGNED
