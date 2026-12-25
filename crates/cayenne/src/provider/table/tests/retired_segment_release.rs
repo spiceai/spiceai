@@ -389,8 +389,9 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
 }
 
 /// A compaction in place retires files and leaves the snapshot current. A scan
-/// planned before it still holds the release of the files it may read, and a
-/// scan planned after it does not.
+/// planned before it still holds the release of the files it may read. A scan
+/// planned after it does not, even one planned before the queue fixed which
+/// scans it waits for, and even once an append adds a file to the snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scan_planned_before_a_compaction_in_place_holds_the_release_of_its_inputs() {
     let provider = create_with("held_in_place", None).await;
@@ -448,6 +449,16 @@ async fn a_scan_planned_before_a_compaction_in_place_holds_the_release_of_its_in
         snapshot,
         "precondition: the compaction committed in place"
     );
+    let after = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan after the compaction");
+    ctx.read_batch(write_rows(WRITES))
+        .expect("the write's rows")
+        .write_table("t", datafusion::dataframe::DataFrameWriteOptions::new())
+        .await
+        .expect("append after the compaction");
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
     provider.adopt_durable_retirements().await;
     let retired: HashSet<ObjectStorePath> = provider
         .catalog
@@ -471,14 +482,13 @@ async fn a_scan_planned_before_a_compaction_in_place_holds_the_release_of_its_in
     );
     wait_until_pins_fixed(&provider).await;
 
-    let after = provider
-        .scan(&ctx.state(), None, &[], None)
-        .await
-        .expect("plan a scan after the compaction");
     drop(before);
     wait_for_release(&retired, "with only a scan planned after it running").await;
     drop(after);
-    assert_eq!(scan_sum(&provider).await, expected_sum());
+    let appended: i64 = (WRITES * ROWS_PER_WRITE + 1..=(WRITES + 1) * ROWS_PER_WRITE)
+        .map(|id| value_of(id) % 1000)
+        .sum();
+    assert_eq!(scan_sum(&provider).await, expected_sum() + appended);
 }
 
 /// A scan view cached before the merge holds the release the same way, with

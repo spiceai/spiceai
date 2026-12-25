@@ -15252,6 +15252,12 @@ impl CayenneTableProvider {
         if newly_retired.is_empty() {
             return;
         }
+        // A writer records the removal where it publishes it. A replica learns of
+        // it here, after the reload that applied it took the listing fence: a
+        // scan that captured the earlier file set holds its pin already.
+        if self.serves_from_writer() {
+            self.snapshot_scan_refs.lock().note_files_removed();
+        }
         let root = match self.snapshot_root_key_prefix() {
             Ok(root) => root,
             Err(error) => {
@@ -15563,15 +15569,14 @@ impl CayenneTableProvider {
 
     /// The place the next scan pin will take, and the place of the oldest
     /// live pin that is stale: it names a snapshot neither current nor
-    /// protected now, or was taken before the current snapshot's file set last
-    /// changed. Either way it is a scan, or a cached scan view, planned before a
+    /// protected now, or was taken before files last left the current snapshot. Either way it is a scan, or a cached scan view, planned before a
     /// retirement the in-memory state may since have applied.
     fn oldest_stale_scan_pin(&self) -> (u64, Option<u64>) {
-        let (next_pin, files_changed_at, pins): (u64, u64, Vec<(u64, Vec<String>)>) = {
+        let (next_pin, files_removed_at, pins): (u64, u64, Vec<(u64, Vec<String>)>) = {
             let refs = self.snapshot_scan_refs.lock();
             (
                 refs.next_pin(),
-                refs.files_changed_at(),
+                refs.files_removed_at(),
                 refs.pins().map(|(pin, ids)| (pin, ids.to_vec())).collect(),
             )
         };
@@ -15580,7 +15585,7 @@ impl CayenneTableProvider {
         let oldest = pins
             .iter()
             .find(|(pin, ids)| {
-                *pin < files_changed_at
+                *pin < files_removed_at
                     || ids
                         .iter()
                         .any(|id| *id != current && !protected.contains_key(id))
@@ -33602,6 +33607,7 @@ impl CayenneTableProvider {
             }
             // A removal evicts the cached listing rather than adding to it.
             drop(self.last_moved_snapshot_files.lock().take());
+            self.snapshot_scan_refs.lock().note_files_removed();
             // Also leaves the sorted-run claim withdrawn: the outputs overlap the
             // files the pass left.
             self.publish_current_snapshot_files_changed_under_held_fence();
@@ -49131,7 +49137,6 @@ impl CayenneTableProvider {
         // so a generation-keyed hit would serve the pre-refresh file set.
         Self::invalidate_list_files_cache(self.context.runtime_env(), &snapshot_dir_url);
         self.expire_cached_snapshot_listing();
-        self.snapshot_scan_refs.lock().note_files_changed();
 
         let new_listing_table = Self::create_listing_table(
             &snapshot_dir_url,
@@ -49182,6 +49187,7 @@ impl CayenneTableProvider {
         drop(self.last_moved_snapshot_files.lock().take());
         // Files taken out of a sorted, non-overlapping run leave it one.
         let sorted = self.current_sorted_snapshot.load_full();
+        self.snapshot_scan_refs.lock().note_files_removed();
         self.publish_current_snapshot_files_changed_under_held_fence();
         self.current_sorted_snapshot.store(sorted);
     }
@@ -49235,7 +49241,6 @@ impl CayenneTableProvider {
         // under its own commit fence observes every publish that landed during
         // its off-fence re-encode. See [`Self::current_dir_generation`].
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
-        self.snapshot_scan_refs.lock().note_files_changed();
 
         // Fence-held chokepoint where appended files become scan-visible — advance the
         // scan-input version (the delta-apply publish path that does not go through
