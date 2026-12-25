@@ -115,13 +115,13 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `6ac15bf33e4b5b0ee87448e7d09be0bf855917d9` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
-| [datafusion-ballista](#datafusion-ballista) | `6e71a4bdc7c23624cee5c0aebdd3cf2e56461cea` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1abd52fae12cf417d05e45664316109e70b36d44` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `bd75d2ac59f58b1a500b19b55547dfb6c4c677c6` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion](#datafusion) | `81505874acfaed52d1a39c98f0439bd7c20dc1c3` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
+| [datafusion-ballista](#datafusion-ballista) | `faae78a92c831276e895581d574aedcbfe6c65bb` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `bca6de0fff5b0a19f0914ff23d28c6874a6f68b6` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `bc085d2786c7a4845b7a3dff23a127941dcae419` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `8c835bf76f1f57c02cebdd21043c702f9ff5237e` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
+| [iceberg-rust](#iceberg-rust) | `be283eff020929e81ab833a0193d0e2894298798` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -129,7 +129,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
 | [rusqlite](#rusqlite-and-tokio-rusqlite) | `e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd` | `master` |
 | [sea-query](#sea-query) | `ae75baef819513fb8d19af014972dcfa324e201a` | `spiceai` |
-| [snowflake-rs](#snowflake-rs) | `c7084e63ea304349306433e857734b168e664b44` | `sgrebnov/spiceai-60-patches` (TEMPORARY: spiceai/snowflake-rs#16) |
+| [snowflake-rs](#snowflake-rs) | `1e84c6c04dc43dfa6e321f226399ccc983060ad7` | `spiceai-60` |
 | [spark-connect-rs](#spark-connect-rs) | `2ea35983a011cc78c80d1908e7eef4c118cd8a7d` | `spiceai-60-patches` (TEMPORARY: spiceai/spark-connect-rs#19) |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
