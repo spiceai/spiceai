@@ -90,6 +90,11 @@ pub(super) struct StateSlot {
     /// a test can hold the task there while another commit starts.
     #[cfg(test)]
     pub(super) after_commit_return: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    /// Awaited by [`super::Domain::snapshot_listing`] after it read a
+    /// snapshot's files from a state, before it stamps them, so a test can
+    /// land a commit there.
+    #[cfg(test)]
+    pub(super) after_listing_read: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 #[cfg(test)]
 pub(super) type SlotHook = Box<dyn FnOnce(&StateSlot) + Send>;
@@ -468,6 +473,8 @@ mod tests {
             after_writer_gate_open: Mutex::new(None),
             in_commit_return: Mutex::new(None),
             after_commit_return: Mutex::new(None),
+            #[cfg(test)]
+            after_listing_read: Mutex::new(None),
         };
         let published = Arc::clone(&resolved);
         *slot.before_load.lock() = Some(Box::new(move |slot: &StateSlot| {

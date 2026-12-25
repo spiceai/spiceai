@@ -488,6 +488,38 @@ impl Domain {
             .collect()
     }
 
+    /// The files of `table_id`'s snapshot `snapshot_id`, and its index runs
+    /// when `with_index_runs`, with the commit of the state they were read
+    /// from ([`DatasetStateReader::commit`]) when that state holds the snapshot
+    /// live, `None` when it does not: a state can still resolve a snapshot it
+    /// replaced. The stamp comes from the same state as the files, never a
+    /// later read, which could be at a commit that retired some of them.
+    pub(super) async fn snapshot_listing(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        with_index_runs: bool,
+    ) -> CatalogResult<(
+        Vec<crate::metadata::SnapshotFile>,
+        Option<Vec<crate::metadata::IndexRunRecord>>,
+        Option<u64>,
+    )> {
+        let reader = self.read().await?;
+        let files = reader.get_snapshot_files(table_id, snapshot_id);
+        let runs = with_index_runs.then(|| reader.list_index_runs(table_id));
+        #[cfg(test)]
+        {
+            let pause = self.inner.after_listing_read.lock().take();
+            if let Some(pause) = pause {
+                pause.await;
+            }
+        }
+        let listed_at = reader
+            .is_live_snapshot(table_id, snapshot_id)
+            .then_some(reader.commit);
+        Ok((files, runs, listed_at))
+    }
+
     /// The state for a read: as of the last change that returned, without
     /// waiting for one in progress ([`StateSlot::published`]). While nothing is
     /// published it waits for the state ([`Self::take_serving`]).
@@ -891,6 +923,8 @@ impl Domain {
                 in_commit_return: Mutex::new(None),
                 #[cfg(test)]
                 after_commit_return: Mutex::new(None),
+                #[cfg(test)]
+                after_listing_read: Mutex::new(None),
             }),
         }
     }
@@ -4035,6 +4069,107 @@ mod tests {
             replayed.retired_changed.get(&table),
             Some(&compacted),
             "a replay finds the commit that last changed the retired set"
+        );
+    }
+
+    /// A commit whose response is lost, and whose resolving read fails too, is
+    /// resolved from the head as accepted: the served state carries that one
+    /// commit, the head's, not a second one for the resolution.
+    #[tokio::test]
+    async fn a_commit_resolved_as_accepted_after_an_unknown_outcome_serves_its_commit() {
+        use object_store_sim::{
+            Op,
+            fault::{Fault, FaultStore},
+        };
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let prefix = Path::from("catalog");
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![1]))])
+            .await
+            .expect("first commit");
+        let before = head_commit(&store, &prefix).await;
+        assert_eq!(domain.read().await.expect("state").commit, before);
+
+        let is_head = |path: &Path| path.as_ref() == "catalog/head";
+        faults.arm(Op::Cas, is_head, Fault::DropResponse);
+        faults.arm(Op::Get, is_head, Fault::Fail);
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![2]))])
+            .await
+            .expect("the unknown outcome resolves as accepted");
+        let head = head_commit(&store, &prefix).await;
+        assert_eq!(head, before + 1, "premise: the commit landed once");
+        let served = domain.read().await.expect("state");
+        assert_eq!(served.commit, head);
+        assert_eq!(value(&served), Some(vec![2]));
+    }
+
+    /// A listing is stamped with the commit of the state its files were read
+    /// from, even when a commit retiring some of them lands between reading
+    /// the files and stamping them: stamped at that commit, the listing would
+    /// name files retired at its own stamp, and hold no release of them.
+    #[tokio::test]
+    async fn a_listing_is_stamped_from_the_state_its_files_were_read_from() {
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let domain = Arc::new(domain);
+        let prefix = Path::from("catalog");
+        let before = head_commit(&store, &prefix).await;
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        *domain.inner.after_listing_read.lock() = Some({
+            let (domain, table, snapshot, inputs) = (
+                Arc::clone(&domain),
+                table.clone(),
+                snapshot.clone(),
+                inputs.clone(),
+            );
+            Box::pin(async move {
+                let output = [compaction_output(&table, "m")];
+                domain
+                    .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+                    .await
+                    .expect("compact in place between the read and the stamp");
+            })
+        });
+        let (files, _, listed_at) = domain
+            .snapshot_listing(&table, &snapshot, false)
+            .await
+            .expect("list the snapshot");
+        assert!(
+            domain.inner.after_listing_read.lock().is_none(),
+            "premise: the commit landed between the read and the stamp"
+        );
+        let compacted = head_commit(&store, &prefix).await;
+        assert_eq!(compacted, before + 1, "premise: one commit");
+        let mut listed: Vec<_> = files.iter().map(|file| file.file_path.clone()).collect();
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            ["data/a.vortex", "data/b.vortex", "data/c.vortex"],
+            "premise: the files were read before the compaction"
+        );
+        let (retired, boundary) = domain
+            .retired_files_at(&table)
+            .await
+            .expect("read")
+            .expect("the committed retirement");
+        assert_eq!((retired, boundary), (inputs.to_vec(), compacted));
+        assert_eq!(
+            listed_at,
+            Some(before),
+            "the listing is stamped from the state it was read from, below the commit that \
+             retired its inputs, so it holds their release"
         );
     }
 

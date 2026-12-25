@@ -860,14 +860,9 @@ impl ObjectNativeCatalog {
         Option<Vec<crate::metadata::IndexRunRecord>>,
         Option<u64>,
     )> {
-        let reader = self.for_table(table_id).read().await?;
-        Ok((
-            reader.get_snapshot_files(table_id, snapshot_id),
-            with_index_runs.then(|| reader.list_index_runs(table_id)),
-            reader
-                .is_live_snapshot(table_id, snapshot_id)
-                .then_some(reader.commit),
-        ))
+        self.for_table(table_id)
+            .snapshot_listing(table_id, snapshot_id, with_index_runs)
+            .await
     }
 
     /// The commit of the state a read of `table_id` is served now
