@@ -1092,3 +1092,129 @@ async fn a_window_keeps_its_modifiers_in_a_serialized_plan() {
         assert_eq!(render(&batches), Ok(owned(&[expected])), "{sql}");
     }
 }
+
+/// The fixes of spiceai/datafusion#351 to #354, #358 and #365 on 2.4: a `LIMIT`
+/// takes no rows away that a window, a `GROUP BY` or a `DISTINCT` below it needs,
+/// and the `min`, `max` and `DISTINCT` of floats follow the total order. Every case
+/// names the fork PR without which it fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_windows_and_floats_answer_with_the_right_rows() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 4;
+    });
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE t AS SELECT value AS id, value % 50 AS grp FROM generate_series(0, 39999)",
+            "CREATE TABLE few AS SELECT value AS id, value % 8 AS x FROM generate_series(1, 40)",
+            "CREATE TABLE floats AS SELECT id, x, CASE x \
+               WHEN 1 THEN CAST('NaN' AS DOUBLE) WHEN 2 THEN CAST('Infinity' AS DOUBLE) \
+               WHEN 3 THEN CAST('-Infinity' AS DOUBLE) ELSE CAST(x AS DOUBLE) / 2 END AS v FROM few",
+        ],
+    )
+    .await;
+
+    let mut failures = Vec::new();
+    for (patch, sql, expected) in [
+        (
+            "#352, a window that reads all its input",
+            "SELECT count(*) OVER () AS n, row_number() OVER (PARTITION BY length('x') ORDER BY id) AS r \
+             FROM (SELECT id FROM t UNION ALL SELECT id + 40000 AS id FROM t) \
+             ORDER BY r LIMIT 2 OFFSET 1",
+            &["80000,2", "80000,3"][..],
+        ),
+        (
+            "#353, the order below grouping sets",
+            "SELECT id, x, rn FROM ( \
+               SELECT x, id, row_number() OVER (ORDER BY x NULLS FIRST, id DESC \
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn \
+               FROM (SELECT x, id FROM (SELECT * FROM few WHERE x = 3 AND id < 20) \
+                 GROUP BY GROUPING SETS ((x, id), (id))) \
+             ) ORDER BY rn",
+            &[
+                "19,NULL,1",
+                "11,NULL,2",
+                "3,NULL,3",
+                "19,3,4",
+                "11,3,5",
+                "3,3,6",
+            ],
+        ),
+        (
+            "#354, a window over groups",
+            "SELECT grp, count(*) OVER () AS n FROM t GROUP BY grp ORDER BY grp LIMIT 2",
+            &["0,50", "1,50"],
+        ),
+        (
+            "#354, DISTINCT over the min of each group",
+            "SELECT DISTINCT m FROM (SELECT id, min(x) AS m FROM few GROUP BY id) ORDER BY m LIMIT 5",
+            &["0", "1", "2", "3", "4"],
+        ),
+        (
+            "#354, a computed column named like the group key",
+            "SELECT -id AS id FROM (SELECT DISTINCT id FROM few) ORDER BY id DESC LIMIT 3",
+            &["-1", "-2", "-3"],
+        ),
+        (
+            "#358, the grouped min and max of floats",
+            "SELECT x, min(v), max(v) FROM floats GROUP BY x ORDER BY x LIMIT 4",
+            &["0,0.0,0.0", "1,NaN,NaN", "2,inf,inf", "3,-inf,-inf"],
+        ),
+        (
+            "#358, float keys of a TopK aggregation",
+            "SELECT DISTINCT v FROM floats ORDER BY v DESC NULLS LAST LIMIT 3",
+            &["NaN", "inf", "3.5"],
+        ),
+        (
+            "#358, float values of a TopK aggregation",
+            "SELECT id, min(CASE id WHEN 40 THEN CAST('NaN' AS DOUBLE) ELSE CAST(id AS DOUBLE) END) AS m \
+             FROM few GROUP BY id ORDER BY m LIMIT 1",
+            &["1,1.0"],
+        ),
+        (
+            "#365, a window over a window",
+            "SELECT id, max(m) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS r \
+             FROM (SELECT id, max(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS m \
+               FROM few) \
+             ORDER BY id LIMIT 1",
+            &["1,3"],
+        ),
+    ] {
+        let rows = answer(&ctx, sql).await;
+        if rows != Ok(owned(expected)) {
+            failures.push(format!("{patch}: {rows:?} instead of {expected:?}"));
+        }
+    }
+
+    // Which rows these two lose depends on timing. Their plans do not.
+    for (patch, sql, has, lacks) in [
+        (
+            "#351, a limit above a partitioned window",
+            "SELECT id, row_number() OVER (PARTITION BY grp ORDER BY id ROWS UNBOUNDED PRECEDING) AS rn \
+             FROM (SELECT * FROM t WHERE id < 30000 UNION ALL SELECT * FROM t WHERE id >= 30000) LIMIT 1000",
+            "SortExec: expr=[grp@1 ASC NULLS LAST, id@0 ASC NULLS LAST]",
+            "TopK(",
+        ),
+        (
+            "#353, the constant of a UNION ALL arm",
+            "SELECT tag, id, x, row_number() OVER (ORDER BY tag, id DESC \
+               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rn \
+             FROM (SELECT tag, id, id + 1 AS x FROM ( \
+               SELECT 'b' AS tag, id FROM t WHERE id >= 20000 \
+               UNION ALL SELECT 'a' AS tag, id FROM t WHERE id < 20000)) LIMIT 3",
+            "TopK(fetch=3), expr=[tag@0 ASC NULLS LAST, id@1 DESC",
+            "TopK(fetch=3), expr=[id@",
+        ),
+    ] {
+        let plan = answer(&ctx, &format!("EXPLAIN FORMAT INDENT {sql}"))
+            .await
+            .expect("the query plans")
+            .join("\n");
+        if !plan.contains(has) || plan.contains(lacks) {
+            failures.push(format!(
+                "{patch}: the plan needs `{has}`, without `{lacks}`:\n{plan}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
