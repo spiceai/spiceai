@@ -822,7 +822,179 @@ mod tests {
     };
     use arrow::datatypes::{DataType, Field};
     use arrow::util::display;
+    use base64::Engine;
     use std::sync::Arc;
+
+    /// Answers each request from a prepared body, by URL path, so the client runs with no
+    /// Snowflake account. A request for any other path fails.
+    struct PreparedResponses(HashMap<&'static str, Vec<u8>>);
+
+    #[async_trait]
+    impl reqwest_middleware::Middleware for PreparedResponses {
+        async fn handle(
+            &self,
+            request: reqwest::Request,
+            _extensions: &mut http::Extensions,
+            _next: reqwest_middleware::Next<'_>,
+        ) -> reqwest_middleware::Result<reqwest::Response> {
+            let path = request.url().path();
+            let body = self.0.get(path).ok_or_else(|| {
+                std::io::Error::other(format!("no response is prepared for {path}"))
+            });
+            let body = body.map_err(reqwest_middleware::Error::middleware)?;
+            Ok(http::Response::new(body.clone()).into())
+        }
+    }
+
+    /// A connection whose one query is answered with `result` (merged into the fields every
+    /// answer carries), and whose result chunks are served from `chunks`.
+    fn connection_answering(
+        result: &serde_json::Value,
+        chunks: Vec<(&'static str, Vec<u8>)>,
+    ) -> SnowflakeConnection {
+        let login = serde_json::json!({
+            "code": null,
+            "message": null,
+            "success": true,
+            "data": {
+                "sessionId": 1,
+                "token": "session",
+                "masterToken": "master",
+                "serverVersion": "9.0.0",
+                "sessionInfo": { "roleName": "PUBLIC" },
+                "masterValidityInSeconds": 14400,
+                "validityInSeconds": 3600
+            }
+        });
+        let mut data = serde_json::json!({
+            "parameters": [],
+            "queryId": "query",
+            "finalRoleName": "PUBLIC",
+            "statementTypeId": 4096,
+            "version": 1,
+            "chunks": chunks
+                .iter()
+                .map(|(path, body)| serde_json::json!({
+                    "url": format!("https://chunks.example.com{path}"),
+                    "rowCount": 1,
+                    "uncompressedSize": body.len()
+                }))
+                .collect::<Vec<_>>()
+        });
+        for (key, value) in result.as_object().expect("the result is a JSON object") {
+            data[key] = value.clone();
+        }
+        let query = serde_json::json!({
+            "code": null,
+            "message": null,
+            "success": true,
+            "data": data
+        });
+
+        let mut responses: HashMap<_, _> = chunks.into_iter().collect();
+        responses.insert("/session/v1/login-request", login.to_string().into_bytes());
+        responses.insert("/queries/v1/query-request", query.to_string().into_bytes());
+
+        let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
+            .with(PreparedResponses(responses))
+            .build();
+        let api = snowflake_api::SnowflakeApiBuilder::new(snowflake_api::AuthArgs {
+            account_identifier: "test".to_string(),
+            warehouse: None,
+            database: None,
+            schema: None,
+            username: "test".to_string(),
+            role: None,
+            auth_type: snowflake_api::AuthType::Password(snowflake_api::PasswordArgs {
+                password: "test".to_string(),
+            }),
+        })
+        .with_client(client)
+        .build()
+        .expect("builds a Snowflake client");
+        SnowflakeConnection { api: Arc::new(api) }
+    }
+
+    /// Guards the chunked JSON patch to `spiceai/snowflake-rs`: a JSON result too large for
+    /// one response carries its first rows inline and the rest in chunks, and every row is
+    /// returned.
+    #[tokio::test]
+    async fn a_chunked_json_result_keeps_the_rows_of_every_chunk() {
+        // A chunk is a bare sequence of rows, with no enclosing array.
+        let connection = connection_answering(
+            &serde_json::json!({
+                "rowtype": [
+                    { "name": "created_on", "type": "text", "nullable": true },
+                    { "name": "name", "type": "text", "nullable": true }
+                ],
+                "rowset": [["2026-01-01", "Inline1"], ["2026-01-01", "Inline2"]],
+                "total": 5,
+                "returned": 5
+            }),
+            vec![
+                (
+                    "/0",
+                    br#"["2026-01-01", "ChunkA1"], ["2026-01-01", "ChunkA2"]"#.to_vec(),
+                ),
+                ("/1", br#"["2026-01-01", "ChunkB1"]"#.to_vec()),
+            ],
+        );
+
+        let tables = connection.tables("S").await.expect("lists the tables");
+
+        assert_eq!(
+            tables,
+            ["Inline1", "Inline2", "ChunkA1", "ChunkA2", "ChunkB1"]
+        );
+    }
+
+    /// Guards the batch order patch to `spiceai/snowflake-rs`: the batch sent inline with the
+    /// response holds the first rows of the result, so a streamed result returns it before the
+    /// downloaded chunks.
+    #[tokio::test]
+    async fn a_streamed_result_returns_the_inline_batch_before_the_chunks() {
+        fn ipc(ids: Vec<i64>) -> Vec<u8> {
+            let batch = RecordBatch::try_from_iter([(
+                "OrderId",
+                Arc::new(Int64Array::from(ids)) as ArrayRef,
+            )])
+            .expect("builds a batch");
+            let mut writer = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema())
+                .expect("creates an IPC writer");
+            writer.write(&batch).expect("writes the batch");
+            writer.into_inner().expect("finishes the IPC stream")
+        }
+
+        let connection = connection_answering(
+            &serde_json::json!({
+                "rowtype": [{ "name": "OrderId", "type": "fixed", "nullable": false }],
+                "rowsetBase64": base64::engine::general_purpose::STANDARD.encode(ipc(vec![1, 2])),
+                "total": 5,
+                "returned": 5
+            }),
+            vec![("/0", ipc(vec![3, 4])), ("/1", ipc(vec![5]))],
+        );
+
+        let batches: Vec<RecordBatch> = connection
+            .query_arrow("SELECT \"OrderId\" FROM t ORDER BY 1", &[], None)
+            .await
+            .expect("runs the query")
+            .try_collect()
+            .await
+            .expect("reads the result");
+
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+    }
 
     /// Regression test for #13015: a query Snowflake answers with no batches
     /// must still carry the projected schema, so an empty result is an empty
