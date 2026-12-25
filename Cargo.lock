@@ -20853,7 +20853,7 @@ checksum = "45e14297decde697ddf377c25752aead0927d5cfc89c2684d2af96901a4ceeea"
 [[package]]
 name = "spark-connect-core"
 version = "0.0.1-beta.4"
-source = "git+https://github.com/spiceai/spark-connect-rs.git?rev=2ea35983a011cc78c80d1908e7eef4c118cd8a7d#2ea35983a011cc78c80d1908e7eef4c118cd8a7d"
+source = "git+https://github.com/spiceai/spark-connect-rs.git?rev=ef77837458cc69cb2c9513a8451eb95eb1c843e6#ef77837458cc69cb2c9513a8451eb95eb1c843e6"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -20875,7 +20875,7 @@ dependencies = [
 [[package]]
 name = "spark-connect-rs"
 version = "0.0.1-beta.4"
-source = "git+https://github.com/spiceai/spark-connect-rs.git?rev=2ea35983a011cc78c80d1908e7eef4c118cd8a7d#2ea35983a011cc78c80d1908e7eef4c118cd8a7d"
+source = "git+https://github.com/spiceai/spark-connect-rs.git?rev=ef77837458cc69cb2c9513a8451eb95eb1c843e6#ef77837458cc69cb2c9513a8451eb95eb1c843e6"
 dependencies = [
  "spark-connect-core",
 ]

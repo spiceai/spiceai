@@ -110,9 +110,9 @@ serde_json.workspace = true
 snafu.workspace = true
 spice-table = { path = "../spice-table" }
 snowflake-api = { workspace = true, optional = true }
-spark-connect-rs = { git = "https://github.com/spiceai/spark-connect-rs.git", rev = "2ea35983a011cc78c80d1908e7eef4c118cd8a7d", features = [
+spark-connect-rs = { git = "https://github.com/spiceai/spark-connect-rs.git", rev = "ef77837458cc69cb2c9513a8451eb95eb1c843e6", features = [
     "tls",
-], optional = true } # branch: spiceai-60-patches TEMPORARY: spiceai/spark-connect-rs#19
+], optional = true } # branch: spiceai-60
 telemetry = { path = "../telemetry" }
 tempfile.workspace = true
 tiberius = { workspace = true, optional = true }

@@ -132,7 +132,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [rusqlite](#rusqlite-and-tokio-rusqlite) | `e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd` | `master` |
 | [sea-query](#sea-query) | `ae75baef819513fb8d19af014972dcfa324e201a` | `spiceai` |
 | [snowflake-rs](#snowflake-rs) | `1e84c6c04dc43dfa6e321f226399ccc983060ad7` | `spiceai-60` |
-| [spark-connect-rs](#spark-connect-rs) | `2ea35983a011cc78c80d1908e7eef4c118cd8a7d` | `spiceai-60-patches` (TEMPORARY: spiceai/spark-connect-rs#19) |
+| [spark-connect-rs](#spark-connect-rs) | `ef77837458cc69cb2c9513a8451eb95eb1c843e6` | `spiceai-60` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
@@ -1225,7 +1225,7 @@ lose one silently — it fails to build.
 ## spark-connect-rs
 
 Upstream [sjrusso8/spark-connect-rs](https://github.com/sjrusso8/spark-connect-rs),
-branch `spiceai-60-patches`: the previous line (`spiceai-59-2`, an arrow 59 version bump and a fix to the
+branch `spiceai-60`: the previous line (`spiceai-59-2`, an arrow 59 version bump and a fix to the
 fork's own tests) plus an arrow 60 version bump, which touches only the workspace manifest, so every
 row below is carried unchanged.
 
