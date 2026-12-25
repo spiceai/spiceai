@@ -3284,3 +3284,178 @@ async fn a_cancelled_held_update_marks_its_outcome_before_it_releases_the_scan_f
         "the table keeps refusing until its dataset reloads"
     );
 }
+
+/// A [`Placed`] table that keeps small writes inline, its seed and one more
+/// append flushed into two files of the current snapshot, so a rewrite
+/// beside a held UPDATE has two files to rewrite and the UPDATE's own rows
+/// are the only ones inline. Holds ids `0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE`.
+async fn seeded_inline_in_two_files(name: &'static str) -> Placed {
+    let placed = Placed::seeded_with(
+        name,
+        Shape {
+            inline: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    insert_batch(
+        &placed.provider,
+        rows(SEEDED_WRITES * ROWS_PER_WRITE, ROWS_PER_WRITE),
+    )
+    .await;
+    placed
+        .provider
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the last append into a second file");
+    let files = placed
+        .provider
+        .list_snapshot_files_with_sizes(&placed.provider.get_current_snapshot_id())
+        .await
+        .expect("list the current files");
+    assert!(
+        files.len() >= 2,
+        "precondition: two files to rewrite, not {}",
+        files.len()
+    );
+    assert_eq!(
+        placed.provider.inlined_row_count.load(Ordering::Relaxed),
+        0,
+        "precondition: no row inline"
+    );
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE),
+        "precondition: the seed"
+    );
+    placed
+}
+
+/// [`a_held_update_refused_once_applies_on_its_second_attempt`] on a table
+/// that keeps the UPDATE's new rows inline: the refused attempt's inline
+/// write leaves the table's outcome known, so the second attempt runs and
+/// applies once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_with_inline_writes_refused_once_applies_on_its_second_attempt() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = seeded_inline_in_two_files("held_update_inline_retried").await;
+    let second_attempt = Arc::new(AtomicBool::new(false));
+    BEFORE_HELD_COMMIT.lock().insert(
+        placed.name.to_string(),
+        vec![
+            rewrite_two_files_beside(&placed),
+            note_attempt(&second_attempt),
+        ],
+    );
+    let update = increment_first_ten(&placed).await;
+    let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    let ran_second = second_attempt.load(Ordering::SeqCst);
+    let counts = update.unwrap_or_else(|error| {
+        panic!(
+            "the UPDATE applies on its second attempt (second attempt ran: {ran_second}): {error}"
+        )
+    });
+    assert!(
+        ran_second && left.is_some_and(|left| left.is_empty()),
+        "the first attempt was refused and a second one ran"
+    );
+    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
+    assert_eq!(
+        placed.provider.inlined_row_count.load(Ordering::Relaxed),
+        10,
+        "premise: the UPDATE's new rows went inline"
+    );
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
+    expected.extend(rows_in(10..(SEEDED_WRITES + 1) * ROWS_PER_WRITE));
+    expected.sort_unstable();
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        expected,
+        "the UPDATE applied once"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and so it is in the store"
+    );
+}
+
+/// A held UPDATE on a table that keeps its new rows inline, cancelled after
+/// its legs ran and before its held change is handed over, committed nothing:
+/// the table's outcome stays known, so it serves without a reload, keeps
+/// every row as it was, and the next UPDATE applies once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_with_inline_writes_cancelled_before_its_hand_over_needs_no_reload() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = seeded_inline_in_two_files("held_update_inline_cancel_early").await;
+    let seeded = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let stall = Box::pin(async move {
+        let _ = reached_tx.send(());
+        futures::future::pending::<()>().await;
+    }) as futures::future::BoxFuture<'static, ()>;
+    BEFORE_HELD_COMMIT
+        .lock()
+        .insert(placed.name.to_string(), vec![stall]);
+    let update = tokio::spawn({
+        let table = placed.provider.clone_for_write();
+        async move {
+            let ctx = SessionContext::new();
+            let plan = table
+                .update(
+                    &ctx.state(),
+                    vec![(
+                        "v".to_string(),
+                        datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+                    )],
+                    vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+                )
+                .await?;
+            collect(plan, ctx.task_ctx()).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached_rx)
+        .await
+        .expect("the UPDATE's legs run")
+        .expect("the stall signals before it waits");
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE was cancelled")
+            .is_cancelled(),
+        "the UPDATE ended by its cancellation"
+    );
+    BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    placed
+        .provider
+        .ensure_publication_outcome_known()
+        .expect("the cancelled UPDATE handed nothing over, so the table serves without a reload");
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        seeded,
+        "the cancelled UPDATE changed no row"
+    );
+    let counts = increment_first_ten(&placed)
+        .await
+        .expect("the next UPDATE runs without a reload");
+    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
+    assert_eq!(
+        placed.provider.inlined_row_count.load(Ordering::Relaxed),
+        10,
+        "premise: an UPDATE's new rows go inline on this table"
+    );
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
+    expected.extend(rows_in(10..(SEEDED_WRITES + 1) * ROWS_PER_WRITE));
+    expected.sort_unstable();
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        expected,
+        "only the next UPDATE applied"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and so it is in the store"
+    );
+}
