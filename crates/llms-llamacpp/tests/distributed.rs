@@ -268,6 +268,10 @@ async fn only_an_architecture_llama_cpp_splits_is_split_by_it() {
         header_only(dir.path(), "GLM-UD-Q2_K_XL-00001-of-00002.gguf", "glm-dsa"),
         dir.path().join("GLM-UD-Q2_K_XL-00002-of-00002.gguf"),
     ];
+    let glm_loop = [
+        header_only(dir.path(), "GLM-5.4-IQ2-00001-of-00002.gguf", "glm-loop"),
+        dir.path().join("GLM-5.4-IQ2-00002-of-00002.gguf"),
+    ];
     let qwen = [header_only(dir.path(), "Qwen3-Q8_0.gguf", "qwen3")];
     let engine = llms::chat::engine::engine_for(&qwen).expect("a .gguf goes to llama.cpp");
     assert_eq!(engine.name, "llama.cpp");
@@ -275,6 +279,10 @@ async fn only_an_architecture_llama_cpp_splits_is_split_by_it() {
     assert!(
         !engine.splits_weights(&glm).await,
         "glm-dsa stays on the ring"
+    );
+    assert!(
+        engine.splits_weights(&glm_loop).await,
+        "glm-loop is split by llama.cpp from the first shard"
     );
     assert!(
         engine.splits_weights(&qwen).await,
