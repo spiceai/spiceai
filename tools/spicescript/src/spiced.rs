@@ -572,14 +572,25 @@ impl Spiced {
         Ok(command)
     }
 
-    /// Stops this instance's container at once, if it runs in one.
+    /// Stops this instance's container at once, if it runs in one. A container
+    /// `docker kill` did not stop, such as one a failed unpause left frozen,
+    /// stays tracked, so teardown force-removes it.
     async fn kill_container(&self) {
         if let Some(run) = &self.container {
-            let _ = Command::new("docker")
+            let killed = Command::new("docker")
                 .args(["kill", &run.name])
                 .output()
+                .await
+                .is_ok_and(|output| output.status.success());
+            if killed {
+                crate::cleanup::untrack_container(&run.name);
+            } else {
+                let name = run.name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::cleanup::remove_if_tracked(&name);
+                })
                 .await;
-            crate::cleanup::untrack_container(&run.name);
+            }
         }
     }
 
