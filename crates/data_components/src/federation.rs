@@ -2558,8 +2558,8 @@ mod tests {
     }
 
     /// A `CASE` whose operand or `ELSE` has no SQL form is refused. Written without
-    /// that part it is a statement with another meaning: a searched `CASE`, or one that gives NULL for the rows no
-    /// `WHEN` takes. Guards the fork's `CASE` fix.
+    /// that part it is a statement with another meaning: a searched `CASE`, or one
+    /// that gives NULL for the rows no `WHEN` takes. Guards the fork's `CASE` fix.
     #[test]
     fn a_case_with_an_operand_or_else_that_has_no_sql_form_is_refused() {
         use datafusion::logical_expr::expr::Case;
