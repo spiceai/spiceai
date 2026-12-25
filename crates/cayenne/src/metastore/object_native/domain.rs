@@ -5042,6 +5042,23 @@ mod tests {
         let write = soon("the takeover raises the head", faults.wait_held(None)).await;
         faults.deliver(write).await.expect("apply the head write");
 
+        let (old_log, _) = Reader::open(Arc::clone(&storage), prefix.clone())
+            .await
+            .expect("read the old log");
+        let cursor = replica
+            .inner
+            .take()
+            .await
+            .serving_replica_head()
+            .expect("the replica serves reads")
+            .commit;
+        assert_eq!(cursor, followed.commit, "precondition: no read moved it");
+        assert!(
+            old_log.state().head.floor > cursor,
+            "precondition: the old log's checkpoint, at commit {}, passed the replica's cursor, {cursor}",
+            old_log.state().head.floor
+        );
+
         // The replica polls the old head, which sends it to read the log
         // again, and the log is created again before that read.
         faults.gate_reads(|path| path.as_ref() == "catalog/head");
