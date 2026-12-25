@@ -1,0 +1,121 @@
+# Regression test for #16069.
+name: cdc-embedding-refused
+duration: 39s
+tags: [long]
+description: >
+  A refresh_mode: changes dataset with an embedding column does not lose a
+  change whose embedding fails. The model refuses the embedding of a new row,
+  then recovers, and another row is written. The dataset never holds the later
+  row without the refused one, its log says that its changes stopped and why,
+  and after a restart it equals the source, with a vector for every row.
+
+sources:
+  src: { kind: '${matrix.source}' }
+  # An OpenAI-compatible embeddings endpoint. Instances share the container and
+  # each calls it under its own namespace, the first path segment. While
+  # /tmp/refuse-<namespace> exists its requests get HTTP 400, each recorded as a
+  # line of /tmp/refused-<namespace>. Every failure to embed takes the same
+  # path; a 400 reaches it at once, where a 500 is first retried for minutes.
+  emb:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8000]
+    command:
+      - python
+      - -c
+      - |
+        import json, os
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def reply(self, status, body):
+                body = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                namespace = self.path.strip("/").split("/")[0]
+                if os.path.exists("/tmp/refuse-" + namespace):
+                    with open("/tmp/refused-" + namespace, "a") as f:
+                        f.write("x\n")
+                    return self.reply(400, {"error": {"message": "model refused the request", "type": "invalid_request_error", "code": "400"}})
+                inputs = request["input"]
+                if isinstance(inputs, str):
+                    inputs = [inputs]
+                self.reply(200, {
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": i, "embedding": [float(len(t)), 1.0]} for i, t in enumerate(inputs)],
+                    "model": request["model"],
+                    "usage": {"prompt_tokens": 0, "total_tokens": 0},
+                })
+
+        ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"
+
+matrix:
+  source: [mysql, postgres]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-embedding-refused
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  embeddings:
+    - from: openai:m
+      name: emb
+      params:
+        endpoint: http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/v1
+        openai_api_key: test
+  datasets:
+    - from: '${matrix.source}:t_emb'
+      name: e
+      params: { $merge: '${sources.src.params}' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      columns:
+        - name: v
+          embeddings: [{ from: emb }]
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t_emb (id int PRIMARY KEY, v varchar(64));
+        INSERT INTO t_emb VALUES (1, 'a');
+  - start: {}
+  - query: SELECT id, v FROM e
+    oracle-sql: SELECT id, v FROM t_emb
+    eventually: 60s
+
+  # The model refuses row 2.
+  - source-exec: { emb: "touch /tmp/refuse-${sources.emb.namespace}" }
+  - source-exec: { src: "INSERT INTO t_emb VALUES (2, 'bb')" }
+  - source-query: { emb: "for i in $(seq 1 60); do [ -s /tmp/refused-${sources.emb.namespace} ] && break; sleep 1; done; [ -s /tmp/refused-${sources.emb.namespace} ] && echo refused" }
+    expect: { rows: [['refused']] }
+
+  # The model works again. Row 3 must not arrive ahead of row 2: its position is
+  # past row 2's, so committing it would lose row 2.
+  - source-exec: { emb: "rm -f /tmp/refuse-${sources.emb.namespace}" }
+  - source-exec: { src: "INSERT INTO t_emb VALUES (3, 'ccc')" }
+  - sleep: 10s
+  - query: SELECT count(*) AS n FROM e WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM e AS r WHERE r.id = 2)
+    expect: { rows: [[0]] }
+  - assert-log: { contains: ['Changes stream for e stopped: .*model refused the request'] }
+
+  - restart: {}
+  - query: SELECT id, v FROM e
+    oracle-sql: SELECT id, v FROM t_emb
+    eventually: 60s
+  - query: SELECT id, v_embedding[1] AS x, v_embedding[2] AS y FROM e ORDER BY id
+    expect: { rows: [[1, 1.0, 1.0], [2, 2.0, 1.0], [3, 3.0, 1.0]] }
