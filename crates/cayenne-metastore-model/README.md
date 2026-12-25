@@ -1547,8 +1547,8 @@ manifest min/max ranges and optimizer statistics. Acknowledgement and recovered
 rows are checked separately. The bake scope requires all protected inputs eligible;
 partial-prefix bakes retaining an above-fence suffix are outside this model.
 The requested protected S=1 genesis supersedes the original brief's current-file
-genesis. Bake scans and rewrite scans skip query-only tombstone pushdown; using the
-query visibility helper for either would misrepresent their materialized rows.
+genesis. Bake scans read the protected snapshots alone; using the query visibility
+helper for them would misrepresent their materialized rows.
 The engine's full rewrite drains memory before capture, and its fenced catalog
 commit does remove old durable vectors and insert records; bake retains them.
 Source acknowledgement also includes a committed source-position action in the
