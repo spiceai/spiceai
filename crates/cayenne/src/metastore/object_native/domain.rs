@@ -4803,6 +4803,14 @@ mod tests {
         .expect("read the replica")
     }
 
+    /// What `step` gives, which must come within a bound, so that a schedule
+    /// that goes wrong fails at the step it missed instead of hanging.
+    async fn soon<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(30), step)
+            .await
+            .unwrap_or_else(|_| panic!("did not happen in time: {what}"))
+    }
+
     /// A takeover whose head write the store does not answer keeps no read of
     /// the replica waiting, and still takes the log over once it is answered.
     #[tokio::test]
@@ -4971,7 +4979,8 @@ mod tests {
 
         const AGAIN_VALUE: &[u8] = b"created-again";
 
-        // Requests made here directly, past the faults.
+        // Requests made to it directly pass the faults: the reads held below are
+        // then only the replica's, and none of a checkpoint's collection.
         let storage: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let faults = Arc::new(FaultStore::new(Arc::clone(&storage)));
         let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
@@ -4988,7 +4997,7 @@ mod tests {
             .serving_replica_head()
             .expect("the replica serves reads");
         let checkpointing = Domain::open_with_config(
-            Arc::clone(&store),
+            Arc::clone(&storage),
             prefix.clone(),
             NativeCatalogConfig {
                 log: object_store_occ::headlog::HeadLogConfig {
@@ -5027,7 +5036,7 @@ mod tests {
             let replica = Arc::clone(&replica);
             async move { replica.take_over_at(10).await }
         });
-        let write = faults.wait_held(None).await;
+        let write = soon("the takeover raises the head", faults.wait_held(None)).await;
         faults.deliver(write).await.expect("apply the head write");
 
         // The replica polls the old head, which sends it to read the log
@@ -5037,9 +5046,7 @@ mod tests {
             let replica = Arc::clone(&replica);
             async move { replica.sidecar_value(KEY).await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), faults.wait_gated(1))
-            .await
-            .expect("the replica reads the log again");
+        soon("the replica reads the log again", faults.wait_gated(1)).await;
         let objects: Vec<_> = storage
             .list(Some(&prefix))
             .try_collect()
@@ -5067,9 +5074,9 @@ mod tests {
         .expect("commit to the new log");
         faults.open_reads();
         assert_eq!(
-            reading
+            soon("the read ends", reading)
                 .await
-                .expect("the read ends")
+                .expect("join the read")
                 .expect("read the replica"),
             Some(AGAIN_VALUE.to_vec()),
             "precondition: the replica served the log created again"
@@ -5092,7 +5099,9 @@ mod tests {
         assert!(!taking.is_finished(), "precondition: the takeover waits");
 
         faults.answer(write).expect("answer the head write");
-        let taken = taking.await.expect("the takeover ends");
+        let taken = soon("the takeover ends", taking)
+            .await
+            .expect("join the takeover");
         assert_eq!(
             read_promptly(&replica, "after the takeover").await,
             Some(AGAIN_VALUE.to_vec()),
