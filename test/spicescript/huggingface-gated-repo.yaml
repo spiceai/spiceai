@@ -1,5 +1,5 @@
 name: huggingface-gated-repo
-duration: 15s
+duration: 3s
 description: >
   A gated Hugging Face repository that refuses a model or a dataset says what
   the account the token belongs to has to do. The Hub answers every such
