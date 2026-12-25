@@ -5593,6 +5593,326 @@ mod tests {
         }
     }
 
+    /// Scans and statements over datasets whose table has another name, or a
+    /// longer one, at the source. `SQLite` holds the tables under both names, so
+    /// it answers what the statement means and what the SQL sent for it returns.
+    mod source_table_names {
+        use super::*;
+        use datafusion::execution::session_state::SessionStateBuilder;
+        use datafusion::physical_plan::displayable;
+        use datafusion_federation::FederatedQueryPlanner;
+        use datafusion_federation::sql::federation_analyzer_rule;
+        use rusqlite::{config::DbConfig, types::Value};
+
+        /// The rows of the dataset `t`, which the source calls something else.
+        const T_ROWS: &str = "(1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)";
+        /// The rows of the dataset `u`.
+        const U_ROWS: &str = "(1, 'b'), (2, 'b'), (3, 'd'), (5, 'a')";
+
+        /// A statement's column names and its rows, sorted.
+        type Answer = (Vec<String>, Vec<String>);
+
+        /// Creates each `(table, rows)` in `SQLite` and runs `sql` over them.
+        fn sqlite(tables: &[(&str, &str)], sql: &str) -> Result<Answer, String> {
+            let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+            // An unknown name in double quotes is an error, not a string.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
+                .expect("refuse double-quoted strings");
+            for (name, rows) in tables {
+                if let Some((schema, _)) = name.split_once('.') {
+                    conn.execute(&format!("ATTACH DATABASE ':memory:' AS {schema}"), [])
+                        .expect("attach a schema");
+                }
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {name} (id INTEGER, val TEXT); INSERT INTO {name} VALUES {rows}"
+                ))
+                .expect("create a table");
+            }
+            let refused = |error: rusqlite::Error| format!("SQLite refused it: {error}");
+            let mut statement = conn.prepare(sql).map_err(refused)?;
+            let names: Vec<String> = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let mut rows = statement
+                .query_map([], |row| {
+                    (0..names.len())
+                        .map(|index| row.get::<_, Value>(index))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|row| format!("{row:?}"))
+                })
+                .map_err(refused)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(refused)?;
+            rows.sort();
+            Ok((names, rows))
+        }
+
+        /// A session where `t` and `u` are datasets over the tables `t_source`
+        /// and `u_source` of one source.
+        fn context(t_source: &str, u_source: &str) -> SessionContext {
+            let state = SessionStateBuilder::new()
+                .with_default_features()
+                .with_analyzer_rule(Arc::new(federation_analyzer_rule()))
+                .with_query_planner(Arc::new(FederatedQueryPlanner::new()))
+                .build();
+            let ctx = SessionContext::new_with_state(state);
+            let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
+                Arc::new(SharedContextPool {});
+            for (name, source) in [("t", t_source), ("u", u_source)] {
+                let table = shared_context_sql_table(&pool, name);
+                let schema = table.schema();
+                let provider = create_spice_federated_table_provider(
+                    table,
+                    schema,
+                    TableReference::bare(source),
+                    None,
+                );
+                ctx.register_table(name, Arc::new(provider))
+                    .expect("register the federated table");
+            }
+            ctx
+        }
+
+        /// The one statement `sql` sends to the source.
+        async fn sent(ctx: &SessionContext, sql: &str) -> Result<String, String> {
+            let plan = ctx.sql(sql).await.map_err(|e| e.to_string())?;
+            let plan = plan
+                .create_physical_plan()
+                .await
+                .map_err(|e| e.to_string())?;
+            match all_pushed_sql(&plan).as_slice() {
+                [sent] => Ok(sent.clone()),
+                sent => Err(format!(
+                    "it did not reach the source as one statement: {sent:?}"
+                )),
+            }
+        }
+
+        /// Sends each of `statements` over the datasets `t` and `u` to a source
+        /// that calls their tables `t_source` and `u_source`, and demands the
+        /// answer the statement has over tables named `t` and `u`. `answer` picks
+        /// what to compare.
+        async fn assert_source_answers<T: PartialEq + std::fmt::Debug>(
+            (t_source, u_source): (&str, &str),
+            statements: &[&str],
+            answer: impl Fn(Answer) -> T,
+        ) {
+            let ctx = context(t_source, u_source);
+            let mut mismatches = vec![];
+            for sql in statements {
+                let expected = sqlite(&[("t", T_ROWS), ("u", U_ROWS)], sql).map_or_else(|e| panic!("{sql}: {e}"), &answer);
+                let sent = match sent(&ctx, sql).await {
+                    Ok(sent) => sent,
+                    Err(e) => {
+                        mismatches.push(format!("{sql}\n  {e}"));
+                        continue;
+                    }
+                };
+                let actual = sqlite(&[(t_source, T_ROWS), (u_source, U_ROWS)], &sent).map(&answer);
+                if actual.as_ref() != Ok(&expected) {
+                    mismatches.push(format!(
+                        "{sql}\n  sent:     {sent}\n  answered: {actual:?}\n  expected: {expected:?}"
+                    ));
+                }
+            }
+            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        }
+
+        /// A correlated reference moves to the source's name with its table, and
+        /// stays bound to the query block it names. The source calls each
+        /// dataset by the other's name, so a reference left behind binds to the
+        /// subquery's own table and the source answers other rows without an
+        /// error.
+        #[tokio::test]
+        async fn a_correlated_reference_moves_to_the_source_name_with_its_table() {
+            assert_source_answers(
+                ("u", "t"),
+                &[
+                    "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.val = t.val)",
+                    "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.val = t.val)",
+                    "SELECT id FROM t WHERE id = (SELECT max(u.id) FROM u WHERE u.val = t.val)",
+                    "SELECT id FROM t WHERE id IN (SELECT u.id FROM u WHERE u.val = t.val)",
+                ],
+                |(_, rows)| rows,
+            )
+            .await;
+        }
+
+        /// A correlated reference to a computed output of a derived table keeps
+        /// that output's name: only the derived table's own scan is renamed.
+        #[tokio::test]
+        async fn a_correlated_reference_to_a_computed_output_keeps_its_name() {
+            assert_source_answers(("t_source", "u_source"), &[
+                "SELECT t.n FROM (SELECT id + 1 AS n FROM t) t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.n)",
+            ], |(_, rows)| rows).await;
+        }
+
+        /// Renaming a table to the source's name keeps every output name and
+        /// alias, also one that spells the dataset's name, and a computed column
+        /// still resolves in the query around it.
+        #[tokio::test]
+        async fn output_names_and_aliases_survive_the_source_name() {
+            assert_source_answers(("t_source", "u_source"), &[
+                r#"SELECT id AS "t.id" FROM t"#,
+                r#"SELECT id + 1 AS "t.id" FROM t"#,
+                r#"SELECT val AS "t" FROM t"#,
+                r#"SELECT sum(id) AS "sum(t.id)" FROM t"#,
+                r#"SELECT "t.id" FROM (SELECT id + 1 AS "t.id" FROM t) AS d"#,
+                // These sorts name an output, with no table before the name.
+                r#"SELECT id + 1 AS "t.id" FROM t ORDER BY "t.id" DESC LIMIT 2"#,
+                r#"SELECT val, sum(id) AS "sum(t.id)" FROM t GROUP BY val ORDER BY "sum(t.id)" DESC LIMIT 1"#,
+            ], |answer| answer).await;
+        }
+
+        /// A scan names its table with every part of the name it was given.
+        /// `SQLite` holds a table of the same name in its default schema, which
+        /// a scan that drops the schema reads instead.
+        #[tokio::test]
+        async fn a_scan_names_its_table_with_every_part() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture over a mock pool: the scans name no function"
+            )]
+            fn scan_table(reference: TableReference) -> FederatedTableProviderAdaptor {
+                let pool: Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync> =
+                    Arc::new(MockPool {});
+                let table = SqlTable::new_with_schema(
+                    "test",
+                    &pool,
+                    owned_test_sql_table().schema(),
+                    reference.clone(),
+                    None,
+                )
+                .with_dialect(Arc::new(PostgreSqlDialect {}));
+                let schema = table.schema();
+                create_spice_federated_table_provider(table, schema, reference, None)
+            }
+
+            let state = SessionContext::new().state();
+            let mut sent = vec![];
+            for reference in [
+                TableReference::bare("t"),
+                TableReference::partial("sales", "t"),
+                TableReference::full("db", "sales", "t"),
+            ] {
+                let plan = scan_table(reference)
+                    .scan(&state, None, &[], None)
+                    .await
+                    .expect("plan the scan");
+                sent.push(pushed_sql(&plan));
+            }
+            assert_eq!(
+                sent,
+                [
+                    r#"SELECT "id", "val" FROM "t""#,
+                    r#"SELECT "id", "val" FROM "sales"."t""#,
+                    r#"SELECT "id", "val" FROM "db"."sales"."t""#,
+                ]
+            );
+
+            let tables = [("t", "(9, 'other schema')"), ("sales.t", T_ROWS)];
+            assert_eq!(
+                sqlite(&tables, &sent[1]),
+                sqlite(&[("t", T_ROWS)], "SELECT id, val FROM t"),
+                "the scan has to read the table in the schema it names"
+            );
+        }
+
+        /// A scan can be handed a filter the source refused: the accelerated
+        /// fallback and an `INSERT ... SELECT` pass filters no pushdown check
+        /// saw. The scan keeps that filter out of the SQL, where the source would
+        /// fail on it or read it differently, and applies it, the projection and
+        /// the limit above the rows the source returns.
+        #[tokio::test]
+        async fn a_scan_applies_a_filter_the_source_refused_above_its_sql() {
+            let table = owned_test_sql_table();
+            let schema = table.schema();
+            let provider = create_spice_federated_table_provider(
+                table,
+                schema,
+                TableReference::bare("t"),
+                Some(deny_support(&["json_get_str"])),
+            );
+            let refused = Expr::ScalarFunction(ScalarFunction::new_udf(
+                stub_udf("json_get_str"),
+                vec![col("val")],
+            ))
+            .eq(lit("x"));
+            let accepted = col("id").gt(lit(1_i32));
+            let state = SessionContext::new().state();
+
+            let plan = provider
+                .scan(
+                    &state,
+                    Some(&vec![0]),
+                    &[refused, accepted.clone()],
+                    Some(5),
+                )
+                .await
+                .expect("plan the scan with a refused filter");
+            let rendered = displayable(plan.as_ref()).indent(true).to_string();
+            let nodes: Vec<&str> = rendered.lines().map(str::trim).collect();
+            assert_eq!(
+                nodes,
+                [
+                    "GlobalLimitExec: skip=0, fetch=5",
+                    "CoalescePartitionsExec",
+                    "ProjectionExec: expr=[id@0 as id]",
+                    "FilterExec: json_get_str(val@1) = x",
+                    "SqlExec sql=SELECT id, val FROM t WHERE (id > 1)",
+                ]
+            );
+
+            // With nothing refused, the whole scan is the source's.
+            let plan = provider
+                .scan(&state, Some(&vec![0]), &[accepted], Some(5))
+                .await
+                .expect("plan the scan with an accepted filter");
+            assert_eq!(
+                displayable(plan.as_ref()).indent(true).to_string().trim(),
+                "SqlExec sql=SELECT id FROM t WHERE (id > 1) LIMIT 5"
+            );
+        }
+    }
+
+    /// A date literal names the same day in either Arrow type: `Date32` counts days
+    /// and `Date64` milliseconds, and a day before 1901-12-13 or after 2038-01-19
+    /// does not fit in 32 bits of seconds.
+    #[test]
+    fn a_date_literal_names_its_day_in_either_date_type() {
+        use datafusion_table_providers::sql::sql_provider_datafusion::expr::{
+            Engine, to_sql_with_engine,
+        };
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
+        let mut mismatches = vec![];
+        for day in ["1850-03-10", "1969-12-31", "1970-01-02", "2100-06-15"] {
+            let days: i32 = conn
+                .query_row(
+                    "SELECT CAST(julianday(?1) - julianday('1970-01-01') AS INTEGER)",
+                    [day],
+                    |row| row.get(0),
+                )
+                .expect("SQLite counts the days");
+            for value in [
+                ScalarValue::Date32(Some(days)),
+                ScalarValue::Date64(Some(i64::from(days) * 86_400_000)),
+            ] {
+                let literal = to_sql_with_engine(&lit(value.clone()), Some(Engine::SQLite))
+                    .expect("render the date literal");
+                let named: Option<String> = conn
+                    .query_row(&format!("SELECT {literal}"), [], |row| row.get(0))
+                    .expect("SQLite reads the date literal");
+                if named.as_deref() != Some(day) {
+                    mismatches.push(format!("{day}: {value:?} as {literal} names {named:?}"));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
     /// MySQL's bare `DATETIME` keeps no fractional seconds, so a timestamp
     /// pushed down as `CAST('… .5' AS DATETIME)` compares against the whole
     /// second and a filter on a fractional-second value selects the wrong rows
