@@ -32,7 +32,7 @@ use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
     ADBCPool, AdbcConnectionPoolBuilder,
 };
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +55,8 @@ struct AttachedLake {
     /// Whether the database was opened read-only, so nothing can write through
     /// it.
     read_only: bool,
+    /// The S3 endpoint the lake's data files are read from, or `None` for AWS.
+    s3_endpoint: Option<String>,
     /// Held while a write to the lake runs.
     write_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -92,6 +94,29 @@ fn file_id(path: &Path) -> Option<FileId> {
     {
         std::fs::canonicalize(path).ok()
     }
+}
+
+/// Every identity `path` may have for `DuckDB`. The system follows a link
+/// before a `..` after it, and needs each directory to exist. `DuckDB` may
+/// resolve `..` in the text alone. Both readings count, so that neither opens
+/// a file this process already has open.
+fn file_ids(path: &Path) -> Vec<FileId> {
+    let mut by_text = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir
+                if matches!(by_text.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                by_text.pop();
+            }
+            Component::ParentDir
+                if matches!(by_text.components().next_back(), Some(Component::RootDir)) => {}
+            component => by_text.push(component),
+        }
+    }
+    let mut ids: Vec<_> = [path, &by_text].into_iter().filter_map(file_id).collect();
+    ids.dedup();
+    ids
 }
 
 /// The local `DuckDB` file that `metadata_path`, a metadata connection string,
@@ -158,6 +183,11 @@ pub enum Error {
         path.display()
     ))]
     OpenedReadOnly { path: PathBuf },
+    #[snafu(display(
+        "The DuckLake metadata file '{}' is already open with a different `ducklake_aws_endpoint`. Set the same `ducklake_aws_endpoint` on every dataset and catalog that uses this lake. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake",
+        path.display()
+    ))]
+    OpenedWithAnotherEndpoint { path: PathBuf },
 }
 
 impl DuckLakePool {
@@ -258,19 +288,28 @@ pub fn create_ducklake_pool(
     // Held until the lake is attached and recorded, so that connectors loading
     // at the same time cannot each open the file.
     let mut lakes = LOCAL_LAKES.lock();
-    let attached = file_id(&file).and_then(|id| lakes.get(&id).cloned());
+    let attached = file_ids(&file).iter().find_map(|id| lakes.get(id).cloned());
     let lake = if let Some(lake) = attached {
         if lake.read_only && !read_only {
             return Err(Error::OpenedReadOnly { path: file }.into());
         }
+        // Another endpoint can hold other data under the same key.
+        if lake.s3_endpoint != s3.endpoint_host() {
+            return Err(Error::OpenedWithAnotherEndpoint { path: file }.into());
+        }
+        // Credentials may differ, as they do once they are rotated: the ones
+        // loaded last apply to every connector on the lake.
         if let Some(sql) = build_ducklake_s3_secret_sql(s3) {
             execute_sql(&mut lake.database.new_connection()?, &sql)?;
         }
         lake
     } else {
         let lake = attach()?;
-        let id = file_id(&file).ok_or(Error::MissingMetadataFile { path: file })?;
-        lakes.insert(id, lake.clone());
+        let ids = file_ids(&file);
+        if ids.is_empty() {
+            return Err(Error::MissingMetadataFile { path: file }.into());
+        }
+        lakes.extend(ids.into_iter().map(|id| (id, lake.clone())));
         lake
     };
     drop(lakes);
@@ -333,6 +372,7 @@ fn attach_lake(
         // without its password.
         join_context: join_context(path, connection_string, catalog_name),
         read_only,
+        s3_endpoint: s3.endpoint_host(),
         write_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
@@ -521,6 +561,18 @@ pub struct DuckLakeS3Params {
     pub allow_http: bool,
 }
 
+impl DuckLakeS3Params {
+    /// The endpoint without its scheme, as `DuckDB` takes it.
+    fn endpoint_host(&self) -> Option<String> {
+        self.endpoint.as_deref().map(|endpoint| {
+            endpoint
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .to_string()
+        })
+    }
+}
+
 /// Whether a configured session token will be dropped rather than sent to `DuckDB`.
 ///
 /// `SESSION_TOKEN` is only meaningful next to an explicit `KEY_ID`, so a token supplied
@@ -583,10 +635,7 @@ pub fn build_ducklake_s3_secret_sql(s3: &DuckLakeS3Params) -> Option<String> {
         secret_parts.push("PROVIDER credential_chain".to_string());
     }
 
-    if let Some(endpoint) = &s3.endpoint {
-        let endpoint = endpoint
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
+    if let Some(endpoint) = s3.endpoint_host() {
         secret_parts.push(format!("ENDPOINT '{}'", endpoint.replace('\'', "''")));
         secret_parts.push("URL_STYLE 'path'".to_string());
     }
@@ -651,7 +700,7 @@ pub fn build_ducklake_attach_sql(
 mod tests {
     use super::{
         DuckLakeS3Params, MetadataDatabase, build_ducklake_attach_sql,
-        build_ducklake_s3_secret_sql, build_metadata_secret_sql, file_id, local_metadata_file,
+        build_ducklake_s3_secret_sql, build_metadata_secret_sql, file_ids, local_metadata_file,
         session_token_is_ignored,
     };
     use std::path::{Path, PathBuf};
@@ -704,13 +753,28 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::write(&other, "").expect("write the other file");
 
-        let id = file_id(&file);
-        assert!(id.is_some());
-        assert_eq!(file_id(&symlink), id);
-        assert_eq!(file_id(&hard_link), id);
-        assert_eq!(file_id(&dir.path().join(".").join("m.ducklake")), id);
-        assert_ne!(file_id(&other), id);
-        assert_eq!(file_id(Path::new("/nonexistent/m.ducklake")), None);
+        let ids = file_ids(&file);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(file_ids(&symlink), ids);
+        assert_eq!(file_ids(&hard_link), ids);
+        assert_eq!(file_ids(&dir.path().join("./m.ducklake")), ids);
+        // `DuckDB` opens this path, which the system does not find.
+        assert_eq!(file_ids(&dir.path().join("missing/../m.ducklake")), ids);
+        assert_ne!(file_ids(&other), ids);
+        assert_eq!(file_ids(Path::new("/nonexistent/m.ducklake")), []);
+
+        // Through a linked directory, `..` names one file to the system and
+        // another in the text.
+        let elsewhere = tempfile::tempdir().expect("create a temporary directory");
+        let below = elsewhere.path().join("below");
+        std::fs::create_dir(&below).expect("create the directory");
+        let system = elsewhere.path().join("m.ducklake");
+        std::fs::write(&system, "").expect("write the file");
+        std::os::unix::fs::symlink(&below, dir.path().join("linked")).expect("link to it");
+        assert_eq!(
+            file_ids(&dir.path().join("linked/../m.ducklake")),
+            [file_ids(&system), ids].concat()
+        );
     }
 
     #[test]
