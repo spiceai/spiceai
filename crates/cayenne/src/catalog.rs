@@ -881,6 +881,17 @@ impl DataWriteGate {
         AfterSuspension::Resumed
     }
 
+    /// Whether this table never writes again: the instance does not write, or
+    /// only at a newer generation, even while that generation is suspended.
+    pub(crate) fn ended(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // The phase before the generation, as in `after_suspension`.
+        self.state.phase.load(Ordering::Acquire) == GATE_CLOSED
+            || self
+                .bound
+                .is_some_and(|bound| bound != self.state.generation.load(Ordering::Acquire))
+    }
+
     /// Whether this table's writes were suspended for a late lease renewal
     /// since its gate was bound, or are refused for one now: a write the gate
     /// stopped meanwhile failed because this instance could not confirm its
@@ -3268,6 +3279,32 @@ mod gate_tests {
         if let Some(hook) = READ_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// A table opened before a change of writer never writes again, also while
+    /// the instance, the writer again, waits for its lease renewal.
+    #[test]
+    fn a_superseded_table_has_ended_through_every_later_phase() {
+        let gate = DataWriteGate::open();
+        let (table, unbound) = (gate.for_table(), gate.clone());
+        assert!(!table.ended(), "the instance writes");
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(!table.ended(), "the renewal may still land");
+        gate.set(false);
+        assert!(
+            table.ended() && unbound.ended(),
+            "the instance stopped writing"
+        );
+        gate.set(true);
+        assert!(
+            table.ended() && !unbound.ended(),
+            "a newer generation writes"
+        );
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(
+            table.ended() && !unbound.ended(),
+            "and waits for its renewal"
+        );
     }
 
     /// A gate that resumed and is suspended again while a reader reads it

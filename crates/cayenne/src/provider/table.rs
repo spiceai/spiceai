@@ -18487,6 +18487,12 @@ impl CayenneTableProvider {
             visibility_lock: Arc::new(tokio::sync::Mutex::new(())),
             write_back_commits: Arc::new(tokio::sync::Notify::new()),
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
+            replica_catalog_view: Arc::new(ArcSwapOption::from(
+                replica_view
+                    .as_ref()
+                    .filter(|_| table_writes.ended())
+                    .map(|(view, _)| Arc::new(view.clone())),
+            )),
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
             loaded_revision: Arc::new(AtomicU64::new(
@@ -18497,9 +18503,6 @@ impl CayenneTableProvider {
             initial_catalog_revision,
             replica_served_read: Arc::new(ParkingMutex::new(
                 replica_view.as_ref().map(|(_, read)| *read),
-            )),
-            replica_catalog_view: Arc::new(ArcSwapOption::from(
-                replica_view.map(|(view, _)| Arc::new(view)),
             )),
             replica_index_load: Arc::new(ParkingMutex::new(None)),
             replica_catalog_reload_incomplete: Arc::new(AtomicBool::new(false)),
@@ -29158,7 +29161,8 @@ impl CayenneTableProvider {
     /// Cheap enough to call from a write path: one relaxed atomic load, and the
     /// schedule itself coalesces to at most one in-flight pass per table.
     fn arm_inline_tombstone_reclaim(&self) {
-        if !self.inline_tombstone_reclaim_due() {
+        // A table that only follows reclaims nothing, so its budget stays due.
+        if self.only_follows() || !self.inline_tombstone_reclaim_due() {
             return;
         }
         // Reachable from `PreparedOnConflictDeletionPublish`'s destructor, which
@@ -47837,12 +47841,7 @@ impl CayenneTableProvider {
             });
         }
 
-        if self.serves_from_writer()
-            && self
-                .lookup_index
-                .as_ref()
-                .is_some_and(|index| index.follows_persisted_runs())
-        {
+        if self.serves_from_writer() {
             self.follow_committed_revision().await?;
             return Ok(());
         }
@@ -47859,6 +47858,31 @@ impl CayenneTableProvider {
     /// whatever the table's own reuse mode.
     fn serves_from_writer(&self) -> bool {
         !self.table_writes.allows() && self.data_in_object_native_location()
+    }
+
+    /// Whether this table serves another instance's writes and never writes
+    /// again itself, so that only [`Self::adopt_followed`] changes its caches.
+    /// A writer that waits for its lease renewal may write on.
+    fn only_follows(&self) -> bool {
+        self.table_writes.ended() && self.data_in_object_native_location()
+    }
+
+    /// Whether this table follows the head without holding the state its scans
+    /// read files from, so that it adopts that state even if its caches hold the
+    /// current commit.
+    fn lacks_catalog_view(&self) -> bool {
+        self.only_follows()
+            && !self.follows_late_arrival()
+            && self.replica_catalog_view.load().is_none()
+    }
+
+    /// Whether this table loads the secondary index its writer saved. A replica
+    /// that does keeps serving its last version until the index of the next one
+    /// is loaded.
+    fn follows_persisted_index(&self) -> bool {
+        self.lookup_index
+            .as_ref()
+            .is_some_and(|index| index.follows_persisted_runs())
     }
 
     /// Whether `error` is this table's refusal of a write while the renewal of
@@ -47957,6 +47981,7 @@ impl CayenneTableProvider {
         // earlier confirmation does not cover the version published since. The
         // comparison below sends no request there.
         if !reload_incomplete
+            && !self.lacks_catalog_view()
             && !self.follows_late_arrival()
             && self
                 .replica_served_read
@@ -48008,12 +48033,7 @@ impl CayenneTableProvider {
                         .to_string(),
                 })?;
             let table_id = &self.table_metadata.table_id;
-            if self.replica_catalog_view.load().is_some()
-                || self
-                    .lookup_index
-                    .as_ref()
-                    .is_some_and(|index| index.follows_persisted_runs())
-            {
+            if self.replica_catalog_view.load().is_some() || self.follows_persisted_index() {
                 // On a copy this pins the version the follower already published.
                 let view = native.follow_replica_view(table_id, previous).await?;
                 (view.followed, Some(view))
@@ -48029,7 +48049,7 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        if loaded == revision && !reload_incomplete {
+        if loaded == revision && !reload_incomplete && !self.lacks_catalog_view() {
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
@@ -48064,6 +48084,7 @@ impl CayenneTableProvider {
         if !reload_incomplete
             && let Some(view) = &view
             && let Some(index) = &self.lookup_index
+            && index.follows_persisted_runs()
         {
             let registered = view.reader.list_index_runs(&self.table_metadata.table_id);
             let metadata = view
@@ -48158,6 +48179,8 @@ impl CayenneTableProvider {
         followed: crate::catalog::FollowedCommits,
         runs: Option<super::lookup_index::PreparedFollowedRuns>,
     ) -> Result<()> {
+        // A table that may write again changes its caches itself.
+        let kept_view = view.filter(|_| self.only_follows());
         let _structural_guard = self.structural_version.begin_mutation();
         // Cancellation or I/O failure can interrupt the reload after a
         // cache swap. Until a reload completes, don't capture a mixed view.
@@ -48169,7 +48192,7 @@ impl CayenneTableProvider {
             self.adopt_committed_schema(&metadata.schema).await?;
             self.reload_cached_statistics_and_inline_state().await
         };
-        if let Some(view) = view {
+        if let Some(view) = kept_view.or(view.filter(|_| self.follows_persisted_index())) {
             view.scope(reload).await?;
         } else {
             reload.await?;
@@ -48187,10 +48210,8 @@ impl CayenneTableProvider {
                     "Could not publish the followed secondary index; uncovered files can be scanned");
             }
         }
-        if let Some(view) = view {
-            self.replica_catalog_view
-                .store(Some(Arc::new(view.clone())));
-        }
+        self.replica_catalog_view
+            .store(kept_view.map(|view| Arc::new(view.clone())));
         let revision = followed.revision;
         let previous = self.replica_lag_baseline(self.loaded_revision.load(Ordering::Acquire));
         if let Some((timed_revision, committed_ms)) = followed.timed_revision
@@ -48227,8 +48248,9 @@ impl CayenneTableProvider {
     /// # Errors
     /// Returns an error if head confirmation or the catalog reload fails.
     pub async fn follow_committed_revision(&self) -> Result<u64> {
-        let strict =
-            self.replica_view_lag().is_zero() || self.replica_catalog_view.load().is_none();
+        let strict = self.replica_view_lag().is_zero()
+            || self.replica_catalog_view.load().is_none()
+            || !self.follows_persisted_index();
         let requested_at = strict.then(Instant::now);
         loop {
             let confirmed = {
@@ -48274,13 +48296,13 @@ impl CayenneTableProvider {
     ) -> Result<(crate::catalog::FollowedCommits, Option<ReplicaCatalogView>)> {
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
-        let indexed_replica = self
-            .lookup_index
-            .as_ref()
-            .is_some_and(|index| index.follows_persisted_runs())
-            && self.serves_from_writer();
+        // Another follow of the log can move its state on while this table
+        // reloads and captures. A replica reads both from the state its own
+        // follow returned, so that a row is not read once as inlined and once
+        // from the file a later commit moved it to.
+        let replica = self.serves_from_writer();
         let follow = task::spawn(async move {
-            if indexed_replica
+            if replica
                 && let Some(native) = catalog
                     .as_any()
                     .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
@@ -53704,7 +53726,18 @@ impl CayenneTableProvider {
         &self,
         reuse: ScanViewReuse,
     ) -> datafusion_common::Result<Arc<ScanView>> {
-        self.scan_view_confirming_head(reuse, false, false).await
+        self.scan_view_confirming_head(reuse, false, false)
+            .await?
+            .ok_or_else(|| self.stopped_writing())
+    }
+
+    /// Why a scan of the table this instance writes got no view once the
+    /// instance stopped writing it.
+    fn stopped_writing(&self) -> DataFusionError {
+        DataFusionError::Execution(
+            self.table_writes
+                .refusal_during_write(&self.table_metadata.table_name),
+        )
     }
 
     /// The view a query on `state` reads, given what [`Self::prepare_scan`]
@@ -53733,8 +53766,18 @@ impl CayenneTableProvider {
                 .config()
                 .get_extension::<CapturePartOfABatch>()
                 .is_none();
-        self.scan_view_confirming_head(reuse, confirm_head, whole_batches)
-            .await
+        if let Some(view) = self
+            .scan_view_confirming_head(reuse, confirm_head, whole_batches)
+            .await?
+        {
+            return Ok(view);
+        }
+        // The table only follows from now on: read its head as of now, which
+        // holds all this instance wrote.
+        let now = ScanViewReuse::WithinLag(Duration::ZERO);
+        self.scan_view_confirming_head(now, true, whole_batches)
+            .await?
+            .ok_or_else(|| self.stopped_writing())
     }
 
     /// Wait until no change batch is partly visible, and keep the next one from
@@ -53807,7 +53850,9 @@ impl CayenneTableProvider {
                 Some((structural_version, Ok(raw)))
                     if raw.whole_batches
                         && raw.scan_input_version
-                            == self.scan_input_version.load(Ordering::Acquire) =>
+                            == self.scan_input_version.load(Ordering::Acquire)
+                        // Its rows and files can be of different commits.
+                        && !self.only_follows() =>
                 {
                     raw.scan_guard.files_current_at(boot_ns);
                     tracing::debug!(
@@ -53925,12 +53970,14 @@ impl CayenneTableProvider {
     ///
     /// With `whole_batches`, the view holds no change batch in part (see
     /// [`BatchVisibility`]).
+    ///
+    /// Returns `None` without `confirm_head` once the table only follows.
     async fn scan_view_confirming_head(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
         whole_batches: bool,
-    ) -> datafusion_common::Result<Arc<ScanView>> {
+    ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         let requested_at = Instant::now();
         // A write that holds this table's `write_lock` and reads the table (an
         // UPDATE rereads its rows under the lock) may not write it now: refuse
@@ -53948,7 +53995,7 @@ impl CayenneTableProvider {
         // current scan-input version: a table that wrote the dataset until its
         // gate lapsed holds views from before its own acknowledged commits.
         if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
-            return Ok(view);
+            return Ok(Some(view));
         }
         // While a batch is partly visible, a view that was fresh enough when
         // the table was last whole still is, unless another write moved it.
@@ -53961,7 +54008,7 @@ impl CayenneTableProvider {
                 requested_at.min(partly_visible.whole_at),
             )
         {
-            return Ok(view);
+            return Ok(Some(view));
         }
 
         #[cfg(test)]
@@ -53983,7 +54030,10 @@ impl CayenneTableProvider {
                 .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts, from)
                 .await?
             {
-                return Ok(view);
+                return Ok(Some(view));
+            }
+            if !confirm_head && self.only_follows() {
+                return Ok(None);
             }
             retry = true;
             self.structural_version.wait_until_stable().await;
@@ -54037,6 +54087,11 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
+        // A capture now would fill the inline cache from the catalog's state,
+        // which can be past the one this table has adopted.
+        if !confirm_head && self.only_follows() {
+            return Ok(None);
+        }
         let whole_table = matches!(from, CaptureFrom::WholeTable);
         let (mut between_batches, before) = match from {
             CaptureFrom::Table | CaptureFrom::WholeTable => (None, None),
@@ -54064,7 +54119,8 @@ impl CayenneTableProvider {
             // A former writer's caches can contain buffered writes. It can
             // fall back only after adopting its first committed replica view.
             let strict = matches!(reuse, ScanViewReuse::WithinLag(lag) if lag.is_zero())
-                || self.replica_catalog_view.load().is_none();
+                || self.replica_catalog_view.load().is_none()
+                || !self.follows_persisted_index();
             let confirmed = self.confirm_head(strict.then_some(requested_at)).await;
             *self.failed_head_confirmation.lock() = match &confirmed {
                 Err(Error::QueryRead {
@@ -54165,13 +54221,27 @@ impl CayenneTableProvider {
                 Some(before) => before.order,
                 None => self.scan_input_version.load(Ordering::Acquire),
             };
-            if before.is_none() && raw.scan_input_version != order_after {
+            // The lease was found taken over while this scan captured without a
+            // state of its own: its rows and its files can be of different
+            // commits. The gate closes before that state moves on.
+            let lost_lease = before.is_none()
+                && if confirm_head {
+                    self.lacks_catalog_view()
+                } else {
+                    self.only_follows()
+                };
+            if lost_lease || (before.is_none() && raw.scan_input_version != order_after) {
                 if *attempts >= Self::MAX_STRUCTURAL_CAPTURE_RETRIES {
                     return Err(datafusion_common::DataFusionError::Execution(format!(
                         "Scan of table {} could not capture a stable scan view across \
                          {attempts} retries (persistent schema-evolution or write churn?)",
                         self.table_metadata.table_name
                     )));
+                }
+                if lost_lease {
+                    // The next capture confirms the head, which takes over
+                    // that state.
+                    return Ok(None);
                 }
                 tokio::task::yield_now().await;
                 continue;
@@ -60329,6 +60399,11 @@ impl CayenneTableProvider {
         &self,
         write_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<InlineFlushOutcome> {
+        // The counts stay those of the state the table adopted.
+        if self.only_follows() {
+            return Ok(InlineFlushOutcome::default());
+        }
+
         // Defer while any staged inline-conflict tombstone is unpublished
         // (Option D). A checkpoint flushes inline data to a file WITHOUT applying
         // an inert (`published = false`) tombstone — the read filter skips it —
@@ -118233,6 +118308,7 @@ mod tests {
     mod layered_upsert_state;
     mod ndv_publish;
     mod object_native_append_during_compaction;
+    mod object_native_follow_during_capture;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
     mod object_native_scan_consistency;
