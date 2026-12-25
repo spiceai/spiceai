@@ -81,15 +81,15 @@ steps:
       rows: [[id, Int64], [i, Int64], [f, Float64], [b, Boolean], [s, Utf8], [o, 'Struct("k": Int64, "in": Struct("d": Utf8))'],
              [l, List(Int64)], [lo, 'List(Struct("a": Int64, "b": Utf8))']]
   - query: >-
-      SELECT id, i, f, b, s, o['k'] AS k, o['in']['d'] AS d, l, lo[1]['a'] AS a1, lo[1]['b'] AS b1, lo[2]['b'] AS b2
+      SELECT id, i, f, b, s, o['k'] AS k, o['in']['d'] AS d, cardinality(l) AS n_l, l[1] AS l1, l[2] AS l2, lo[1]['a'] AS a1, lo[1]['b'] AS b1, lo[2]['b'] AS b2
       FROM types ORDER BY id
     expect:
       rows:
-        - ['1', '9223372036854775807', '0.1', 'true', 'héllo "q"', '1', x, '[1, 2]', '1', p, q]
-        - ['2', '-9223372036854775808', '-1.5e300', 'false', '', '2', y, '[]', null, null, null]
-        - ['3', null, null, null, null, null, null, null, null, null, null]
-        - ['4', null, null, null, null, null, null, null, null, null, null]
-        - ['5', '0', '4.0', 'true', unknown field, null, null, '[, 3]', null, only b, null]
+        - ['1', '9223372036854775807', '0.1', 'true', 'héllo "q"', '1', x, '2', '1', '2', '1', p, q]
+        - ['2', '-9223372036854775808', '-1.5e300', 'false', '', '2', y, '0', null, null, null, null, null]
+        - ['3', null, null, null, null, null, null, null, null, null, null, null, null]
+        - ['4', null, null, null, null, null, null, null, null, null, null, null, null]
+        - ['5', '0', '4.0', 'true', unknown field, null, null, '2', null, '3', null, only b, null]
     eventually: 30s
 
   - query: SELECT id, n, late, arrow_typeof(n) AS n_type, arrow_typeof(late) AS late_type FROM declared ORDER BY id
