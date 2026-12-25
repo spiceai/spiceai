@@ -2431,9 +2431,8 @@ struct RawScanInput {
     /// captured in one fenced instant: a scan that pairs a warm snapshot captured
     /// before that publish with a cold manifest read after it counts every promoted
     /// row TWICE. Carrying the file set on the capture is what makes the pair
-    /// atomic — every plan branch descends from this one instant. Needs no separate
-    /// [`ScanViewKey`] component: a cold-manifest change always mints a new snapshot
-    /// id, which the key already carries.
+    /// atomic — every plan branch descends from this one instant. A datalake merge
+    /// replaces this set without a new snapshot id, so [`ScanViewKey`] carries it.
     cold_files: Option<Arc<Vec<crate::metadata::ColdTierFile>>>,
     /// Inline-memtable structural epoch (`inlined_structural_epoch`) observed at
     /// capture. Part of the [`Self::changed`] key — the same key the retired memos
@@ -2482,6 +2481,10 @@ impl RawScanInput {
             position_deletions_ptr: Arc::as_ptr(&self.warm_files.positions).addr(),
             protected_map_ptr: Arc::as_ptr(&self.protected_map).addr(),
             inlined_view_ptr: Arc::as_ptr(&self.inlined_view).addr(),
+            cold_files_ptr: self
+                .cold_files
+                .as_ref()
+                .map(|files| Arc::as_ptr(files).addr()),
             lookup_index_ptr: self
                 .lookup_index
                 .as_ref()
@@ -2647,6 +2650,9 @@ struct ScanViewKey {
     position_deletions_ptr: usize,
     protected_map_ptr: usize,
     inlined_view_ptr: usize,
+    /// The datalake files the view reads. The GC deletes the files a datalake
+    /// merge replaced, so a view that names them must not outlive the merge.
+    cold_files_ptr: Option<usize>,
     /// A background build publishing for the same snapshot must mint a new
     /// view, or cached views would keep scanning without it.
     lookup_index_ptr: Option<usize>,
@@ -43136,14 +43142,11 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                for (id, _) in &inputs {
-                    new_map.remove(id);
-                }
-                new_map.insert(new_snapshot_id.clone(), fence_max_delete_seq);
-                Arc::new(new_map)
-            });
+            self.publish_merged_protected_snapshot(
+                &old_ids,
+                &new_snapshot_id,
+                fence_max_delete_seq,
+            );
         }
         // Published, from a plan that held nothing back beside no claim or
         // reservation. A merge merges one size tier, so another tier the delete
@@ -43255,6 +43258,28 @@ impl CayenneTableProvider {
         self.schedule_orphan_dv_sweep();
 
         Ok(true)
+    }
+
+    /// Make scans read the protected snapshot `merged_id` instead of `input_ids`,
+    /// whose rows it holds. The caller holds `listing_fence.write()`.
+    ///
+    /// The inputs' files are deleted once their retention ends, so no later scan
+    /// may reuse a view that names them, even when no write follows.
+    fn publish_merged_protected_snapshot(
+        &self,
+        input_ids: &[String],
+        merged_id: &str,
+        max_delete_seq: i64,
+    ) {
+        self.protected_snapshots.rcu(|current| {
+            let mut protected = (**current).clone();
+            for id in input_ids {
+                protected.remove(id);
+            }
+            protected.insert(merged_id.to_owned(), max_delete_seq);
+            Arc::new(protected)
+        });
+        self.notify_scan_input_change();
     }
 
     /// Seq-prefix BAKE (Stage 2): consolidate the OLD protected snapshots that
@@ -44201,14 +44226,11 @@ impl CayenneTableProvider {
                 );
                 return Ok(false);
             }
-            self.protected_snapshots.rcu(|current| {
-                let mut new_map = (**current).clone();
-                for (id, _) in &selected {
-                    new_map.remove(id);
-                }
-                new_map.insert(new_snapshot_id.clone(), fence_max_delete_seq);
-                Arc::new(new_map)
-            });
+            self.publish_merged_protected_snapshot(
+                &old_ids,
+                &new_snapshot_id,
+                fence_max_delete_seq,
+            );
         }
         if clean_prefix_holds {
             // Capped at the delete fence: every tombstone at or below it was applied,
@@ -53280,9 +53302,13 @@ impl CayenneTableProvider {
                 }
             }
             // Check and publish under the capture fence: an off-fence fetch may
-            // have crossed either a promotion or schema statistics invalidation.
+            // have crossed a promotion, a schema statistics invalidation or a
+            // datalake merge. A merge changes only the cached manifest.
             let _fence = self.listing_fence.read().await;
-            if self.get_current_snapshot_id() == snapshot_id && self.table_schema() == schema {
+            if self.get_current_snapshot_id() == snapshot_id
+                && self.table_schema() == schema
+                && Arc::ptr_eq(&cached, &self.cold_manifest.load())
+            {
                 self.store_cold_manifest(&snapshot_id, &schema, &files);
             }
         }
@@ -118347,6 +118373,7 @@ mod tests {
     }
 
     mod cancelled_inline_write;
+    mod datalake_merge_during_manifest_read;
     mod final_key_append_compaction;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;
@@ -118361,6 +118388,7 @@ mod tests {
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
+    mod object_native_view_after_merge;
     mod partition_key_before_delete;
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;
