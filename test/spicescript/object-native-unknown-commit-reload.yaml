@@ -1,5 +1,5 @@
 name: object-native-unknown-commit-reload
-duration: 145s
+duration: 236s
 description: >
   A write to a dataset whose state is in object storage loses the answer to its
   commit, and the dataset's state then can't be read for longer than the write
@@ -73,6 +73,20 @@ steps:
   - spice-exec: INSERT INTO items VALUES (999, 999)
     expect-error: Dataset 'items' (cayenne) accepts no change
 
+  # From here until the dataset is back, every answer it gives is complete: ids
+  # 0 to 100, and to 150 when the store applied the commit.
+  - background:
+      id: reads
+      query: SELECT count(*) AS n, sum(id) AS ids FROM items
+      every: 20ms
+      expect: { n: 151, ids: 11325 }
+    when: { commit: lost }
+  - background:
+      id: reads
+      query: SELECT count(*) AS n, sum(id) AS ids FROM items
+      every: 20ms
+      expect: { n: 101, ids: 5050 }
+    when: { commit: refused }
   - source-exec:
       lake: clear-fault
   - source-exec:
@@ -80,6 +94,9 @@ steps:
     when: { commit: lost }
   - query: SELECT * FROM items
     eventually: 90s
+  - stop-background:
+      id: reads
+      allow: [an earlier write could not confirm whether it committed]
   # It was opened again, and by the process that lost the answer.
   - assert-log:
       count: { 'Dataset items registered': '>=2', 'Starting runtime': 1 }
