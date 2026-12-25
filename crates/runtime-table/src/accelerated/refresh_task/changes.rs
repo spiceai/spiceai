@@ -8586,6 +8586,7 @@ mod tests {
             overflow
                 .expect("the third envelope is carried")
                 .expect("an envelope, not a panic")
+                .expect("an envelope, not a stream error")
                 .encoded_len(),
             100
         );
