@@ -52993,9 +52993,13 @@ impl CayenneTableProvider {
                 }
             }
             // Check and publish under the capture fence: an off-fence fetch may
-            // have crossed either a promotion or schema statistics invalidation.
+            // have crossed a promotion, a schema statistics invalidation or a
+            // datalake merge. A merge changes only the cached manifest.
             let _fence = self.listing_fence.read().await;
-            if self.get_current_snapshot_id() == snapshot_id && self.table_schema() == schema {
+            if self.get_current_snapshot_id() == snapshot_id
+                && self.table_schema() == schema
+                && Arc::ptr_eq(&cached, &self.cold_manifest.load())
+            {
                 self.store_cold_manifest(&snapshot_id, &schema, &files);
             }
         }
@@ -117906,6 +117910,7 @@ mod tests {
     }
 
     mod cancelled_inline_write;
+    mod datalake_merge_during_manifest_read;
     mod final_key_append_compaction;
     mod grouped_inline_checkpoint;
     mod grouped_write_publish;
