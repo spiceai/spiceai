@@ -1,0 +1,41 @@
+name: kafka-schema
+duration: 90s
+tags: [long]
+description: Measures schema sampling and recreating an acceleration for a new field (throwaway).
+sources:
+  src: { kind: kafka }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-schema
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: t
+      params: { $merge: '${sources.src.table_params}', schema_infer_max_records: '2' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: '${sources.src.from_prefix}few${sources.src.from_suffix}'
+      name: few
+      params: { $merge: '${sources.src.table_params}', schema_infer_max_records: '5' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - source-exec:
+      src: |
+        for t in t few; do rpk topic create ${sources.src.namespace}_$t -p 1; printf '%s\n' '{"id": 1}' '{"id": 2}' | rpk topic produce ${sources.src.namespace}_$t; done
+        echo '{"id": 3, "late": "x"}' | rpk topic produce ${sources.src.namespace}_t
+  - start: { ready: false }
+  - query: SELECT * FROM t ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+    eventually: 20s
+  - assert-status: { dataset: t, status: Ready }
+  - sleep: 15s
+  - assert-status: { dataset: few, status: print }
+  - source-exec:
+      src: |
+        printf '%s\n' '{"id": 3}' '{"id": 4}' '{"id": 5}' | rpk topic produce ${sources.src.namespace}_few
+  - query: SELECT count(*) AS n FROM few
+    expect: { rows: [['5']] }
+    eventually: 30s
+  - restart: { patch: { datasets: { t: { acceleration: { mode: file_create }, params: { schema_infer_max_records: '3' } } } } }
+  - query: SELECT id, late FROM t ORDER BY id
+    expect: { rows: [['1', null], ['2', null], ['3', x]] }
+    eventually: 20s
