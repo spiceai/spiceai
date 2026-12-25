@@ -211,41 +211,67 @@ pub(crate) struct SnapshotScanRefs {
     /// Each live guard, by the order the guards were taken in.
     pins: std::collections::BTreeMap<u64, ScanPin>,
     next_pin: u64,
-    /// The scan captures in progress ([`ScanCapture`]), by the order they
-    /// began in.
-    captures: std::collections::BTreeSet<u64>,
-    next_capture: u64,
 }
 
-/// Held by a scan capture from before it chooses the listings it reads until
-/// its [`SnapshotScanRef`] is registered: until then its listings hold
-/// nothing, so a cache release waits for the captures that began before it
-/// could tell no new capture lists a retired file
-/// ([`SnapshotScanRefs::capture_tickets`]).
+/// A scan capture's pin, taken when the capture starts, before it chooses the
+/// listings it reads, and unstamped until [`Self::pin`] records what it
+/// listed: a capture in progress may yet list from an in-memory source below
+/// any commit, so it holds every release of a retired file
+/// ([`SnapshotScanRefs::oldest_listed_at`]). Dropped without [`Self::pin`]
+/// (the capture failed), it removes its pin.
 pub(crate) struct ScanCapture {
     refs: Arc<Mutex<SnapshotScanRefs>>,
-    ticket: u64,
+    pin: Option<u64>,
 }
 
 impl ScanCapture {
     pub(crate) fn begin(refs: &Arc<Mutex<SnapshotScanRefs>>) -> Self {
-        let ticket = {
+        let pin = {
             let mut map = refs.lock();
-            let ticket = map.next_capture;
-            map.next_capture += 1;
-            map.captures.insert(ticket);
-            ticket
+            let pin = map.next_pin;
+            map.next_pin += 1;
+            map.pins.insert(
+                pin,
+                ScanPin {
+                    snapshot_ids: Vec::new(),
+                    listed_at: None,
+                },
+            );
+            pin
         };
         Self {
             refs: Arc::clone(refs),
-            ticket,
+            pin: Some(pin),
         }
+    }
+
+    /// The capture's guard, holding the pin it took when it started, now
+    /// naming `snapshot_ids` and stamped `listed_at`: the lowest catalog
+    /// commit its files were listed at, `None` when some were listed from no
+    /// catalog state. The guard also holds `inline_rows` for as long as it
+    /// pins the files.
+    pub(crate) fn pin(
+        mut self,
+        snapshot_ids: Vec<String>,
+        inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
+        listed_at: Option<u64>,
+    ) -> Arc<SnapshotScanRef> {
+        let pin = self.pin.take();
+        SnapshotScanRef::pinned(
+            Arc::clone(&self.refs),
+            snapshot_ids,
+            Some(InlineRows(inline_rows)),
+            listed_at,
+            pin,
+        )
     }
 }
 
 impl Drop for ScanCapture {
     fn drop(&mut self) {
-        self.refs.lock().captures.remove(&self.ticket);
+        if let Some(pin) = self.pin {
+            self.refs.lock().pins.remove(&pin);
+        }
     }
 }
 
@@ -273,15 +299,9 @@ impl SnapshotScanRefs {
             .map(|(pin, held)| (*pin, held.snapshot_ids.as_slice()))
     }
 
-    /// The ticket the next scan capture will take, and the oldest ticket of a
-    /// capture still in progress ([`ScanCapture`]).
-    pub(crate) fn capture_tickets(&self) -> (u64, Option<u64>) {
-        (self.next_capture, self.captures.first().copied())
-    }
-
     /// The lowest catalog commit a live guard's files were listed at, `0`
-    /// while a guard of files listed from no catalog state is live, and
-    /// `None` while no guard is. A file retired by the state at commit `c` is
+    /// while a guard of files listed from no catalog state, or a capture still
+    /// in progress ([`ScanCapture`]), is live, and `None` while no guard is. A file retired by the state at commit `c` is
     /// in no listing read at `c` or later, so only a guard below `c` can read
     /// it.
     pub(crate) fn oldest_listed_at(&self) -> Option<u64> {
@@ -299,35 +319,28 @@ impl SnapshotScanRef {
     /// release of a retired file while it lives
     /// ([`SnapshotScanRefs::oldest_listed_at`]).
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
-        Self::pinned(refs, snapshot_ids, None, None)
+        Self::pinned(refs, snapshot_ids, None, None, None)
     }
 
-    /// As [`Self::new`], for a scan that also reads `inline_rows`: the guard
-    /// holds them for as long as it pins the files. `listed_at` is the lowest
-    /// catalog commit the scan's files were listed at, `None` when some were
-    /// listed from no catalog state.
-    pub(crate) fn for_scan(
-        refs: Arc<Mutex<SnapshotScanRefs>>,
-        snapshot_ids: Vec<String>,
-        inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
-        listed_at: Option<u64>,
-    ) -> Arc<Self> {
-        Self::pinned(refs, snapshot_ids, Some(InlineRows(inline_rows)), listed_at)
-    }
-
+    /// The guard of a pin taken now, or of `taken`, the pin a
+    /// [`ScanCapture`] took when it started.
     fn pinned(
         refs: Arc<Mutex<SnapshotScanRefs>>,
         snapshot_ids: Vec<String>,
         inline_rows: Option<InlineRows>,
         listed_at: Option<u64>,
+        taken: Option<u64>,
     ) -> Arc<Self> {
         let pin = {
             let mut map = refs.lock();
             for id in &snapshot_ids {
                 *map.snapshots.entry(id.clone()).or_insert(0) += 1;
             }
-            let pin = map.next_pin;
-            map.next_pin += 1;
+            let pin = taken.unwrap_or_else(|| {
+                let pin = map.next_pin;
+                map.next_pin += 1;
+                pin
+            });
             map.pins.insert(
                 pin,
                 ScanPin {

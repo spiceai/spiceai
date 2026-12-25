@@ -319,18 +319,22 @@ async fn cached_for(paths: &HashSet<ObjectStorePath>) -> usize {
 
 /// Waits until the queue has fixed which scans each queued release waits for,
 /// so a scan planned after this is one none of them waits for: a release that
-/// carries the commit that retired its files, once no capture can still list
-/// below that commit, and a release without one, once it fixed its pin
-/// boundary.
+/// carries the commit that retired its files, once no in-memory source a
+/// capture can read from is stamped below that commit, and a release without
+/// one, once it fixed its pin boundary.
 async fn wait_until_pins_fixed(provider: &CayenneTableProvider) {
     let deadline = Instant::now() + RELEASE_DEADLINE;
     loop {
+        let sources = provider.oldest_source_stamp().await;
         let fixed = {
             let releases = provider.retired_releases.lock();
             !releases.waiting.is_empty()
                 && releases.waiting.iter().all(|waiting| {
-                    (waiting.at_commit.is_some() && waiting.capture_floor.is_some())
-                        || waiting.first_later_pin.is_some()
+                    waiting
+                        .at_commit
+                        .map_or(waiting.first_later_pin.is_some(), |at_commit| {
+                            sources.is_some_and(|sources| sources >= at_commit)
+                        })
                 })
         };
         if fixed {
@@ -1177,10 +1181,10 @@ async fn a_view_kept_in_use_after_a_published_merge_does_not_hold_its_release() 
 }
 
 /// A scan capture that started before a merge, and has not yet taken the
-/// listing fence, holds the merge's release though it pins nothing yet: once
-/// it takes the fence it may list from the state before the merge. It stops
-/// holding the release once it has captured, after the merge was published,
-/// a listing without the retired files.
+/// listing fence, holds the merge's release with the unstamped pin it took
+/// when it started: once it takes the fence it may list from the state before
+/// the merge. It stops holding the release once it has captured, after the
+/// merge was published, a listing without the retired files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
     let provider = create("held_by_parked_capture").await;
@@ -1217,8 +1221,8 @@ async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
         "precondition: the retired files have cached segments"
     );
     assert!(
-        !provider.scans_running(),
-        "precondition: the parked capture pins nothing yet"
+        provider.scans_running(),
+        "precondition: the parked capture holds its pin"
     );
     tokio::time::sleep(HELD_FOR).await;
     assert_eq!(

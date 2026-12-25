@@ -2106,14 +2106,13 @@ their own (decision D2). The sweeps run in the writer's process.
   an earlier one and a retired file is never live again. So the release waits
   only for pins below c or without a commit, whatever snapshot they name: a
   compaction committed in place retires files from a snapshot that stays
-  current ([Compaction in place](#compaction-in-place)). A capture can also
-  still list below c before it pins: it may reuse a listing cached before the
-  commit, or list a snapshot memory names before the publish. So the release
-  waits too until a capture starting then would list at c or later (the
-  reusable cached listing, and every current and protected snapshot memory
-  names live in the state, on a replica in both the followed and the adopted
-  state), and then for every capture already started, each holding a ticket
-  from before it takes the listing fence until its pin is taken. Scans and
+  current ([Compaction in place](#compaction-in-place)). Every in-memory
+  source a capture can read from holds the release the same way, at its
+  stamp: the listing cached for reuse at the commit it was read at, a
+  replica's adopted state at its commit, and a current or protected snapshot
+  memory names that is not live in the state unstamped, as between a commit
+  and its publish. A capture takes its pin when it starts, unstamped until it
+  records what it listed. The release is due once no holder is below c. Scans and
   views listed at c or later never hold the release, so a steady query load
   does not defer it. A release with no commit, of a retired snapshot directory
   on local disk, keeps the pin order: it fixes a boundary, the next pin
