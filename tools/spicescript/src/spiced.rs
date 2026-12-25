@@ -915,12 +915,7 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
-        // A paused process dies of SIGKILL where it stopped, never running
-        // again. `docker kill` refuses a paused container, which is unpaused
-        // first and so may run briefly before it dies.
-        if self.container.is_some() {
-            self.resume_if_paused().await;
-        }
+        // Killed while paused, a process or a container dies where it stopped.
         self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
@@ -942,8 +937,8 @@ impl Spiced {
     /// connections and leases but answers nothing until [`Self::resume`].
     pub async fn pause(&mut self) -> Result<()> {
         ensure!(!self.paused, "spiced is already paused");
-        // Recorded first: a `docker pause` that is cancelled or reports an error
-        // may still have paused the container, which teardown must then resume.
+        // Recorded first: a `docker pause` that reports an error may still have
+        // paused the container, which must run again to stop gracefully.
         self.paused = true;
         if let Some(run) = &self.container {
             docker_pause(&run.name, "pause").await?;
@@ -970,8 +965,9 @@ impl Spiced {
         Ok(())
     }
 
-    /// For teardown: `docker unpause` refuses a container whose pause never took
-    /// effect, which must not keep it from being stopped.
+    /// For a stop: `docker unpause` refuses a container whose pause never took
+    /// effect, which must not keep it from being stopped. One left paused does
+    /// not stop within the stop's timeout, and is then killed as it is.
     async fn resume_if_paused(&mut self) {
         if self.paused {
             if let Err(error) = self.resume().await {
