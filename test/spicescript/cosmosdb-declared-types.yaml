@@ -1,0 +1,100 @@
+name: cosmosdb-declared-types
+duration: 1s
+description: >
+  A `cosmosdb:` dataset types its columns from a sample of documents, so a
+  later value can be wider than its column. A number with a fractional part, in
+  a field that held only whole numbers in the sample, fails the query with an
+  error that names the field, never a truncated value. A dataset that declares
+  `columns[*].type` reads every value, also for a field that was null in the
+  whole sample, an array that was always empty, and an object whose property
+  was always null. A declared column that no sampled document holds is not
+  added. The mock endpoint's documents are the reference for every expected
+  value.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cosmosdb-declared-types
+  datasets:
+    - from: cosmosdb:db.items
+      name: inferred
+      params: &account
+        cosmosdb_account_endpoint: '${sources.api.url}/'
+        cosmosdb_account_key: c3BpY2U=
+    - from: cosmosdb:db.items
+      name: declared
+      params: *account
+      columns:
+        - { name: f, type: Float64 }
+        - { name: n, type: Utf8 }
+        - { name: tags, type: List<Utf8> }
+        - { name: o, type: 'Struct("x": Utf8)' }
+        - { name: absent, type: Utf8 }
+    # Whole numbers declared as a decimal stay whole numbers. A custom query
+    # reads every column of a document, also one the SQL query does not use.
+    - from: cosmosdb:db.items
+      name: custom
+      params:
+        <<: *account
+        query: SELECT * FROM c WHERE c.id != 'z'
+      columns:
+        - { name: f, type: 'Decimal128(10, 2)' }
+        - { name: tags, type: List<Utf8> }
+        - { name: o, type: 'Struct("x": Utf8)' }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /
+          headers: { content-type: application/json }
+          body: '{"_self":"","id":"mock","_rid":"mock","media":"//media/","addresses":"//addresses/","_dbs":"//dbs/","writableLocations":[{"name":"local","databaseAccountEndpoint":"${sources.api.url}/"}],"readableLocations":[{"name":"local","databaseAccountEndpoint":"${sources.api.url}/"}],"enableMultipleWriteLocations":false,"continuousBackupEnabled":false,"enableNRegionSynchronousCommit":false,"enablePerPartitionFailoverBehavior":false,"userReplicationPolicy":{"asyncReplication":false,"minReplicaSetSize":3,"maxReplicasetSize":4},"userConsistencyPolicy":{"defaultConsistencyLevel":"Session"},"systemReplicationPolicy":{"asyncReplication":false,"minReplicaSetSize":3,"maxReplicasetSize":4},"readPolicy":{"primaryReadCoefficient":1,"secondaryReadCoefficient":1},"queryEngineConfiguration":"{}"}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"_rid":"r","Documents":[{"id":"a","f":1,"n":null,"tags":[],"o":{"x":null}},{"id":"b","f":2,"n":null,"tags":[],"o":{"x":null}}],"_count":2}'
+  - start: {}
+
+  # The sampled documents. Without a declaration, `n` is dropped.
+  - query: SELECT column_name FROM information_schema.columns WHERE table_name = 'inferred' ORDER BY column_name
+    expect: { rows: [[f], [id], [o], [tags]] }
+  - query: SELECT column_name FROM information_schema.columns WHERE table_name = 'declared' ORDER BY column_name
+    expect: { rows: [[f], [id], [n], [o], [tags]] }
+  - query: SELECT id, f, arrow_typeof(f) AS type FROM inferred ORDER BY id
+    expect: { rows: [[a, 1, Int64], [b, 2, Int64]] }
+  - query: SELECT id, f, n, arrow_typeof(f) AS f_type, arrow_typeof(n) AS n_type FROM declared ORDER BY id
+    expect: { rows: [[a, 1.0, null, Float64, Utf8], [b, 2.0, null, Float64, Utf8]] }
+
+  - query: SELECT id, f, arrow_typeof(f) AS type FROM custom ORDER BY id
+    expect: { rows: [[a, 1, Int64], [b, 2, Int64]] }
+
+  # Values the sample did not show.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /
+          headers: { content-type: application/json }
+          body: '{"_self":"","id":"mock","_rid":"mock","media":"//media/","addresses":"//addresses/","_dbs":"//dbs/","writableLocations":[{"name":"local","databaseAccountEndpoint":"${sources.api.url}/"}],"readableLocations":[{"name":"local","databaseAccountEndpoint":"${sources.api.url}/"}],"enableMultipleWriteLocations":false,"continuousBackupEnabled":false,"enableNRegionSynchronousCommit":false,"enablePerPartitionFailoverBehavior":false,"userReplicationPolicy":{"asyncReplication":false,"minReplicaSetSize":3,"maxReplicasetSize":4},"userConsistencyPolicy":{"defaultConsistencyLevel":"Session"},"systemReplicationPolicy":{"asyncReplication":false,"minReplicaSetSize":3,"maxReplicasetSize":4},"readPolicy":{"primaryReadCoefficient":1,"secondaryReadCoefficient":1},"queryEngineConfiguration":"{}"}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"_rid":"r","Documents":[{"id":"a","f":1,"n":null,"tags":[],"o":{"x":null}},{"id":"b","f":2.5,"n":"later","tags":["t"],"o":{"x":"y"}}],"_count":2}'
+  - query: SELECT sum(f) AS total FROM inferred
+    expect-error: "whilst decoding field 'f': failed to parse 2.5 as Int64"
+  - query: SELECT id FROM inferred ORDER BY id
+    expect: { rows: [[a], [b]] }
+  - query: SELECT id FROM custom ORDER BY id
+    expect-error: "whilst decoding field 'f': failed to parse 2.5 as Int64"
+  - query: SELECT id, tags FROM inferred ORDER BY id
+    expect-error: "whilst decoding field 'tags'"
+  - query: SELECT id, f, n FROM declared ORDER BY id
+    expect: { rows: [[a, 1.0, null], [b, 2.5, later]] }
+  - query: SELECT sum(f) AS total FROM declared WHERE f > 1
+    expect: { rows: [[2.5]] }
+  - query: SELECT id, tags[1] AS tag, o['x'] AS x FROM declared ORDER BY id
+    expect: { rows: [[a, null, null], [b, t, y]] }

@@ -44,9 +44,11 @@ managed identity support is tracked as a post-RC enhancement.
 - Read-only (`SELECT`) scans via Cosmos SQL.
 - Cross-partition query by default.
 - Arrow schema inferred from a sample of documents (system fields
-  `_rid`, `_self`, `_etag`, `_attachments`, `_ts` are stripped). Schema
-  pinning is not currently supported — widen `schema_infer_max_records`
-  instead to stabilize inference when optional fields are sparse.
+  `_rid`, `_self`, `_etag`, `_attachments`, `_ts` are stripped). A type
+  declared in `columns[*].type` applies where the sample does not show the
+  field's type: a field, array element or object property that is null in the
+  whole sample, or whole numbers declared as `Float64`. A field that no sampled
+  document contains needs a wider `schema_infer_max_records`.
 - Standard Spice acceleration (DuckDB / SQLite / Arrow in-memory) on top of
   the connector.
 - Connection resilience: per-account concurrency semaphore, bounded retries
@@ -67,12 +69,12 @@ Cosmos stores documents as JSON. The connector samples up to
 | Cosmos / JSON value         | Arrow data type | Notes                                                                                                                                                       |
 | --------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `"abc"`                     | `Utf8`          |                                                                                                                                                             |
-| integer (`42`, `-7`, ...)   | `Int64`         | JSON numbers without fractional part infer as `Int64`; widens to `Float64` if any sampled doc contains a decimal.                                           |
+| integer (`42`, `-7`, ...)   | `Int64`         | JSON numbers without fractional part infer as `Int64`; widens to `Float64` if any sampled doc contains a decimal or the column is declared `Float64`. A decimal outside the sample is otherwise an error. |
 | floating (`3.14`, `1.0e9`)  | `Float64`       |                                                                                                                                                             |
 | `true` / `false`            | `Boolean`       |                                                                                                                                                             |
 | object `{ ... }`            | `Struct`        | Nested objects are preserved as structs.                                                                                                                    |
 | array `[ ... ]`             | `List`          | The element type is inferred from the first non-null item; heterogeneous arrays may surface as `Utf8` or require a wider sample to disambiguate.            |
-| all-null in sample          | `Null`          | Warn-dropped by default (`unsupported_type_action=warn`). Set `unsupported_type_action=string` to coerce to `Utf8`, or widen the sample so real values appear. |
+| all-null in sample          | `Null`          | Warn-dropped by default (`unsupported_type_action=warn`). Set `unsupported_type_action=string` to coerce to `Utf8`, declare the column's type, or widen the sample so real values appear. |
 | System fields (`_rid`, ...) | stripped        | Never appear in the dataset schema.                                                                                                                         |
 
 Cosmos does not emit `Date`, `Time`, `Timestamp`, `Decimal`, or `Binary`
@@ -103,8 +105,8 @@ the query needs:
   and `DataFusion`'s own `starts_with` become a `WHERE` clause with parameters.
   Every condition selects a superset of the rows its filter keeps, and
   `DataFusion` filters them again. Documents are decoded by `arrow-json`, which
-  reads a numeric string into an integer column, truncates a fraction, and fails
-  on a value of another type, so each comparison is guarded by the JSON type it
+  reads a numeric string into an integer column and fails on a fraction or a
+  value of another type, so each comparison is guarded by the JSON type it
   applies to (`IS_STRING`, `IS_NUMBER`, `IS_BOOL`) and keeps any value the column
   cannot hold, which then fails the query as it would unfiltered. A document a
   condition excludes is not read, so a value in it that another column cannot
