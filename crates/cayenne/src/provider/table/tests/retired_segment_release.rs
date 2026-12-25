@@ -618,6 +618,11 @@ struct InPlaceFixture {
 
 const IN_PLACE_APPENDS: i64 = 4;
 
+/// A scan a test hook planned, with the context it was planned in.
+type Planned = (SessionContext, Arc<dyn ExecutionPlan>);
+/// [`Planned`], with what the caches held of the retired files when it was.
+type PlannedCounted = (SessionContext, Arc<dyn ExecutionPlan>, usize);
+
 async fn in_place_fixture(name: &'static str) -> InPlaceFixture {
     let provider = create_with(name, Keys::Keyless).await;
     provider
@@ -795,8 +800,7 @@ async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_rel
         .collect();
 
     // Run after the commit, before the publish.
-    type Planned = (SessionContext, Arc<dyn ExecutionPlan>, usize);
-    let planned: Arc<parking_lot::Mutex<Option<Planned>>> = Arc::default();
+    let planned: Arc<parking_lot::Mutex<Option<PlannedCounted>>> = Arc::default();
     let planned_in_hook = Arc::clone(&planned);
     let table = Arc::clone(provider);
     let inputs_in_hook = inputs.clone();
@@ -892,7 +896,6 @@ async fn a_scan_planned_between_a_protected_merge_commit_and_its_publish_holds_t
     provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
 
     // Run after the merge's commit, before its publish.
-    type Planned = (SessionContext, Arc<dyn ExecutionPlan>);
     let planned: Arc<parking_lot::Mutex<Option<Planned>>> = Arc::default();
     let planned_in_hook = Arc::clone(&planned);
     let table = Arc::clone(&provider);
