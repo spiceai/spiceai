@@ -1,0 +1,62 @@
+# Known failing (#15869): DuckDB exports HUGEINT and UHUGEINT to Arrow as
+# Decimal128(38, 0), which cannot hold their 39-digit values. Spice passes
+# those values on under that type, so they print with a digit missing (or as
+# -1), a comparison with a 39-digit literal keeps a 38-digit row, and a
+# Cayenne acceleration never loads the table.
+name: duckdb-hugeint-beyond-38-digits
+duration: 32s
+description: >
+  HUGEINT and UHUGEINT values of 39 digits read through the `duckdb:`
+  connector are the values the DuckDB CLI reads, federated and accelerated.
+sources:
+  src: { kind: duckdb }
+variants:
+  federated: {}
+  cayenne: cayenne-file
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: duckdb-hugeint-beyond-38-digits
+  datasets:
+    - from: duckdb:main.huge
+      name: huge
+      params: ${sources.src.params}
+      acceleration:
+        enabled: false
+defaults:
+  cluster-partition-by: { '*': id }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE huge (id INTEGER, h HUGEINT, uh UHUGEINT);
+        INSERT INTO huge VALUES
+          (1, 99999999999999999999999999999999999999, 1),
+          (2, 170141183460469231731687303715884105727, 340282366920938463463374607431768211455),
+          (3, -170141183460469231731687303715884105727, 0),
+          (4, 100000000000000000000000000000000000000, 99999999999999999999999999999999999999);
+  - source-query:
+      src: SELECT id, h, uh FROM huge ORDER BY id
+    expect:
+      rows:
+        - [1, '99999999999999999999999999999999999999', '1']
+        - [2, '170141183460469231731687303715884105727', '340282366920938463463374607431768211455']
+        - [3, '-170141183460469231731687303715884105727', '0']
+        - [4, '100000000000000000000000000000000000000', '99999999999999999999999999999999999999']
+  # The accelerated variant fails to load; wait only for HTTP, so the failure
+  # is the queries'.
+  - start: { ready: false }
+  - query: SELECT count(*) FROM huge
+    eventually: 30s
+    expect: { rows: [[4]] }
+  # Values of 38 digits or fewer are right today.
+  - query: SELECT id, h, uh FROM huge WHERE id = 1
+    expect: { oracle: src }
+  - query: SELECT id, h FROM huge ORDER BY id
+    expect: { oracle: src }
+  - query: SELECT id, uh FROM huge ORDER BY id
+    expect: { oracle: src }
+  # Row 1 is below the literal, and comes back.
+  - query: SELECT id FROM huge WHERE h >= 100000000000000000000000000000000000000 ORDER BY id
+    expect: { rows: [[2], [4]] }
+  - query: SELECT id FROM huge WHERE uh > 99999999999999999999999999999999999999 ORDER BY id
+    expect: { rows: [[2]] }
