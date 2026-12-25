@@ -153,8 +153,8 @@ steps:
   - query: SELECT a FROM u UNION ALL SELECT 99 AS a FROM u WHERE FALSE
   - query: SELECT a FROM u WHERE EXISTS (SELECT 1 FROM v WHERE FALSE)
     expect-empty: true
-  - query: SELECT a FROM u WHERE a NOT IN (SELECT a FROM v WHERE FALSE) ORDER BY a
-  - query: SELECT u.a, w.a AS b FROM u LEFT JOIN (SELECT a FROM v WHERE FALSE) w ON u.a = w.a ORDER BY u.a
+  - query: SELECT a FROM u WHERE a NOT IN (SELECT 2 AS a FROM v WHERE FALSE) ORDER BY a
+  - query: SELECT u.a, w.a AS b FROM u LEFT JOIN (SELECT 2 AS a FROM v WHERE FALSE) w ON u.a = w.a ORDER BY u.a
   # These have no SQL that is sent to DuckDB, so they run in Spice above scans of the tables.
   - query: >-
       WITH big AS MATERIALIZED (SELECT a FROM u WHERE a > 1)

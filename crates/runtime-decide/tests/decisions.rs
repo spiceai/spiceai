@@ -654,7 +654,7 @@ async fn named_options_are_never_confused() {
     let jev = Mock::failing_on("technical");
     let ctx = session(vec![("jev", Arc::clone(&jev))], tickets(4, 1));
 
-    // `on_error => 'null'` alone arrives in the same position `model` would.
+    // `on_error => 'null'` alone must not be read as the `model` it skips.
     assert_eq!(
         run(
             &ctx,
@@ -674,6 +674,43 @@ async fn named_options_are_never_confused() {
     assert_eq!(
         run_err(&ctx, "SELECT ai_if(body, model => 'jev') FROM tickets").await,
         "Error during planning: ai_if: missing required argument `condition`. Usage: ai_if(input, condition[, model => 'name'][, on_error => 'fail' | 'null'])"
+    );
+    for (call, function, missing) in [
+        ("ai_if(condition => 'refund')", "ai_if", "input"),
+        (
+            "ai_probability(condition => 'refund')",
+            "ai_probability",
+            "input",
+        ),
+        (
+            "ai_classify(labels => '[\"a\", \"b\"]')",
+            "ai_classify",
+            "input",
+        ),
+        (
+            "ai_score(instructions => 'q', levels => '[\"a\", \"b\"]')",
+            "ai_score",
+            "input",
+        ),
+        (
+            "ai_score(body, levels => '[\"a\", \"b\"]')",
+            "ai_score",
+            "instructions",
+        ),
+        ("ai_decide(questions => '{}')", "ai_decide", "input"),
+    ] {
+        let error = run_err(&ctx, &format!("SELECT {call} FROM tickets")).await;
+        let expected =
+            format!("Error during planning: {function}: missing required argument `{missing}`. ");
+        assert!(error.starts_with(&expected), "{call}: {error}");
+    }
+    assert_eq!(
+        run(
+            &ctx,
+            "SELECT ai_if(NULL, 'refund', on_error => 'null') AS refund FROM tickets WHERE id = 1",
+        )
+        .await,
+        "+--------+\n| refund |\n+--------+\n|        |\n+--------+"
     );
 }
 

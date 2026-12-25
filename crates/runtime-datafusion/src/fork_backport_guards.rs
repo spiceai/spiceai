@@ -3070,6 +3070,8 @@ async fn a_limit_in_a_subquery_picks_its_rows_before_an_outer_sort_or_filter() {
                 sorted_file.display()
             ),
             "CREATE TABLE outside_the_limit(k BIGINT) AS VALUES (7), (8)",
+            // Keeps the limited scan on the probe side, which gets the join's filter.
+            "SET datafusion.optimizer.join_reordering = false",
         ],
     )
     .await;

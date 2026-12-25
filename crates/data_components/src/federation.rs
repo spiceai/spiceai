@@ -5745,7 +5745,7 @@ mod tests {
     }
 
     /// spiceai/datafusion#357. An operand lost its parentheses when it binds weaker than the
-    /// operator beside it: `(NOT a) IN (b)` was sent as `NOT a IN (b)`, and `-(-x)` as the
+    /// operator beside it: `(NOT a) IN (b, c)` was sent as `NOT a IN (b, c)`, and `-(-x)` as the
     /// start of a comment. `SQLite` answers each expression as written and as it is sent.
     #[tokio::test]
     async fn a_federated_expression_keeps_the_parentheses_of_its_operands() {
@@ -5778,7 +5778,7 @@ mod tests {
             "(a IS NULL) = (b < c)",
             "NOT ((a AND b) OR c)",
             "(a OR b) AND c",
-            "(NOT a) IN (SELECT b FROM t AS s WHERE s.id = 4)",
+            "(NOT a) IN (SELECT b FROM t AS s WHERE s.id IN (0, 4))",
             "x - (id - 3) > 20",
             "x - (id + 3) > 20",
             "-(-x) > 20",

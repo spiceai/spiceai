@@ -189,6 +189,8 @@ impl Display for GreedyPoolWithSpillHeadroom {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use datafusion::arrow::array::{AsArray, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
@@ -290,19 +292,32 @@ mod tests {
         let (run, merge, scan) = (register("run"), register("merge"), register("scan"));
         run.try_grow(pool_size - 1).expect("the run fits the pool");
 
-        std::thread::scope(|threads| {
-            let transfers = threads.spawn(|| {
-                for _ in 0..200_000 {
+        let (started, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let refused = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(Ordering::Acquire) {
                     memory.transfer(&run, &merge, pool_size - 1);
                     memory.transfer(&merge, &run, pool_size - 1);
+                    started.store(true, Ordering::Release);
                 }
             });
-            while !transfers.is_finished() {
-                scan.try_grow(1)
-                    .expect("the last byte is free during a transfer");
-                scan.shrink(1);
+            while !started.load(Ordering::Acquire) {
+                std::hint::spin_loop();
             }
+            let refused = (0..200_000).find_map(|_| {
+                let grown = scan.try_grow(1);
+                if grown.is_ok() {
+                    scan.shrink(1);
+                }
+                grown.err()
+            });
+            done.store(true, Ordering::Release);
+            refused
         });
+        assert!(
+            refused.is_none(),
+            "the last byte is free during a transfer: {refused:?}"
+        );
         assert_eq!(memory.reserved(), pool_size - 1);
     }
 

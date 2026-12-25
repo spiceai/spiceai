@@ -38,7 +38,8 @@ steps:
   - start: {}
 
   - spice-exec: INSERT INTO parted VALUES (1, 'eu', 1.5), (2, 'us', 2.5), (3, 'us', 3.5), (4, 'ap', 4.5), (5, 'eu', 5.5), (6, 'us', 6.5)
-  - query: SELECT id, region, v FROM parted
+  - query: SELECT id, region, v FROM parted ORDER BY id
+    expect: { rows: [[1, eu, 1.5], [2, us, 2.5], [3, us, 3.5], [4, ap, 4.5], [5, eu, 5.5], [6, us, 6.5]] }
     eventually: 30s
   - query: SELECT id, v FROM parted WHERE region = 'us'
 

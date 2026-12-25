@@ -153,5 +153,6 @@ steps:
   - spice-exec: >-
       DELETE FROM zoned WHERE extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 0
         OR extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 5
-  - source-query: { src: "SELECT count(*), min(id) FILTER (WHERE id > 29) FROM zoned" }
-    expect: { rows: [['88', '32']] }
+  # Those hours start at 15:00Z and 20:00Z.
+  - source-query: { src: "SELECT i FROM generate_series(0, 95) AS i EXCEPT SELECT id FROM zoned ORDER BY i" }
+    expect: { rows: [['30'], ['31'], ['40'], ['41'], ['78'], ['79'], ['88'], ['89']] }

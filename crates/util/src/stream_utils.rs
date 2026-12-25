@@ -439,6 +439,16 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
         state.release_excess(self.floor);
     }
 
+    /// Only the total is counted, and it does not change. Growing `to` before
+    /// shrinking `from` would charge the parent for the bytes twice in between.
+    fn transfer(
+        &self,
+        _from: &datafusion::execution::memory_pool::MemoryReservation,
+        _to: &datafusion::execution::memory_pool::MemoryReservation,
+        _bytes: usize,
+    ) {
+    }
+
     fn try_grow(
         &self,
         reservation: &datafusion::execution::memory_pool::MemoryReservation,
@@ -1593,6 +1603,30 @@ mod tests {
         }
         assert_eq!(next, ROWS, "every row came out");
         assert_eq!(held, 0, "finishing the sort returns everything");
+    }
+
+    /// A sort hands its runs to their merge with `transfer`, which must not charge
+    /// the parent for the same bytes twice.
+    #[test]
+    fn a_transfer_in_a_reserved_pool_takes_nothing_from_the_parent() {
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool, PeakRecordingPool,
+        };
+
+        const MIB: usize = 1024 * 1024;
+        let recorded = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            100 * MIB,
+        ))));
+        let parent: Arc<dyn MemoryPool> = Arc::clone(&recorded) as _;
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(ReservedMemoryPool::try_new(&parent, "WriteSort", 32 * MIB).expect("floor"));
+        let run = MemoryConsumer::new("run").register(&pool);
+        let merge = MemoryConsumer::new("merge").register(&pool);
+        run.try_grow(30 * MIB).expect("within the floor");
+
+        pool.transfer(&run, &merge, 8 * MIB);
+        assert_eq!(pool.reserved(), 30 * MIB, "a transfer keeps the total");
+        assert_eq!(recorded.max_reserved(), 32 * MIB, "only the floor is held");
     }
 
     /// A reserved pool holds its floor in the parent while idle; between the

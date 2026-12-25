@@ -17,12 +17,12 @@ limitations under the License.
 //! Reading a decision call's arguments: which parameter each one is, and the
 //! questions and options its constants define.
 //!
-//! `DataFusion` resolves `name => value` arguments to their parameter positions and then
-//! drops the optional parameters that were not given, so `ai_if(x, 'c', on_error =>
-//! 'null')` arrives with three arguments, the same count as `ai_if(x, 'c', 'jev')`. A
-//! named literal keeps its parameter name in `spice.parameter_name` field metadata,
-//! which is what tells the two apart. The planner rule and the function both read
-//! arguments through [`positions`], so neither has to guess.
+//! `DataFusion` resolves `name => value` arguments to their parameter positions and
+//! passes NULL for a parameter skipped before one of them, so `ai_if(x, 'c', on_error =>
+//! 'null')` arrives as `ai_if(x, 'c', NULL, 'null')`. A named literal keeps its parameter
+//! name in `spice.parameter_name` field metadata, which tells a skipped required
+//! parameter from a given one ([`check_required_given`]). The planner rule and the
+//! function both read arguments through [`positions`], so neither has to guess.
 //!
 //! A required constant may also be any expression with one value for the whole query,
 //! such as an uncorrelated scalar subquery. `DataFusion` computes it once when the
@@ -805,6 +805,39 @@ pub(crate) fn typed_question(kind: Kind, constants: &[Option<String>]) -> Result
     }
 }
 
+/// Refuses a call whose named arguments skip a required parameter, which arrives as an
+/// untyped, unnamed NULL before them. An untyped NULL written there looks the same, so
+/// `ai_if(NULL, condition => 'c')` is refused too; without this, a call with no `input`
+/// would answer NULL.
+fn check_required_given(
+    kind: Kind,
+    names: &[Option<String>],
+    scalar_arguments: &[Option<&ScalarValue>],
+) -> Result<()> {
+    let layout = kind.layout();
+    let Some(first_named) = names.iter().position(Option::is_some) else {
+        return Ok(());
+    };
+    let is_null =
+        |index: &usize| matches!(scalar_arguments.get(*index), Some(Some(ScalarValue::Null)));
+    let written = (0..first_named)
+        .rev()
+        .find(|index| !is_null(index))
+        .map_or(0, |index| index + 1);
+    // A skipped parameter can also sit between two named ones.
+    let skipped = (written..names.len().min(layout.required))
+        .find(|index| names[*index].is_none() && is_null(index));
+    match skipped {
+        Some(index) => plan_err!(
+            "{}: missing required argument `{}`. Usage: {}",
+            kind.name(),
+            layout.params[index],
+            kind.usage()
+        ),
+        None => Ok(()),
+    }
+}
+
 /// Checks a call's arguments while its query is planned, so a mistake is reported
 /// before anything runs. Only literals have a value at this point. A list written as
 /// `['a', 'b']` is not a literal yet, and a per-query parameter can also be a subquery,
@@ -819,6 +852,7 @@ pub(crate) fn check_planning_args(
         .iter()
         .map(|field| field.metadata().get(PARAMETER_NAME_KEY).cloned())
         .collect();
+    check_required_given(kind, &names, scalar_arguments)?;
     for (index, position) in positions(kind, &names)?.into_iter().enumerate() {
         if position == 0 {
             continue;
@@ -1007,8 +1041,7 @@ mod tests {
         Expr::Literal(ScalarValue::Utf8(None), None)
     }
 
-    /// `DataFusion` compacts `ai_if(x, 'c', on_error => 'null')` to three arguments, the
-    /// count `ai_if(x, 'c', 'jev')` also has; the recorded name keeps them apart.
+    /// The recorded name places an argument, however many come before it.
     #[test]
     fn a_named_option_lands_in_its_own_position() {
         let canonical = canonical_args(Kind::If, &[col("x"), lit("c"), named("on_error", "NULL")])
