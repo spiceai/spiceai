@@ -82,6 +82,16 @@ impl Placed {
     /// `upsert` gives it a primary key, so each write is a protected snapshot;
     /// without one, writes append to the current snapshot.
     async fn seeded(name: &'static str, upsert: bool) -> Self {
+        Self::seeded_with(name, upsert, None).await
+    }
+
+    /// As [`Self::seeded`], with a write, and so a full rewrite, making at
+    /// most `write_concurrency` files.
+    async fn seeded_with(
+        name: &'static str,
+        upsert: bool,
+        write_concurrency: Option<usize>,
+    ) -> Self {
         let ctx = SessionContext::new();
         let bucket = Arc::new(InMemory::new());
         let store = Arc::new(FaultStore::new(Arc::clone(&bucket) as Arc<dyn ObjectStore>));
@@ -98,6 +108,7 @@ impl Placed {
                 compaction_background_interval_ms: 3_600_000,
                 // No pass runs unprompted.
                 compaction_trigger_files: 1_000,
+                write_concurrency,
                 ..VortexConfig::default()
             },
             ["id", "value"],
@@ -1032,4 +1043,135 @@ async fn statistics_after_a_cancelled_second_record_extend_the_stored_one() {
     );
     assert_eq!(table.recorded().await.max, Some(99_999));
     drop(release);
+}
+
+/// A delete skips data files by the statistics recorded with each file, never
+/// by the table's statistics record. Between a full rewrite's commit and the
+/// record that replaces the table's statistics, that record still holds a
+/// value the rewrite removed. A delete issued then, by a new process, and one
+/// issued after both records each read the one file their filter can match,
+/// remove the rows they match and count them.
+///
+/// The rewritten file holds the values 10, 500 and 20, and the file of the
+/// write that landed beside the rewrite holds 990.
+#[tokio::test]
+async fn a_delete_between_a_full_rewrites_records_skips_files_by_their_own_statistics() {
+    let name = "full_rewrite_delete_keyed";
+    let table = Placed::seeded_with(name, true, Some(1)).await;
+    {
+        let provider = table.provider.clone_for_write();
+        *table.provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                let batch = id_value_batch(provider.table_schema(), &[99], &[990]);
+                insert_batch(&provider, batch).await;
+                provider
+                    .flush_pending_maintenance()
+                    .await
+                    .expect("record the late write's statistics");
+            })
+        }));
+    }
+    let stopped = table.stop_after_the_commit();
+    tokio::time::timeout(Duration::from_secs(60), table.full_rewrite())
+        .await
+        .expect("the rewrite ends");
+
+    let (ctx, catalog, provider) = table.reopen(taken(&stopped)).await;
+    let recorded = recorded_in(&catalog, &provider).await;
+    assert_eq!(
+        (recorded.min, recorded.max),
+        (Some(0), Some(990)),
+        "between the two records, the table's record holds the removed value 0"
+    );
+    delete_by_ranges(&ctx, &provider, name, "between the two records").await;
+
+    let recorded = table.recorded().await;
+    assert_eq!(
+        (recorded.min, recorded.max),
+        (Some(10), Some(990)),
+        "after both records, the table's record holds the live values"
+    );
+    delete_by_ranges(&table.ctx, &table.provider, name, "after both records").await;
+}
+
+/// The same on a table with no primary key, whose full rewrite is one record:
+/// a new process opens the table as a stop after that record left it, a write
+/// adds a second file to the rewritten one, and each delete reads the one file
+/// its filter can match.
+#[tokio::test]
+async fn a_delete_after_a_full_rewrite_skips_files_by_their_own_statistics() {
+    let name = "full_rewrite_delete";
+    let table = Placed::seeded_with(name, false, Some(1)).await;
+    let stopped = table.stop_after_the_commit();
+    tokio::time::timeout(Duration::from_secs(60), table.full_rewrite())
+        .await
+        .expect("the rewrite ends");
+
+    let (ctx, catalog, provider) = table.reopen(taken(&stopped)).await;
+    assert_eq!(recorded_in(&catalog, &provider).await, kept_rows_recorded());
+    insert_batch(
+        &provider,
+        id_value_batch(provider.table_schema(), &[99], &[990]),
+    )
+    .await;
+    delete_by_ranges(&ctx, &provider, name, "after a stop").await;
+
+    table.insert(99, 990).await;
+    delete_by_ranges(
+        &table.ctx,
+        &table.provider,
+        name,
+        "in the process that rewrote",
+    )
+    .await;
+}
+
+/// Deletes the rows of value 20 or less, then those of 900 or more, from a
+/// table of `(0, 10), (1, 500), (2, 20)` in one file and `(99, 990)` in
+/// another. Each delete reads the file that holds its rows and skips the other.
+async fn delete_by_ranges(
+    ctx: &SessionContext,
+    provider: &CayenneTableProvider,
+    name: &str,
+    when: &str,
+) {
+    use datafusion::logical_expr::{col, lit};
+
+    assert_eq!(
+        collect_id_value_pairs(ctx, provider, name).await,
+        vec![(0, 10), (1, 500), (2, 20), (99, 990)],
+        "{name}, {when}: the live rows"
+    );
+    for (filter, count, left) in [
+        (
+            col("value").lt_eq(lit(20_i64)),
+            2,
+            vec![(1, 500), (99, 990)],
+        ),
+        (col("value").gt_eq(lit(900_i64)), 1, vec![(1, 500)]),
+    ] {
+        provider.take_delete_scan_files();
+        let plan = provider
+            .delete_from(&ctx.state(), vec![filter.clone()])
+            .await
+            .expect("plan the delete");
+        let deleted = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("delete");
+        assert_eq!(
+            update_count(&deleted),
+            count,
+            "{name}, {when}: `{filter}` counts the rows it removes"
+        );
+        assert_eq!(
+            provider.take_delete_scan_files(),
+            (1, 1),
+            "{name}, {when}: `{filter}` reads the file that can hold its rows and skips the other"
+        );
+        assert_eq!(
+            collect_id_value_pairs(ctx, provider, name).await,
+            left,
+            "{name}, {when}: `{filter}` removes the rows it matches and no other"
+        );
+    }
 }
