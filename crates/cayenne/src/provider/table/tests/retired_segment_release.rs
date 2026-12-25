@@ -317,18 +317,21 @@ async fn cached_for(paths: &HashSet<ObjectStorePath>) -> usize {
     vortex_datafusion::cached_segment_count(|path| paths.contains(path)).await
 }
 
-/// Waits until the queue has fixed which pins each queued release waits for,
-/// so a scan planned after this is one none of them waits for.
+/// Waits until the queue has fixed which scans each queued release waits for,
+/// so a scan planned after this is one none of them waits for: a release that
+/// carries the commit that retired its files, once no capture can still list
+/// below that commit, and a release without one, once it fixed its pin
+/// boundary.
 async fn wait_until_pins_fixed(provider: &CayenneTableProvider) {
     let deadline = Instant::now() + RELEASE_DEADLINE;
     loop {
         let fixed = {
             let releases = provider.retired_releases.lock();
             !releases.waiting.is_empty()
-                && releases
-                    .waiting
-                    .iter()
-                    .all(|waiting| waiting.first_later_pin.is_some())
+                && releases.waiting.iter().all(|waiting| {
+                    (waiting.at_commit.is_some() && waiting.capture_floor.is_some())
+                        || waiting.first_later_pin.is_some()
+                })
         };
         if fixed {
             return;
@@ -384,7 +387,7 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
     );
     tokio::time::sleep(HELD_FOR).await;
     assert!(
-        provider.scans_running(),
+        provider.stale_scans_running(),
         "precondition: the scan planned before the merge is still running"
     );
     assert_eq!(
@@ -395,8 +398,8 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
 
     drop(running);
     assert!(
-        !provider.scans_running(),
-        "precondition: nothing is pinned once the scan ends"
+        !provider.stale_scans_running(),
+        "precondition: nothing pins a retired snapshot once the scan ends"
     );
     wait_for_release(&retired, "after the scan ended").await;
     assert_eq!(scan_sum(&provider).await, expected_sum());
@@ -505,13 +508,10 @@ async fn a_scan_planned_before_a_compaction_in_place_holds_the_release_of_its_in
     assert_eq!(scan_sum(&provider).await, expected_sum() + appended);
 }
 
-/// A scan view cached before the merge lists the files it retired, but no
-/// query is served from it once the release fixes its boundary: the boundary
-/// stops serving every cached view and unpublishes it. So it does not hold the
-/// release, and the next query captures afresh and reads none of the retired
-/// files, so nothing caches them again.
+/// A scan view cached before the merge holds the release the same way, with
+/// no scan running, until the view is evicted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cached_scan_view_that_lists_retired_files_is_not_served_after_the_boundary() {
+async fn a_cached_scan_view_holds_the_release_of_files_it_lists() {
     let provider = create("held_by_view").await;
     let root = write_and_warm(&provider).await;
     assert!(
@@ -521,21 +521,29 @@ async fn a_cached_scan_view_that_lists_retired_files_is_not_served_after_the_bou
 
     let retired = merge_and_observe(&provider, &root).await;
     assert_one_task_drains(&provider).await;
+    let before = cached_for(&retired).await;
     assert!(
-        cached_for(&retired).await > 0,
+        before > 0,
         "precondition: the retired files have cached segments"
     );
-    wait_for_release(&retired, "with only a view cached before the merge").await;
+    tokio::time::sleep(HELD_FOR).await;
     assert!(
-        !provider.scans_running(),
-        "the view cached before the merge is no longer cached once the boundary is fixed"
+        provider.stale_scans_running(),
+        "precondition: the view cached before the merge is still cached"
     );
-    assert_eq!(scan_sum(&provider).await, expected_sum());
     assert_eq!(
         cached_for(&retired).await,
-        0,
-        "a query after the boundary reads none of the retired files"
+        before,
+        "the retired files' segments stay cached while a view that lists them is cached"
     );
+
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert!(
+        !provider.stale_scans_running(),
+        "precondition: nothing pins a retired snapshot once the view is evicted"
+    );
+    wait_for_release(&retired, "after the view was evicted").await;
+    assert_eq!(scan_sum(&provider).await, expected_sum());
 }
 
 /// A scan planned after a retirement does not hold that retirement's release,
@@ -577,8 +585,8 @@ async fn a_scan_planned_after_a_retirement_does_not_hold_its_release() {
     );
     drop(before_merge);
     assert!(
-        provider.scans_running(),
-        "precondition: the scan planned after the merge is still pinned"
+        provider.stale_scans_running(),
+        "precondition: the scan planned after the merge pins snapshots the rewrite retired"
     );
     wait_for_release(&retired, "with only a scan planned after the merge running").await;
 
@@ -601,10 +609,10 @@ async fn a_release_is_made_at_its_deadline_when_the_fence_is_never_free() {
     let _captures = provider.listing_fence.read().await;
     {
         let _retention = crate::metastore_layout::test_retention::set(Duration::from_secs(2));
-        provider.release_after_stale_scans(retired.clone(), None);
+        provider.release_after_stale_scans(retired.clone(), None, None);
     }
     assert!(
-        provider.scans_running(),
+        provider.stale_scans_running(),
         "precondition: the view cached before the merge holds every release whose boundary is fixed"
     );
     let before = cached_for(&retired).await;
@@ -641,35 +649,52 @@ fn hold_fence_with_overlapping_reads(
 }
 
 /// While scan captures overlap so the listing fence is never free to try,
-/// the queue waits for it, fixes the release's pin boundary, and releases the
-/// files once nothing pins a retired snapshot: long before the deadline.
+/// the queue waits for it, fixes the pin boundary of a release that carries no
+/// commit, and releases the files once nothing pins a retired snapshot: long
+/// before the deadline.
+///
+/// Only a release without a commit, of a retired snapshot directory on local
+/// disk, fixes its boundary under the fence; a merge's release carries the
+/// commit that retired its files and waits on none. So this queues one by
+/// hand, of the protected snapshots' files, which the warm-up scan cached:
+/// releasing a live file's cached segments costs a later scan only misses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_waits_for_the_fence_while_captures_overlap() {
     let provider = create("fence_wait").await;
     let root = write_and_warm(&provider).await;
+    let mut paths = HashSet::new();
+    for snapshot in provider.protected_snapshots.load().keys() {
+        for (key, _) in provider
+            .list_snapshot_files_with_sizes(snapshot)
+            .await
+            .expect("list a protected snapshot")
+        {
+            paths.insert(CayenneTableProvider::retired_file_location(&root, &key));
+        }
+    }
     // No pin is left to hold the release once its boundary is fixed.
     provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
     let stop = Arc::new(AtomicBool::new(false));
     let captures =
         hold_fence_with_overlapping_reads(Arc::clone(&provider.listing_fence), Arc::clone(&stop));
-    let retired = merge_and_observe(&provider, &root).await;
-    let before = cached_for(&retired).await;
+    let before = cached_for(&paths).await;
     assert!(
         before > 0,
-        "precondition: the retired files have cached segments"
+        "precondition: the protected snapshots' files have cached segments"
     );
+    provider.release_after_stale_scans(paths.clone(), None, None);
     assert!(
-        !provider.scans_running(),
+        !provider.stale_scans_running(),
         "precondition: no pin holds the release"
     );
     // Trying alone never gets the fence while the captures overlap.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(
-        cached_for(&retired).await,
+        cached_for(&paths).await,
         before,
         "precondition: the queue has not taken the fence by trying"
     );
-    wait_for_release(&retired, "with captures overlapping").await;
+    wait_for_release(&paths, "with captures overlapping").await;
     stop.store(true, Ordering::Release);
     captures.await.expect("the overlapping captures end");
 }
@@ -896,10 +921,12 @@ async fn a_scan_planned_before_an_in_place_compaction_holds_the_release_of_its_i
 }
 
 /// The writer commits a compaction in place, then publishes it in memory
-/// under the listing fence. A scan planned between the two still captures the
-/// listing that names the inputs, so it holds their release, however long the
-/// publish waits after the commit: a release queued meanwhile fixes no pin
-/// boundary until the publish has run.
+/// under the listing fence. A scan planned between the two still reuses the
+/// listing cached before the commit, which names the inputs, so it holds their
+/// release, however long the publish waits after the commit: the release waits
+/// for the scans listed below the commit that retired the inputs, and the
+/// queue does not count a capture as listing at or after that commit while
+/// the reusable listing is older.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_release() {
     let fixture = in_place_fixture("in_place_commit_to_publish").await;
@@ -931,8 +958,8 @@ async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_rel
                 cached > 0,
                 "premise: the retired inputs have cached segments"
             );
-            // The queue polls long enough to fix a pin boundary, were the
-            // listing fence alone enough to fix one; no scan is pinned.
+            // The queue polls several times with no scan pinned; a capture
+            // now would still reuse the listing cached before the commit.
             tokio::time::sleep(HELD_FOR).await;
             assert_eq!(
                 cached_for(&inputs_in_hook).await,
@@ -1016,9 +1043,10 @@ async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_rel
 /// A merge of protected snapshots commits without `write_lock`, then publishes
 /// the merge in memory under the listing fence. A scan planned between the two
 /// still captures the protected snapshots the merge retired, so it holds their
-/// release: a release queued meanwhile fixes no pin boundary until the
-/// publish has run, though the queue's check can take `write_lock` and the
-/// fence throughout.
+/// release: the catalog state no longer holds those snapshots live, so their
+/// listings carry no commit, and the queue does not count a capture as listing
+/// at or after the merge's commit while memory names a snapshot the catalog
+/// replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scan_planned_between_a_protected_merge_commit_and_its_publish_holds_the_release() {
     let provider = create("protected_commit_to_publish").await;
@@ -1116,18 +1144,16 @@ async fn retired_in_hook(provider: &CayenneTableProvider) -> HashSet<ObjectStore
         .collect()
 }
 
-/// A scan view cached after a merge was published, but before the release
-/// fixed its boundary, lists none of the retired files. Queries that keep
-/// reusing it do not hold the release: the boundary drops it from the cache,
-/// and the next query builds a view of its own.
+/// A scan view cached after a merge was published lists its files from a
+/// catalog state at or after the merge's commit, so none of the retired
+/// files. Queries that keep reusing it do not hold the release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_kept_in_use_after_a_published_merge_does_not_hold_its_release() {
     let provider = create("hot_view_after_merge").await;
     let root = write_and_warm(&provider).await;
     provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
     let retired = merge_and_observe(&provider, &root).await;
-    // Cached before the release can fix its boundary, at least a poll after
-    // it was queued.
+    // Cached before the queue's first poll.
     assert_eq!(scan_sum(&provider).await, expected_sum());
     assert!(
         provider.scans_running(),
@@ -1148,4 +1174,79 @@ async fn a_view_kept_in_use_after_a_published_merge_does_not_hold_its_release() 
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A scan capture that started before a merge, and has not yet taken the
+/// listing fence, holds the merge's release though it pins nothing yet: once
+/// it takes the fence it may list from the state before the merge. It stops
+/// holding the release once it has captured, after the merge was published,
+/// a listing without the retired files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
+    let provider = create("held_by_parked_capture").await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_pre_scan_capture_fence_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            parked_tx
+                .send(())
+                .expect("the test waits for the capture to park");
+            resume_rx.await.expect("the test resumes the capture");
+        })
+    }));
+    let table = Arc::clone(&provider);
+    let capture = tokio::spawn(async move {
+        let ctx = SessionContext::new();
+        let plan = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("plan a scan whose capture parked before the merge");
+        (ctx, plan)
+    });
+    parked_rx
+        .await
+        .expect("the scan's capture parks before the listing fence");
+
+    let retired = merge_and_observe(&provider, &root).await;
+    let before = cached_for(&retired).await;
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    assert!(
+        !provider.scans_running(),
+        "precondition: the parked capture pins nothing yet"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        before,
+        "the retired files' segments stay cached while a capture begun before the merge waits \
+         for the listing fence"
+    );
+
+    resume_tx
+        .send(())
+        .expect("the parked capture waits to resume");
+    let (ctx, running) = capture.await.expect("the parked scan plans");
+    let listed = datafusion::physical_plan::displayable(running.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        retired.iter().all(|path| !listed.contains(path.as_ref())),
+        "premise: the capture resumed after the merge lists none of the retired files:\n{listed}"
+    );
+    assert!(
+        provider.scans_running(),
+        "precondition: the resumed scan is pinned"
+    );
+    wait_for_release(&retired, "with only a capture made after the merge running").await;
+    let expected_rows = usize::try_from(WRITES * ROWS_PER_WRITE).expect("rows fit usize");
+    assert_eq!(
+        rows_and_sum(&ctx, running).await,
+        (expected_rows, expected_sum())
+    );
 }

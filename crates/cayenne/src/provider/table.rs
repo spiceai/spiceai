@@ -15375,6 +15375,12 @@ impl CayenneTableProvider {
         self.oldest_stale_scan_pin().1.is_some()
     }
 
+    /// Whether any scan pin is live: a running scan or a cached scan view.
+    #[cfg(test)]
+    fn scans_running(&self) -> bool {
+        self.snapshot_scan_refs.lock().oldest_listed_at().is_some()
+    }
+
     /// Release `paths` once no scan that may still open them is running.
     /// No committed snapshot names a retired file, so only a scan that listed
     /// its files from a state before the retirement can open one. Released
