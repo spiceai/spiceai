@@ -61,6 +61,10 @@ mistralrs = { git = "https://github.com/spiceai/mistral.rs", rev = "aaf0209ec2a5
 mistralrs-core = { git = "https://github.com/spiceai/mistral.rs", rev = "aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0", package = "mistralrs-core", optional = true } # branch: spiceai (spiceai/mistral.rs#59: Gemma and Gemma 2 tie lm_head to the embeddings; on #58, Mistral [THINK] reasoning, and #55, which includes #52, #53, #54)
 rand.workspace = true
 
+candle-core = { workspace = true, optional = true }
+candle-nn = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+
 tei_backend = { package = "text-embeddings-backend", git = "https://github.com/spiceai/text-embeddings-inference.git", optional = true, rev = "ac4e457936bc11c9b4fee453f2be33133d3146d8", features = [
     "candle",
 ] }
@@ -135,6 +139,9 @@ distributed = [
     "mistralrs/ring",
 ]
 local_embed = [
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:rayon",
     "dep:tei_backend",
     "dep:tei_backend_core",
     "dep:tei_candle",

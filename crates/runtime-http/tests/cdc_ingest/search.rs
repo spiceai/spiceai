@@ -84,7 +84,7 @@ fn docs_dataset(with_embeddings: bool, with_fts: bool) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("id".to_string()),
         on_conflict,
@@ -313,7 +313,7 @@ async fn start_file_accelerated(db_path: &str) -> anyhow::Result<Arc<Runtime>> {
     let mut dataset = docs_dataset(false, true);
     if let Some(acceleration) = dataset.acceleration.as_mut() {
         acceleration.engine = Some("cayenne".to_string());
-        acceleration.mode = Mode::File;
+        acceleration.mode = Some(Mode::File);
         acceleration.params = Some(Params::from_string_map(HashMap::from([(
             "cayenne_file_path".to_string(),
             db_path.to_string(),

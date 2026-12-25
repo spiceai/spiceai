@@ -25,7 +25,7 @@ use runtime::{Runtime, auth::EndpointAuth};
 use spicepod::component::caching::CacheConfig;
 use spicepod::component::{embeddings::Embeddings, model::Model};
 
-use crate::models::embedding::run_beta_functionality_criteria_test;
+use crate::models::embedding::{bert_uncased_token_ids, run_beta_functionality_criteria_test};
 use crate::{
     init_tracing,
     models::{
@@ -331,6 +331,7 @@ async fn hf_embeddings_beta_requirements() -> Result<(), anyhow::Error> {
             run_beta_functionality_criteria_test(
                 get_huggingface_embeddings("sentence-transformers/all-MiniLM-L6-v2", "hf_minilm"),
                 Duration::from_mins(2),
+                Some(bert_uncased_token_ids()),
             )
             .await
         })

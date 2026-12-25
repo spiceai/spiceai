@@ -357,6 +357,7 @@ mod embeddings {
                 run_beta_functionality_criteria_test(
                     get_openai_embeddings(Some("text-embedding-3-small"), "openai_embeddings"),
                     Duration::from_secs(30),
+                    None,
                 )
                 .await
             })

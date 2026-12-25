@@ -1,0 +1,176 @@
+name: graphql-failures
+duration: 5s
+description: >
+  A `graphql:` dataset whose endpoint fails part-way. A page that answers 503,
+  429 with `Retry-After`, or an empty 200 is requested again, and the query
+  returns every row once. An endpoint that keeps failing is asked 6 times, the
+  first request and 5 retries, and the query then fails with the status and the
+  server's message. A 401, a 403 and an `errors` body that names the query are
+  not requested again. None of it changes what the dataset next to it, on the
+  same origin, returns, and every dataset answers again once the endpoint does.
+  Every error names the dataset and carries what the endpoint said. A dataset
+  whose endpoint fails, or has no data at the `json_pointer`, when it loads
+  reports that as its status, without asking for a bug report, and loads once
+  the endpoint answers.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: graphql-failures
+  datasets:
+    - from: 'graphql:${sources.api.url}/paged'
+      name: paged
+      params: { json_pointer: /data/items/nodes, graphql_query: 'query { items(first: 2) { nodes { id v } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:${sources.api.url}/flat'
+      name: flat
+      params: { json_pointer: /data/items, graphql_query: 'query { items { id v } }' }
+    - from: 'graphql:${sources.api.url}/other'
+      name: other
+      params: { json_pointer: /data/items, graphql_query: 'query { items { id v } }' }
+
+    - from: 'graphql:${sources.api.url}/down'
+      name: down
+      params: { json_pointer: /data/items, graphql_query: 'query { items { id v } }' }
+    - from: 'graphql:${sources.api.url}/other'
+      name: bad_pointer
+      params: { json_pointer: /data/nope, graphql_query: 'query { items { id v } }' }
+    - from: 'graphql:${sources.api.url}/null_errors'
+      name: null_errors
+      params: { json_pointer: /data/nope, graphql_query: 'query { items { id v } }' }
+    - from: 'graphql:${sources.api.url}/other'
+      name: no_pointer
+      params: { graphql_query: 'query { items { id v } }' }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /paged
+          headers: { content-type: application/json }
+          body: '{"data":{"items":{"nodes":[{"id":1,"v":"a"},{"id":2,"v":null}],"pageInfo":{"hasNextPage":false,"endCursor":"2"}}}}'
+        - |
+          path: /flat
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":1,"v":"a"}]}}'
+        - |
+          path: /other
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":9,"v":"z"}]}}'
+        - '{ path: /down, status: 404, body: no such path }'
+        - '{ path: /null_errors, body: ''{"data":{"items":[{"id":1,"v":"a"}]},"errors":null}'' }'
+  - start: { ready: false }
+  - query: SELECT id, v FROM paged ORDER BY id
+    expect: { rows: [[1, a], [2, null]] }
+    eventually: 30s
+  - query: SELECT id, v FROM flat
+    expect: { rows: [[1, a]] }
+    eventually: 30s
+  - query: SELECT id, v FROM other
+    expect: { rows: [[9, z]] }
+    eventually: 30s
+
+  # Failures at load.
+  - assert-status:
+      dataset: down
+      status: Error
+      message-contains: "Failed to load the dataset down (graphql). The upstream server returned text instead of JSON (HTTP 404 Not Found). no such path"
+    eventually: 15s
+  - assert-status:
+      dataset: bad_pointer
+      status: Error
+      message-contains: "Failed to load the dataset bad_pointer (graphql). The GraphQL response has no data at '/data/nope'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`."
+    eventually: 15s
+  # `errors: null` reports no error.
+  - assert-status:
+      dataset: null_errors
+      status: Error
+      message-contains: "Failed to load the dataset null_errors (graphql). The GraphQL response has no data at '/data/nope'."
+    eventually: 15s
+  - assert-status:
+      dataset: no_pointer
+      status: Error
+      message-contains: "Cannot setup the dataset no_pointer (graphql) with an invalid configuration. The `json_pointer` parameter is missing, and Spice infers it only for a query that selects `pageInfo`."
+    eventually: 15s
+  - assert-log: { lacks: ['Report a bug', 'Full response'] }
+  - source-exec:
+      api: '{ path: /down, body: ''{"data":{"items":[{"id":3,"v":"up"}]}}'' }'
+  - query: SELECT id, v FROM down
+    expect: { rows: [[3, up]] }
+    eventually: 60s
+
+  # One request at load and one for the query above.
+  - source-query: { api: count /flat }
+    expect: { rows: [['2']] }
+  - source-query: { api: count /paged }
+    expect: { rows: [['2']] }
+
+  # Three pages. The second is answered at the fourth try: a 503, a 429 that asks for
+  # a second's wait, and an empty 200 come first. Later routes are matched first.
+  - source-exec:
+      api:
+        - |
+          path: /paged
+          headers: { content-type: application/json }
+          body: '{"data":{"items":{"nodes":[{"id":5,"v":"e"}],"pageInfo":{"hasNextPage":false,"endCursor":"5"}}}}'
+        - |
+          path: /paged
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"data":{"items":{"nodes":[{"id":3,"v":"c"},{"id":4,"v":null}],"pageInfo":{"hasNextPage":true,"endCursor":"4"}}}}'
+        - '{ path: /paged, times: 1 }'
+        - '{ path: /paged, times: 1, status: 429, headers: { retry-after: "1" }, body: slow down }'
+        - '{ path: /paged, times: 1, status: 503, headers: { retry-after: "0" }, body: unavailable }'
+        - |
+          path: /paged
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"data":{"items":{"nodes":[{"id":1,"v":"a"},{"id":2,"v":null}],"pageInfo":{"hasNextPage":true,"endCursor":"2"}}}}'
+  - query: SELECT id, v FROM paged ORDER BY id
+    expect: { rows: [[1, a], [2, null], [3, c], [4, null], [5, e]] }
+  # The 2 above, then 1 + 4 + 1.
+  - source-query: { api: count /paged }
+    expect: { rows: [['8']] }
+
+  # An endpoint that keeps failing: 1 request and 5 retries.
+  - source-exec:
+      api: '{ path: /flat, status: 500, headers: { retry-after: "0" }, body: database is down }'
+  - query: SELECT id, v FROM flat
+    expect-error: "Failed to query dataset 'flat' (graphql). The upstream server returned text instead of JSON (HTTP 500 Internal Server Error). database is down"
+  - source-query: { api: count /flat }
+    expect: { rows: [['8']] }
+  - query: SELECT id, v FROM other
+    expect: { rows: [[9, z]] }
+
+  # Refusals are not requested again.
+  - source-exec:
+      api: '{ path: /flat, status: 401, headers: { content-type: application/json }, body: ''{"message":"Bad credentials"}'' }'
+  - query: SELECT id, v FROM flat
+    expect-error: "Failed to query dataset 'flat' (graphql). The API failed with status code 401 Unauthorized. Verify the provided credentials are correct. Details: Bad credentials"
+  - source-query: { api: count /flat }
+    expect: { rows: [['9']] }
+  - source-exec:
+      api: '{ path: /flat, status: 403, headers: { content-type: application/json }, body: ''{"message":"Not yours"}'' }'
+  - query: SELECT id, v FROM flat
+    expect-error: "Failed to query dataset 'flat' (graphql). The API failed with status code 403 Forbidden. Verify the provided credentials have the necessary permissions. Details: Not yours"
+  - source-query: { api: count /flat }
+    expect: { rows: [['10']] }
+  - source-exec:
+      api: '{ path: /flat, headers: { content-type: application/json }, body: ''{"errors":[{"message":"Field v is gone","locations":[{"line":1,"column":20}]}]}'' }'
+  - query: SELECT id, v FROM flat
+    expect-error: "Failed to query dataset 'flat' (graphql). Server returned an error: Field v is gone"
+  - source-query: { api: count /flat }
+    expect: { rows: [['11']] }
+  - query: SELECT id, v FROM other
+    expect: { rows: [[9, z]] }
+
+  # The endpoint answers again, and so does the dataset, without a restart.
+  - source-exec:
+      api:
+        - |
+          path: /flat
+          headers: { content-type: application/json }
+          body: '{"data":{"items":[{"id":1,"v":"back"}]}}'
+  - query: SELECT id, v FROM flat
+    expect: { rows: [[1, back]] }

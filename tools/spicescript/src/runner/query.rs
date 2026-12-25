@@ -550,7 +550,7 @@ async fn http_body(instance: &Instance, sql: &str, key: &crate::spiced::Key) -> 
                 ("content-type".into(), "text/plain".into()),
                 ("accept".into(), "application/json".into()),
             ],
-            Some(sql),
+            Some(sql.as_bytes()),
             key,
         )
         .await?;
@@ -628,7 +628,7 @@ async fn async_rows(
     let request = serde_json::json!({ "sql": sql, "parameters": parameters }).to_string();
     let (status, _, body) = instance
         .spiced
-        .http("POST", "/v1/queries", &json, Some(&request), &key)
+        .http("POST", "/v1/queries", &json, Some(request.as_bytes()), &key)
         .await?;
     ensure!(
         (200..300).contains(&status),

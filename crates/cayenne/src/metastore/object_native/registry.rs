@@ -1240,6 +1240,59 @@ impl ObjectNativeCatalog {
             .await
     }
 
+    /// Add `data`, inline entries of one table that each carry the id to add
+    /// them under, at `sequence`, and advance the counters under each key of
+    /// `groups`, `(key, counters)`, as [`Self::advance_sidecar_counters`] does,
+    /// in one commit: the entries and every counter commit together, or none.
+    /// Each key must name the entries' dataset (`<store>/<dataset>`), so all
+    /// of them are in its log.
+    ///
+    /// Returns the id of an entry the table already holds, when there is one;
+    /// nothing commits then.
+    ///
+    /// With `gate`, the write gate of the table that checked the entries,
+    /// nothing commits unless the gate allows the write when the entries are
+    /// recorded, under the log: after a takeover since that table opened,
+    /// another instance may have committed the same entries, and moved their
+    /// rows to a file under another name.
+    /// # Errors
+    /// Returns an error when the entries are of several tables or of none,
+    /// one carries no id, a key names another dataset, a counter name is
+    /// empty, or the commit is not accepted, and the gate's refusal when it
+    /// no longer allows the write.
+    pub async fn add_inlined_data_and_advance_counters_under(
+        &self,
+        data: Vec<crate::metadata::InlinedData>,
+        sequence: i64,
+        groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
+    ) -> CatalogResult<Option<String>> {
+        let Some(first) = data.first() else {
+            return Err(invalid(format!(
+                "the counters under '{}' must commit with a table's inline rows, and none were given",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        };
+        if data.iter().any(|entry| entry.table_id != first.table_id) {
+            return Err(invalid(format!(
+                "the counters under '{}' commit with the inline rows of one table, and these are of several",
+                groups.first().map_or("", |(key, _)| key)
+            )));
+        }
+        let table_id = first.table_id.clone();
+        let domain = self.for_table(&table_id);
+        for (key, _) in groups {
+            if !Arc::ptr_eq(&domain, &self.for_key(key)) {
+                return Err(invalid(format!(
+                    "the counters under '{key}' are not kept in the log of table '{table_id}', so they cannot commit with its inline rows"
+                )));
+            }
+        }
+        domain
+            .add_inlined_data_and_advance_counters(&table_id, data, sequence, groups, gate)
+            .await
+    }
+
     /// [`Self::set_sidecar_value`] (when `value` is `Some`) and
     /// [`Self::advance_sidecar_counters`] in the same commit.
     /// # Errors

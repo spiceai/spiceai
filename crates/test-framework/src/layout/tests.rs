@@ -29,7 +29,7 @@ fn accelerated(name: &str, engine: &str, mode: Mode) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode,
+        mode: Some(mode),
         ..Acceleration::default()
     });
     dataset

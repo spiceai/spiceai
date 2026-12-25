@@ -16,7 +16,6 @@ limitations under the License.
 
 use crate::generator::{PreBuiltBatchRing, PreEncodedBatch, hex_encode, now_unix_nanos};
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
@@ -678,7 +677,7 @@ fn safe_corpus_chunk_path(corpus_dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(corpus_dir.join(p))
 }
 
-/// Loads real `.otlp.zst` frames into a pre-encoded `PreBuiltBatchRing`, restamping timestamps to `now`.
+/// Loads real `.otlp.zst` frames into a pre-encoded `PreBuiltBatchRing`, which stamps their rows when it sends them.
 pub fn load_corpus_ring(
     corpus_dir: &Path,
     max_date: Option<&str>,
@@ -730,7 +729,6 @@ pub fn load_corpus_ring(
     let mut chunks_loaded = 0usize;
     let mut seen_sources: HashSet<String> = HashSet::new();
     let base_now_ns = now_unix_nanos();
-    let mut slot_offset_secs: u64 = 0;
 
     'outer: for entry in &ordered_chunks {
         let chunk_path = safe_corpus_chunk_path(corpus_dir, &entry.path)?;
@@ -748,11 +746,6 @@ pub fn load_corpus_ring(
         for frame_bytes in frames {
             let mut req = ExportLogsServiceRequest::decode(frame_bytes.as_slice())
                 .with_context(|| format!("Decode OTLP frame in {}", chunk_path.display()))?;
-
-            // Spread slots across the recent 5-minute window so minute histograms exercise multiple buckets.
-            let slot_base_ns =
-                base_now_ns.saturating_sub((slot_offset_secs % 240).saturating_mul(1_000_000_000));
-            slot_offset_secs = slot_offset_secs.saturating_add(15);
 
             let mut rows = 0u64;
             let mut raw_bytes = 0u64;
@@ -785,7 +778,7 @@ pub fn load_corpus_ring(
 
                 for sl in &mut rl.scope_logs {
                     for lr in &mut sl.log_records {
-                        let ts = slot_base_ns.saturating_add(rec_offset_ns);
+                        let ts = base_now_ns.saturating_add(rec_offset_ns);
                         rec_offset_ns = rec_offset_ns.saturating_add(1_000);
                         lr.time_unix_nano = ts;
                         lr.observed_time_unix_nano = ts;
@@ -811,12 +804,7 @@ pub fn load_corpus_ring(
             if rows == 0 {
                 continue;
             }
-            let encoded = req.encode_to_vec();
-            batches.push(PreEncodedBatch {
-                payload: Bytes::from(encoded),
-                rows,
-                raw_bytes,
-            });
+            batches.push(PreEncodedBatch::new(&req, rows, raw_bytes)?);
             if batches.len() >= target_slots {
                 break 'outer;
             }

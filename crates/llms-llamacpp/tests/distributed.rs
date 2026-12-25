@@ -30,7 +30,8 @@ use std::time::Duration;
 
 use async_openai::error::OpenAIError;
 use llms::chat::{
-    Chat, DistributedBackend, DistributedConfig, Error, LocalModelOptions, ReasoningDefault,
+    Chat, DistributedBackend, DistributedConfig, Error, LocalModelOptions, OnLostRank,
+    ReasoningDefault,
 };
 use serde_json::json;
 
@@ -57,6 +58,9 @@ const PORT_TAKEN: &str = "SPICE_LLAMACPP_TEST_PORT_TAKEN";
 /// Set in the environment of the process `head_of_two_ranks_decoding_together` runs in.
 const HEAD_TOGETHER: &str = "SPICE_LLAMACPP_TEST_HEAD_TOGETHER";
 
+/// Set in the environment of the process `head_that_loses_rank_one` runs in.
+const LOSES_RANK: &str = "SPICE_LLAMACPP_TEST_LOSES_RANK";
+
 /// `world` nodes on this machine, as spiced sees them with `--allow-insecure-connections`,
 /// which a model split over llama.cpp RPC needs.
 fn topology(node_rank: usize, world: usize) -> DistributedConfig {
@@ -66,6 +70,7 @@ fn topology(node_rank: usize, world: usize) -> DistributedConfig {
         nodes: vec!["127.0.0.1".to_string(); world],
         allow_insecure_connections: true,
         head_url: None,
+        on_lost_rank: None,
     }
 }
 
@@ -226,7 +231,7 @@ async fn a_split_model_needs_insecure_connections_allowed() {
         );
         assert_eq!(
             error.to_string(),
-            "Model 'qwen3-0.6b' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node's GPU server can use that GPU.",
+            "Model 'qwen3-0.6b' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node can read and change what the nodes send each other, and with llama.cpp, use the node's GPU.",
             "rank {rank}"
         );
         // only restarting spiced with the flag clears it, so the runtime does not retry it
@@ -263,6 +268,10 @@ async fn only_an_architecture_llama_cpp_splits_is_split_by_it() {
         header_only(dir.path(), "GLM-UD-Q2_K_XL-00001-of-00002.gguf", "glm-dsa"),
         dir.path().join("GLM-UD-Q2_K_XL-00002-of-00002.gguf"),
     ];
+    let glm_loop = [
+        header_only(dir.path(), "GLM-5.4-IQ2-00001-of-00002.gguf", "glm-loop"),
+        dir.path().join("GLM-5.4-IQ2-00002-of-00002.gguf"),
+    ];
     let qwen = [header_only(dir.path(), "Qwen3-Q8_0.gguf", "qwen3")];
     let engine = llms::chat::engine::engine_for(&qwen).expect("a .gguf goes to llama.cpp");
     assert_eq!(engine.name, "llama.cpp");
@@ -270,6 +279,10 @@ async fn only_an_architecture_llama_cpp_splits_is_split_by_it() {
     assert!(
         !engine.splits_weights(&glm).await,
         "glm-dsa stays on the ring"
+    );
+    assert!(
+        engine.splits_weights(&glm_loop).await,
+        "glm-loop is split by llama.cpp from the first shard"
     );
     assert!(
         engine.splits_weights(&qwen).await,
@@ -639,6 +652,119 @@ async fn head_with_a_silent_rank() {
         eprintln!("the head never noted what it waits for; its log: {log}");
     }
     std::process::exit(i32::from(!noted));
+}
+
+/// The head of two ranks whose rank 1 stops after the model loads, run only by
+/// `a_lost_rank_fails_the_request_and_not_the_head` in a process of its own. Without `LOSES_RANK`
+/// it does nothing.
+#[tokio::test]
+async fn head_that_loses_rank_one() {
+    if std::env::var_os(LOSES_RANK).is_none() {
+        return;
+    }
+    let weights = [local_gguf().await];
+    let engine = llms::chat::engine::engine_for(&weights).expect("a .gguf goes to llama.cpp");
+    let mut rank_one = RankOne(
+        Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", "distributed::rank_one", "--nocapture"])
+            .env(RANK_ONE, "1")
+            .spawn()
+            .expect("rank 1 starts"),
+    );
+    let (told, notices) = std::sync::mpsc::channel();
+    let cfg = DistributedConfig {
+        on_lost_rank: Some(OnLostRank::new(move |message| {
+            let _ = told.send((std::time::Instant::now(), message));
+        })),
+        ..topology(0, 2)
+    };
+    let split: Arc<dyn Chat> = (engine.load)(&weights, options(Some(&cfg)))
+        .await
+        .expect("the model loads split across the two ranks");
+    split
+        .health()
+        .await
+        .expect("the split is healthy while both ranks serve");
+    assert!(
+        notices.try_recv().is_err(),
+        "no rank is lost while both serve"
+    );
+    rank_one.0.kill().expect("rank 1 stops");
+    rank_one.0.wait().expect("rank 1 is reaped");
+    eprintln!("rank 1 stopped; the head sends a request");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(60),
+        split.chat_request(request(json!({
+            "model": "qwen3",
+            "messages": [{ "role": "user", "content": PROMPTS[0] }],
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "max_tokens": 8,
+        }))),
+    )
+    .await
+    .expect("the request ends once rank 1 is gone");
+    assert!(
+        reply.is_err(),
+        "a request answered without rank 1: {reply:?}"
+    );
+    let failed_at = std::time::Instant::now();
+    eprintln!("the request failed: {:?}", reply.err());
+    let (told_at, notice) = notices
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the head tells of the rank it lost");
+    eprintln!(
+        "the head told of the lost rank {:?} after the request failed: {notice}",
+        told_at.saturating_duration_since(failed_at)
+    );
+    assert!(
+        notice.contains("lost rank 1 at 127.0.0.1:"),
+        "the notice names the rank lost: {notice}"
+    );
+    let started = std::time::Instant::now();
+    let again = tokio::time::timeout(
+        Duration::from_secs(10),
+        split.chat_request(request(json!({
+            "model": "qwen3",
+            "messages": [{ "role": "user", "content": PROMPTS[1] }],
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "max_tokens": 8,
+        }))),
+    )
+    .await
+    .expect("a later request ends at once");
+    let elapsed = started.elapsed();
+    let again = again
+        .expect_err("a later request answered without rank 1")
+        .to_string();
+    eprintln!("a later request failed after {elapsed:?}: {again}");
+    assert!(
+        again.contains("lost rank 1 at 127.0.0.1:"),
+        "a later request's error names the rank lost: {again}"
+    );
+    let health = split
+        .health()
+        .await
+        .expect_err("the split is not healthy without rank 1")
+        .to_string();
+    eprintln!("health after rank 1 stopped: {health}");
+    assert!(
+        health.contains("lost rank 1 at 127.0.0.1:"),
+        "the health check names the rank lost: {health}"
+    );
+    assert!(
+        notices.recv_timeout(Duration::from_secs(3)).is_err(),
+        "the head tells of a lost rank once"
+    );
+}
+
+/// A rank that stops while the model is loaded fails the head's next request, and the head's
+/// process lives on, so its executor can load the model again once the scheduler places it.
+#[tokio::test]
+async fn a_lost_rank_fails_the_request_and_not_the_head() {
+    let status = run_head("distributed::head_that_loses_rank_one", LOSES_RANK);
+    assert!(status.success(), "the head's checks failed: {status}");
 }
 
 /// A rank whose port accepts connections and never answers llama.cpp's handshake does not stop

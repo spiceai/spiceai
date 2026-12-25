@@ -397,7 +397,8 @@ pub fn error_object(error: &OpenAIError) -> ErrorObject {
                         Some(
                             ApiErrorKind::Authentication
                             | ApiErrorKind::PermissionDenied
-                            | ApiErrorKind::NotFound,
+                            | ApiErrorKind::NotFound
+                            | ApiErrorKind::Unavailable,
                         )
                         | None => "server_error",
                     }

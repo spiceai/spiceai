@@ -23,11 +23,14 @@ limitations under the License.
 //! `ColumnIndex` carries `nan_counts` only in newer specs, so this path treats
 //! every `Float16`/`Float32`/`Float64` bound as untrusted.
 
+use std::collections::HashSet;
 use std::fmt::{self, Formatter};
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
@@ -37,11 +40,24 @@ use datafusion::config::{ConfigOptions, TableParquetOptions};
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::file_format::{FileFormat, FileMeta};
-use datafusion::datasource::physical_plan::{FileScanConfig, FileSinkConfig, FileSource};
+use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::parquet::metadata::{
+    DFParquetMetadata, ordering_from_parquet_metadata,
+};
+use datafusion::datasource::physical_plan::{
+    FileScanConfig, FileSinkConfig, FileSource, ParquetFileReaderFactory, ParquetSource,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
+use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+use datafusion::parquet::basic::{LogicalType, SortOrder, Type as ParquetType};
+use datafusion::parquet::errors::Result as ParquetResult;
+use datafusion::parquet::file::metadata::ParquetMetaData;
+use datafusion::parquet::schema::types::ColumnDescriptor;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, LexRequirement, PhysicalExpr, PhysicalSortExpr,
 };
@@ -59,6 +75,8 @@ use datafusion_proto::physical_plan::{
 use datafusion_proto::protobuf::{
     PhysicalExtensionNode, PhysicalPlanNode, physical_plan_node::PhysicalPlanType,
 };
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use object_store::{ObjectMeta, ObjectStore};
 
 /// Prefix that keeps this payload from decoding as a bare `ParquetScan` or a
@@ -134,27 +152,30 @@ pub fn decode_nan_safe_listing_parquet_scan(
 #[derive(Debug)]
 pub(crate) struct NanSafeParquetFormat {
     inner: ParquetFormat,
+    /// The options as configured, for the scan: its reader hides float bounds.
+    scan_options: TableParquetOptions,
 }
 
 impl NanSafeParquetFormat {
     #[must_use]
     pub(crate) fn from_options(mut options: TableParquetOptions) -> Self {
         // Static row-group, page and bloom pruning read Parquet min/max
-        // directly. Those bounds omit `NaN`, and the scan predicate is
-        // attached after `create_physical_plan` via `try_pushdown_filters`,
-        // so it cannot be inspected here. `pushdown_filters` stays on: a
-        // predicate that *is* attached is still applied as a row filter.
+        // directly, and float bounds omit `NaN`. `inner` never prunes;
+        // `create_physical_plan` restores the configured options on the
+        // source that reads footers through `FloatBoundsHiddenReader`.
         // Integer and decimal `MAX` still use sanitized listing statistics.
         //
         // `pruning=false` does not stop `DataFusion`'s runtime dynamic-filter
         // `RowGroupPruner` (it never consults that flag). Float-column
         // filters are refused after plan creation so that pruner never
         // sees them.
+        let scan_options = options.clone();
         options.global.pruning = false;
         options.global.enable_page_index = false;
         options.global.bloom_filter_on_read = false;
         Self {
             inner: ParquetFormat::default().with_options(options),
+            scan_options,
         }
     }
 }
@@ -240,8 +261,12 @@ fn column_bounds_omit_nan(column: &Column, schema: &Schema) -> bool {
 /// `ParquetFormat::create_physical_plan` always returns a `DataSourceExec`
 /// over a `FileScanConfig`. Replace its `ParquetSource` with a wrapper that
 /// will not attach float-column filters.
-fn wrap_to_refuse_untrusted_float_filters(
+///
+/// `scan_options` replaces the options of the source. Only the wrapper may run
+/// a source that prunes, because its reader hides the float bounds.
+fn wrap_parquet_scan(
     plan: Arc<dyn ExecutionPlan>,
+    scan_options: Option<&TableParquetOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let exec = plan.as_ref().downcast_ref::<DataSourceExec>().ok_or_else(|| {
         internal_datafusion_err!(
@@ -256,7 +281,16 @@ fn wrap_to_refuse_untrusted_float_filters(
     if config.file_source().is::<NanSafeParquetSource>() {
         return Ok(plan);
     }
-    let wrapped = Arc::new(NanSafeParquetSource::new(Arc::clone(config.file_source())));
+    let source = match (
+        scan_options,
+        config.file_source().downcast_ref::<ParquetSource>(),
+    ) {
+        (Some(options), Some(source)) => {
+            Arc::new(source.clone().with_table_parquet_options(options.clone()))
+        }
+        _ => Arc::clone(config.file_source()),
+    };
+    let wrapped = Arc::new(NanSafeParquetSource::new(source));
     let config = FileScanConfigBuilder::from(config.clone())
         .with_source(wrapped)
         .build();
@@ -319,13 +353,177 @@ fn try_wrap_parquet_file_scan(
     if config.file_source().is::<NanSafeParquetSource>() {
         return Ok(None);
     }
-    Ok(Some(wrap_to_refuse_untrusted_float_filters(plan)?))
+    Ok(Some(wrap_parquet_scan(plan, None)?))
+}
+
+/// Whether a Parquet leaf column stores floats. Decided by the file, not by
+/// the table: a file can store as `DOUBLE` a column that the table reads as
+/// another type.
+fn is_float_leaf(column: &ColumnDescriptor) -> bool {
+    matches!(
+        column.physical_type(),
+        ParquetType::FLOAT | ParquetType::DOUBLE
+    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+}
+
+/// Whether a leaf column has bounds in another order than its type. The
+/// deprecated `min` and `max`, all that a file of an old writer has, compare as
+/// signed: "é" is less than "a", and 4294967295 is -1. For booleans both orders
+/// are the same.
+fn has_bounds_in_another_order(metadata: &ParquetMetaData, index: usize) -> bool {
+    let column = metadata.file_metadata().schema_descr().column(index);
+    column.sort_order() != SortOrder::SIGNED
+        && column.physical_type() != ParquetType::BOOLEAN
+        && metadata.row_groups().iter().any(|row_group| {
+            let bounds = row_group.column(index).statistics();
+            bounds.is_some_and(|bounds| {
+                bounds.is_min_max_deprecated()
+                    && (bounds.min_bytes_opt().is_some() || bounds.max_bytes_opt().is_some())
+            })
+        })
+}
+
+/// Drop min/max on columns with [`has_bounds_in_another_order`].
+fn drop_bounds_in_another_order(
+    mut statistics: Statistics,
+    table_schema: &Schema,
+    footer: &ParquetMetaData,
+) -> Statistics {
+    let leaves = footer.file_metadata().schema_descr().columns();
+    for (index, leaf) in leaves.iter().enumerate() {
+        if has_bounds_in_another_order(footer, index)
+            && let Some(name) = leaf.path().parts().first()
+            && let Some((field, _)) = table_schema.column_with_name(name)
+            && let Some(column) = statistics.column_statistics.get_mut(field)
+        {
+            column.min_value = Precision::Absent;
+            column.max_value = Precision::Absent;
+        }
+    }
+    statistics
+}
+
+/// `metadata` without the statistics, column index and bloom filter of every
+/// leaf in `filter_columns` that stores floats or has bounds in another order
+/// than its type, nested ones included. Row-group, page, bloom and runtime
+/// pruning all take their bounds from here, only those of the filter's columns,
+/// and keep what has none.
+fn hide_untrusted_bounds(
+    metadata: Arc<ParquetMetaData>,
+    filter_columns: &HashSet<String>,
+) -> ParquetResult<Arc<ParquetMetaData>> {
+    let schema = metadata.file_metadata().schema_descr_ptr();
+    let hidden: Vec<bool> = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let name = column.path().parts().first();
+            name.is_some_and(|name| filter_columns.contains(name))
+                && (is_float_leaf(column) || has_bounds_in_another_order(&metadata, index))
+        })
+        .collect();
+    if !hidden.contains(&true) {
+        return Ok(metadata);
+    }
+    let mut builder = Arc::unwrap_or_clone(metadata).into_builder();
+    let row_groups = builder
+        .take_row_groups()
+        .into_iter()
+        .map(|row_group| {
+            let mut row_group = row_group.into_builder();
+            let columns = row_group
+                .take_columns()
+                .into_iter()
+                .zip(&hidden)
+                .map(|(column, hidden)| {
+                    if !hidden {
+                        return Ok(column);
+                    }
+                    column
+                        .into_builder()
+                        .clear_statistics()
+                        .set_column_index_offset(None)
+                        .set_column_index_length(None)
+                        .set_bloom_filter_offset(None)
+                        .set_bloom_filter_length(None)
+                        .build()
+                })
+                .collect::<ParquetResult<Vec<_>>>()?;
+            row_group.set_column_metadata(columns).build()
+        })
+        .collect::<ParquetResult<Vec<_>>>()?;
+    // A loaded column index still holds the hidden bounds. Without it the
+    // reader loads the index again, from the offsets that are left.
+    Ok(Arc::new(
+        builder
+            .set_row_groups(row_groups)
+            .set_column_index(None)
+            .build(),
+    ))
+}
+
+/// Readers that apply [`hide_untrusted_bounds`] to every footer.
+#[derive(Debug)]
+struct FloatBoundsHiddenReaderFactory {
+    inner: Arc<dyn ParquetFileReaderFactory>,
+    filter_columns: Arc<HashSet<String>>,
+}
+
+impl ParquetFileReaderFactory for FloatBoundsHiddenReaderFactory {
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        partitioned_file: PartitionedFile,
+        metadata_size_hint: Option<usize>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> Result<Box<dyn AsyncFileReader + Send>> {
+        let inner = self.inner.create_reader(
+            partition_index,
+            partitioned_file,
+            metadata_size_hint,
+            metrics,
+        )?;
+        Ok(Box::new(FloatBoundsHiddenReader {
+            inner,
+            filter_columns: Arc::clone(&self.filter_columns),
+        }))
+    }
+}
+
+struct FloatBoundsHiddenReader {
+    inner: Box<dyn AsyncFileReader + Send>,
+    filter_columns: Arc<HashSet<String>>,
+}
+
+impl AsyncFileReader for FloatBoundsHiddenReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
+        self.inner.get_byte_ranges(ranges)
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        async move {
+            let metadata = self.inner.get_metadata(options).await?;
+            hide_untrusted_bounds(metadata, &self.filter_columns)
+        }
+        .boxed()
+    }
 }
 
 /// [`FileSource`] decorator that forwards everything except float-column
-/// filter pushdown. `DataFusion`'s runtime `RowGroupPruner` ignores
-/// `pruning=false` and evaluates the attached predicate against footer
-/// min/max, which omit `NaN`.
+/// filter pushdown, and opens files through [`FloatBoundsHiddenReader`].
+/// `DataFusion`'s runtime `RowGroupPruner` ignores `pruning=false` and
+/// evaluates the attached predicate against footer min/max, which omit `NaN`.
 ///
 /// [`FileSource`] methods with a default body must be forwarded:
 /// inheriting a default compiles and then drops `inner`'s behavior.
@@ -358,7 +556,33 @@ impl FileSource for NanSafeParquetSource {
     ) -> Result<Box<dyn Morselizer>> {
         // Parquet errors out of `create_file_opener`. The trait default
         // would call back into this source's opener, so forward.
-        self.inner
+        let source = self.inner.downcast_ref::<ParquetSource>();
+        // Nothing prunes without a filter.
+        let Some((source, filter)) = source.and_then(|source| Some((source, source.filter()?)))
+        else {
+            return self
+                .inner
+                .create_morselizer(object_store, base_config, partition);
+        };
+        let filter_columns = collect_columns(&filter)
+            .iter()
+            .map(|column| column.name().to_string())
+            .collect();
+        // Here and not in the plan: a decoded scan has no reader factory.
+        let inner = source.parquet_file_reader_factory().map_or_else(
+            || {
+                Arc::new(DefaultParquetFileReaderFactory::new(Arc::clone(
+                    &object_store,
+                ))) as _
+            },
+            Arc::clone,
+        );
+        source
+            .clone()
+            .with_parquet_file_reader_factory(Arc::new(FloatBoundsHiddenReaderFactory {
+                inner,
+                filter_columns: Arc::new(filter_columns),
+            }))
             .create_morselizer(object_store, base_config, partition)
     }
 
@@ -590,11 +814,8 @@ impl FileFormat for NanSafeParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Statistics> {
-        let inferred = self
-            .inner
-            .infer_stats(state, store, Arc::clone(&table_schema), object)
-            .await?;
-        Ok(drop_untrusted_float_bounds(inferred, table_schema.as_ref()))
+        let meta = self.infer_stats_and_ordering(state, store, table_schema, object);
+        Ok(meta.await?.statistics)
     }
 
     async fn infer_ordering(
@@ -616,15 +837,20 @@ impl FileFormat for NanSafeParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<FileMeta> {
-        let meta = self
-            .inner
-            .infer_stats_and_ordering(state, store, Arc::clone(&table_schema), object)
+        // One read for all: a second one can see another version of the file.
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let footer = DFParquetMetadata::new(store, object)
+            .with_metadata_size_hint(self.inner.metadata_size_hint())
+            .with_file_metadata_cache(Some(cache))
+            .fetch_metadata()
             .await?;
-        Ok(FileMeta::new(drop_untrusted_float_bounds(
-            meta.statistics,
-            table_schema.as_ref(),
-        ))
-        .with_ordering(meta.ordering))
+        let ordering = ordering_from_parquet_metadata(&footer, &table_schema)?;
+        let statistics = drop_untrusted_float_bounds(
+            DFParquetMetadata::statistics_from_parquet_metadata(&footer, &table_schema)?,
+            &table_schema,
+        );
+        let statistics = drop_bounds_in_another_order(statistics, &table_schema, &footer);
+        Ok(FileMeta::new(statistics).with_ordering(ordering))
     }
 
     async fn create_physical_plan(
@@ -636,7 +862,7 @@ impl FileFormat for NanSafeParquetFormat {
         // `ParquetSource` and replaces any wrapper, so the source that
         // refuses float filters must be installed on the finished plan.
         let plan = self.inner.create_physical_plan(state, conf).await?;
-        wrap_to_refuse_untrusted_float_filters(plan)
+        wrap_parquet_scan(plan, Some(&self.scan_options))
     }
 
     async fn create_writer_physical_plan(
@@ -781,6 +1007,104 @@ mod tests {
             expr_references_untrusted_float(&column_expr("missing", 9), &schema),
             "unknown columns must not be attached for stats pruning"
         );
+    }
+
+    /// Only leaves that store floats lose their bounds, at any depth.
+    #[test]
+    fn hide_untrusted_bounds_covers_nested_and_half_precision_leaves() {
+        use arrow::array::{
+            ArrayRef, DictionaryArray, Float16Array, Float32Array, Float64Array, Int32Array,
+            Int64Array, ListArray, RecordBatch, StructArray,
+        };
+        use arrow::datatypes::{Float32Type, Int32Type};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::arrow::arrow_reader::ArrowReaderMetadata;
+        use datafusion::parquet::file::metadata::PageIndexPolicy;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let int = || Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+        let double = || Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef;
+        let half = Float32Array::from(vec![1.0, 2.0]);
+        let half = arrow::compute::cast(&half, &DataType::Float16).expect("cast to Float16");
+        assert!(half.as_any().is::<Float16Array>());
+        let batch = RecordBatch::try_from_iter([
+            ("int", int()),
+            ("double", double()),
+            ("half", half),
+            (
+                "list",
+                Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>([
+                    Some([Some(1.0)]),
+                    Some([Some(2.0)]),
+                ])) as ArrayRef,
+            ),
+            (
+                "dict",
+                Arc::new(
+                    DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0, 1]), double())
+                        .expect("dictionary"),
+                ) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StructArray::from(vec![
+                    (
+                        Arc::new(Field::new("f", DataType::Float64, false)),
+                        double(),
+                    ),
+                    (Arc::new(Field::new("i", DataType::Int64, false)), int()),
+                ])) as ArrayRef,
+            ),
+        ])
+        .expect("valid batch");
+        let properties = WriterProperties::builder()
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let footer = ArrowReaderMetadata::load(&Bytes::from(file), options).expect("read footer");
+        assert!(footer.metadata().column_index().is_some());
+
+        let bounded = |metadata: &ParquetMetaData| -> Vec<String> {
+            metadata
+                .row_group(0)
+                .columns()
+                .iter()
+                .filter(|column| {
+                    let bounds = [
+                        column.statistics().is_some(),
+                        column.column_index_offset().is_some(),
+                        column.bloom_filter_offset().is_some(),
+                    ];
+                    assert!(
+                        bounds.iter().all(|bound| *bound == bounds[0]),
+                        "{} has some of its bounds: {bounds:?}",
+                        column.column_path()
+                    );
+                    bounds[0]
+                })
+                .map(|column| column.column_path().string())
+                .collect()
+        };
+        assert_eq!(bounded(footer.metadata()).len(), 7);
+        let hide = |filter_columns: &[&str]| {
+            let filter_columns = filter_columns.iter().map(|name| (*name).to_string());
+            hide_untrusted_bounds(Arc::clone(footer.metadata()), &filter_columns.collect())
+                .expect("hide bounds")
+        };
+        let all = hide(&["int", "double", "half", "list", "dict", "s"]);
+        assert_eq!(bounded(&all), ["int", "s.i"]);
+        assert!(
+            all.column_index().is_none(),
+            "a loaded index has the bounds of every page"
+        );
+        assert_eq!(bounded(&hide(&["s"])).len(), 6);
+        // A filter on no float column costs no copy of the footer.
+        assert!(Arc::ptr_eq(&hide(&["int"]), footer.metadata()));
     }
 
     #[test]

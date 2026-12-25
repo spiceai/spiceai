@@ -143,6 +143,8 @@ pub(crate) struct CayenneMemoryAccount {
     state: ParkingMutex<AccountState>,
     /// What the secondary indexes of every table on this pool may hold.
     index_ceilings: Arc<IndexCeilings>,
+    /// The pool's limit, when it has one.
+    pool_limit: Option<usize>,
 }
 
 struct AccountState {
@@ -196,7 +198,18 @@ impl CayenneMemoryAccount {
                 lookup_index_bytes: 0,
             }),
             index_ceilings: IndexCeilings::of(pool),
+            pool_limit: match pool.memory_limit() {
+                MemoryLimit::Finite(limit) => Some(limit),
+                MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+            },
         }
+    }
+
+    /// The limit of the pool this account reserves from, when it has one: what
+    /// background work sizes its share of the pool by.
+    #[must_use]
+    pub(crate) fn pool_limit(&self) -> Option<usize> {
+        self.pool_limit
     }
 
     /// Account the resident bytes of the PK keyset (exact keyset or bloom).
@@ -274,6 +287,21 @@ impl CayenneMemoryAccount {
             overlap: 0,
         };
         reservation.try_resize(bytes).then_some(reservation)
+    }
+
+    /// [`Self::try_reserve_lookup_index`] for the run a merge makes, which is held
+    /// beside the runs it replaces until it is published: once the indexes' share is
+    /// used up, it counts toward the builds' share.
+    pub(crate) fn try_reserve_index_merge(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Option<LookupIndexReservation> {
+        self.try_reserve_lookup_index(bytes).or_else(|| {
+            let mut reservation = self.try_reserve_lookup_index(0)?;
+            reservation
+                .try_resize_overlapping(bytes)
+                .then_some(reservation)
+        })
     }
 
     /// Working memory for building a secondary index of `table_name`, charged to
@@ -593,6 +621,13 @@ mod tests {
         let mut one = a.try_reserve_lookup_index(300).expect("fits the share");
         let mut two = b.try_reserve_lookup_index(200).expect("fits the share");
         assert!(!one.try_resize(301), "the indexes' share is used up");
+        let merge = a.try_reserve_index_merge(250).expect("the builds' share");
+        assert_eq!((merge.resident(), pool.reserved()), (0, 750));
+        assert!(
+            b.try_reserve_index_merge(1).is_none(),
+            "both shares are used"
+        );
+        drop(merge);
         assert!(one.try_resize_overlapping(450));
         assert!(!two.try_resize_overlapping(301), "150 of 250 are taken");
         assert!(two.try_resize_overlapping(300));

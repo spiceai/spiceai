@@ -29,6 +29,12 @@ tokio-util = { workspace = true }
 tracing.workspace = true
 
 [dev-dependencies]
+arrow-ipc.workspace = true
+base64.workspace = true
+http.workspace = true
+reqwest.workspace = true
+reqwest-middleware = "0.5"
+tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [features]

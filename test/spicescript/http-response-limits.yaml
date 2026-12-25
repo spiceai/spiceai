@@ -194,17 +194,17 @@ steps:
     expect: { rows: [['1']] }
 
   # Retries inside the budget are INFO lines of the GraphQL connector, and no WARN line
-  # reports them. The gateway line quotes the HTML title only. The connector's lines do
-  # not name the dataset, so the WARN patterns match the timeout and 502 errors only
-  # these datasets get, not the refusals of the compression-bomb GraphQL datasets.
+  # reports them. The gateway line quotes the HTML title only. The WARN patterns match
+  # the timeout and 502 errors only these datasets get, not the refusals of the
+  # compression-bomb GraphQL datasets.
   - assert-log:
       contains:
-        - "INFO connector_graphql::graphql::client: Page fetch failed.*HTTP 502 Bad Gateway\\)\\. The page title was '502 Bad Gateway'"
+        - "INFO connector_graphql::graphql::client: Failed to fetch a page of dataset 'gql_gateway'.*HTTP 502 Bad Gateway\\)\\. The page title was '502 Bad Gateway'"
       count:
-        'INFO connector_graphql::graphql::client: Page fetch failed, will retry: Server returned an error: timeout': 2
+        "INFO connector_graphql::graphql::client: Failed to fetch a page of dataset 'gql_transient', will retry: Server returned an error: timeout": 2
       lacks:
-        - 'WARN.*(Page fetch failed|will retry|Server returned an error).*(timeout|502 Bad Gateway)'
-        - 'WARN.*gql_(transient|gateway).*(Page fetch failed|will retry|Server returned an error)'
+        - 'WARN.*(Failed to fetch a page|will retry|Server returned an error).*(timeout|502 Bad Gateway)'
+        - 'WARN.*gql_(transient|gateway).*(Failed to fetch a page|will retry|Server returned an error)'
         - GatewayStyleCanary
 
   # Past 64 MiB decoded, an input that expands far past what real data in its codec

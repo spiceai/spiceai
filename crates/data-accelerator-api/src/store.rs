@@ -72,14 +72,71 @@ pub enum PublishOutcome {
     /// batch `position`, short of the batch before it; sent again once its
     /// predecessors have committed, it commits.
     OutOfOrder { position: u64, reason: String },
-    /// This instance does not write the dataset, so it committed nothing:
-    /// the batch is for the instance that does.
+    /// This instance does not write the dataset, or the table the batch
+    /// reached has handed the dataset over to the one replacing it, so it
+    /// committed nothing: the batch is for the instance, and the table, that
+    /// does. Sent again as it is, it commits there.
     NotPublisher,
     /// The batch was not committed, for `reason`: the dataset changed after
     /// the batch was staged (its schema, or the files the batch was staged
     /// against) in a way the batch does not fit. Staged again from its rows
     /// against the dataset as it is now, it may commit.
     Conflict { reason: String },
+}
+
+/// The form of a staged batch ([`AcceleratedStore::stage_batch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedBatchForm {
+    /// The batch carries its rows: nothing was written to the dataset's
+    /// location for it, and its publisher commits the rows it carries.
+    Rows,
+    /// The batch's rows are data files in the dataset's location, which the
+    /// batch declares. A batch of no rows is of this form, and declares none.
+    Files,
+}
+
+impl StagedBatchForm {
+    /// The form's name: `rows` or `files`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rows => "rows",
+            Self::Files => "files",
+        }
+    }
+}
+
+/// Which form [`AcceleratedStore::stage_batch`] stages a batch in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageBatchAs {
+    /// The form the engine picks: a small batch carries its rows where the
+    /// table takes such a batch, and any other is written as data files.
+    #[default]
+    EngineChoice,
+    /// [`StagedBatchForm::Rows`]; staging fails for a batch that cannot
+    /// carry its rows.
+    Rows,
+    /// [`StagedBatchForm::Files`].
+    Files,
+}
+
+/// The largest batch a table stages carrying its rows
+/// ([`AcceleratedStore::staged_rows_bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedRowsBound {
+    /// The most rows.
+    pub max_rows: usize,
+    /// The most bytes of rows in memory.
+    pub max_bytes: usize,
+}
+
+/// A batch [`AcceleratedStore::stage_batch`] staged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBatch {
+    /// The batch, encoded for [`AcceleratedStore::publish_staged_batch`].
+    pub bytes: Vec<u8>,
+    /// The form it was staged in.
+    pub form: StagedBatchForm,
 }
 
 /// The engine operations the runtime needs on one accelerated table.
@@ -136,20 +193,34 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// directly. No default, so every implementation answers for itself.
     fn stages_batches(&self) -> bool;
 
-    /// Writes `data` as data files in the dataset's location for its
-    /// publisher to commit, as batch `number` (from 1) of the stager's
-    /// `slice`, and returns the batch, encoded for
+    /// The largest batch [`Self::stage_batch`] stages carrying its rows when
+    /// the engine picks the form; `None` when it stages every batch as data
+    /// files. A batch within the bound may still be written as files. No
+    /// default, so every implementation answers for itself.
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound>;
+
+    /// Stages `data` for the dataset's publisher to commit, as batch `number`
+    /// (from 1) of the stager's `slice`, and returns the batch, encoded for
     /// [`Self::publish_staged_batch`] on whichever instance publishes the
     /// dataset. Nothing is visible until it commits. Any instance may stage.
     ///
+    /// The batch is staged in the form `stage_as` names: its rows written as
+    /// data files in the dataset's location, or, for a small batch, carried
+    /// in the returned bytes. A batch carries its rows only when they are at
+    /// most `max_rows_bytes` as carried, the most its sender can send to the
+    /// publisher in one message.
+    ///
     /// # Errors
-    /// Returns an error if the table cannot stage appends or the write fails.
+    /// Returns an error if the table cannot stage appends, the write fails,
+    /// or the batch cannot be staged in the form asked for.
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
         slice: &str,
         number: u64,
-    ) -> Result<Vec<u8>, BoxError>;
+        stage_as: StageBatchAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch, BoxError>;
 
     /// Commits the staged batch `batch` ([`Self::stage_batch`]) exactly once:
     /// a resent batch is [`PublishOutcome::AlreadyCommitted`].

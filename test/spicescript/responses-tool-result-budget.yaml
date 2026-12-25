@@ -1,0 +1,179 @@
+name: responses-tool-result-budget
+duration: 1s
+description: >
+  On `/v1/responses`, the result of a tool that Spice runs is sized to the
+  model's context window: a tenth of the window at four bytes per token,
+  between 4 KiB and 32 KiB, and 32 KiB when the window is unknown. A streamed
+  request and one that is not get the same result. A mock server stands in for
+  two models: one whose endpoint lists a window of 8,192 tokens, so a result
+  has at most 4 KiB, and one whose endpoint lists no window.
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: responses-tool-result-budget
+  datasets:
+    - from: 'file://${sources.lake.path}/notes/'
+      name: notes
+      params: { file_format: parquet }
+  models:
+    - from: openai:gpt-4o-mini
+      name: small
+      params: { endpoint: '${sources.api.url}/small/v1', openai_api_key: test, responses_api: enabled, tools: sql }
+    - from: openai:gpt-4o-mini
+      name: unlisted
+      params: { endpoint: '${sources.api.url}/unlisted/v1', openai_api_key: test, responses_api: enabled, tools: sql }
+
+steps:
+  # Each row holds 500 characters of text, so 4 KiB holds at most 8 rows and 32 KiB at most 65.
+  - generate:
+      lake:
+        table: notes
+        rows: 100
+        seed: 5
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: note, text: [500, 500] }
+  # Each model's last answer, which its health check at load also reads.
+  - source-exec:
+      api:
+        - |
+          path: /small/v1/models
+          headers: { content-type: application/json }
+          body: '{"object":"list","data":[{"id":"gpt-4o-mini","object":"model","context_window":8192}]}'
+        - |
+          path: /unlisted/v1/models
+          headers: { content-type: application/json }
+          body: '{"object":"list","data":[{"id":"gpt-4o-mini","object":"model"}]}'
+        - |
+          path: /small/v1/responses
+          headers: { content-type: application/json }
+          body: '{"id":"resp_2","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}}'
+        - |
+          path: /unlisted/v1/responses
+          headers: { content-type: application/json }
+          body: '{"id":"resp_2","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}}'
+  - start: {}
+
+  # The endpoint lists a window of 8,192 tokens: 4 KiB. Not streamed.
+  - source-exec:
+      api:
+        - |
+          path: /small/v1/responses
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","status":"completed"}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}}'
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "small", "stream": false, "input": "List the notes."}'
+    expect:
+      status: 200
+      body-matches: 'Showing the first [1-8] rows; the result has more'
+
+  # The endpoint lists a window of 8,192 tokens: 4 KiB. Streamed.
+  - source-exec:
+      api:
+        - |+
+          path: /small/v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"type":"response.created","response":{"id":"resp_2","object":"response","created_at":1,"status":"in_progress","model":"gpt-4o-mini","output":[]},"sequence_number":0}
+
+            data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]},"sequence_number":1}
+
+            data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"done","logprobs":[],"sequence_number":2}
+
+            data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]},"sequence_number":3}
+
+            data: {"type":"response.completed","response":{"id":"resp_2","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}},"sequence_number":4}
+
+        - |+
+          path: /small/v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"type":"response.created","response":{"id":"resp_1","object":"response","created_at":1,"status":"in_progress","model":"gpt-4o-mini","output":[]},"sequence_number":0}
+
+            data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"","status":"in_progress"},"sequence_number":1}
+
+            data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","sequence_number":2}
+
+            data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","status":"completed"},"sequence_number":3}
+
+            data: {"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","status":"completed"}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}},"sequence_number":4}
+
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "small", "stream": true, "input": "List the notes."}'
+    expect:
+      status: 200
+      body-matches: 'Showing the first [1-8] rows; the result has more'
+
+  # No window is listed: 32 KiB. Not streamed.
+  - source-exec:
+      api:
+        - |
+          path: /unlisted/v1/responses
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","status":"completed"}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}}'
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "unlisted", "stream": false, "input": "List the notes."}'
+    expect:
+      status: 200
+      body-matches: 'Showing the first (5\d|6[0-5]) rows; the result has more'
+
+  # No window is listed: 32 KiB. Streamed.
+  - source-exec:
+      api:
+        - |+
+          path: /unlisted/v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"type":"response.created","response":{"id":"resp_2","object":"response","created_at":1,"status":"in_progress","model":"gpt-4o-mini","output":[]},"sequence_number":0}
+
+            data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","status":"in_progress","role":"assistant","content":[]},"sequence_number":1}
+
+            data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"done","logprobs":[],"sequence_number":2}
+
+            data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]},"sequence_number":3}
+
+            data: {"type":"response.completed","response":{"id":"resp_2","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}},"sequence_number":4}
+
+        - |+
+          path: /unlisted/v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"type":"response.created","response":{"id":"resp_1","object":"response","created_at":1,"status":"in_progress","model":"gpt-4o-mini","output":[]},"sequence_number":0}
+
+            data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"","status":"in_progress"},"sequence_number":1}
+
+            data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","sequence_number":2}
+
+            data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","status":"completed"},"sequence_number":3}
+
+            data: {"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sql","arguments":"{\"query\": \"SELECT id, note FROM notes ORDER BY id\"}","status":"completed"}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":10}},"sequence_number":4}
+
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "unlisted", "stream": true, "input": "List the notes."}'
+    expect:
+      status: 200
+      body-matches: 'Showing the first (5\d|6[0-5]) rows; the result has more'

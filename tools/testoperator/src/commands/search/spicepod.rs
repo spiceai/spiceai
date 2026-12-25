@@ -139,7 +139,7 @@ pub(crate) fn corpus_attributes(app: &App) -> Vec<KeyValue> {
     let mut attributes = vec![];
     if let Some(acc) = corpus.acceleration {
         attributes.push(KeyValue::new("engine", acc.engine_name().to_string()));
-        attributes.push(KeyValue::new("engine_mode", acc.mode.to_string()));
+        attributes.push(KeyValue::new("engine_mode", acc.mode().to_string()));
     }
 
     let embedding_model = corpus

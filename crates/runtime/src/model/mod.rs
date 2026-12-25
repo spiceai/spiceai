@@ -14,7 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 use model_capabilities::CapabilityStore;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::RwLock;
 
 mod chat;
@@ -39,6 +42,10 @@ mod tool_use_responses;
 mod util;
 mod wrapper;
 
+#[cfg(all(test, feature = "models"))]
+pub(crate) use chat::sized_gguf_header;
+#[cfg(feature = "models")]
+pub(crate) use chat::{GgufFootprint, local_gguf_footprint, placed_on_executors};
 pub use chat::{LLMChatCompletionsModelStore, LoadedChatModel, try_to_chat_model};
 pub use embed::{EmbeddingModelStore, try_to_embedding};
 pub use evaluate::{EvaluateModelStore, try_to_evaluate_model};
@@ -52,6 +59,24 @@ pub use responses_via_chat::ResponsesViaChat;
 pub use tool_use::ToolUsingChat;
 pub use tool_use_responses::ToolUsingResponses;
 
+/// The app validates the retention declaration in zero mode. It is not a provider setting.
+pub(crate) fn provider_params(
+    params: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, String> {
+    let mut provider = HashMap::with_capacity(params.len());
+    for (key, value) in params {
+        if key == "zero_data_retention" {
+            continue;
+        }
+        let value = match value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        provider.insert(key.clone(), value);
+    }
+    provider
+}
+
 #[derive(Clone)]
 pub struct LlmRuntimeStores {
     completion_llms: Arc<RwLock<LLMChatCompletionsModelStore>>,
@@ -61,6 +86,7 @@ pub struct LlmRuntimeStores {
     rate_controllers: Arc<RwLock<HashMap<String, Arc<runtime_rate_control::RateController>>>>,
     capabilities: Arc<RwLock<CapabilityStore>>,
     node_ranks: Arc<RwLock<HashMap<String, usize>>>,
+    forwarded: Arc<parking_lot::RwLock<HashSet<String>>>,
 }
 
 impl Default for LlmRuntimeStores {
@@ -73,6 +99,7 @@ impl Default for LlmRuntimeStores {
             rate_controllers: Arc::new(RwLock::new(HashMap::new())),
             capabilities: Arc::new(RwLock::new(HashMap::new())),
             node_ranks: Arc::new(RwLock::new(HashMap::new())),
+            forwarded: Arc::default(),
         }
     }
 }
@@ -117,6 +144,13 @@ impl LlmRuntimeStores {
     #[must_use]
     pub fn node_ranks(&self) -> Arc<RwLock<HashMap<String, usize>>> {
         Arc::clone(&self.node_ranks)
+    }
+
+    /// The models a cluster scheduler forwards to the executor that holds them as rank 0, in
+    /// place of loading their weights, by model name.
+    #[must_use]
+    pub fn forwarded(&self) -> Arc<parking_lot::RwLock<HashSet<String>>> {
+        Arc::clone(&self.forwarded)
     }
 }
 

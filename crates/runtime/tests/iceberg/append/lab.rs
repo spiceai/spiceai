@@ -303,7 +303,7 @@ impl Lab {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some(accel.engine.to_string()),
-            mode: accel.mode.clone(),
+            mode: Some(accel.mode.clone()),
             refresh_mode: Some(RefreshMode::Append),
             refresh_append_overlap: Some(accel.overlap.to_string()),
             primary_key: accel.primary_key.then(|| PRIMARY_KEY.to_string()),

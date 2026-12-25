@@ -175,7 +175,7 @@ mod test {
             // builder uses.
             let spicepod_accel = spicepod::acceleration::Acceleration {
                 engine: Some("cayenne".to_string()),
-                mode: spicepod::acceleration::Mode::File,
+                mode: Some(spicepod::acceleration::Mode::File),
                 refresh_mode: refresh_mode.clone(),
                 ..Default::default()
             };

@@ -24,6 +24,7 @@ flate2 = "1.1"
 flight_client = { path = "../../crates/flight_client" }
 futures.workspace = true
 hex.workspace = true
+http.workspace = true
 md-5 = "0.10.6"
 humantime.workspace = true
 indexmap = { workspace = true, features = ["serde"] }

@@ -1,0 +1,115 @@
+name: cosmosdb-throttled-scan
+duration: 5s
+description: >
+  A `cosmosdb:` dataset whose account throttles or fails a scan part-way. A page
+  that answers 429 or 503 is requested again from its own continuation token, so
+  the query returns every row once, also after a page without documents. Each
+  page has `http_max_retries` retries of its own. A page that keeps failing ends
+  the query with an error, never with the rows read so far, and a 400 is not
+  requested again.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cosmosdb-throttled-scan
+  datasets:
+    - from: cosmosdb:db.items
+      name: items
+      params:
+        cosmosdb_account_endpoint: '${sources.api.url}/'
+        cosmosdb_account_key: c3BpY2U=
+        http_max_retries: '2'
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /
+          headers: { content-type: application/json }
+          body: '{"_self":"","id":"mock","_rid":"mock","media":"//media/","addresses":"//addresses/","_dbs":"//dbs/","writableLocations":[{"name":"local","databaseAccountEndpoint":"${sources.api.url}/"}],"readableLocations":[{"name":"local","databaseAccountEndpoint":"${sources.api.url}/"}],"enableMultipleWriteLocations":false,"continuousBackupEnabled":false,"enableNRegionSynchronousCommit":false,"enablePerPartitionFailoverBehavior":false,"userReplicationPolicy":{"asyncReplication":false,"minReplicaSetSize":3,"maxReplicasetSize":4},"userConsistencyPolicy":{"defaultConsistencyLevel":"Session"},"systemReplicationPolicy":{"asyncReplication":false,"minReplicaSetSize":3,"maxReplicasetSize":4},"readPolicy":{"primaryReadCoefficient":1,"secondaryReadCoefficient":1},"queryEngineConfiguration":"{}"}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"_rid":"r","Documents":[{"id":"a","v":1},{"id":"b","v":null}],"_count":2}'
+  - start: {}
+
+  # Four pages, each matched by the token that asks for it. Page 2 is throttled
+  # twice and page 4 fails twice, which one budget of 2 for the scan could not
+  # cover; page 3 has no documents. Later routes are matched first.
+  - source-exec:
+      api:
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers: { content-type: application/json, x-ms-continuation: p2 }
+          body: '{"_rid":"r","Documents":[{"id":"a","v":1},{"id":"b","v":null}],"_count":2}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers-match: { x-ms-continuation: p2 }
+          headers: { content-type: application/json, x-ms-continuation: p3 }
+          body: '{"_rid":"r","Documents":[{"id":"c","v":3},{"id":"d","v":4}],"_count":2}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers-match: { x-ms-continuation: p2 }
+          times: 2
+          status: 429
+          headers: { content-type: application/json, x-ms-retry-after-ms: '10' }
+          body: '{"code":"429","message":"Request rate is large"}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers-match: { x-ms-continuation: p3 }
+          headers: { content-type: application/json, x-ms-continuation: p4 }
+          body: '{"_rid":"r","Documents":[],"_count":0}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers-match: { x-ms-continuation: p4 }
+          headers: { content-type: application/json }
+          body: '{"_rid":"r","Documents":[{"id":"e","v":5}],"_count":1}'
+        - |
+          path: /dbs/db/colls/items/docs
+          method: POST
+          headers-match: { x-ms-continuation: p4 }
+          times: 2
+          status: 503
+          headers: { content-type: application/json }
+          body: '{"code":"ServiceUnavailable","message":"Service is unavailable"}'
+  - query: SELECT id, v FROM items ORDER BY id
+    expect: { rows: [[a, 1], [b, null], [c, 3], [d, 4], [e, 5]] }
+  # 1 at load, then 1 + 3 + 1 + 3.
+  - source-query: { api: count /dbs/db/colls/items/docs }
+    expect: { rows: [['9']] }
+
+  # Page 2 keeps failing: 1 request for page 1, then 1 and 2 retries.
+  - source-exec:
+      api: |
+        path: /dbs/db/colls/items/docs
+        method: POST
+        headers-match: { x-ms-continuation: p2 }
+        status: 429
+        headers: { content-type: application/json, x-ms-retry-after-ms: '10' }
+        body: '{"code":"429","message":"Request rate is large"}'
+  - query: SELECT id, v FROM items ORDER BY id
+    expect-error: "Failed to query Azure Cosmos DB container 'items' in database 'db': 429"
+  - source-query: { api: count /dbs/db/colls/items/docs }
+    expect: { rows: [['13']] }
+
+  # A refused query is not requested again.
+  - source-exec:
+      api: |
+        path: /dbs/db/colls/items/docs
+        method: POST
+        headers-match: { x-ms-continuation: p2 }
+        status: 400
+        headers: { content-type: application/json }
+        body: '{"code":"BadRequest","message":"One of the input values is invalid"}'
+  - query: SELECT id, v FROM items ORDER BY id
+    expect-error: "One of the input values is invalid"
+  - source-query: { api: count /dbs/db/colls/items/docs }
+    expect: { rows: [['15']] }

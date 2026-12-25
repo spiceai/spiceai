@@ -1,0 +1,53 @@
+name: model-param-messages
+duration: 1s
+description: >
+  A model parameter with a value that cannot be used is reported by name,
+  with what to change. A `tool_recursion_limit` that is not a
+  number stops the model from loading, and the message names that parameter. A
+  request default that is not valid, such as `reasoning_effort: extreme`, is
+  left out of the model's requests, and the warning says so. A valid
+  `tool_recursion_limit` is accepted without a warning, on an `openai:` and on
+  an `anthropic:` model. A mock server stands in for the endpoints.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-param-messages
+  models:
+    - { from: 'openai:gpt-4o-mini', name: bad_limit, params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, tool_recursion_limit: three } }
+    - { from: 'openai:gpt-4o-mini', name: bad_default, params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, reasoning_effort: extreme } }
+    - { from: 'openai:gpt-4o-mini', name: good, params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, tool_recursion_limit: 3, reasoning_effort: low } }
+    - { from: 'anthropic:claude-sonnet-4-6', name: good_prefixed, params: { endpoint: '${sources.api.url}/v1', anthropic_api_key: test, tool_recursion_limit: 3 } }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /v1/messages
+          headers: { content-type: application/json }
+          body: '{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}'
+  - start: { ready: false }
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches:
+        - '"id":"bad_limit"[^{]*"status":"Error"[^{]*"error":\{[^}]*\}[^{}]*tool_recursion_limit'
+        - '"id":"bad_default"[^{}]*"status":"Ready"'
+        - '"id":"good"[^{}]*"status":"Ready"'
+        - '"id":"good_prefixed"[^{}]*"status":"Ready"'
+    eventually: 30s
+  - assert-log:
+      contains:
+        - "Failed to load model 'bad_limit' \\(openai\\): Invalid value for parameter tool_recursion_limit\\. Set it to a whole number, such as 10 \\(the default\\)\\. See: https://spiceai\\.org/docs/components/models/openai"
+        - "Model 'bad_default' has an invalid default for `reasoning_effort`, so its requests are sent without it\\. Cause: \"extreme\" is not a valid value\\. Correct or remove the default\\. See: https://spiceai\\.org/docs/features/large-language-models/parameter_overrides"
+      lacks:
+        - 'Ignoring parameter `tool_recursion_limit`'
+        - 'recursion_depth'
+        - "Model 'good"

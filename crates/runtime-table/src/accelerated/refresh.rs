@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -990,6 +990,8 @@ pub struct Refresher {
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Shared with the drain so it waits only for this generation's refresh saves.
+    pub(super) refresh_write: Arc<Mutex<()>>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1076,6 +1078,7 @@ impl Refresher {
             resource_monitor: None,
             query_runtime_env: None,
             accelerator_write_mutex,
+            refresh_write: Arc::default(),
             bootstrap_status: BootstrapStatus::none(),
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
@@ -1742,7 +1745,8 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner = refresh_task_runner.build();
+        let mut refresh_task_runner =
+            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -1955,8 +1959,8 @@ impl Refresher {
                         tracing::debug!("Received refresh task completion callback for request {request_id}: {res:?}");
 
                         let refresh_succeeded = res.is_ok();
-                        // A retention failure can happen after a successful write, so cached
-                        // query results must be invalidated even though the refresh reports an error.
+                        // A copy can fail after the parent and other copies committed.
+                        // Invalidate their derived caches even on that failure.
                         // An `UpToDate` refresh wrote nothing, so cached results stay valid.
                         let refresh_changed_accelerator = refresh_result_changed_accelerator(&res);
 
@@ -2150,8 +2154,9 @@ impl Refresher {
         let initial_load_completed = Arc::clone(&self.initial_load_completed);
 
         let refresh_completion = self.refresh_completion.clone();
+        let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build();
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,
@@ -2217,14 +2222,20 @@ impl Drop for InitialSnapshot {
     }
 }
 
-pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
+/// `time` as nanoseconds since 1970, negative for a time before it.
+pub(crate) fn get_timestamp(time: SystemTime) -> i128 {
+    let nanos = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since_epoch) => nanos(since_epoch),
+        Err(before_epoch) => -nanos(before_epoch.duration()),
+    }
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(result, Ok(RefreshOutcome::Refreshed))
+    matches!(
+        result,
+        Ok(RefreshOutcome::Refreshed) | Err(super::Error::RefreshFailedAfterCommit { .. })
+    )
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -2992,6 +3003,15 @@ mod tests {
             RefreshOutcome::UpToDate
         )));
 
+        assert!(refresh_result_changed_accelerator(&Err(
+            super::super::Error::RefreshFailedAfterCommit {
+                source: Box::new(super::super::Error::FailedToWriteData {
+                    source: datafusion::error::DataFusionError::Execution(
+                        "copy refused write".into()
+                    ),
+                }),
+            }
+        )));
         assert!(!refresh_result_changed_accelerator(&Err(
             super::super::Error::FailedToRefreshDataset {
                 source: datafusion::error::DataFusionError::Execution(

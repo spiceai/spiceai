@@ -52,7 +52,7 @@ pub fn make_mongodb_dataset(path: &str, name: &str, port: u16, accelerated: bool
     if accelerated {
         dataset.acceleration = Some(Acceleration {
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             ..Acceleration::default()
         });
     }
@@ -90,7 +90,7 @@ pub fn make_mongodb_widen_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(DatasetParams::from_string_map(HashMap::from([(
             "cayenne_file_path".to_string(),

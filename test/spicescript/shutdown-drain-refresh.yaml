@@ -1,0 +1,353 @@
+name: shutdown-drain-refresh
+duration: 30s
+description: >
+  Sixteen object-native Cayenne datasets over a 100-row PostgreSQL table
+  refresh every 100 ms (twelve append, four full) while a writer rewrites
+  every row every 50 ms. spiced gets SIGTERM 3 times, 5 s into each
+  start, so shutdown often cancels a refresh while it commits and the dataset
+  reads its state back. Every shutdown drain still succeeds: no
+  "Change generations remain fenced", drain timeout, or failed table cleanup.
+  Restarted with the source down, so no refresh can repair them, every dataset
+  holds 100 keys once each, every row in the writer's form (`initial`, or
+  `round r` at 2025-01-01 + r seconds, r in a cycle's window), and each full
+  refresh one round whole. With the source back, every dataset converges to
+  the source's rows. Regression test for #16656.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: shutdown-drain-refresh
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - { from: 'postgres:public.t', name: append_1, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_2, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_3, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_4, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_5, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_6, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_7, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_8, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_9, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_10, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_11, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_12, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: full_1, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+    - { from: 'postgres:public.t', name: full_2, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+    - { from: 'postgres:public.t', name: full_3, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+    - { from: 'postgres:public.t', name: full_4, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+
+defaults:
+  expect: { oracle: src }
+  # The timed writer can finish a different number of rounds in each instance
+  # (or binary), so their rows differ; each is checked against its own source.
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id integer PRIMARY KEY, data text NOT NULL, date_updated timestamp NOT NULL);
+        INSERT INTO t SELECT i, 'initial ' || i, TIMESTAMP '2025-01-01' FROM generate_series(1, 100) AS i;
+
+  # Shutdown 1 of 3. Each writer's rounds start past the last one's,
+  # so the append datasets always see newer rows.
+  - start: {}
+  - query: SELECT * FROM append_12
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - background:
+      id: writer_1
+      every: 50ms
+      source-exec:
+        src: >
+          UPDATE t SET data = 'round ' || (0 + ${round}) || ' of ' || id,
+          date_updated = TIMESTAMP '2025-01-01' + (0 + ${round}) * INTERVAL '1 second'
+  - sleep: 5s
+  # SIGTERM while refreshes commit; the writer keeps rewriting through it.
+  - stop: {}
+  - stop-background: writer_1
+
+  # Shutdown 2 of 3. Each writer's rounds start past the last one's,
+  # so the append datasets always see newer rows.
+  - start: {}
+  - query: SELECT * FROM append_12
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - background:
+      id: writer_2
+      every: 50ms
+      source-exec:
+        src: >
+          UPDATE t SET data = 'round ' || (100000 + ${round}) || ' of ' || id,
+          date_updated = TIMESTAMP '2025-01-01' + (100000 + ${round}) * INTERVAL '1 second'
+  - sleep: 5s
+  # SIGTERM while refreshes commit; the writer keeps rewriting through it.
+  - stop: {}
+  - stop-background: writer_2
+
+  # Shutdown 3 of 3. Each writer's rounds start past the last one's,
+  # so the append datasets always see newer rows.
+  - start: {}
+  - query: SELECT * FROM append_12
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - background:
+      id: writer_3
+      every: 50ms
+      source-exec:
+        src: >
+          UPDATE t SET data = 'round ' || (200000 + ${round}) || ' of ' || id,
+          date_updated = TIMESTAMP '2025-01-01' + (200000 + ${round}) * INTERVAL '1 second'
+  - sleep: 5s
+  # SIGTERM while refreshes commit; the writer keeps rewriting through it.
+  - stop: {}
+  - stop-background: writer_3
+
+  # A drain that reports the read-back of a cancelled commit fails here.
+  - assert-log: { lacks: 'remain fenced|still draining|Failed to clean up' }
+
+  # What the shutdowns left, with the source down so no refresh can repair it:
+  # each key once, every row in the writer's form, and each full refresh one
+  # round. Each dataset serves from its acceleration first (its status can
+  # be Error, the source being down), then is asked once.
+  # NULL-safe: a NULL column counts as a foreign version.
+  - stop-source: src
+  - start: { ready: false }
+  - assert-status: { dataset: append_1, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_2, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_3, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_4, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_5, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_6, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_7, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_8, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_9, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_10, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_11, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: append_12, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: full_1, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: full_2, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: full_3, ready: true }
+    eventually: 60s
+  - assert-status: { dataset: full_4, ready: true }
+    eventually: 60s
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_1
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_2
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_3
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_4
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_5
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_6
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_7
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_8
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_9
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_10
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_11
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions
+      FROM append_12
+    expect: { rows: [['100', '100', '0']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions,
+             count(DISTINCT date_updated) AS rounds
+      FROM full_1
+    expect: { rows: [['100', '100', '0', '1']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions,
+             count(DISTINCT date_updated) AS rounds
+      FROM full_2
+    expect: { rows: [['100', '100', '0', '1']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions,
+             count(DISTINCT date_updated) AS rounds
+      FROM full_3
+    expect: { rows: [['100', '100', '0', '1']] }
+  - query: >
+      SELECT count(*) AS n, count(DISTINCT id) AS keys,
+             count(*) FILTER (WHERE NOT coalesce(id BETWEEN 1 AND 100 AND date_trunc('second', date_updated) = date_updated
+               AND (data = 'initial ' || CAST(id AS VARCHAR) AND date_updated = TIMESTAMP '2025-01-01'
+                 OR data = 'round ' || CAST(CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) AS VARCHAR) || ' of ' || CAST(id AS VARCHAR)
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) % 100000 BETWEEN 1 AND 10000
+                    AND CAST(to_unixtime(date_updated) - to_unixtime(TIMESTAMP '2025-01-01') AS BIGINT) < 300000), false)) AS foreign_versions,
+             count(DISTINCT date_updated) AS rounds
+      FROM full_4
+    expect: { rows: [['100', '100', '0', '1']] }
+
+  # With the source back, every dataset converges to the source's rows.
+  - start-source: src
+  - query: SELECT * FROM append_1
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_2
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_3
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_4
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_5
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_6
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_7
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_8
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_9
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_10
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_11
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_12
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM full_1
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM full_2
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM full_3
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM full_4
+    oracle-sql: SELECT * FROM t
+    eventually: 30s

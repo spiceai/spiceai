@@ -233,6 +233,7 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `publisher-retirement` | The publisher retires idle, ephemeral slices: idle by its own clock, marked in the store's. A stager stages its units in order as batches of its current slice, each carrying a stamp (a store time no later than its files were written), sends each and resends it once per tick while unanswered, until its resend deadline (4 ticks); it opens a new slice when its slice has had nothing staged for a while, and after an `expired` answer. Messages arrive within the tick, or are lost, or held back to any later time; a takeover loses in-flight submissions and the publisher's memory. The publisher keeps per-slice counters (count, the latest stamp among its committed batches; it only advances) and a per-table mark in the log, and in memory when it last committed each slice (a slice not committed since a takeover counts from the takeover). It acknowledges a batch the counter covers and drops one out of order; otherwise it answers `expired` for a batch written before the mark and commits it when it is not. It retires the slices it has not committed for `delay` ticks, dropping their counters and raising the mark past their file times in the same record. A batch commits at most once; an acknowledged batch is committed; no batch written before the mark in force commits; every batch has an answer by its deadline; an `expired` batch is never committed. The retirement delay is the deadline plus the stamp's lag; `any-stamp` (any stamp, even a later one; 2 units) still commits no batch twice and none below the mark, and answers no committed batch `expired`, though a stamp far behind can expire a fresh batch. Controls: `delay-equals-deadline` (no margin for the stamp's lag: a slice retires while a copy of its batch is still being resent, and that copy, now out of order, gets no answer by its deadline), `stamp-at-arrival` (the publisher stamps each copy on arrival: a held copy commits twice), `stale-floor` (a stamp trailing by the retirement delay expires a fresh batch), `counter-overwrites` (a slice's counter keeps its last batch's stamp, not its latest: a held copy commits twice), `expire-without-mark`, `mark-apart` (counters dropped in one record, mark in the next), `deadline-after-retirement` (delay two ticks short of the deadline), `no-roll` (the stager keeps an idle slice) | Exhaustive: 3 units, 3 faults (loss, hold, takeover), horizon 10 ticks |
 | `staged-files` | The data file of each batch staged on one instance and committed by the dataset's one publisher, against the publisher's orphan sweep. The stager writes a batch's file into the shared directory and sends its declaration (resent while unanswered; any order; lost); it holds nothing once it sends. The publisher holds the file from arrival to the end of its commit, which answers a batch the log names as committed, refuses one whose record would name a retired file or whose file is missing (the arrival read trusted only while its process deleted nothing since), and otherwise names the file. The sweep plans from its process's view (written, unnamed, unretired, unheld) and commits the plan as a fenced retirement that leaves out files named since; a retired file may be deleted at any later time. A takeover keeps the former publisher's view and plan; its arrivals are lost. No age floor: every file is old enough, so the properties do not rest on it. A named file is never retired or deleted; an acknowledged batch's file is named. Controls: `no-retired-check`, `retire-stale-view`, `unfenced-sweep` | Exhaustive: 2 batches, 1 loss, 2 resends, 1 takeover |
 | `group-commit` | Concurrent inline upserts of one key committed together by one writer: each write applies to the buffered state in order (taking the next sequence number) and holds the entry it replaces; one flight at a time takes every buffered write and is accepted or fails (failing every buffered write, which releases its hold); a committed write publishes, releasing its hold and advancing the watermark. Readers take the committed state, keep held entries as they were and show entries at or below the watermark. A reader sees the key exactly once and only committed writes; witnesses: a flight carrying several writes, every write published, a failed flight's writes leaving the key as it was. `unordered` (publish as soon as committed) must find a reader seeing the key twice; `buffered-reads` (readers take the buffered state) holds | Exhaustive: 4 writes (`unordered`: 3), one failed flight |
+| `rewrite-statistics` | The table statistics a full compaction records, against writes that land while it runs, their queued statistics, and a stop at any point. The commit replaces the statistics in its own record when the compaction has read every write it keeps, and otherwise merges the rows it read onto them and replaces them in a second record. One write may be a checkpoint of the in-memory tier, which commits with its statistics and is published in memory later. Committed statistics hold every live row's value or leave its file unsketched, an exact count is the live row count, and a compaction that read every write it kept leaves no replaced row's value. Controls: statistics always recorded after the commit, late writes ignored, the queued statistics of captured rows kept, a count kept exact when queued statistics are recorded after a compaction cancelled between its commit and its publish in memory, a committed checkpoint not yet published ignored | Exhaustive 3 writes, 1 compaction |
 | `seq-order` | Per-key versions, buffered upserts/deletes, committed-prefix readers, compaction, CAS loser uniform shift and conflict re-plan; I8, I9, inherited file ranges | Two keys; one writer: 2 operations; two writers: 2 each, 2 maintenance commits; samples 3 each, seeds 7, 42, 20261024 |
 | `naming` | Retained state and checkpoint names versus files, tombstones and schema; naming by sequence versus a dense commit number | Exhaustive 3 mutation/maintenance/metadata records; arbitrary checkpoint writes |
 | `table-seq` | Two per-table allocators under one head, upserts/deletes, a two-table record and an atomic partition key move; refusal safety predicate, I9 values versus serial oracle, per-table ranges | Exhaustive 3 accepted records, 2 keys, initial high-water marks [4, 0] |
@@ -740,46 +741,48 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
-## Checkpoint pages
+## Checkpoint packs
 
-The `checkpoint-pages*` runs check how a checkpoint reuses the pages of the
-one before it, and how the collector deletes pages. The writer stages a
-checkpoint from the floor's: a page whose content the floor's checkpoint
-lists is listed again by reference, and any other is uploaded under a name
-that carries the staging checkpoint's commit. Uploads take one step per page,
-and the writer may abandon an attempt, leaving its pages behind. Recording a
-checkpoint moves the floor. The collector chooses any recorded floor up to the
-current one, as a floor that came due after the retention may be older than
-the current one, or one below a floor another collector already collected at.
-It lists the pages written at or below it that its checkpoint does not list,
-and deletes them later, with the checkpoints below it. A deleted checkpoint
-reads as gone, and the collector then lists no page. A fenced writer's delayed
-upload can create it again (`Recreate`), listing no page; its digest is not
-the one the head published with the floor, so the collector treats it as gone. A reader
-polls the floor and later reads its checkpoint's pages; one whose checkpoint
-was deleted polls again, which the `window` family's retention covers.
+The `checkpoint-packs*` runs check how a checkpoint keeps the pages of older
+checkpoint objects, and how the collector deletes those objects. The writer
+stages a checkpoint from the floor's: a page whose content the floor's
+checkpoint uses is kept by reference (the object that holds it), and every
+other page goes into the new checkpoint's own object, which is created in one
+write. The writer may also write a used page again into its own object
+(repacking), which covers the implementation's rules for sparse objects and
+objects beyond `MAX_PACKS`; it may abandon an attempt before or after the
+write. Recording a checkpoint moves the floor. The collector chooses a floor
+that came due and deletes the objects written at or below it, other than the
+floor's own, that the floor's checkpoint does not reference. A fenced
+writer's delayed upload can create a deleted object again with other content
+(`Recreate`); its digest is not the one the head published with the floor, so
+the collector treats it as gone. A reader polls the floor and later reads its
+checkpoint's objects; one whose checkpoint is below the floor collected at
+polls again, which the `window` family's retention covers.
 
 | Property | Checked as |
 |---|---|
-| Retained checkpoints are whole | Every page listed by the checkpoint collected at, or by any recorded checkpoint above it, is present |
-| A retained checkpoint reads whole | A reader of a retained checkpoint finds all its pages |
-| A page is listed again by a later checkpoint, an abandoned attempt's page is collected | Reachable (`sometimes`) |
+| Retained checkpoints are whole | Every object the checkpoint collected at, or any recorded checkpoint above it, needs (its own and those it references) is present with the content it saw |
+| A retained checkpoint reads whole | A reader of a retained checkpoint finds all its objects |
+| A page is listed again, a listed page is repacked, an object below the collected floor is kept for its pages, an abandoned attempt's object is collected | Reachable (`sometimes`) |
 
-Bounds: three attempts, two page contents. `checkpoint-pages` holds
-exhaustively (31,260 states). Controls, each failing "retained checkpoints are
-whole":
+Bounds: three attempts, two page contents. `checkpoint-packs` holds
+exhaustively (304,554 states). Controls, each failing "retained checkpoints
+are whole":
 
 | Run | Removes |
 |---|---|
-| `checkpoint-pages-reuse-found-present` | reuse only from the floor: a page found present with the right content is reused, though the collector may have chosen it |
-| `checkpoint-pages-reuse-older-floor` | the chain: a page an older recorded checkpoint lists is reused though the floor's does not list it, so the floor collected at does not protect it |
-| `checkpoint-pages-collect-ignores-floor` | the floor bound: pages written above the floor, by an upload still running, are collected |
-| `checkpoint-pages-collect-ignores-listing` | the listing: every page written below the floor is collected |
-| `checkpoint-pages-collect-trusts-recreated` | the digest check: a collector behind another reads a checkpoint created again at its floor, which lists no page, and collects pages later checkpoints reuse |
+| `checkpoint-packs-reuse-found-present` | keep only what the floor uses: a page is kept from any object found present, though the collector may have chosen it |
+| `checkpoint-packs-reuse-older-floor` | the chain: a page an older recorded checkpoint uses is kept though the floor's does not use it, so the floor collected at does not protect its object |
+| `checkpoint-packs-collect-below-floor` | the references: every checkpoint object below the floor is deleted, as if each held only its own checkpoint |
+| `checkpoint-packs-collect-ignores-floor` | the floor bound: objects written above the floor, by an upload still running, are collected |
+| `checkpoint-packs-collect-trusts-recreated` | the digest check: a collector reads a checkpoint object created again at its floor as the floor's, and collects objects later checkpoints use |
 
-Limits: one writer, besides a fenced one re-creating a deleted checkpoint;
-staging, uploads and recording are one attempt at a time,
-as the catalog runs them; time is not modeled, the `window` family covers it.
+Limits: one writer, besides a fenced one re-creating a deleted object;
+staging, uploads and recording are one attempt at a time, as the catalog runs
+them; page order, byte ranges and index checks are not modeled (the headlog
+tests and the seeded pack sweep cover them); time is not modeled, the
+`window` family covers it.
 
 ## Replaced snapshots as deltas
 

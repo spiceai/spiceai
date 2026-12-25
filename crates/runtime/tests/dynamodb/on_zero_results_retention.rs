@@ -75,7 +75,7 @@ fn dataset(port: u16) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         on_zero_results: ZeroResultsAction::UseSource,
         retention_sql: Some("DELETE FROM retained WHERE upper(name) = 'DROP'".to_string()),
         retention_check_enabled: false,

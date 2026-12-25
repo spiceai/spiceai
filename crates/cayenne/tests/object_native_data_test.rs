@@ -22,10 +22,10 @@ limitations under the License.
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, Int64Array};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cayenne::metadata::{
@@ -34,12 +34,14 @@ use cayenne::metadata::{
 use cayenne::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use cayenne::optimizer_rules::CayenneFileAggregateCacheRewriter;
 use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::TableProvider;
-use datafusion::prelude::{SessionContext, col, lit};
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
 };
@@ -48,8 +50,9 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions,
 };
 use object_store_sim::Op;
 use object_store_sim::fault::{Fault, FaultStore};
@@ -70,7 +73,14 @@ struct CountingStore {
     forbidden_hits: AtomicUsize,
     /// COPY and RENAME requests, of any key.
     copies: AtomicUsize,
+    /// A GET of this object waits until this many of its bytes are asked for at
+    /// once, for [`HELD_GET`] at most.
+    held: parking_lot::RwLock<(String, u64)>,
+    held_bytes: AtomicU64,
+    most_held_bytes: AtomicU64,
 }
+
+const HELD_GET: Duration = Duration::from_secs(2);
 
 impl CountingStore {
     fn new() -> Self {
@@ -82,7 +92,39 @@ impl CountingStore {
             forbidden: parking_lot::RwLock::new(String::new()),
             forbidden_hits: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
+            held: parking_lot::RwLock::new((String::new(), 0)),
+            held_bytes: AtomicU64::new(0),
+            most_held_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Holds each ranged GET of `key` from now on until `bytes` of it are asked
+    /// for at once, except those too small to read rows.
+    fn hold(&self, key: &str, bytes: u64) {
+        *self.held.write() = (key.to_string(), bytes);
+        self.most_held_bytes.store(0, Ordering::SeqCst);
+    }
+
+    /// The most bytes of the held object asked for at once.
+    fn most_held_bytes(&self) -> u64 {
+        self.most_held_bytes.load(Ordering::SeqCst)
+    }
+
+    async fn wait_if_held(&self, location: &Path, bytes: u64) {
+        let wanted = {
+            let held = self.held.read();
+            if held.0 != location.as_ref() || bytes < 1 << 18 {
+                return;
+            }
+            held.1
+        };
+        let in_flight = self.held_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.most_held_bytes.fetch_max(in_flight, Ordering::SeqCst);
+        let deadline = Instant::now() + HELD_GET;
+        while self.most_held_bytes() < wanted && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.held_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
     /// Count every request under `prefix` from now on.
@@ -175,6 +217,9 @@ impl ObjectStore for CountingStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.note(Some(location));
+        if let Some(GetRange::Bounded(range)) = &options.range {
+            self.wait_if_held(location, range.end - range.start).await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -184,6 +229,8 @@ impl ObjectStore for CountingStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.note(Some(location));
+        let bytes = ranges.iter().map(|range| range.end - range.start).sum();
+        self.wait_if_held(location, bytes).await;
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -839,7 +886,9 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
         .expect("truncate the data file");
 
     drop((table, ctx, catalog));
-    let (_catalog, _table, ctx) = reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    let (reopened, reopened_table, ctx) =
+        reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    setup.counting.forbid(&victim);
     let result = ctx
         .sql("SELECT id, v FROM truncated")
         .await
@@ -860,6 +909,47 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
     let object = victim
         .strip_prefix(&format!("{}/", setup.data_prefix))
         .expect("the file is under the data prefix");
+    let expected = format!(
+        "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it changed after Spice wrote it), so {PARTIAL}. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        setup.data_url
+    );
+    assert!(
+        message.contains(&expected),
+        "expected {expected}, got {message}"
+    );
+
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        1,
+        "a 412 must not be retried"
+    );
+
+    // Without If-Match the range check must still catch the short read.
+    drop((ctx, reopened_table, reopened));
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        data_file_digests: false,
+        ..vortex_config()
+    };
+    let table = builder(&setup, Arc::new(open_catalog(&setup.store).await), &ctx)
+        .with_context(cayenne::CayenneContext::new(
+            &config,
+            ctx.runtime_env(),
+            "truncated",
+        ))
+        .open("truncated")
+        .await
+        .expect("reopen without version checks");
+    ctx.register_table("truncated", Arc::new(table))
+        .expect("register");
+    let message = ctx
+        .sql("SELECT id, v FROM truncated")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect_err("a short read must still fail")
+        .to_string();
     let head = format!(
         "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it has {kept} bytes, fewer than the ",
         setup.data_url
@@ -3165,7 +3255,7 @@ async fn scans_do_not_wait_for_a_slow_head_write() {
     // is the apply's.
     table.drain_in_flight_maintenance().await.expect("drain");
     let before = i64::try_from(sorted_rows(&ctx, name).await.len()).expect("row count");
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let rows: Vec<(i64, i64)> = (before + 1..=before + 50).map(|id| (id, id * 10)).collect();
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
@@ -3291,7 +3381,7 @@ async fn a_scan_during_a_held_change_stream_commit_answers_the_prior_rows() {
     table.drain_in_flight_maintenance().await.expect("drain");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
         async move { cdc_upsert(&table, &prefix_rows(100).split_off(50)).await }
@@ -3349,7 +3439,7 @@ async fn a_scan_during_a_held_append_commit_answers_the_prior_rows() {
         .expect("register");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(51..101))).await }
@@ -3455,7 +3545,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     // Every head write of the append goes through; the first one after the
     // append returns is its maintenance's statistics write, and is held.
     let (table, ctx) = open_cold(&fixture, name).await;
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let mut append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(201..251))).await }
@@ -3468,7 +3558,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
         if append.is_finished() {
             break held;
         }
-        faults.arm(Op::Cas, is_head, Fault::Hold);
+        faults.arm(Op::Cas, is_head, Fault::Stall);
         faults
             .deliver(held)
             .await
@@ -3483,15 +3573,19 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
             _ = faults.wait_held(last) => {}
         }
     };
+    let head_writes = || {
+        faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Cas && is_head(&request.path))
+            .count()
+    };
+    let before = head_writes();
     let during = tokio::time::timeout(Duration::from_secs(10), sorted_rows(&ctx, name))
         .await
         .expect("a scan does not wait for the held statistics write");
     assert_eq!(during, prefix_rows(250));
-    assert_eq!(
-        faults.held_ids().last(),
-        Some(&held),
-        "the statistics write is still held"
-    );
+    assert_eq!(head_writes(), before, "the statistics write is still held");
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
         counters.persisted_hits,
@@ -4930,6 +5024,214 @@ async fn a_sql_delete_all_counts_rows_in_a_protected_snapshot_of_an_upsert() {
     a_sql_key_delete_counts_rows_in_a_protected_snapshot(true, true).await;
 }
 
+const HOUR: i64 = 3_600_000_000_000;
+
+async fn timed_table(
+    name: &str,
+    key: Vec<cayenne::provider::partition_key::PartitionKeyField>,
+    seconds: u64,
+) -> (Setup, String, Arc<CayenneTableProvider>, SessionContext) {
+    use arrow::datatypes::TimeUnit;
+    let (setup, catalog, _anchor, ctx) = create("anchor").await;
+    let prefix = format!(
+        "{}/{}/data",
+        catalog_datasets_prefix(&setup.data_prefix),
+        new_dataset_folder(name)
+    );
+    let url = format!("s3://bucket/{prefix}");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    let table = crate::common::table_builder_on_store(
+        catalog,
+        ctx.runtime_env(),
+        ObjectStoreConfig {
+            url: url::Url::parse(&url).expect("data URL"),
+            store: Arc::clone(&setup.store),
+        },
+    )
+    .with_partition_key(key)
+    .with_time_retention_filter_builder(
+        cayenne::TimeRetentionFilterBuilder::try_new("EventTime", seconds, &schema)
+            .expect("time column"),
+    )
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_background_interval_ms: 0,
+            compaction_trigger_files: 1000,
+            ..vortex_config()
+        },
+    })
+    .await
+    .expect("time table");
+    let table = Arc::new(table);
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    table.wait_for_orphan_sweep().await;
+    (setup, url, table, ctx)
+}
+
+fn timed_rows(
+    table: &CayenneTableProvider,
+    first: i64,
+    times: Vec<Option<i64>>,
+) -> arrow::array::RecordBatch {
+    use arrow::array::{RecordBatch, TimestampNanosecondArray};
+    let ids = Int64Array::from_iter_values((first..).take(times.len()));
+    RecordBatch::try_new(
+        table.schema(),
+        vec![
+            Arc::new(ids.clone()),
+            Arc::new(ids),
+            Arc::new(TimestampNanosecondArray::from(times).with_timezone("UTC")),
+        ],
+    )
+    .expect("rows")
+}
+
+async fn delete_before(table: &CayenneTableProvider, ctx: &SessionContext, nanos: i64) -> u64 {
+    use arrow::array::AsArray;
+    use datafusion::{common::ScalarValue, logical_expr::ident};
+    let cutoff = ScalarValue::TimestampNanosecond(Some(nanos), Some("UTC".into()));
+    let plan = table
+        .delete_from(&ctx.state(), vec![ident("EventTime").lt(lit(cutoff))])
+        .await
+        .expect("plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention");
+    output[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::UInt64Type>()
+        .value(0)
+}
+
+/// An entire expired file needs no GET, including when a previous position
+/// delete already hid a row. The cutoff row and null times survive a restart.
+#[tokio::test]
+async fn time_retention_does_not_read_wholly_expired_files() {
+    const NAME: &str = "timed";
+    let (setup, url, table, ctx) = timed_table(NAME, Vec::new(), u64::MAX).await;
+    let prefix = url.strip_prefix("s3://bucket/").expect("data path");
+    crate::common::insert_batch(&table, timed_rows(&table, 1, vec![Some(1), Some(HOUR - 1)]))
+        .await
+        .expect("old file");
+    table.flush_pending_maintenance().await.expect("settle");
+    let expired = objects_under(&setup, prefix, ".vortex").await;
+    assert_eq!(expired.len(), 1);
+    run(&ctx, "DELETE FROM timed WHERE id = 1").await;
+    crate::common::insert_batch(&table, timed_rows(&table, 3, vec![Some(2), Some(HOUR)]))
+        .await
+        .expect("mixed file");
+    crate::common::insert_batch(&table, timed_rows(&table, 5, vec![Some(HOUR - 1), None]))
+        .await
+        .expect("the maximum alone cannot expire a nullable file");
+    table.flush_pending_maintenance().await.expect("settle");
+    setup.counting.forbid(&expired[0]);
+    assert_eq!(
+        delete_before(&table, &ctx, HOUR).await,
+        3,
+        "only ids 2, 3 and 5 are newly deleted"
+    );
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened the expired file"
+    );
+    let expected = [(4, 4), (6, 6)];
+    assert_eq!(sorted_rows(&ctx, NAME).await, expected);
+    table.quiesce().await;
+    let (_, _, reopened) = reopen_in(&setup.store, &url, NAME).await;
+    assert_eq!(sorted_rows(&reopened, NAME).await, expected);
+}
+
+/// The periodic worker can leave a partial hour stored. The same comparison
+/// in SQL must delete rows, and the next closed hour counts only the survivors.
+#[tokio::test]
+async fn time_retention_defers_only_the_partial_hour_until_it_closes() {
+    use arrow::array::AsArray;
+    use cayenne::provider::partition_key::PartitionKeyField;
+    use datafusion::logical_expr::ident;
+    const NAME: &str = "hourly";
+    // Place the read cutoff near 01:30 UTC on the first day of the epoch.
+    // No row is within 29 minutes of that cutoff.
+    let seconds = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() - 5400;
+    let key = PartitionKeyField {
+        name: "hour".to_string(),
+        expression: "date_trunc('hour', \"EventTime\")".to_string(),
+        expr: datafusion::functions::expr_fn::date_trunc(lit("hour"), ident("EventTime")),
+    };
+    let (setup, url, table, writer) = timed_table(NAME, vec![key], seconds).await;
+    let times = [1, HOUR + 1, 2 * HOUR - 1, 2 * HOUR, HOUR + 2];
+    crate::common::insert_batch(&table, timed_rows(&table, 0, times.map(Some).into()))
+        .await
+        .expect("three hours");
+    table.flush_pending_maintenance().await.expect("settle");
+
+    // The first and last ids are both hidden. The coordinator must not
+    // substitute either physical bound or the number of stored rows.
+    let stats = table.optimizer_table_statistics().expect("statistics");
+    assert_eq!(stats.num_rows, Precision::Inexact(5));
+    let ids = &stats.column_statistics[0];
+    assert!(!matches!(ids.min_value, Precision::Exact(_)));
+    assert!(!matches!(ids.max_value, Precision::Exact(_)));
+    let worker = SessionContext::new_with_config_rt(
+        writer
+            .state()
+            .config()
+            .clone()
+            .with_extension(Arc::new(util::session_state::TimeRetentionDelete)),
+        writer.runtime_env(),
+    );
+    setup
+        .counting
+        .forbid(url.strip_prefix("s3://bucket/").expect("data path"));
+    assert_eq!(
+        delete_before(&table, &worker, HOUR + HOUR / 2).await,
+        1,
+        "only the closed hour is retired"
+    );
+    assert_eq!(delete_before(&table, &worker, HOUR + HOUR / 2).await, 0);
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened tagged data"
+    );
+    let batches = writer
+        .sql("SELECT count(*), min(id), max(id) FROM hourly")
+        .await
+        .expect("aggregates")
+        .collect()
+        .await
+        .expect("execute");
+    let values = [0, 1, 2].map(|i| {
+        batches[0]
+            .column(i)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0)
+    });
+    assert_eq!(values, [2, 2, 3]);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(2, 2), (3, 3)]);
+
+    // The two hidden rows in the partial hour still exist. A plain delete
+    // takes id 1. At the exact hour end retention takes ids 2 and 4.
+    assert_eq!(delete_before(&table, &writer, HOUR + 2).await, 1);
+    assert_eq!(delete_before(&table, &worker, 2 * HOUR).await, 2);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(3, 3)]);
+}
+
 /// Retention of a dataset whose data is in the location lists nothing: it finds
 /// the expired rows in the files each live snapshot's committed state names, on
 /// a table without a key (position deletes) and on a keyed one (key deletes).
@@ -5135,6 +5437,20 @@ async fn a_subset_compaction_copies_nothing() {
         )
         .await;
     }
+    // Statistics of a write are stored in the background, and an update retires
+    // the statistics object it replaces. Let the queued updates finish here, and
+    // leave out below what they retired.
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the queued statistics updates");
+    let retired_before: std::collections::BTreeSet<String> = catalog
+        .retired_files(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("a committed retirement record")
+        .into_iter()
+        .collect();
     let before = catalog
         .get_table("events")
         .await
@@ -5200,6 +5516,7 @@ async fn a_subset_compaction_copies_nothing() {
         .expect("read the retirement record")
         .unwrap_or_default()
         .into_iter()
+        .filter(|key| !retired_before.contains(key))
         .collect();
 
     // Within T, the earlier reader can still open every input file.
@@ -5250,11 +5567,9 @@ async fn a_subset_compaction_copies_nothing() {
         ),
         "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
-    // The pass schedules a follow-up pass, which can commit after the sweep
-    // above observed the retired files and retire more. Let it finish and keep
-    // further passes off, and observe what it retired, so the retention
-    // elapsed below covers every retired file.
-    let settled = table.hold_compaction().await;
+    // Work that runs in the background can still retire a file. Let it finish and
+    // sweep once more: the retention below elapses only for files a sweep has seen.
+    table.drain_in_flight_maintenance().await.expect("drain");
     table.sweep_retired_files_now().await;
     table.elapse_data_file_retention();
     table.sweep_retired_files_now().await;
@@ -5269,7 +5584,6 @@ async fn a_subset_compaction_copies_nothing() {
         count_and_sum(&ctx, "events").await,
         (16_000, expected_sum(1, 16_000))
     );
-    drop(settled);
 }
 
 /// A query that runs while a subset compaction is encoding reads every file of
@@ -5654,7 +5968,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         let head = head.clone();
         setup
             .faults
-            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Stall);
     };
 
     run(
@@ -6806,4 +7120,171 @@ async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     table.quiesce().await;
+}
+
+/// A repeated aggregate over more files than the scan has partitions takes all
+/// but the newest file from the per-file aggregate cache. It reads that one
+/// file several ranges at a time, not one range after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
+    a_new_file_is_read_several_ranges_at_a_time(1, false).await;
+}
+
+/// With as many new files as the scan has partitions, each file's share of the
+/// decoding is one range at a time. A filtered aggregate still has several ranges
+/// of each in flight, because it waits for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_many_files_an_aggregate_reads_has_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, false).await;
+}
+
+/// Files at the edge of a filter's range are not cached: the ordinary scan reads
+/// them, with several ranges of each in flight too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_at_the_edge_of_a_range_have_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, true).await;
+}
+
+/// Runs a cached aggregate again after `new_files` more files are written. With
+/// `edge`, its filter keeps every `id` of a new file but the last.
+async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool) {
+    const CACHED_FILES: i64 = 12;
+    /// Text that does not compress. The file stores it in ranges of 1 MiB, and a
+    /// scan split of 8,192 rows lies in at most two of them.
+    const BODY_BYTES: usize = 128;
+    const NEW_ROWS: i64 = 32_768;
+    /// 2.5 MiB, more than the two ranges of one split.
+    const MORE_THAN_ONE_SPLIT: u64 = 5 << 19;
+
+    let (setup, catalog, _, _) = create("other").await;
+    let datasets = catalog_datasets_prefix(&setup.data_prefix);
+    let data_prefix = format!("{datasets}/{}/data", new_dataset_folder("logs"));
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(8))
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            // Not through `setup.faults`, which serves one GET at a time.
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&setup.counting) as Arc<dyn ObjectStore>,
+            },
+        )
+        .create(CreateTableOptions {
+            table_name: "logs".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_trigger_files: 1_000_000,
+                compaction_trigger_protected_snapshots: 1_000_000,
+                compaction_trigger_snapshot_age_ms: 0,
+                compaction_background_interval_ms: 0,
+                write_concurrency: Some(1),
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create the table"),
+    );
+    ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut body = || {
+        let mut text = String::with_capacity(BODY_BYTES);
+        while text.len() < BODY_BYTES {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            text.push(char::from(
+                b' ' + u8::try_from(random % 95).expect("below 95"),
+            ));
+        }
+        text
+    };
+    let bound = if edge {
+        1_000_000 + NEW_ROWS - 1
+    } else {
+        i64::MAX
+    };
+    let edge_filter = if edge {
+        format!(" AND id < {bound}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(id), 0) FROM logs WHERE body LIKE '%a7%'{edge_filter}"
+    );
+    let mut expected = (0, 0);
+    let mut write = async |ids: Range<i64>| {
+        // A row past the filter's bound matches its text, so only the bound keeps it out.
+        let bodies: Vec<String> = ids
+            .clone()
+            .map(|id| if id < bound { body() } else { "a7".to_string() })
+            .collect();
+        for (id, body) in ids.clone().zip(&bodies) {
+            if body.contains("a7") && id < bound {
+                expected = (expected.0 + 1, expected.1 + id);
+            }
+        }
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(StringArray::from(bodies)),
+            ],
+        )
+        .expect("rows");
+        crate::common::insert_batch(table.as_ref(), rows)
+            .await
+            .expect("insert a file");
+        expected
+    };
+
+    let mut answer = (0, 0);
+    for file in 0..CACHED_FILES {
+        answer = write(file * 100..(file + 1) * 100).await;
+    }
+    // The second run of a shape keeps its files' states whatever their size.
+    for _ in 0..2 {
+        assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    }
+    let before = objects_under(&setup, &data_prefix, ".vortex").await;
+    for _ in 0..new_files {
+        answer = write(1_000_000..1_000_000 + NEW_ROWS).await;
+    }
+    let new: Vec<String> = objects_under(&setup, &data_prefix, ".vortex")
+        .await
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert_eq!(new.len() as u64, new_files, "an insert writes one file");
+
+    setup.counting.hold(&new[0], MORE_THAN_ONE_SPLIT);
+    let counters = table.file_aggregate_cache_counters();
+    assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    let after = table.file_aggregate_cache_counters();
+    assert_eq!(
+        (after.hits - counters.hits, after.fills - counters.fills),
+        (12, if edge { 0 } else { new_files }),
+        "every file but the new ones is answered from the cache"
+    );
+    let most = setup.counting.most_held_bytes();
+    assert!(
+        most >= MORE_THAN_ONE_SPLIT,
+        "the new file was read one split at a time: at most {most} bytes were asked for at once"
+    );
 }

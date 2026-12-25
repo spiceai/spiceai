@@ -71,8 +71,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{Array, AsArray, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use cayenne::LastSmallFileCompactPath;
 use cayenne::json_shred::{
@@ -92,8 +92,8 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::aggregates::group_values::packs_group_keys;
 use datafusion::physical_plan::aggregates::order::GroupOrdering;
-use datafusion::physical_plan::{ExecutionPlan, displayable};
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use datafusion_table_providers::util::on_conflict::OnConflict;
 
@@ -116,6 +116,9 @@ macro_rules! test_on_object_native {
 }
 
 test_on_object_native!(json_keys_over_files_and_inline_rows);
+test_on_object_native!(json_keys_over_inline_rows_that_change);
+test_on_object_native!(json_keys_over_inline_rows_that_are_replaced);
+test_on_object_native!(json_keys_over_inline_rows_hidden_by_the_memory_tier);
 test_on_object_native!(json_keys_over_files_and_memory_tier);
 test_on_object_native!(json_keys_over_a_table_widened_after_its_files);
 test_on_object_native!(a_column_named_like_a_stored_key_column_is_refused);
@@ -2078,6 +2081,255 @@ async fn json_keys_over_files_and_inline_rows(fixture: TestFixture) -> TestResul
         QUERIES,
     )
     .await
+}
+
+/// The rows of `batches` whose id `keep` selects.
+fn rows_with_ids(batches: &[RecordBatch], keep: impl Fn(i64) -> bool) -> TestResult<RecordBatch> {
+    let schema = batches.first().ok_or("no rows")?.schema();
+    let all = arrow::compute::concat_batches(&schema, batches)?;
+    let mask: BooleanArray = all
+        .column_by_name("id")
+        .ok_or("no id column")?
+        .as_primitive::<Int64Type>()
+        .iter()
+        .map(|id| id.map(&keep))
+        .collect();
+    Ok(arrow::compute::filter_record_batch(&all, &mask)?)
+}
+
+/// How many rows `table_name` holds inline.
+async fn inline_rows(fixture: &TestFixture, table_name: &str) -> TestResult<i64> {
+    let table_id = fixture.catalog.get_table(table_name).await?.table_id;
+    Ok(fixture.catalog.get_inlined_data_count(&table_id).await?)
+}
+
+/// Rows are appended to the inline rows and deleted from them between queries.
+/// Whatever columns earlier queries left with the rows, each query answers as
+/// the documents do.
+async fn json_keys_over_inline_rows_that_change(fixture: TestFixture) -> TestResult {
+    const NAME: &str = "json_keys_inline_changes";
+    // The first rows' documents, and what `json_get_str` finds under `k`: the
+    // first of two such keys, and a value before text that does not parse.
+    const EDGES: [(Option<&str>, Option<&str>); 8] = [
+        (Some(r#"{"k":"a","k":"b"}"#), Some("a")),
+        (Some(r#"{"k":"a", "x": oops}"#), Some("a")),
+        (Some(r#"{"k":"a", "#), Some("a")),
+        (Some(r#"{"x": oops, "k":"a"}"#), None),
+        (Some(r#"["k","a"]"#), None),
+        (Some(r#"{"k":null,"k":"b"}"#), None),
+        (Some(""), None),
+        (None, None),
+    ];
+    let schema = base_schema();
+    let table = Arc::new(
+        create_table(
+            &fixture,
+            CreateTableOptions {
+                table_name: NAME.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_store.base_path(NAME),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            },
+            shared_runtime_env(),
+        )
+        .await?,
+    );
+    let mut first_documents = documents(0x1111, 300);
+    for (document, (edge, _)) in first_documents.iter_mut().zip(EDGES) {
+        *document = edge.map(str::to_string);
+    }
+    let first = rows(&schema, 0..300, &first_documents, None)?;
+    let second = rows(&schema, 300..500, &documents(0x2222, 200), None)?;
+    common::insert_batch(&table, first.clone()).await?;
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![first.clone()])?,
+        QUERIES,
+    )
+    .await?;
+
+    common::insert_batch(&table, second.clone()).await?;
+    assert_eq!(
+        inline_rows(&fixture, NAME).await?,
+        500,
+        "precondition: both writes must be inline"
+    );
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![first.clone(), second.clone()])?,
+        QUERIES,
+    )
+    .await?;
+
+    let served = session(Rewrite::Served)?;
+    served.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let edges = format!(
+        "SELECT id, json_get_str(attributes, 'k') AS v FROM t WHERE id < {}",
+        EDGES.len()
+    );
+    let expected: Vec<String> = EDGES
+        .iter()
+        .enumerate()
+        .map(|(id, (_, value))| format!("{id}|{}", value.unwrap_or("NULL")))
+        .collect();
+    for _ in 0..2 {
+        assert_eq!(sorted_rows(&served, &edges).await?, expected);
+    }
+    assert!(
+        !rewritten_scans(&served, &edges).await?.is_empty(),
+        "precondition: the key is read as a column"
+    );
+
+    let ctx = SessionContext::new();
+    let delete = table
+        .delete_from(
+            &ctx.state(),
+            vec![
+                col("id")
+                    .gt_eq(lit(250_i64))
+                    .and(col("id").lt(lit(320_i64))),
+            ],
+        )
+        .await?;
+    collect(delete, ctx.task_ctx()).await?;
+    let left = rows_with_ids(&[first, second], |id| !(250..320).contains(&id))?;
+    assert_eq!(left.num_rows(), 430, "precondition: 70 rows are deleted");
+    assert_rewrite_changes_no_answer(table, oracle(&schema, vec![left])?, QUERIES).await
+}
+
+/// Inline rows of a table with a primary key are replaced between queries, some
+/// by inline rows and some by rows written to a file. Whatever columns earlier
+/// queries left with the rows, each query answers as the documents do.
+async fn json_keys_over_inline_rows_that_are_replaced(fixture: TestFixture) -> TestResult {
+    const NAME: &str = "json_keys_inline_replaced";
+    let schema = base_schema();
+    let table = Arc::new(
+        create_table(
+            &fixture,
+            CreateTableOptions {
+                table_name: NAME.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: fixture.data_store.base_path(NAME),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    deletion_mode: DeletionMode::Key,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            shared_runtime_env(),
+        )
+        .await?,
+    );
+    let first = rows(&schema, 2000..2300, &documents(0x3333, 300), None)?;
+    common::insert_batch(&table, first.clone()).await?;
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![first.clone()])?,
+        QUERIES,
+    )
+    .await?;
+
+    // Replaces rows in the middle of the first write's.
+    let inline = rows(&schema, 2200..2260, &documents(0x4444, 60), None)?;
+    common::insert_batch(&table, inline.clone()).await?;
+    let after_inline = rows_with_ids(std::slice::from_ref(&first), |id| {
+        !(2200..2260).contains(&id)
+    })?;
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![after_inline.clone(), inline.clone()])?,
+        QUERIES,
+    )
+    .await?;
+
+    // Replaces the first rows each inline write still holds, and leaves its last.
+    let file = rows(&schema, 700..2230, &documents(0x5555, 1530), None)?;
+    common::insert_batch(&table, file.clone()).await?;
+    let kept_first = rows_with_ids(&[after_inline], |id| id >= 2230)?;
+    let kept_inline = rows_with_ids(&[inline], |id| id >= 2230)?;
+    assert_eq!(
+        (kept_first.num_rows(), kept_inline.num_rows()),
+        (40, 30),
+        "precondition: rows of both inline writes are replaced and some are left"
+    );
+    assert!(
+        inline_rows(&fixture, NAME).await? > 0,
+        "precondition: the rows left are still inline"
+    );
+    assert_rewrite_changes_no_answer(
+        table,
+        oracle(&schema, vec![kept_first, kept_inline, file])?,
+        QUERIES,
+    )
+    .await
+}
+
+/// Inline rows of which a write to the in-memory CDC tier replaces the first:
+/// every scan hides them from the inline rows, whose kept columns hold a value
+/// for each, and answers as the documents do.
+async fn json_keys_over_inline_rows_hidden_by_the_memory_tier(fixture: TestFixture) -> TestResult {
+    const NAME: &str = "json_keys_inline_hidden";
+    let schema = base_schema();
+    let table = Arc::new(
+        builder_on(
+            &fixture,
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            shared_runtime_env(),
+        )
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: fixture.data_store.base_path(NAME),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cdc_durability: CdcDurability::Memory,
+                cdc_mem_tier_checkpoint_interval_ms: 0,
+                cdc_mem_tier_max_age_ms: 0,
+                cdc_mem_tier_seal_age_ms: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await?,
+    );
+    table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+
+    let inline = rows(&schema, 2000..2300, &documents(0x6666, 300), None)?;
+    common::insert_batch(&table, inline.clone()).await?;
+    assert_eq!(
+        inline_rows(&fixture, NAME).await?,
+        300,
+        "precondition: the first write must be inline"
+    );
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![inline.clone()])?,
+        QUERIES,
+    )
+    .await?;
+
+    let in_memory = rows(&schema, 1900..2100, &documents(0x7777, 200), None)?;
+    cdc_apply(&table, in_memory.clone()).await?;
+    assert_eq!(
+        inline_rows(&fixture, NAME).await?,
+        300,
+        "precondition: the replaced rows are still among the inline rows"
+    );
+    let left = rows_with_ids(&[inline], |id| id >= 2100)?;
+    assert_eq!(left.num_rows(), 200, "precondition: 100 rows are replaced");
+    assert_rewrite_changes_no_answer(table, oracle(&schema, vec![left, in_memory])?, QUERIES).await
 }
 
 /// Rows in files and in the in-memory CDC tier, where upserts in memory hide the

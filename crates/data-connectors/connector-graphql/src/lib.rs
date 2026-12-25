@@ -342,6 +342,7 @@ impl GraphQL {
         .with_auth_header(auth_header)
         .with_egress(egress, on_origin_change)
         .with_source(dataset.name.to_string(), "graphql")
+        .with_declared_types(dataset.schema.clone())
         .build(client, memory_pool)
         .boxed();
 
@@ -427,16 +428,18 @@ pub fn factory() -> Arc<dyn DataConnectorFactory> {
 
 /// Maps a provider build failure to the connector error the runtime retries on.
 ///
-/// An invalid query, a resource the API reports as `NOT_FOUND`, and a refusal the API
-/// named (HTTP 401/403, a `FORBIDDEN` or `UNAUTHENTICATED` GraphQL error) are permanent:
-/// retrying cannot change the answer. Everything else, including a refusal inferred from
-/// an ambiguous message, is retriable.
+/// An invalid query, a query that needs a `json_pointer` and has none, a resource the API
+/// reports as `NOT_FOUND`, and a refusal the API named (HTTP 401/403, a `FORBIDDEN` or
+/// `UNAUTHENTICATED` GraphQL error) are permanent: retrying cannot change the answer.
+/// Everything else, including a refusal inferred from an ambiguous message, is retriable.
 fn read_provider_error(
     e: graphql::Error,
     connector_component: ConnectorComponent,
 ) -> DataConnectorError {
     match &e {
-        graphql::Error::InvalidGraphQLQuery { .. } | graphql::Error::ResourceNotFound { .. } => {
+        graphql::Error::InvalidGraphQLQuery { .. }
+        | graphql::Error::ResourceNotFound { .. }
+        | graphql::Error::NoJsonPointerFound {} => {
             let message = format!("{e}");
             DataConnectorError::InvalidConfiguration {
                 dataconnector: "graphql".to_string(),
@@ -453,7 +456,14 @@ fn read_provider_error(
             connector_component,
             source: e.into(),
         },
-        _ => DataConnectorError::InternalWithSource {
+        graphql::Error::InternalError { .. } => DataConnectorError::InternalWithSource {
+            dataconnector: "graphql".to_string(),
+            connector_component,
+            source: e.into(),
+        },
+        // The endpoint, or a response this dataset cannot be read from: not a defect to report
+        // to Spice.
+        _ => DataConnectorError::UnableToGetReadProvider {
             dataconnector: "graphql".to_string(),
             connector_component,
             source: e.into(),

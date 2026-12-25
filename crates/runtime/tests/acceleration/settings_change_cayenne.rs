@@ -113,7 +113,7 @@ impl Fixture {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: settings.refresh_mode.clone(),
             primary_key: settings.primary_key.map(ToString::to_string),
             partition_by: settings
@@ -526,7 +526,7 @@ async fn a_changed_primary_key_rebuilds_an_acceleration_served_before_its_source
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             primary_key: primary_key.map(ToString::to_string),
             params: Some(Params::from_string_map(HashMap::from([
@@ -713,7 +713,7 @@ async fn a_changed_primary_key_is_held_while_every_read_of_the_source_fails()
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             primary_key: primary_key.map(ToString::to_string),
             params: Some(Params::from_string_map(HashMap::from([
@@ -851,7 +851,7 @@ async fn a_changed_primary_key_is_held_while_a_source_reached_after_registration
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             primary_key: primary_key.map(ToString::to_string),
             params: Some(Params::from_string_map(HashMap::from([
@@ -962,7 +962,7 @@ async fn an_accelerated_view_rebuilds_for_a_changed_primary_key_on_restart()
         view.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             primary_key: primary_key.map(ToString::to_string),
             params: Some(Params::from_string_map(HashMap::from([
@@ -1060,7 +1060,7 @@ async fn an_accelerated_view_is_held_while_every_read_of_its_source_fails()
         view.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             primary_key: primary_key.map(ToString::to_string),
             params: Some(Params::from_string_map(HashMap::from([

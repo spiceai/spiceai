@@ -126,7 +126,7 @@ fn with_cayenne_acceleration(mut dataset: Dataset) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         ..Acceleration::default()
     });
     dataset

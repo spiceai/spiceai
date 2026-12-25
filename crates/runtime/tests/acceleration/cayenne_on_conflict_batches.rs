@@ -137,7 +137,7 @@ async fn load_with_access(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: case.mode.clone(),
+        mode: Some(case.mode.clone()),
         refresh_mode: Some(case.refresh.clone()),
         params: Some(Params::from_string_map(params)),
         primary_key: Some(key.to_string()),
@@ -667,7 +667,7 @@ async fn a_localpod_parents_refresh_resolves_repeated_keys() {
                 parent.acceleration = Some(Acceleration {
                     enabled: true,
                     engine: Some("cayenne".to_string()),
-                    mode: Mode::File,
+                    mode: Some(Mode::File),
                     refresh_mode: Some(RefreshMode::Full),
                     params: Some(Params::from_string_map(params)),
                     primary_key: Some("id".to_string()),

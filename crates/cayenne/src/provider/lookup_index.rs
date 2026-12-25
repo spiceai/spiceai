@@ -107,7 +107,8 @@ use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use futures::StreamExt;
 use key_index::tiered::{
-    Candidate, IndexRun, IndexView, Prefilled, PreparedFollowed, RunBuilder, TieredIndex,
+    Candidate, IndexRun, IndexView, MergeBudget, Prefilled, PreparedFollowed, RunBuilder,
+    TieredIndex,
 };
 use key_index::{KeyEncoder, KeyField};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
@@ -117,7 +118,6 @@ use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
-use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
@@ -135,6 +135,22 @@ pub(super) const RUNTIME_INDEX_MAX_ROWS: usize = 1_000_000;
 /// Runs a key holds before a background merge folds a size tier together: a
 /// lookup probes every run, so their number bounds its cost.
 const MERGE_ABOVE_RUNS: usize = 8;
+/// Bytes of merged runs after which a chain of background merges publishes
+/// what it has merged so far. The published view pins the runs a merge
+/// replaced until it is pinned again, which takes the lock every write
+/// publishes under: a chain of small merges takes it once, at its end, and a
+/// chain of large ones never keeps more than this much replaced.
+const MERGE_REPIN_BYTES: usize = 16 << 20;
+
+/// Runs are merged only while they keep, between them, at most this fraction
+/// of the query memory pool's limit. A merge builds its run beside the runs
+/// it replaces, so without a bound the largest merge takes about as much
+/// memory again as the largest tier holds, all at once, and the process
+/// needs that room on top of the index for as long as the index grows. Runs
+/// past the bound stay apart: a lookup probes each behind its own filter,
+/// and the rows of their retired files are dropped by rewriting one run at
+/// a time. A pool without a limit does not bound merges.
+const MERGE_POOL_DIVISOR: usize = 16;
 // Publication can duplicate the held runs' metadata and filters.
 const PUBLISH_SCRATCH_FACTOR: usize = 8;
 
@@ -383,12 +399,6 @@ pub(crate) struct FileSetVersion {
     pub(crate) listing_epoch: u64,
     /// A digest of the protected snapshots whose files are part of the set.
     pub(crate) protected: u64,
-}
-
-/// A data file of the indexed snapshot, recorded exactly as the scan lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IndexedFile {
-    pub(crate) path: String,
 }
 
 /// One key column, resolved against the table schema.
@@ -1530,6 +1540,11 @@ pub(crate) struct LookupIndexState {
     live_files: Mutex<Option<Arc<HashSet<String>>>>,
     /// Whether a background merge is running.
     merging: AtomicBool,
+    /// The bytes the pool last had no room for, when background work ended
+    /// on a merge or rewrite it could not fit; zero otherwise. Work to try
+    /// again once the pool has that room, since on a table nobody writes to
+    /// nothing else would.
+    merge_wanted: AtomicUsize,
     schedule: Mutex<BuildSchedule>,
     /// Whether runs have been published yet, so only the first is logged at
     /// `info`.
@@ -1549,6 +1564,48 @@ pub(crate) struct LookupIndexState {
     /// every change to it must invalidate the cached views, or scans keep
     /// serving a view that pinned older runs.
     scan_input_version: Arc<AtomicU64>,
+}
+
+/// What one background merge holds of the memory pool while it runs.
+///
+/// A merge builds its run beside the runs it replaces, which stay until the
+/// merged run is published. It is counted first, and takes exactly the
+/// merged run's bytes from the pool before it allocates any of them. A merge
+/// the pool cannot fit is not made: the runs stay as they are, and a lookup
+/// probes each of them behind its own filter until a later merge fits. The
+/// rewrite of one run without its retired files is held the same way. The
+/// caller hands what is held to the runs' own charge when it publishes the
+/// merged run ([`LookupIndexState::publish_merged`]).
+struct MergeReservation<'a> {
+    state: &'a LookupIndexState,
+    held: Option<LookupIndexReservation>,
+    /// The fewest bytes the pool could not fit, when it refused a merge or a
+    /// rewrite, which may fit later.
+    refused: Option<usize>,
+}
+
+impl<'a> MergeReservation<'a> {
+    fn new(state: &'a LookupIndexState) -> Self {
+        Self {
+            state,
+            held: None,
+            refused: None,
+        }
+    }
+}
+
+impl MergeBudget for MergeReservation<'_> {
+    fn largest(&self) -> usize {
+        self.state.largest_merge()
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        self.held = self.state.account.try_reserve_index_merge(bytes);
+        if self.held.is_none() {
+            self.refused = Some(self.refused.map_or(bytes, |fewest| fewest.min(bytes)));
+        }
+        self.held.is_some()
+    }
 }
 
 impl LookupIndexState {
@@ -1594,6 +1651,7 @@ impl LookupIndexState {
             reconciled: Mutex::new(None),
             live_files: Mutex::new(None),
             merging: AtomicBool::new(false),
+            merge_wanted: AtomicUsize::new(0),
             schedule: Mutex::new(BuildSchedule::default()),
             published_once: AtomicBool::new(false),
             refusal: WarnOnce::default(),
@@ -2306,45 +2364,170 @@ impl LookupIndexState {
     }
 
     /// Folds runs together in the background once a key holds more than
-    /// [`MERGE_ABOVE_RUNS`], so a lookup's cost stays bounded as writes add
-    /// runs and the rows of retired files are dropped, and rebuilds a key's
-    /// filter once it is overfull (a publish never rebuilds it, so no write
-    /// waits for that). One at a time.
-    fn maybe_merge(self: &Arc<Self>) {
+    /// [`MERGE_ABOVE_RUNS`], while the runs to fold are within
+    /// [`Self::largest_merge`], so a lookup's cost stays bounded as writes
+    /// add runs; rewrites alone a run at least a quarter of whose rows are of
+    /// retired files, so those rows do not stay in memory until a merge
+    /// happens to take their run; and rebuilds a key's filter once it is overfull (a
+    /// publish never rebuilds it, so no write waits for that). One at a time,
+    /// and each merge or rewrite only within its [`MergeReservation`].
+    /// Returns whether it started the work.
+    fn maybe_merge(self: &Arc<Self>) -> bool {
         let busy = self.shapes.load().iter().any(|shape| {
-            shape.index.view().runs() > MERGE_ABOVE_RUNS || shape.index.filter_overfull()
+            self.merge_due(&shape.index)
+                || shape.index.filter_overfull()
+                || shape.index.rewrite_due()
         });
-        if !busy || self.merging.swap(true, Ordering::AcqRel) {
-            return;
+        if !busy {
+            self.merge_wanted.store(0, Ordering::Release);
+            return false;
+        }
+        if self.merging.swap(true, Ordering::AcqRel) {
+            return false;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             self.merging.store(false, Ordering::Release);
-            return;
+            return false;
         };
         let state = Arc::clone(self);
         // Merging decodes and re-encodes runs: CPU work for the blocking pool.
         runtime.spawn_blocking(move || {
-            for shape in state.shapes.load_full().iter() {
-                shape.index.rebuild_overfull_filter();
-                while shape.index.view().runs() > MERGE_ABOVE_RUNS {
-                    match shape.index.merge_step() {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(error) => {
-                            tracing::debug!(table = %state.table_name, %error, "Secondary index runs could not be merged; lookups probe more runs until a later merge");
-                            break;
+            let wanted = state.merge_shapes();
+            state
+                .merge_wanted
+                .store(wanted.unwrap_or(0), Ordering::Release);
+            state.merging.store(false, Ordering::Release);
+        });
+        true
+    }
+
+    /// The most bytes of the run one merge may make: [`MERGE_POOL_DIVISOR`]
+    /// of the query memory pool's limit. The runs a key holds therefore
+    /// grow with the index's size and not with the number of writes: the
+    /// smallest four runs of a tier merge while their run is within the
+    /// bound, so all but three of the runs that no longer merge hold more
+    /// than a quarter of it, and an index that fills the pool holds about
+    /// four times [`MERGE_POOL_DIVISOR`] of them.
+    fn largest_merge(&self) -> usize {
+        self.account
+            .pool_limit()
+            .map_or(usize::MAX, |limit| limit / MERGE_POOL_DIVISOR)
+    }
+
+    /// Whether `index` holds more runs than [`MERGE_ABOVE_RUNS`] and has
+    /// runs to merge that are within [`Self::largest_merge`].
+    fn merge_due(&self, index: &TieredIndex) -> bool {
+        index.view().runs() > MERGE_ABOVE_RUNS && index.merge_due(self.largest_merge())
+    }
+
+    /// The background work of [`Self::maybe_merge`], on the calling thread.
+    /// Returns the fewest bytes the pool could not fit, when a key's work
+    /// ended on a merge or rewrite the pool had no room for.
+    fn merge_shapes(&self) -> Option<usize> {
+        let mut wanted: Option<usize> = None;
+        // Whether the published view no longer shows the runs and filters as
+        // they are. Work that changed nothing publishes nothing: publishing
+        // takes the lock writes publish under and makes every scan build its
+        // view again.
+        let mut changed = false;
+        // What the merges made since the view was last published hold of
+        // the pool. The published view still pins the runs they replaced,
+        // whose bytes the runs' charge still holds, so each merged run's
+        // bytes stay reserved beside it until the view is published again.
+        let mut unpublished: Vec<LookupIndexReservation> = Vec::new();
+        for shape in self.shapes.load_full().iter() {
+            changed |= shape.index.rebuild_overfull_filter();
+            loop {
+                let merge_due = self.merge_due(&shape.index);
+                if !merge_due && !shape.index.rewrite_due() {
+                    break;
+                }
+                let mut budget = MergeReservation::new(self);
+                // A merge step rewrites a run itself when it makes no
+                // merge; with no merge due, only the rewrite is.
+                let step = if merge_due {
+                    shape.index.merge_step_within(&mut budget)
+                } else {
+                    shape.index.rewrite_step_within(&mut budget)
+                };
+                match step {
+                    Ok(true) => {
+                        changed = true;
+                        unpublished.extend(budget.held.take());
+                        let bytes: usize =
+                            unpublished.iter().map(LookupIndexReservation::bytes).sum();
+                        // A rewrite made because the pool had no room for
+                        // a merge is published at once: the run it replaced
+                        // is only let go then, and what that returns may be
+                        // the room the merge needs.
+                        if bytes >= MERGE_REPIN_BYTES || budget.refused.is_some() {
+                            self.publish_merged(&mut unpublished);
                         }
+                    }
+                    Ok(false) => {
+                        if let Some(bytes) = budget.refused {
+                            wanted = Some(wanted.map_or(bytes, |fewest| fewest.min(bytes)));
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(table = %self.table_name, %error, "Secondary index runs could not be merged or rewritten; lookups probe more runs until a later merge");
+                        break;
                     }
                 }
             }
-            {
-                let _publishing = state.publish_lock.lock();
-                // A merge only drops rows, so the charge shrinks or stays.
-                state.charge_held();
-                state.repin();
+        }
+        if changed {
+            self.publish_merged(&mut unpublished);
+        }
+        wanted
+    }
+
+    /// Starts the background work again when it last ended on a merge or
+    /// rewrite the pool had no room for and the pool now has that room.
+    /// Returns whether it started it. Called for a table that did not
+    /// change, where nothing else would try the merge again; the pool is
+    /// asked first because this runs on every scan, and work that would be
+    /// refused again is not worth a task.
+    fn retry_refused_merge(self: &Arc<Self>) -> bool {
+        let wanted = self.merge_wanted.load(Ordering::Acquire);
+        if wanted == 0 {
+            return false;
+        }
+        // Taken and returned at once: the merge takes its own.
+        if self.account.try_reserve_index_merge(wanted).is_none() {
+            return false;
+        }
+        self.maybe_merge()
+    }
+
+    /// Publishes the view over the runs as merges left them, which releases
+    /// the runs they replaced, and charges what is then held. `merged` is
+    /// what those merges reserved for their runs: it joins the runs' charge
+    /// first, without passing through the pool, so the charge already covers
+    /// both the merged runs and the ones they replaced and only ever shrinks
+    /// here. A merged run can be larger than the runs it replaced (a row's
+    /// posting takes more bytes in a run of more files), and a charge that
+    /// had to grow at this point could be refused for a run already built.
+    fn publish_merged(&self, merged: &mut Vec<LookupIndexReservation>) {
+        let _publishing = self.publish_lock.lock();
+        {
+            let mut charged = self.reservation.lock();
+            for held in merged.drain(..) {
+                match charged.as_mut() {
+                    Some(charge) => {
+                        // Both are of this table's account, so nothing is
+                        // handed back.
+                        if let Err(held) = charge.absorb(held) {
+                            drop(held);
+                        }
+                    }
+                    None => *charged = Some(held),
+                }
             }
-            state.merging.store(false, Ordering::Release);
-        });
+        }
+        self.repin();
+        self.charge_held();
     }
 
     /// Retires the files that have left the table's current file set
@@ -2363,6 +2546,10 @@ impl LookupIndexState {
                 .as_ref()
                 .is_some_and(|(snapshot, set)| snapshot == snapshot_id && *set == file_set)
             {
+                drop(reconciled);
+                // Nothing retired, but a merge the pool had no room for may
+                // fit now.
+                self.retry_refused_merge();
                 return;
             }
             *reconciled = Some((snapshot_id.to_string(), file_set));
@@ -3135,6 +3322,7 @@ impl vortex_datafusion::VortexWriteObserver for RunObserver {
         _footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
     }
 
@@ -4658,7 +4846,7 @@ pub(crate) type ListLive =
 pub(crate) fn spawn_build(
     mut claim: BuildClaim,
     store: Arc<dyn ObjectStore>,
-    files: Vec<IndexedFile>,
+    files: Vec<ObjectMeta>,
     list_live: ListLive,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -4778,7 +4966,7 @@ const BUILD_BYTES_SPARE: usize = 2 << 20;
 async fn read_back(
     state: &Arc<LookupIndexState>,
     store: &Arc<dyn ObjectStore>,
-    files: &[IndexedFile],
+    files: &[ObjectMeta],
     group_bytes: usize,
 ) -> Result<Option<ReadBack>, String> {
     let (state, store, files) = (Arc::clone(state), Arc::clone(store), files.to_vec());
@@ -4804,7 +4992,7 @@ async fn read_back(
 async fn read_back_files(
     state: &LookupIndexState,
     store: &Arc<dyn ObjectStore>,
-    files: &[IndexedFile],
+    files: &[ObjectMeta],
     group_bytes: usize,
 ) -> Result<Reading, String> {
     use vortex::expr::{get_item, pack, root};
@@ -4849,12 +5037,10 @@ async fn read_back_files(
             .saturating_mul(2)
     };
     for (read, file) in files.iter().enumerate() {
-        let name = file_name(&file.path);
-        let vxf = session
-            .open_options()
-            .open_object_store(store, object_store::path::Path::from(file.path.as_str()))
+        let name = file_name(file.location.as_ref());
+        let vxf = vortex_datafusion::open_object_meta(&session, store, file)
             .await
-            .map_err(|e| format!("open {}: {e}", file.path))?;
+            .map_err(|e| format!("open {}: {e}", file.location))?;
         // End the group before a file it has no memory for: the files read so far
         // are worth publishing. The first file is read as far as memory allows,
         // since its rows with a NULL key take none.
@@ -4880,15 +5066,15 @@ async fn read_back_files(
         }
         let file_projection = projection
             .bind(vxf.dtype())
-            .map_err(|e| format!("bind projection {}: {e}", file.path))?;
+            .map_err(|e| format!("bind projection {}: {e}", file.location))?;
         let mut stream = vxf
             .scan()
-            .map_err(|e| format!("scan {}: {e}", file.path))?
+            .map_err(|e| format!("scan {}: {e}", file.location))?
             .with_projection(file_projection)
             .into_stream()
-            .map_err(|e| format!("stream {}: {e}", file.path))?;
+            .map_err(|e| format!("stream {}: {e}", file.location))?;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("read {}: {e}", file.path))?;
+            let chunk = chunk.map_err(|e| format!("read {}: {e}", file.location))?;
             if chunk.is_empty() {
                 continue;
             }
@@ -4896,16 +5082,16 @@ async fn read_back_files(
             let array = session
                 .arrow()
                 .execute_arrow(chunk, Some(&target), &mut ctx)
-                .map_err(|e| format!("to arrow {}: {e}", file.path))?;
+                .map_err(|e| format!("to arrow {}: {e}", file.location))?;
             let batch = RecordBatch::from(
                 array
                     .as_struct_opt()
-                    .ok_or_else(|| format!("{}: scan did not return a struct", file.path))?,
+                    .ok_or_else(|| format!("{}: scan did not return a struct", file.location))?,
             );
             let positions = batch
                 .column_by_name(READ_BACK_POSITION_COLUMN)
                 .and_then(|column| column.as_primitive_opt::<UInt64Type>())
-                .ok_or_else(|| format!("{}: row positions are not UInt64", file.path))?;
+                .ok_or_else(|| format!("{}: row positions are not UInt64", file.location))?;
             for (builder, shape) in builders.iter_mut().zip(shapes.iter()) {
                 let key_columns = shape.key_columns(&batch)?;
                 builder
@@ -5037,10 +5223,11 @@ pub(crate) async fn verify_against_read_back(
     view: Arc<LookupIndexView>,
     snapshot_id: String,
     store: &Arc<dyn ObjectStore>,
-    files: Vec<IndexedFile>,
+    files: Vec<ObjectMeta>,
 ) -> Result<LookupIndexVerification, String> {
-    let (covered, uncovered): (Vec<IndexedFile>, Vec<IndexedFile>) =
-        files.into_iter().partition(|file| view.covers(&file.path));
+    let (covered, uncovered): (Vec<ObjectMeta>, Vec<ObjectMeta>) = files
+        .into_iter()
+        .partition(|file| view.covers(file.location.as_ref()));
     // In groups, as a background build reads them, so that a table larger than the
     // builds' share of the pool can be verified too.
     let mut read: Vec<Vec<Arc<IndexRun>>> = vec![Vec::new(); view.shapes.len()];
@@ -5056,7 +5243,10 @@ pub(crate) async fn verify_against_read_back(
     }
     // Decoding every entry of both is CPU work, like building them.
     tokio::task::spawn_blocking(move || {
-        let names: HashSet<&str> = covered.iter().map(|file| file_name(&file.path)).collect();
+        let names: HashSet<&str> = covered
+            .iter()
+            .map(|file| file_name(file.location.as_ref()))
+            .collect();
         let mut report = LookupIndexVerification {
             snapshot_id,
             files: covered.len(),
@@ -5626,8 +5816,650 @@ mod tests {
         object_store::path::Path::from(format!("table/snapshot/{name}"))
     }
 
-    /// Writes `batches` through a write observer, each as `(file, first
-    /// position, batch)`, and publishes the write's runs.
+    /// The runs each key holds, once no background merge is under way.
+    async fn settled_runs(state: &Arc<LookupIndexState>) -> Vec<usize> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.merging.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background merge did not finish in 30 s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        state
+            .shapes
+            .load()
+            .iter()
+            .map(|shape| shape.index.view().runs())
+            .collect()
+    }
+
+    /// The tenant every merge test file has rows of.
+    const SHARED_TENANT: i64 = 1_000;
+
+    /// The rows of merge test file `name`: five, two of tenant `own` and
+    /// three of the tenant every file has, so a merged run holds both keys
+    /// that are one file's and keys whose rows come from every run it
+    /// merged. Every such file's run takes the same bytes.
+    fn merge_test_batch(own: i64) -> RecordBatch {
+        let own = Some(own);
+        let shared = Some(SHARED_TENANT);
+        keyed_batch(
+            &[own, own, shared, shared, shared],
+            &[Some("x"), Some("y"), Some("x"), Some("x"), Some("z")],
+        )
+    }
+
+    /// Writes file `f<file>.vortex` of a merge test as one write, with
+    /// tenant `file` as its own.
+    async fn write_merge_test_file(state: &Arc<LookupIndexState>, file: usize) {
+        let name = format!("f{file}.vortex");
+        let batch = merge_test_batch(i64::try_from(file).expect("small"));
+        write(state, &[(&name, 0, batch)]).await;
+    }
+
+    /// Writes one more file than a key may hold runs, each its own write,
+    /// letting background work finish between writes so the last write is
+    /// the one that finds the runs over the limit.
+    async fn write_one_run_past_the_merge_limit(state: &Arc<LookupIndexState>) {
+        for file in 0..=MERGE_ABOVE_RUNS {
+            write_merge_test_file(state, file).await;
+            settled_runs(state).await;
+        }
+    }
+
+    /// Writes one more file than a key may hold runs, each its own write,
+    /// with the merge slot taken, so that every run is published before any
+    /// merge is tried. The caller frees the slot.
+    async fn write_one_run_past_the_merge_limit_unmerged(state: &Arc<LookupIndexState>) {
+        state.merging.store(true, Ordering::Release);
+        for file in 0..=MERGE_ABOVE_RUNS {
+            write_merge_test_file(state, file).await;
+        }
+    }
+
+    fn reconcile_files(state: &Arc<LookupIndexState>, snapshot: &str, files: &[String]) {
+        let files: Vec<String> = files
+            .iter()
+            .map(|file| format!("table/snapshot/{file}"))
+            .collect();
+        state.reconcile(
+            snapshot,
+            FileSetVersion::default(),
+            files.iter().map(String::as_str),
+        );
+    }
+
+    fn merge_test_files() -> Vec<String> {
+        (0..=MERGE_ABOVE_RUNS)
+            .map(|file| format!("f{file}.vortex"))
+            .collect()
+    }
+
+    /// The bytes of each key's merged run of four merge test files, in key
+    /// order: what the first merge takes once a key holds one run past the
+    /// limit.
+    async fn merged_run_bytes(
+        state: fn(&Arc<dyn MemoryPool>) -> Arc<LookupIndexState>,
+    ) -> Vec<usize> {
+        let roomy = unbounded_pool();
+        let measured = state(&roomy);
+        write_one_run_past_the_merge_limit_unmerged(&measured).await;
+        measured.merging.store(false, Ordering::Release);
+        reconcile_files(&measured, "s1", &merge_test_files());
+        settled_runs(&measured).await;
+        measured
+            .shapes
+            .load()
+            .iter()
+            .map(|shape| {
+                let runs = shape.index.view().run_list();
+                let merged: Vec<&Arc<IndexRun>> =
+                    runs.iter().filter(|run| run.files().len() == 4).collect();
+                let [merged] = merged[..] else {
+                    panic!("one merged run of four files a key, of {} runs", runs.len());
+                };
+                merged.heap_bytes()
+            })
+            .collect()
+    }
+
+    /// The rows a lookup of `tenant` selects, sorted: `(file, position)`.
+    fn rows_of_tenant(state: &Arc<LookupIndexState>, tenant: i64) -> Vec<(String, u64)> {
+        let view = state.published();
+        let hit = selection(state.probe(&view, &tenant_values(&[tenant])));
+        let mut rows: Vec<(String, u64)> = hit
+            .per_file
+            .iter()
+            .flat_map(|(file, positions)| positions.iter().map(|p| (file.clone(), *p)))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Requires a lookup of every tenant of merge test files `files` (name,
+    /// own tenant) to select exactly that tenant's rows in them, and a
+    /// lookup of each of `gone` to select nothing.
+    fn assert_merge_test_rows(
+        state: &Arc<LookupIndexState>,
+        files: &[(String, i64)],
+        gone: &[i64],
+        when: &str,
+    ) {
+        let mut shared: Vec<(String, u64)> = Vec::new();
+        for (file, own) in files {
+            assert_eq!(
+                rows_of_tenant(state, *own),
+                vec![(file.clone(), 0), (file.clone(), 1)],
+                "tenant {own}, {when}"
+            );
+            shared.extend((2..5).map(|position| (file.clone(), position)));
+        }
+        shared.sort();
+        assert_eq!(
+            rows_of_tenant(state, SHARED_TENANT),
+            shared,
+            "the tenant every file has, {when}"
+        );
+        for tenant in gone {
+            assert_eq!(
+                rows_of_tenant(state, *tenant),
+                vec![],
+                "tenant {tenant}, {when}"
+            );
+        }
+    }
+
+    /// The merge test files `f0..=f8`, each with its own tenant.
+    fn merge_test_tenants() -> Vec<(String, i64)> {
+        (0..=MERGE_ABOVE_RUNS)
+            .map(|file| {
+                (
+                    format!("f{file}.vortex"),
+                    i64::try_from(file).expect("small"),
+                )
+            })
+            .collect()
+    }
+
+    /// Once a key holds more runs than [`MERGE_ABOVE_RUNS`], four are merged
+    /// in the background, and what the merge reserved is returned: the account
+    /// then holds the runs' bytes and nothing else, and a lookup selects
+    /// exactly the rows it did before.
+    #[tokio::test]
+    async fn runs_over_the_limit_are_merged_and_the_merge_returns_what_it_reserved() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let state = keyed_state(&pool);
+        write_one_run_past_the_merge_limit(&state).await;
+        assert_eq!(
+            settled_runs(&state).await,
+            vec![MERGE_ABOVE_RUNS - 2, MERGE_ABOVE_RUNS - 2],
+            "nine runs a key, four of them merged into one"
+        );
+        assert_eq!(
+            state.account.snapshot().lookup_index,
+            state.run_bytes(),
+            "the runs' bytes, with nothing left of the merge's reservation"
+        );
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+        let view = state.published();
+        for file in 0..=MERGE_ABOVE_RUNS {
+            assert!(view.covers(&format!("f{file}.vortex")), "file {file}");
+        }
+        assert_merge_test_rows(&state, &merge_test_tenants(), &[9, 77], "after the merge");
+    }
+
+    /// A run that has lost at least a quarter of its rows is rewritten
+    /// without them once a reconcile retires their files, however few runs
+    /// the key holds, and the account then holds exactly what the rewritten
+    /// run takes: as much as a run built over the kept files alone. A lookup
+    /// selects the rows of the kept files and none of a retired file.
+    #[tokio::test]
+    async fn a_run_that_lost_a_quarter_of_its_rows_is_rewritten_and_its_bytes_returned() {
+        let files = |files: &[usize]| -> Vec<(String, i64)> {
+            files
+                .iter()
+                .map(|&file| {
+                    (
+                        format!("f{file}.vortex"),
+                        i64::try_from(file).expect("small"),
+                    )
+                })
+                .collect()
+        };
+        let write_files = async |state: &Arc<LookupIndexState>, written: &[usize]| {
+            let batches: Vec<(String, RecordBatch)> = files(written)
+                .into_iter()
+                .map(|(name, own)| (name, merge_test_batch(own)))
+                .collect();
+            let batches: Vec<(&str, u64, RecordBatch)> = batches
+                .iter()
+                .map(|(name, batch)| (name.as_str(), 0, batch.clone()))
+                .collect();
+            write(state, &batches).await;
+        };
+        let names = |live: &[usize]| -> Vec<String> {
+            files(live).into_iter().map(|(name, _)| name).collect()
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let kept_alone = {
+            let state = keyed_state(&pool);
+            write_files(&state, &[2, 3, 4]).await;
+            state.run_bytes()
+        };
+
+        // Every file holds as many rows, so a file of five is a fifth of the
+        // run's rows.
+        let state = keyed_state(&pool);
+        write_files(&state, &[0, 1, 2, 3, 4]).await;
+        let written = state.run_bytes();
+        assert!(written > kept_alone, "{written} bytes over five files");
+        reconcile_files(&state, "s1", &names(&[0, 1, 2, 3, 4]));
+        assert_eq!(settled_runs(&state).await, vec![1, 1]);
+        assert_eq!(state.run_bytes(), written, "every file is live");
+        assert_merge_test_rows(
+            &state,
+            &files(&[0, 1, 2, 3, 4]),
+            &[],
+            "with every file live",
+        );
+
+        reconcile_files(&state, "s2", &names(&[1, 2, 3, 4]));
+        assert_eq!(settled_runs(&state).await, vec![1, 1]);
+        assert_eq!(
+            state.run_bytes(),
+            written,
+            "a fifth of its rows retired: the run stays as it is"
+        );
+        assert_merge_test_rows(&state, &files(&[1, 2, 3, 4]), &[0], "with one file retired");
+
+        reconcile_files(&state, "s3", &names(&[2, 3, 4]));
+        assert_eq!(settled_runs(&state).await, vec![1, 1]);
+        assert_eq!(
+            state.run_bytes(),
+            kept_alone,
+            "two fifths of its rows retired: the run holds only the three files it keeps"
+        );
+        assert_eq!(
+            state.account.snapshot().lookup_index,
+            kept_alone,
+            "and nothing is left of the rewrite's reservation"
+        );
+        let view = state.published();
+        assert!(view.covers("f2.vortex") && view.covers("f3.vortex") && view.covers("f4.vortex"));
+        assert!(!view.covers("f0.vortex") && !view.covers("f1.vortex"));
+        assert_merge_test_rows(&state, &files(&[2, 3, 4]), &[0, 1], "after the rewrite");
+    }
+
+    /// A merge takes exactly its run's bytes from the pool, or nothing: when
+    /// the pool cannot fit them it is refused for now, holds nothing, and
+    /// remembers the fewest bytes it was refused.
+    #[tokio::test]
+    async fn a_merge_reserves_exactly_its_run_or_nothing() {
+        let limit = 1_600;
+        // What the indexes of every table on the pool may hold.
+        let share = limit / 2;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let state = keyed_state(&pool);
+        let reserved = |state: &LookupIndexState| {
+            let account = state.account.snapshot();
+            (account.lookup_index, account.reserved)
+        };
+
+        let mut merge = MergeReservation::new(&state);
+        assert_eq!(merge.largest(), 100, "a sixteenth of the pool's limit");
+        assert!(!merge.reserve(share + 7), "over the indexes' share");
+        assert_eq!(merge.refused, Some(share + 7), "a merge to try again");
+        assert_eq!(reserved(&state), (0, 0));
+        assert!(!merge.reserve(share + 1), "one byte over the share");
+        assert!(!merge.reserve(share + 3));
+        assert_eq!(merge.refused, Some(share + 1), "the fewest bytes refused");
+        assert_eq!(reserved(&state), (0, 0));
+        assert!(merge.reserve(share), "the whole share, when it is free");
+        assert_eq!(reserved(&state), (share, share));
+        assert_eq!(
+            merge.refused,
+            Some(share + 1),
+            "a rewrite that fits after a merge that did not leaves the merge to try again"
+        );
+        drop(merge);
+        assert_eq!(reserved(&state), (0, 0), "dropped, it returns what it held");
+
+        let other = MemoryConsumer::new("other").register(&pool);
+        other
+            .try_grow(limit - 99)
+            .expect("room for the other consumer");
+        let mut tight = MergeReservation::new(&state);
+        assert!(!tight.reserve(100), "the pool has 99 bytes left");
+        assert_eq!(tight.refused, Some(100));
+        assert_eq!(
+            reserved(&state),
+            (0, 0),
+            "a merge that is not made holds nothing"
+        );
+        assert!(tight.reserve(99));
+        assert_eq!(reserved(&state), (99, 99));
+        assert_eq!(
+            tight.held.as_ref().map(LookupIndexReservation::bytes),
+            Some(99)
+        );
+
+        let unbounded = unbounded_pool();
+        let state = keyed_state(&unbounded);
+        let mut any = MergeReservation::new(&state);
+        assert!(any.reserve(1 << 40), "a pool without a limit");
+        assert_eq!(any.refused, None);
+        assert_eq!(reserved(&state).0, 1 << 40);
+    }
+
+    /// A merge the pool has no room for is not made and publishes nothing:
+    /// scans keep the view they have. It is tried again when the table
+    /// changes, and from a reconcile that changed nothing only once the pool
+    /// has the room it was refused: on a table nobody writes to, nothing
+    /// else would try it. A lookup selects the same rows throughout.
+    #[tokio::test]
+    async fn a_merge_the_pool_refused_is_tried_again_once_the_pool_has_room() {
+        let merged_bytes = merged_run_bytes(keyed_state).await;
+        let smallest = *merged_bytes.iter().min().expect("two keys");
+        let limit = 64 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let state = keyed_state(&pool);
+        write_one_run_past_the_merge_limit_unmerged(&state).await;
+        // Leave the pool one byte short of the smaller key's merged run.
+        let other = MemoryConsumer::new("other").register(&pool);
+        other
+            .try_grow(limit - pool.reserved() - (smallest - 1))
+            .expect("room for the other consumer");
+        state.merging.store(false, Ordering::Release);
+        let over_the_limit = vec![MERGE_ABOVE_RUNS + 1, MERGE_ABOVE_RUNS + 1];
+        assert_eq!(settled_runs(&state).await, over_the_limit);
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+
+        // The first reconcile of the file set tries the merge.
+        let files = merge_test_files();
+        reconcile_files(&state, "s1", &files);
+        assert_eq!(
+            settled_runs(&state).await,
+            over_the_limit,
+            "no merge fitted"
+        );
+        let unmerged = state.published();
+        let version = state.scan_input_version.load(Ordering::Acquire);
+        let held = state.account.snapshot().lookup_index;
+        assert_eq!(held, state.run_bytes(), "the runs' bytes and no more");
+        let unchanged = |when: &str| {
+            assert!(
+                Arc::ptr_eq(&state.published(), &unmerged),
+                "the published view was replaced {when}"
+            );
+            assert_eq!(
+                state.scan_input_version.load(Ordering::Acquire),
+                version,
+                "scans were made to build their view again {when}"
+            );
+            assert_eq!(
+                state.merge_wanted.load(Ordering::Acquire),
+                smallest,
+                "the smaller key's merged run is what the pool has no room for, {when}"
+            );
+            assert_eq!(state.account.snapshot().lookup_index, held, "{when}");
+            assert_merge_test_rows(&state, &merge_test_tenants(), &[9], when);
+        };
+        unchanged("after the first refusal");
+
+        // The same snapshot and file set from here on: nothing to retire,
+        // and no room, so nothing is started.
+        assert!(!state.retry_refused_merge(), "the pool has no room for it");
+        reconcile_files(&state, "s1", &files);
+        assert_eq!(settled_runs(&state).await, over_the_limit, "still no room");
+        unchanged("after a reconcile that changed nothing");
+
+        // A change to the table tries it again, and it is refused again.
+        assert!(state.maybe_merge(), "the runs are over the limit");
+        assert_eq!(settled_runs(&state).await, over_the_limit);
+        unchanged("after a second refusal");
+
+        drop(other);
+        reconcile_files(&state, "s1", &files);
+        assert_eq!(
+            settled_runs(&state).await,
+            vec![MERGE_ABOVE_RUNS - 2, MERGE_ABOVE_RUNS - 2],
+            "with room again, four runs of each key were merged into one"
+        );
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+        assert!(!Arc::ptr_eq(&state.published(), &unmerged));
+        assert_eq!(
+            state.account.snapshot().lookup_index,
+            state.run_bytes(),
+            "the runs' bytes, with nothing left of a merge's reservation"
+        );
+        assert_merge_test_rows(&state, &merge_test_tenants(), &[9], "after the merge");
+        assert!(!state.retry_refused_merge(), "nothing is left to try again");
+    }
+
+    /// Runs that keep more than their share of the pool's limit between
+    /// them are not merged: the key keeps its runs, no background work is
+    /// started for them, and a lookup selects every row. With one byte more
+    /// of a share, they are merged. A pool without a limit sets no bound.
+    #[tokio::test]
+    async fn runs_that_keep_more_than_their_share_of_the_pool_are_not_merged() {
+        // What the four runs of the first merge keep between them.
+        let four = {
+            let roomy = unbounded_pool();
+            let measured = tenant_state(&roomy);
+            assert_eq!(measured.largest_merge(), usize::MAX);
+            write_merge_test_file(&measured, 0).await;
+            let runs = measured.shapes.load()[0].index.view().run_list();
+            let [run] = &runs[..] else {
+                panic!("one run of one file");
+            };
+            4 * run.heap_bytes()
+        };
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(MERGE_POOL_DIVISOR * four - 1));
+        let state = tenant_state(&pool);
+        assert_eq!(state.largest_merge(), four - 1);
+        write_one_run_past_the_merge_limit(&state).await;
+        assert_eq!(
+            settled_runs(&state).await,
+            vec![MERGE_ABOVE_RUNS + 1],
+            "no four runs are within the bound"
+        );
+        assert!(!state.maybe_merge(), "and nothing is started for them");
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert_merge_test_rows(&state, &merge_test_tenants(), &[9], "with the runs apart");
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(MERGE_POOL_DIVISOR * four));
+        let state = tenant_state(&pool);
+        assert_eq!(state.largest_merge(), four);
+        assert_eq!(MergeReservation::new(&state).largest(), four);
+        write_one_run_past_the_merge_limit(&state).await;
+        assert_eq!(
+            settled_runs(&state).await,
+            vec![MERGE_ABOVE_RUNS - 2],
+            "four runs within the bound were merged into one"
+        );
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert_merge_test_rows(&state, &merge_test_tenants(), &[9], "after the merge");
+    }
+
+    fn tenant_state(pool: &Arc<dyn MemoryPool>) -> Arc<LookupIndexState> {
+        LookupIndexState::new(
+            "keyed",
+            vec![spec(&["tenant"])],
+            &keyed_schema(),
+            Arc::clone(pool),
+            account(pool),
+            Arc::default(),
+            None,
+        )
+        .expect("indexable")
+        .expect("state")
+    }
+
+    /// A run read back from its persisted bytes, as a reopened table loads
+    /// it, has not had the rows of each of its files counted. When one of its
+    /// files retires, one background pass counts it; with under a quarter of
+    /// its rows retired the pass leaves it as it is, and no other pass is
+    /// started. When more retire, the run is rewritten without them. A
+    /// lookup selects exactly the rows of the live files throughout.
+    #[tokio::test]
+    async fn a_loaded_run_that_loses_a_file_is_counted_by_one_background_pass() {
+        const FILES: usize = 5;
+        let pool = unbounded_pool();
+        let names: Vec<String> = (0..FILES).map(|file| format!("f{file}.vortex")).collect();
+        let tenants = |files: std::ops::Range<usize>| -> Vec<(String, i64)> {
+            files
+                .map(|file| (names[file].clone(), i64::try_from(file).expect("small")))
+                .collect()
+        };
+        // One run of five files, as one write makes it.
+        let (bytes, heap_bytes) = {
+            let built = tenant_state(&pool);
+            let batches: Vec<(&str, u64, RecordBatch)> = tenants(0..FILES)
+                .iter()
+                .zip(&names)
+                .map(|((_, own), name)| (name.as_str(), 0, merge_test_batch(*own)))
+                .collect();
+            write(&built, &batches).await;
+            let runs = built.shapes.load()[0].index.view().run_list();
+            let [run] = &runs[..] else {
+                panic!("one run of five files");
+            };
+            (run.to_bytes(), run.heap_bytes())
+        };
+
+        let state = tenant_state(&pool);
+        let loaded = LoadedRuns {
+            runs: vec![vec![IndexRun::from_bytes(&bytes).expect("reads back")]],
+            bytes: bytes.len() as u64,
+            reservation: state.account.try_reserve_lookup_index(heap_bytes),
+            refused: false,
+        };
+        let live: HashSet<String> = names.iter().cloned().collect();
+        assert!(state.publish_loaded(loaded, &live, false));
+        let shapes = state.shapes.load_full();
+        let index = &shapes[0].index;
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert!(
+            !state.maybe_merge(),
+            "no file has retired: nothing to count"
+        );
+        assert_merge_test_rows(&state, &tenants(0..FILES), &[], "as loaded");
+
+        // `f4` retires while the one slot for background work is taken, so
+        // that no pass has run yet.
+        state.merging.store(true, Ordering::Release);
+        reconcile_files(&state, "one retired", &names[..4]);
+        assert!(index.rewrite_due(), "the loaded run has to be counted");
+        assert_merge_test_rows(&state, &tenants(0..4), &[4], "before the count");
+        state.merging.store(false, Ordering::Release);
+        assert!(state.maybe_merge(), "one pass is started to count it");
+        assert_eq!(settled_runs(&state).await, vec![1]);
+        // 5 of its 25 rows are retired, under a quarter: it stays as it is.
+        assert!(!index.rewrite_due());
+        assert!(!state.maybe_merge(), "and no other pass is started");
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+        let runs = index.view().run_list();
+        let [kept] = &runs[..] else {
+            panic!("one run");
+        };
+        assert_eq!(kept.to_bytes(), bytes, "counted, not rewritten");
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert_merge_test_rows(&state, &tenants(0..4), &[4], "after the count");
+
+        // `f3` retires too: 10 of the 25 rows, and the run is rewritten.
+        reconcile_files(&state, "two retired", &names[..3]);
+        assert_eq!(settled_runs(&state).await, vec![1]);
+        let runs = index.view().run_list();
+        let [rewritten] = &runs[..] else {
+            panic!("one run");
+        };
+        let mut files: Vec<String> = rewritten.files().iter().map(ToString::to_string).collect();
+        files.sort();
+        assert_eq!(files, names[..3]);
+        assert!(!index.rewrite_due());
+        assert!(!state.maybe_merge(), "nothing is left to do");
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert_merge_test_rows(&state, &tenants(0..3), &[3, 4], "after the rewrite");
+    }
+
+    /// When the pool has no room for the merge that is due, a run that lost
+    /// most of its files is rewritten instead, and the run it replaces is
+    /// let go at once, so that what it returns is there for the merge: with
+    /// the pool one byte short of the merge, the rewrite makes the room and
+    /// the merge is made in the same pass.
+    #[tokio::test]
+    async fn a_rewrite_made_for_want_of_room_returns_its_bytes_to_the_merge() {
+        let [merged] = merged_run_bytes(tenant_state).await[..] else {
+            panic!("one key");
+        };
+        let limit = 64 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let state = tenant_state(&pool);
+        // One run over four files, then eight runs of one file each: nine.
+        state.merging.store(true, Ordering::Release);
+        let wide: Vec<(String, i64)> = (0..4_i64)
+            .map(|file| (format!("g{file}.vortex"), 100 + file))
+            .collect();
+        let batches: Vec<(&str, u64, RecordBatch)> = wide
+            .iter()
+            .map(|(name, own)| (name.as_str(), 0, merge_test_batch(*own)))
+            .collect();
+        write(&state, &batches).await;
+        for file in 0..MERGE_ABOVE_RUNS {
+            write_merge_test_file(&state, file).await;
+        }
+        let narrow: Vec<(String, i64)> = merge_test_tenants()[..MERGE_ABOVE_RUNS].to_vec();
+        let other = MemoryConsumer::new("other").register(&pool);
+        other
+            .try_grow(limit - pool.reserved() - (merged - 1))
+            .expect("room for the other consumer");
+        state.merging.store(false, Ordering::Release);
+
+        let live = |wide_live: &[(String, i64)]| -> Vec<String> {
+            wide_live
+                .iter()
+                .chain(&narrow)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        reconcile_files(&state, "s1", &live(&wide));
+        assert_eq!(
+            settled_runs(&state).await,
+            vec![MERGE_ABOVE_RUNS + 1],
+            "the merge of four has no room, and no run has lost a file"
+        );
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), merged);
+        let every: Vec<(String, i64)> = wide.iter().chain(&narrow).cloned().collect();
+        assert_merge_test_rows(&state, &every, &[], "with the merge refused");
+
+        // Three of the wide run's four files leave the table.
+        reconcile_files(&state, "s2", &live(&wide[3..]));
+        assert_eq!(
+            settled_runs(&state).await,
+            vec![MERGE_ABOVE_RUNS - 2],
+            "the wide run was rewritten, and then four runs were merged into one"
+        );
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+        assert_eq!(
+            state.account.snapshot().lookup_index,
+            state.run_bytes(),
+            "the runs' bytes, with nothing left of either reservation"
+        );
+        let kept: Vec<(String, i64)> = wide[3..].iter().chain(&narrow).cloned().collect();
+        assert_merge_test_rows(
+            &state,
+            &kept,
+            &[100, 101, 102],
+            "after the rewrite and the merge",
+        );
+        let view = state.published();
+        assert!(view.covers("g3.vortex") && !view.covers("g0.vortex"));
+    }
+
     async fn write(state: &Arc<LookupIndexState>, batches: &[(&str, u64, RecordBatch)]) {
         use vortex_datafusion::VortexWriteObserver;
         let observer = state.write_observer(false);

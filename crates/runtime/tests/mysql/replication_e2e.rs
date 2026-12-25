@@ -170,7 +170,7 @@ fn make_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.engine.to_string()),
-        mode: engine.mode.clone(),
+        mode: Some(engine.mode.clone()),
         params: (!engine.accel_params.is_empty())
             .then(|| Params::from_string_map(engine.accel_params.clone())),
         refresh_mode: Some(RefreshMode::Changes),

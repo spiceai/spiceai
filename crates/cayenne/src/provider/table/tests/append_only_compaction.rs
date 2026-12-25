@@ -981,14 +981,21 @@ async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
                 let held =
                     table.hold_unpublished(OTHER_SCOPE, super::super::UnpublishedKind::Publish);
                 table.seal_unpublished(OTHER_SCOPE);
-                let visibility = table.visibility_lock_arc();
+                let (write_lock, visibility_lock) =
+                    (table.write_lock_arc(), table.visibility_lock_arc());
+                let visibility = visibility_lock.lock().await;
                 drop(write);
-                // The change publishes under `visibility_lock`, once the pass that
-                // took it lets it go.
-                while visibility.try_lock().is_ok() {
+                // The pass keeps `write_lock` to its end, and stands in line for
+                // `visibility_lock` right after it takes it.
+                loop {
                     tokio::time::sleep(Duration::from_millis(1)).await;
+                    if write_lock.try_lock().is_err() {
+                        break;
+                    }
                 }
-                let _publishing = visibility.lock().await;
+                drop(visibility);
+                // Next in line: the change publishes once the pass lets the lock go.
+                let _publishing = visibility_lock.lock().await;
                 held.release();
             });
             is_locked.await.expect("the hook's task takes the lock");
@@ -1582,7 +1589,7 @@ async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
             let deleted = expire_the_first_timed_file(&racer, &racer_ctx).await;
             assert_eq!(deleted, 50, "precondition: the expired file is deleted");
             assert!(
-                !racer.has_rows_hidden_from_file_statistics(),
+                !racer.has_pending_deletions(),
                 "precondition: the delete unlinked the file rather than hiding its rows"
             );
         })
@@ -1821,12 +1828,11 @@ async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
         .await;
     }
     // The writes' post-write maintenance rebuilds the snapshot manifests under
-    // `compaction_lock`, and a pass that reaches the lock inside that window
-    // declines as `DeclinedLockBusy` before it lists (as in #16128): wait it out.
-    provider
-        .flush_pending_maintenance()
-        .await
-        .expect("the writes' post-write maintenance");
+    // `compaction_lock`, and a rebuild that found the lock held runs again on its
+    // own task once the flush has returned. A pass that reaches the lock inside
+    // either window declines as `DeclinedLockBusy` before it lists (as in
+    // #16128): wait both out.
+    wait_out_maintenance(&provider).await;
     let snapshot_before = provider.get_current_snapshot_id();
     let cfg = provider.context.compaction_picker_config();
     provider
@@ -1851,7 +1857,7 @@ async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
                 .await
                 .expect("retention delete executed");
             assert!(
-                !racer.has_rows_hidden_from_file_statistics(),
+                !racer.has_pending_deletions(),
                 "precondition: the delete unlinked the file rather than hiding its rows"
             );
         })
@@ -3069,6 +3075,10 @@ async fn open_placed_catalog(
 
 impl PlacedTable {
     async fn create(name: &str, vortex_config: VortexConfig) -> Self {
+        Self::with_schema(name, vortex_config, id_value_schema()).await
+    }
+
+    async fn with_schema(name: &str, vortex_config: VortexConfig, schema: SchemaRef) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let catalog = open_placed_catalog(&bucket).await;
         let data_url = format!(
@@ -3084,7 +3094,7 @@ impl PlacedTable {
             })
             .create(CreateTableOptions {
                 table_name: name.to_string(),
-                schema: id_value_schema(),
+                schema,
                 primary_key: Vec::new(),
                 on_conflict: None,
                 base_path: data_url.clone(),
@@ -3138,6 +3148,124 @@ impl PlacedTable {
         .expect("reopen the placed table");
         scan_sorted_ids(&reopened).await
     }
+}
+
+/// Pause a subset rewrite after it has read the oldest file, then expire it.
+/// Queue a flush, scan and late append between the delete's commit and publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_retention_during_a_rewrite_preserves_late_rows_and_retries() {
+    use arrow::array::AsArray;
+    const NAME: &str = "timed_rewrite";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        ),
+    ]));
+    let placed = PlacedTable::with_schema(
+        NAME,
+        VortexConfig {
+            inline_max_rows: 2,
+            compaction_trigger_files: 1_000,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&schema),
+    )
+    .await;
+    let provider = &placed.provider;
+    let rows = |start: i64, times: Vec<i64>| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((start..).take(times.len()))),
+                Arc::new(TimestampNanosecondArray::from(times)),
+            ],
+        )
+        .expect("timestamped rows")
+    };
+    for (start, time) in [(0, 1), (4, 2), (8, 3)] {
+        insert_batch(provider, rows(start, vec![time; 4])).await;
+    }
+    insert_batch(provider, rows(12, vec![1, 2])).await;
+    provider.flush_pending_maintenance().await.expect("settled");
+    let listed = list_current(provider).await;
+    assert_eq!(listed.files.len(), 3);
+    assert_eq!(provider.cached_inlined_row_count(), 2);
+
+    let mut expiry = provider.clone_for_write();
+    expiry.time_retention_filter_builder = Some(
+        crate::TimeRetentionFilterBuilder::try_new("EventTime", u64::MAX, &schema)
+            .expect("retention"),
+    );
+    let (committed, wait) = tokio::sync::oneshot::channel();
+    let (publish, resume) = tokio::sync::oneshot::channel();
+    *provider.test_after_delete_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            committed.send(()).expect("start overlap");
+            resume.await.expect("publish");
+        })
+    }));
+    during_the_next_encode(provider, async move {
+        let ctx = SessionContext::new();
+        let cutoff = datafusion_expr::lit(ScalarValue::TimestampNanosecond(Some(2), None));
+        let plan = expiry
+            .delete_from(
+                &ctx.state(),
+                vec![datafusion_expr::ident("EventTime").lt(cutoff)],
+            )
+            .await
+            .expect("delete plan");
+        let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("delete");
+        assert_eq!(
+            output[0]
+                .column(0)
+                .as_primitive::<arrow::datatypes::UInt64Type>()
+                .value(0),
+            5,
+            "ids 0..4 and inline id 12"
+        );
+    });
+    let overlap = async {
+        wait.await.expect("delete committed");
+        let flush = async {
+            let _guard = provider.write_lock().lock().await;
+            provider.checkpoint_inlined_data().await.expect("flush")
+        };
+        let late = insert_batch(provider, rows(14, vec![1, 2]));
+        let concurrent = async { tokio::join!(biased; flush, scan_sorted_ids(provider), late) };
+        tokio::pin!(concurrent);
+        assert!(futures::poll!(&mut concurrent).is_pending());
+        publish.send(()).expect("release the delete");
+        concurrent.await
+    };
+    let pick = whole_set(&listed.files);
+    let (published, (flushed, seen, ())) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(rewrite_subset(provider, &pick, &listed), overlap)
+    })
+    .await
+    .expect("all operations finish");
+    assert!(!published, "the picked file is no longer in the snapshot");
+    assert_eq!(flushed, 1, "only inline id 13 survived the delete");
+    let expected = live_ids(&[4..12, 13..16]);
+    assert!(
+        seen == (0..14).collect::<Vec<_>>()
+            || seen == live_ids(&[4..12, 13..14])
+            || seen == expected,
+        "scan saw {seen:?}"
+    );
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    let retry = list_current(provider).await;
+    assert!(
+        rewrite_subset(provider, &whole_set(&retry.files), &retry).await,
+        "a fresh pick commits"
+    );
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(placed.ids_after_reopen(NAME).await, expected);
 }
 
 /// Eight placed files of 50 rows, ids `0..400`, with ids `10..20` and `230..240`

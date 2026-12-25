@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use crate::cluster::model_placement::{ModelPlacement, Taken, forwarded_status, held_model};
 use crate::model::try_to_evaluate_model;
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
@@ -200,7 +201,7 @@ impl HostedProvider {
                         format!("the endpoint is limiting requests: {detail}"),
                         RETRIED.to_string(),
                     ),
-                    Some(ApiErrorKind::InvalidRequest) | None => (
+                    Some(ApiErrorKind::InvalidRequest | ApiErrorKind::Unavailable) | None => (
                         format!("the endpoint returned an error: {detail}"),
                         persists,
                     ),
@@ -355,6 +356,7 @@ impl Runtime {
         }
 
         if let Some(app) = app.as_ref() {
+            self.wake_model_placer();
             for model in &app.models {
                 self.status
                     .update_model(&model.name, status::ComponentStatus::Initializing);
@@ -388,17 +390,30 @@ impl Runtime {
         let shutdown = self.status.shutdown_token();
         let attempts = async {
             let mut retry = needs_retry(&self.try_load_model(&m).await);
+            self.report_held_models().await;
             let _ = first_attempt_done.send(());
             let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
             while retry && let Some(delay) = backoff.next_duration() {
                 tokio::time::sleep(delay).await;
                 retry = needs_retry(&self.try_load_model(&m).await);
+                self.report_held_models().await;
             }
         };
         tokio::select! {
             () = attempts => {}
             () = shutdown.cancelled() => {}
         }
+    }
+
+    /// The params of `m` with their secrets, as its loader reads them.
+    pub(crate) async fn model_params(
+        &self,
+        m: &SpicepodModel,
+    ) -> HashMap<String, secrecy::SecretString> {
+        // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
+        // This will require handling secrets with `Value` type.
+        let params = crate::model::provider_params(&m.params);
+        get_params_with_secrets(self.secrets(), &params).await
     }
 
     /// One attempt to load `m`, reported in its status, metrics and logs.
@@ -414,32 +429,38 @@ impl Runtime {
             ],
         );
 
-        tracing::info!(
-            "Loading model [{}] from {}...",
-            m.name,
-            redact::redact_source_credentials(&m.from)
-        );
-
-        // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
-        // This will require handling secrets with `Value` type.
-        let p = m
-            .params
-            .clone()
-            .iter()
-            .map(|(k, v)| {
-                let k = k.clone();
-                match v.as_str() {
-                    Some(s) => (k, s.to_string()),
-                    None => (k, v.to_string()),
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        let params = get_params_with_secrets(self.secrets(), &p).await;
+        let params = self.model_params(m).await;
+        let load = self
+            .cluster_load(m, &params)
+            .await
+            .map_err(|e| Error::FailedToLoadLLM {
+                name: m.name.clone(),
+                source: Box::new(e),
+            });
+        let forwarded = matches!(load, Ok(ClusterLoad::Forwarded));
+        let sends_to_scheduler = forwarded && self.scheduler_executor_registry().is_none();
+        if forwarded {
+            self.llm_runtime_stores
+                .forwarded()
+                .write()
+                .insert(m.name.clone());
+        } else {
+            self.llm_runtime_stores.forwarded().write().remove(&m.name);
+            tracing::info!(
+                "Loading model [{}] from {}...",
+                m.name,
+                redact::redact_source_credentials(&m.from)
+            );
+        }
 
         // A node other than the first of a distributed model never reads the weights: the first
-        // reads them and sends each node its share, so the files need exist only there.
+        // reads them and sends each node its share, so the files need exist only there. Nor does
+        // an executor that sends the model's requests to the scheduler.
         if matches!(source, Some(ModelSource::File))
-            && distributed_node_rank(&params).is_none_or(|rank| rank == 0)
+            && !sends_to_scheduler
+            && self
+                .node_rank(&m.name, &params)
+                .is_none_or(|rank| rank == 0)
         {
             // Verify all referenced local files exist before attempting to load the model and determine its type.
             // Otherwise, we will fail to determine the model type and the error will be confusing.
@@ -454,9 +475,10 @@ impl Runtime {
             }
         }
 
-        let result = match ModelCapabilities::of(m) {
-            Some(capabilities) => self.load_model_handlers(m, &params, capabilities).await,
-            None => Err(Error::FailedToLoadLLM {
+        let result = match (load, ModelCapabilities::of(m)) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Some(capabilities)) => self.load_model_handlers(m, &params, capabilities).await,
+            (Ok(_), None) => Err(Error::FailedToLoadLLM {
                 name: m.name.clone(),
                 source: Box::new(crate::Error::UnableToInitializeLlm {
                     source: Box::new(llms::chat::Error::UnknownModelSource {
@@ -467,7 +489,6 @@ impl Runtime {
         };
         match result {
             Ok(()) => {
-                tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
                 metrics::models::COUNT.add(
                     1,
                     &[
@@ -475,8 +496,25 @@ impl Runtime {
                         KeyValue::new("source", source_str),
                     ],
                 );
-                self.status
-                    .update_model(&model.name, status::ComponentStatus::Ready);
+                if forwarded {
+                    if sends_to_scheduler {
+                        tracing::info!(
+                            "Model [{}] sends its requests to the scheduler, which forwards them to the executor it places the model on.",
+                            m.name
+                        );
+                    } else {
+                        tracing::info!(
+                            "Model [{}] forwards its requests to the executor that the scheduler places it on.",
+                            m.name
+                        );
+                    }
+                    self.status
+                        .update_model(&model.name, self.forwarded_model_status(&m.name));
+                } else {
+                    tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
+                    self.status
+                        .update_model(&model.name, status::ComponentStatus::Ready);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -552,6 +590,14 @@ impl Runtime {
             None => None,
         };
 
+        if let Some(chat) = &chat
+            && let Some(placements) = self.model_placements()
+            && self
+                .model_placement(&m.name)
+                .is_some_and(|placement| placement.is_placed() && placement.rank == 0)
+        {
+            placements.serve(&m.name, chat.without_tools());
+        }
         if let Some(chat) = chat {
             // Read before the model is ready, so the first `/v1/models` that lists it as
             // ready reports its limits too. A hosted model's come from its provider's model
@@ -588,7 +634,7 @@ impl Runtime {
             .insert(m.name.clone(), rate_controller);
         let node_ranks = self.model_node_ranks();
         let mut node_ranks = node_ranks.write().await;
-        match distributed_node_rank(params) {
+        match self.node_rank(&m.name, params) {
             Some(rank) => node_ranks.insert(m.name.clone(), rank),
             None => node_ranks.remove(&m.name),
         };
@@ -605,7 +651,11 @@ impl Runtime {
     async fn remove_model(&self, m: &SpicepodModel) {
         // First, so a request never finds the capabilities without the handlers.
         let model_capabilities = self.model_capabilities();
-        model_capabilities.write().await.remove(&m.name);
+        let was_loaded = model_capabilities.write().await.remove(&m.name).is_some();
+        if let Some(placements) = self.model_placements() {
+            placements.stop_serving(&m.name);
+        }
+        let was_forwarded = self.llm_runtime_stores.forwarded().write().remove(&m.name);
 
         let completion_llms = self.completion_llms();
         let mut llm_map = completion_llms.write().await;
@@ -634,7 +684,15 @@ impl Runtime {
 
         self.model_node_ranks().write().await.remove(&m.name);
 
-        tracing::info!("Model [{}] has been unloaded", m.name);
+        // A model that failed to load was never counted.
+        if !was_loaded {
+            return;
+        }
+        if was_forwarded {
+            tracing::info!("Model [{}] no longer forwards its requests", m.name);
+        } else {
+            tracing::info!("Model [{}] has been unloaded", m.name);
+        }
         let source_str = m.get_source().map_or_default(|s| s.to_string());
         metrics::models::COUNT.add(
             -1,
@@ -643,6 +701,227 @@ impl Runtime {
                 KeyValue::new("source", source_str),
             ],
         );
+    }
+
+    /// How this process loads `m`. A cluster executor loads a model that the scheduler places
+    /// (a local GGUF model) only where the scheduler placed it, and elsewhere sends each request
+    /// for it to the scheduler. A cluster scheduler never loads one: it forwards each request to
+    /// the executor that holds it as rank 0. Every other model loads as on a single process.
+    #[cfg(feature = "models")]
+    async fn cluster_load(
+        &self,
+        m: &SpicepodModel,
+        params: &HashMap<String, SecretString>,
+    ) -> Result<ClusterLoad, llms::chat::Error> {
+        let Some(role) = self.df.cluster_config.effective_role() else {
+            return Ok(ClusterLoad::Local);
+        };
+        let placed = crate::model::placed_on_executors(m, params, &self.secrets()).await?;
+        Ok(cluster_load_of(
+            &role,
+            placed,
+            self.model_placement(&m.name).as_ref(),
+        ))
+    }
+
+    #[cfg(not(feature = "models"))]
+    #[expect(clippy::unused_self, reason = "the same signature as with models")]
+    fn cluster_load(
+        &self,
+        _m: &SpicepodModel,
+        _params: &HashMap<String, SecretString>,
+    ) -> impl Future<Output = Result<ClusterLoad, llms::chat::Error>> {
+        std::future::ready(Ok(ClusterLoad::Local))
+    }
+
+    /// The status of model `name` that this node forwards: on a scheduler, what the executors
+    /// of the ranks of its placement report, and ready on an executor.
+    pub(crate) fn forwarded_model_status(&self, name: &str) -> status::ComponentStatus {
+        // An executor sends each request to the scheduler, which answers one that rank 0
+        // cannot serve yet with why.
+        let Some(registry) = self.scheduler_executor_registry() else {
+            return status::ComponentStatus::Ready;
+        };
+        forwarded_status(name, registry.model_group(name).as_ref(), None)
+    }
+
+    /// Fails model `name`, which this executor serves as rank 0 of a split loaded under
+    /// `generation`, with `message` once the split loses a rank, and reports the loss to every
+    /// scheduler, which places the model again. A loss told by an earlier load of the model is
+    /// ignored.
+    #[cfg(feature = "models")]
+    pub(crate) async fn lost_rank(&self, name: &str, generation: u64, message: String) {
+        let Some(placements) = self.model_placements() else {
+            return;
+        };
+        if !placements.lose(name, generation) {
+            return;
+        }
+        tracing::warn!("{message} The scheduler places it again.");
+        self.status
+            .update_model(name, status::ComponentStatus::error_with_message(message));
+        self.report_held_models().await;
+    }
+
+    /// Reports the models placed on this executor, each with its state, to every scheduler: on
+    /// each change of a placement or of a load. A process that is no cluster executor reports
+    /// nothing.
+    pub(crate) async fn report_held_models(&self) {
+        let (Some(placements), Some(broadcaster)) = (
+            self.model_placements(),
+            self.executor_outbound_broadcaster(),
+        ) else {
+            return;
+        };
+        let _reporting = placements.reporting().await;
+        let models = self.held_models(placements).await;
+        broadcaster
+            .announce_held_models(runtime_proto::HeldModels {
+                version: placements.next_held_version(),
+                models,
+            })
+            .await;
+    }
+
+    /// What this executor reports of each model in `placements`, its own placements.
+    pub(crate) async fn held_models(
+        &self,
+        placements: &crate::cluster::model_placement::ModelPlacements,
+    ) -> Vec<runtime_proto::HeldModel> {
+        let mut models = Vec::new();
+        for (name, placement) in placements.placed() {
+            let status = self.placement_status(&name);
+            let limits = placements.served_limits(&name).await;
+            models.push(held_model(
+                &name,
+                &placement,
+                status.as_ref(),
+                limits,
+                placements.is_lost(&name),
+            ));
+        }
+        models
+    }
+
+    /// The status this executor reports for its placement of model `name`: none, which reads
+    /// as loading, while it still sends the model's requests to the scheduler, since it has not
+    /// loaded the placement yet. Otherwise the model's status.
+    fn placement_status(&self, name: &str) -> Option<status::ComponentStatus> {
+        if self.forwards_model(name) {
+            None
+        } else {
+            self.status.get_model_status(name)
+        }
+    }
+
+    /// This node's rank in model `name` when it is split across several nodes, or `None` when it
+    /// runs on one. In cluster mode the scheduler's placement gives the rank, and otherwise the
+    /// model's params do.
+    fn node_rank(&self, name: &str, params: &HashMap<String, SecretString>) -> Option<usize> {
+        if self.df.cluster_config.effective_role().is_some() {
+            return self
+                .model_placement(name)
+                .filter(|placement| placement.world_size() > 1)
+                .map(|placement| placement.rank);
+        }
+        distributed_node_rank(params)
+    }
+
+    /// Takes the scheduler's placement of a model on this executor, and reloads the model when
+    /// the placement moves it. A placement that arrives before the app loads is kept, and the
+    /// model's first load reads it.
+    pub(crate) async fn place_model(self: &Arc<Self>, message: runtime_proto::PlaceModel) {
+        let Some(placements) = self.model_placements() else {
+            tracing::warn!(
+                "A scheduler placed model '{}' on this process, which is not a cluster executor.",
+                message.model
+            );
+            return;
+        };
+        let (name, placement) = match ModelPlacement::from_message(message) {
+            Ok(taken) => taken,
+            Err(message) => {
+                tracing::warn!("{message}");
+                return;
+            }
+        };
+        let (rank, world) = (placement.rank, placement.world_size());
+        let was_alone = placements
+            .get(&name)
+            .is_some_and(|before| before.world_size() == 1);
+        match placements.take(&name, placement) {
+            Taken::Stale => return,
+            // A split that lost a rank loads again, on the same executors too.
+            Taken::Unchanged if !placements.is_lost(&name) => {
+                self.report_held_models().await;
+                return;
+            }
+            Taken::Unchanged | Taken::Changed => placements.reload(&name),
+        }
+        self.report_held_models().await;
+        // A model alone on this executor, before and now, loads the same way: nothing to reload.
+        if was_alone && world == 1 {
+            return;
+        }
+        let model = self
+            .app
+            .read()
+            .await
+            .as_ref()
+            .and_then(|app| app.models.iter().find(|m| m.name == name).cloned());
+        let Some(model) = model else {
+            tracing::debug!("Placed model '{name}' before the app that names it loaded.");
+            return;
+        };
+        if world == 0 {
+            tracing::info!(
+                "Unloading model '{name}', which the scheduler no longer places on this executor."
+            );
+        } else {
+            tracing::info!(
+                "Loading model '{name}' as rank {rank} of {world}, where the scheduler placed it."
+            );
+        }
+        // A load can take minutes: the control stream that brought the placement keeps serving.
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            rt.update_model(&model).await;
+            rt.report_gpus().await;
+        });
+    }
+
+    /// Lists this executor's GPUs again for a scheduler's `ListGpus` `request`, which it sends
+    /// once every rank of a placement here loaded, and reports them to every scheduler.
+    pub(crate) fn list_gpus(self: &Arc<Self>, request: u64) {
+        let Some(placements) = self.model_placements() else {
+            return;
+        };
+        placements.list_requested(request);
+        // Listing the GPUs starts the inference engine's backend, which can block: the control
+        // stream that brought the request keeps serving.
+        let rt = Arc::clone(self);
+        tokio::spawn(async move { rt.report_gpus().await });
+    }
+
+    /// Reports this executor's GPUs to every scheduler, listed now, so the schedulers place by
+    /// the memory its models take: once it starts, after a placement loads or unloads, and for a
+    /// `ListGpus`.
+    pub(crate) async fn report_gpus(&self) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
+        let placements = self.model_placements();
+        let _listing = match placements.as_ref() {
+            Some(placements) => Some(placements.listing().await),
+            None => None,
+        };
+        // Read first: the GPUs listed after it hold what each request up to it was sent for.
+        let listed_for = placements
+            .as_ref()
+            .map_or(0, |placements| placements.listed_for());
+        broadcaster
+            .announce_gpu_inventory(crate::cluster::local_gpu_inventory(listed_for).await)
+            .await;
     }
 
     async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {
@@ -684,6 +963,7 @@ impl Runtime {
                 self.remove_model(model).await;
             }
         }
+        self.wake_model_placer();
         loaded
     }
 
@@ -730,6 +1010,42 @@ impl Runtime {
                 );
                 self.update_model(model).await;
             }
+        }
+    }
+}
+
+/// How a process loads a model (see `Runtime::cluster_load`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "models"),
+    expect(dead_code, reason = "without models, every model loads locally")
+)]
+enum ClusterLoad {
+    /// It loads the model's weights.
+    Local,
+    /// It loads no weights and forwards each request: a cluster scheduler to the executor that
+    /// holds the model as rank 0, and an executor the scheduler has not placed the model on, or
+    /// took it off, to the scheduler.
+    Forwarded,
+}
+
+/// How a cluster node in `role` loads a model, by whether the scheduler `placed` models of its
+/// kind on the executors and, on an executor, by its `placement` there.
+#[cfg(feature = "models")]
+fn cluster_load_of(
+    role: &crate::config::ClusterRole,
+    placed: bool,
+    placement: Option<&ModelPlacement>,
+) -> ClusterLoad {
+    match role {
+        _ if !placed => ClusterLoad::Local,
+        crate::config::ClusterRole::Executor
+            if crate::cluster::model_placement::loads_here(placement) =>
+        {
+            ClusterLoad::Local
+        }
+        crate::config::ClusterRole::Scheduler | crate::config::ClusterRole::Executor => {
+            ClusterLoad::Forwarded
         }
     }
 }
@@ -1015,6 +1331,12 @@ mod hosted_load_failure_tests {
             ),
             (
                 &SPICEAI,
+                refused("Model is loading", Some("service_unavailable"), None),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: service_unavailable: Model is loading Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): the endpoint returned an error: service_unavailable: Model is loading. Spice retries the load until the endpoint accepts it. If the error persists, check the endpoint and the model's `params`. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &SPICEAI,
                 refused("Rate limit reached", Some("rate_limit_error"), None),
                 "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: rate_limit_error: Rate limit reached Verify the model configuration.",
                 "Failed to load model 'm' (spiceai): the endpoint is limiting requests: rate_limit_error: Rate limit reached. Spice retries the load until the endpoint accepts it. See: https://spiceai.org/docs/components/models/spiceai",
@@ -1215,6 +1537,63 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+
+    /// An executor placed as rank 0 of a model it sends to the scheduler reports the placement
+    /// as loading until the model loads there, though the model it forwards is ready: the
+    /// scheduler would otherwise send requests to a rank 0 without the weights.
+    #[tokio::test]
+    async fn a_placement_reads_as_loading_while_the_executor_still_forwards_the_model() {
+        let rt = crate::Runtime::builder().build().await;
+        rt.status
+            .update_model("qwen", status::ComponentStatus::Ready);
+        rt.llm_runtime_stores
+            .forwarded()
+            .write()
+            .insert("qwen".to_string());
+        assert!(rt.placement_status("qwen").is_none());
+
+        rt.llm_runtime_stores.forwarded().write().remove("qwen");
+        assert!(matches!(
+            rt.placement_status("qwen"),
+            Some(status::ComponentStatus::Ready)
+        ));
+    }
+
+    #[test]
+    fn a_placed_model_loads_only_on_the_executor_the_scheduler_placed_it_on() {
+        use crate::config::ClusterRole::{Executor, Scheduler};
+        let placement = |ranks: &[&str]| ModelPlacement {
+            rank: 0,
+            ranks: ranks.iter().map(ToString::to_string).collect(),
+            sequence: 1,
+        };
+        assert_eq!(
+            cluster_load_of(&Executor, true, None),
+            ClusterLoad::Forwarded,
+            "an executor does not load a model the scheduler has not placed: it sends its requests to the scheduler"
+        );
+        assert_eq!(
+            cluster_load_of(&Executor, true, Some(&placement(&[]))),
+            ClusterLoad::Forwarded,
+            "nor one the scheduler took off it"
+        );
+        assert_eq!(
+            cluster_load_of(&Executor, true, Some(&placement(&["10.0.0.1"]))),
+            ClusterLoad::Local
+        );
+        assert_eq!(
+            cluster_load_of(&Scheduler, true, Some(&placement(&["10.0.0.1"]))),
+            ClusterLoad::Forwarded,
+            "the scheduler never loads a placed model's weights"
+        );
+        for role in [Executor, Scheduler] {
+            assert_eq!(
+                cluster_load_of(&role, false, None),
+                ClusterLoad::Local,
+                "a hosted model loads on every node, as before"
+            );
+        }
+    }
 
     /// An `OpenAI` provider that refuses every request, as an account without credits
     /// does, until `accepting` is set. A request is answered only once it takes a permit

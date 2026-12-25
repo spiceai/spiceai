@@ -213,7 +213,7 @@ async fn initialize_runtime_with_mode(
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode,
+        mode: Some(mode),
         params: Some(Params::from_string_map(
             vec![("cayenne_file_path".to_string(), cayenne_dir.to_string())]
                 .into_iter()
@@ -435,7 +435,7 @@ async fn init_csv_runtime_with(
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode,
+        mode: Some(mode),
         refresh_mode,
         params: Some(Params::from_string_map(accel_params)),
         ..Acceleration::default()
@@ -714,7 +714,7 @@ async fn init_widen_pg_runtime(
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         params: Some(Params::from_string_map(accel_params)),
         ..Acceleration::default()
     });

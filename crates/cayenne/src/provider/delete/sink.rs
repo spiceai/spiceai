@@ -56,6 +56,7 @@ use super::super::deletion_strategy::{
 use super::super::memory_account::CayenneMemoryAccount;
 use super::super::on_conflict::{PkDeletionSnapshot, pk_deletion_snapshot_for_strategy};
 use super::super::pk_validation::null_primary_key_message;
+use super::super::table::DeletionRequestSource;
 use super::super::utils::{bytes_key, convert_to_u64_box, i64_key};
 use super::filter_exec::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use super::vector_io::DeletionVectorWriteResult;
@@ -610,10 +611,10 @@ pub(crate) struct DeleteScanTable {
 }
 
 /// The snapshot a [`DeleteScanTable`] reads the committed files of, with the
-/// path each file has in the snapshot's manifest, by the file's location.
+/// manifest path and physical row count of each file by its location.
 pub(crate) struct CommittedManifest {
     pub(crate) snapshot_id: String,
-    pub(crate) paths: HashMap<String, String>,
+    pub(crate) files: HashMap<String, (String, i64)>,
 }
 
 impl DeleteScanTable {
@@ -632,9 +633,8 @@ impl DeleteScanTable {
     /// the table's own directory in a flat table, the snapshot's folder
     /// otherwise.
     ///
-    /// A partitioned table keeps the listing, as its scans do: the committed
-    /// state does not record partition values, which the listing derives from
-    /// each path.
+    /// Directory partitions keep their listing. File tags follow the committed
+    /// files in the manifest, together with their recorded footer statistics.
     ///
     /// `manifest_paths` keeps each file's manifest path for a delete that may
     /// take files out of the snapshot ([`Self::committed_manifest`]).
@@ -644,6 +644,7 @@ impl DeleteScanTable {
         catalog: &dyn MetadataCatalog,
         table_id: &str,
         manifest_paths: bool,
+        check_file_etags: bool,
     ) -> datafusion_common::Result<Self> {
         if !listing.options().table_partition_cols.is_empty() {
             return Ok(Self::listed(listing));
@@ -666,7 +667,7 @@ impl DeleteScanTable {
         let committed_manifest = manifest_paths.then(|| {
             Arc::new(CommittedManifest {
                 snapshot_id: snapshot_id.to_string(),
-                paths: manifest
+                files: manifest
                     .iter()
                     .map(|file| {
                         (
@@ -675,14 +676,16 @@ impl DeleteScanTable {
                                 &file.file_path,
                             )
                             .to_string(),
-                            file.file_path.clone(),
+                            (file.file_path.clone(), file.row_count),
                         )
                     })
                     .collect(),
             })
         });
         let files = super::super::table::CayenneTableProvider::manifest_files_as_partitioned_files(
-            prefix, manifest,
+            prefix,
+            manifest,
+            check_file_etags,
         );
         Ok(Self {
             listing,
@@ -728,6 +731,11 @@ impl DeleteScanTable {
             .file_groups
             .into_iter()
             .flat_map(FileGroup::into_inner)
+            .map(|mut file| {
+                // A directory listing supplies no committed version to check.
+                file.object_meta.e_tag = None;
+                file
+            })
             .collect())
     }
 
@@ -944,17 +952,9 @@ pub struct CayenneDeletionSink {
     /// rather than serving the pre-delete view. `None` on internal persist-only
     /// helpers that are not a user-visible delete.
     scan_input_version: Option<Arc<AtomicU64>>,
-    /// Whether this sink must return a VERIFIED deleted-row count — i.e. it backs
-    /// a user-visible `DELETE`, where the count is surfaced to the SQL client as
-    /// "rows affected". When false (the CDC/internal default), the `pk IN (...)`
-    /// fast path may persist deletions WITHOUT a scan and return 0. That 0 is a
-    /// deliberate non-authoritative placeholder, not an upper bound — the filter's
-    /// extracted PK key set is the upper bound on deletions, and computing the
-    /// exact figure would need the scan this path skips (see
-    /// [`Self::delete_filtered_rows_from_tables`]). When true, the fast path is
-    /// bypassed so the scan-based path returns an exact count of the live rows
-    /// actually removed.
-    count_exact: bool,
+    /// SQL needs an exact count. Only CDC can skip counting deleted keys,
+    /// and only a periodic time cutoff can leave a partial partition intact.
+    source: DeletionRequestSource,
     /// The owning table's `listing_fence` and `scan_state_lock`, taken in that order —
     /// the pairing `scan` uses — to capture the main listing together with the deletion
     /// index it is judged by (see [`DeleteScanSource::tombstones_at_capture`]). `None` on
@@ -1033,7 +1033,7 @@ impl CayenneDeletionSink {
             write_lock,
             publication_outcome_unknown: None,
             seq_allocator,
-            count_exact: false,
+            source: DeletionRequestSource::Cdc,
             scan_input_version: None,
             capture_locks: None,
             owner: None,
@@ -1151,6 +1151,9 @@ impl CayenneDeletionSink {
                 &self.table_metadata.table_id,
                 self.pk_deletion_strategy.is_position_based()
                     && self.catalog.keeps_retirement_record(),
+                self.owner
+                    .as_ref()
+                    .is_some_and(|table| table.check_file_etags),
             )
             .await?
         } else {
@@ -1172,15 +1175,8 @@ impl CayenneDeletionSink {
         self
     }
 
-    /// Set whether this sink must return an exact, verified deleted-row count.
-    ///
-    /// `true` (a user-visible `DELETE`, where "rows affected" is shown to the
-    /// client) bypasses the count-skipping `pk IN (...)` fast path so the
-    /// scan-based path counts only the live rows actually removed. `false` (the
-    /// default) keeps the fast path for CDC/internal callers that do not surface
-    /// the count. See [`Self::count_exact`].
-    pub(crate) fn with_exact_count(mut self, exact: bool) -> Self {
-        self.count_exact = exact;
+    pub(crate) fn with_request_source(mut self, source: DeletionRequestSource) -> Self {
+        self.source = source;
         self
     }
 
@@ -1396,11 +1392,11 @@ impl CayenneDeletionSink {
         // It therefore returns 0. CDC/internal callers don't surface the count
         // and take this fast path.
         //
-        // A user-visible `DELETE` (`count_exact`) surfaces "rows affected" to the
+        // A user-visible `DELETE` surfaces "rows affected" to the
         // client, so it must NOT take the fast path: it falls through to the
         // scan-based path below, which extracts PKs from the LIVE rows the scan
         // matched and thus counts only rows actually removed.
-        if !self.count_exact {
+        if self.source == DeletionRequestSource::Cdc {
             match self.try_extract_pks_from_filters(&coerced_filters) {
                 Some(ExtractedPkDeletes::Int64(pk_values)) => {
                     tracing::debug!(

@@ -3,11 +3,11 @@ duration: 20s
 description: >
   With the Iceberg table's S3 endpoint down, Spice serves the existing Cayenne
   data and retries the connection. A federated dataset and a catalog that start
-  while S3 is down also retry, and every one of them serves the source's rows,
-  new ones included, once S3 comes back. A catalog with one table whose
-  metadata files are gone also registers at startup: the runtime becomes
-  ready, the other table answers, and the broken table is left out with a
-  warning that names it and its cause.
+  while S3 is down also retry, are reported as failed while they do, and serve
+  the source's rows, new ones included, once S3 comes back. A catalog with one
+  table whose metadata files are gone also registers at startup: the runtime
+  becomes ready, the other table answers, and the broken table is left out with
+  a warning that names it and its cause.
 
 sources:
   ice: { kind: iceberg }
@@ -110,6 +110,9 @@ steps:
       status: Error
       message-contains: Failed to connect to the S3 endpoint
     eventually: 15s
+  # A catalog that keeps retrying is reported as failed (3 is Error), not as still initializing.
+  - wait-metric: { name: catalog_load_state, labels: { catalog: ice }, above: 2, timeout: 15s }
+  - wait-metric: { name: catalog_load_errors, above: 0, timeout: 15s }
 
   - start-source: ice
   - source-exec: { ice: "INSERT INTO orders VALUES (3, 'after recovery')" }
@@ -123,3 +126,5 @@ steps:
   - query: 'SELECT * FROM ice.${sources.ice.namespace}.orders'
     oracle-sql: SELECT * FROM orders
     eventually: 60s
+  # Loading clears the failure (1 is Ready).
+  - wait-metric: { name: catalog_load_state, labels: { catalog: ice }, below: 2, timeout: 15s }

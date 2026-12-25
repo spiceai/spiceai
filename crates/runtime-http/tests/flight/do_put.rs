@@ -480,7 +480,7 @@ fn read_write_sink_dataset(name: &str, dir: &Path) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         params: Some(Params::from_string_map(HashMap::from([
             (
                 "cayenne_file_path".to_string(),

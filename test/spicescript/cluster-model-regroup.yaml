@@ -1,0 +1,99 @@
+name: cluster-model-regroup
+duration: 180s
+tags: [long]
+description: >
+  The executor that runs a model is killed while it streams an answer. The
+  model goes not ready on the scheduler, which says so in /v1/models and to a
+  chat request. The killed executor then starts again under its id, as a
+  restarted pod does, and a spare joins. The scheduler places the model again on
+  one of them, counts the regroup, and the model answers again. The executors
+  have no GPU, so the model runs on one executor's CPU.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-model-regroup
+  models:
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3
+      params:
+        openai_reasoning_effort: none
+        openai_temperature: 0
+
+defaults:
+  # The spare starts only at `add-executor`, so the model goes to executor 0.
+  # `add-executor` also starts executor 0 again once it is killed.
+  cluster: { executors: 1, spare: 1 }
+
+steps:
+  - start: { ready-timeout: 600s }
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/id, equals: qwen3 }
+        - { pointer: /data/0/status, equals: Ready }
+        - { pointer: /data/0/placement/ranks/0/rank, equals: 0 }
+        - { pointer: /data/0/placement/ranks/0/executor, matches: '-executor-0$' }
+        - { pointer: /data/0/placement/ranks/0/status, equals: ready }
+        - { pointer: /data/0/placement/ranks/1, exists: false }
+  - wait-metric: { name: model_ranks, labels: { model: qwen3, status: ready }, above: 0, timeout: 30s }
+  - mark-metrics: before
+
+  # A long answer, streamed, that executor 0 is still writing when it is killed.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "stream": true, "temperature": 0, "reasoning_effort": "none", "max_tokens": 2000, "messages": [{"role": "user", "content": "Count from 1 to 1000, one number per line."}]}'
+      background: counting
+    expect:
+      status: 200
+      body-lacks: 'data: \[DONE\]'
+  - sleep: 2s
+  - kill-executor: 0
+  - stop-background: counting
+
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/id, equals: qwen3 }
+        - { pointer: /data/0/status, equals: Initializing }
+        - { pointer: /data/0/placement, exists: false }
+    eventually: 30s
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "temperature": 0, "reasoning_effort": "none", "max_tokens": 16, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}]}'
+    expect:
+      status: 503
+      body-contains: "Model 'qwen3' is not loaded on any executor yet. Retry once it is ready."
+
+  - add-executor: {}
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/status, equals: Ready }
+        - { pointer: /data/0/placement/ranks/0/executor, matches: '-executor-[01]$' }
+        - { pointer: /data/0/placement/ranks/0/status, equals: ready }
+    eventually: 300s
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "temperature": 0, "reasoning_effort": "none", "max_tokens": 16, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '144' }
+  # Whether the placer sees executor 0 restarted, or first sees it gone, depends
+  # on the order its new run and the spare register in, so either reason counts.
+  - wait-metric: { name: model_regroups, labels: { model: qwen3 }, increased-by: 1, since: before, timeout: 30s }
+  - assert-log:
+      contains:
+        - "WARN .*Placing model 'qwen3' again, because an executor it was placed on (left|restarted)\\."
+      lacks:
+        - "Loading model \\[qwen3\\]"

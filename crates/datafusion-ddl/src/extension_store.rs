@@ -176,7 +176,7 @@ pub fn parse_acceleration_options(options: &[(String, String)]) -> DFResult<Acce
                 accel.engine = Some(value.clone());
             }
             "mode" => {
-                accel.mode = parse_mode(value)?;
+                accel.mode = Some(parse_mode(value)?);
             }
             "refresh_mode" => {
                 accel.refresh_mode = Some(parse_refresh_mode(value)?);

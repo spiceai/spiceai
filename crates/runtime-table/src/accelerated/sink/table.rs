@@ -16,7 +16,7 @@ limitations under the License.
 
 use std::{pin::Pin, sync::Arc};
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use arrow_tools::{
     schema_evolution::is_widening_cast,
     type_rewrite::{TypeRewriteRules, normalize_for_comparison, rewrite_data_type},
@@ -93,17 +93,25 @@ fn narrowing_schema_cast_changes(
     let target = normalize_for_comparison(target_schema);
 
     let mut changes = SchemaCastChanges::default();
-    for input_field in input.fields() {
+    // The normalization keeps the fields one to one and in order, so a field's own type,
+    // as the schema declares it, is at the same position.
+    for (declared_input, input_field) in input_schema.fields().iter().zip(input.fields()) {
         // `Fields::find` rather than `Schema::field_with_name`: the miss is an ordinary
         // outcome here (a dropped column), and `field_with_name` builds a `Vec` of every
         // field name plus a formatted error to report it.
-        let Some((_, target_field)) = target.fields().find(input_field.name()) else {
+        let Some((target_index, target_field)) = target.fields().find(input_field.name()) else {
             changes.dropped.push(input_field.name().clone());
             continue;
         };
         let from = input_field.data_type();
         let to = target_field.data_type();
-        if from == to || is_widening_cast(from, to) {
+        if from == to
+            || is_widening_cast(from, to)
+            || is_expanded_view(
+                declared_input.data_type(),
+                target_schema.field(target_index).data_type(),
+            )
+        {
             continue;
         }
         let description = format!("{}: {from} -> {to}", input_field.name());
@@ -116,6 +124,19 @@ fn narrowing_schema_cast_changes(
         }
     }
     changes
+}
+
+/// Whether `input` is the type a query's output gives a column stored as `stored`:
+/// `DataFusion` expands a view column to the large type of its family there
+/// (`optimizer.expand_views_at_output`), and only a column that is itself a view, not one
+/// nested in a list or a struct or behind a dictionary. A load reads its source through a
+/// query, so the rows of a view column arrive as that large type, and the write stores
+/// them in the view column again, each value as it is: a value read from a view fits one.
+fn is_expanded_view(input: &DataType, stored: &DataType) -> bool {
+    matches!(
+        (input, stored),
+        (DataType::LargeUtf8, DataType::Utf8View) | (DataType::LargeBinary, DataType::BinaryView)
+    )
 }
 
 /// Plan-level check (once per insert, not per batch) for silent narrowing through
@@ -238,7 +259,7 @@ impl TableSink {
         &self,
         record_batch_stream: Pin<Box<dyn RecordBatchStream + Send>>,
         overwrite: InsertOp,
-        write: &super::RefreshWrite,
+        state: &datafusion::execution::SessionState,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
         let start = std::time::Instant::now();
         tracing::debug!(
@@ -246,8 +267,6 @@ impl TableSink {
             overwrite
         );
 
-        let ctx = util::session_state::session_context();
-        let state = write.state(&ctx.state());
         let target_schema = self.table_provider.schema();
         warn_on_narrowing_schema_cast(
             &self.dataset_name,
@@ -264,7 +283,7 @@ impl TableSink {
         let plan_start = std::time::Instant::now();
         let insertion_plan = match self
             .table_provider
-            .insert_into(&state, cast_plan, overwrite)
+            .insert_into(state, cast_plan, overwrite)
             .await
         {
             Ok(plan) => {
@@ -365,14 +384,13 @@ impl TableSink {
             .map(Arc::clone)
             .collect();
 
-        finalize_indexes(
+        let finalized = finalize_indexes(
             "TableSink",
             provider_indexes_after
                 .iter()
                 .chain(self.sink_indexes.iter()),
         )
-        .await
-        .map_err(retry_from_df_error)?;
+        .await;
 
         super::prepare_tables_for_reads(&providers_after_write).await;
 
@@ -381,7 +399,7 @@ impl TableSink {
             start.elapsed().as_secs_f64(),
             collect_start.elapsed().as_secs_f64()
         );
-        Ok(())
+        finalized.map_err(|error| super::after_commit(retry_from_df_error(error), overwrite))
     }
 }
 
@@ -477,9 +495,13 @@ mod tests {
             ("overwrite", InsertOp::Overwrite, vec![1, 2, 3]),
             ("append", InsertOp::Append, vec![4, 5]),
         ] {
-            sink.insert_into(stream(ids), op, &super::super::RefreshWrite::default())
-                .await
-                .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
+            sink.insert_into(
+                stream(ids),
+                op,
+                &util::session_state::session_context().state(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
             assert!(
                 table.scan_view_is_prepared(),
                 "a completed {write} must leave the table's scan view and listing built"
@@ -645,7 +667,7 @@ mod tests {
             sink.insert_into(
                 table.rows(&rows),
                 op,
-                &super::super::RefreshWrite::default(),
+                &util::session_state::session_context().state(),
             )
             .await
             .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
@@ -662,7 +684,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronized_refresh_write_prepares_every_partition_of_a_layered_cayenne_table() {
         let table = LayeredPartitionedCayenne::new().await;
-        let sink = super::super::multi::MultiSink::new(Arc::clone(&table.layered), vec![]);
+        let copy = LayeredPartitionedCayenne::new().await;
+        let (owner, _, _) = crate::accelerated::drain_tests::table().await;
+        let mut sink =
+            super::super::AccelerationSink::new(Arc::clone(&table.layered), "parent".into());
+        sink.add_synchronized_table(
+            crate::accelerated::synchronized_table::SynchronizedTable::from(
+                &owner,
+                Arc::clone(&copy.layered),
+                datafusion::common::TableReference::bare("copy"),
+            ),
+        );
 
         for (write, op, rows, partitions) in [
             (
@@ -680,6 +712,11 @@ mod tests {
             )
             .await
             .unwrap_or_else(|error| panic!("{write} failed: {error:?}"));
+            assert_eq!(
+                copy.partitions_prepared().await,
+                vec![true; partitions],
+                "copy after {write}"
+            );
             assert_eq!(
                 table.partitions_prepared().await,
                 vec![true; partitions],
@@ -757,21 +794,20 @@ mod tests {
                         futures::stream::iter([Ok(batch(vec![100]))]),
                     )),
                     InsertOp::Append,
-                    &super::super::RefreshWrite::default(),
+                    &util::session_state::session_context().state(),
                 )
                 .await
                 .expect("seed");
             tables.push(table);
         }
         let (parent, _, _) = crate::accelerated::drain_tests::table().await;
-        let sink = super::super::multi::MultiSink::new(
-            Arc::clone(&tables[0]),
-            vec![SynchronizedTable::from(
-                &parent,
-                Arc::clone(&tables[1]),
-                datafusion::common::TableReference::bare("events_copy"),
-            )],
-        );
+        let mut sink =
+            super::super::AccelerationSink::new(Arc::clone(&tables[0]), "events".to_string());
+        sink.add_synchronized_table(SynchronizedTable::from(
+            &parent,
+            Arc::clone(&tables[1]),
+            datafusion::common::TableReference::bare("events_copy"),
+        ));
 
         let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
         source.send(Ok(batch(vec![1, 2]))).expect("source open");
@@ -803,9 +839,10 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                RetryError::Permanent(crate::accelerated::Error::FailedToRefreshDataset {
-                    source: DataFusionError::Execution(message),
-                }) if message == "source connection closed"
+                RetryError::Transient {
+                    err: crate::accelerated::Error::UnableToGetDataFromConnector { source },
+                    ..
+                } if source.to_string().contains("source connection closed")
             ),
             "unexpected refresh error: {error:?}"
         );
@@ -862,6 +899,75 @@ mod tests {
 
         let changes = narrowing_schema_cast_changes(&input, &target, &[]);
         assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    /// A load reads its source through a query, whose output gives a view column as the
+    /// large type of its family; writing that back into the view column narrows nothing.
+    /// Only that pair is exempt: the other way, another family, a view inside a list, and
+    /// a dictionary on either side are not what a query's output makes of a view, and are
+    /// reported as before.
+    #[test]
+    fn narrowing_cast_ignores_a_view_column_given_as_its_large_type() {
+        let list = |element: DataType| DataType::List(Arc::new(Field::new("item", element, true)));
+        let input = schema(vec![
+            Field::new("text", DataType::LargeUtf8, true),
+            Field::new("bytes", DataType::LargeBinary, true),
+            Field::new("small_text", DataType::Utf8, true),
+            Field::new("small_bytes", DataType::Binary, true),
+        ]);
+        let target = schema(vec![
+            Field::new("text", DataType::Utf8View, true),
+            Field::new("bytes", DataType::BinaryView, true),
+            Field::new("small_text", DataType::Utf8View, true),
+            Field::new("small_bytes", DataType::BinaryView, true),
+        ]);
+
+        let changes = narrowing_schema_cast_changes(&input, &target, &[]);
+        assert_eq!(changes.narrowed, [] as [String; 0]);
+        assert_eq!(changes.dropped, [] as [String; 0]);
+        assert_eq!(changes.engine_normalized, [] as [String; 0]);
+
+        let input = schema(vec![
+            Field::new("to_small", DataType::Utf8View, true),
+            Field::new("to_bytes", DataType::LargeUtf8, true),
+            Field::new("to_text", DataType::LargeBinary, true),
+            Field::new("to_large", DataType::Utf8View, true),
+            Field::new("listed", list(DataType::LargeUtf8), true),
+            Field::new(
+                "keyed",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::LargeUtf8)),
+                true,
+            ),
+            Field::new("to_keyed", DataType::LargeUtf8, true),
+        ]);
+        let target = schema(vec![
+            Field::new("to_small", DataType::Utf8, true),
+            Field::new("to_bytes", DataType::BinaryView, true),
+            Field::new("to_text", DataType::Utf8View, true),
+            Field::new("to_large", DataType::LargeUtf8, true),
+            Field::new("listed", list(DataType::Utf8View), true),
+            Field::new("keyed", DataType::Utf8View, true),
+            Field::new(
+                "to_keyed",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+                true,
+            ),
+        ]);
+        let changes = narrowing_schema_cast_changes(&input, &target, &[]);
+        assert_eq!(
+            changes.narrowed,
+            [
+                "to_small: Utf8View -> Utf8".to_string(),
+                "to_bytes: LargeUtf8 -> BinaryView".to_string(),
+                "to_text: LargeBinary -> Utf8View".to_string(),
+                "to_large: Utf8View -> LargeUtf8".to_string(),
+                "listed: List(LargeUtf8) -> List(Utf8View)".to_string(),
+                "keyed: LargeUtf8 -> Utf8View".to_string(),
+                "to_keyed: LargeUtf8 -> Utf8View".to_string(),
+            ]
+        );
+        assert_eq!(changes.dropped, [] as [String; 0]);
+        assert_eq!(changes.engine_normalized, [] as [String; 0]);
     }
 
     /// Regression test for #13549, insert-plan leg. The Arrow map layout forbids a nullable

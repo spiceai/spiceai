@@ -560,6 +560,9 @@
           "description": "Turns adaptive tuning on or off for the whole runtime. `disabled` (default) derives\nCayenne's knobs statically; `enabled` also runs its closed-loop controller.",
           "$ref": "#/$defs/AdaptiveTuning"
         },
+        "zero_data_retention": {
+          "$ref": "#/$defs/ZeroDataRetention"
+        },
         "task_history": {
           "$ref": "#/$defs/TaskHistory"
         },
@@ -1218,6 +1221,14 @@
           "type": "string",
           "const": "enabled"
         }
+      ]
+    },
+    "ZeroDataRetention": {
+      "description": "Whether to prevent the runtime from keeping request content after a response ends.\n\n`disabled` (the default) keeps what task history, traces, logs and caches are\nconfigured to keep. `enabled` keeps no prompts, completions, embedding inputs, tool\narguments or results, search queries, or SQL text: task history and traces keep\nmetadata only, logs stop at INFO, the search and embeddings caches are off, and\na setting that would keep content fails the Spicepod load.\n\nOnly the exact values `disabled` and `enabled` are accepted.",
+      "type": "string",
+      "enum": [
+        "disabled",
+        "enabled"
       ]
     },
     "TaskHistory": {
@@ -5374,7 +5385,7 @@
           "default": "3"
         },
         "backoff_method": {
-          "description": "Backoff strategy between schema-inference sampling retries.",
+          "description": "Backoff strategy between retries of a request.",
           "type": "string",
           "default": "exponential",
           "enum": [
@@ -10391,6 +10402,10 @@
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
           "type": "string"
         },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
+          "type": "string"
+        },
         "system_prompt": {
           "description": "An additional system prompt used for all chat completions to this model.",
           "type": "string"
@@ -10646,6 +10661,10 @@
         },
         "tool_embedding_model": {
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
+          "type": "string"
+        },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
           "type": "string"
         },
         "system_prompt": {
@@ -11007,6 +11026,10 @@
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
           "type": "string"
         },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
+          "type": "string"
+        },
         "system_prompt": {
           "description": "An additional system prompt used for all chat completions to this model.",
           "type": "string"
@@ -11356,6 +11379,10 @@
         },
         "tool_embedding_model": {
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
+          "type": "string"
+        },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
           "type": "string"
         },
         "system_prompt": {
@@ -11713,6 +11740,10 @@
         },
         "tool_embedding_model": {
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
+          "type": "string"
+        },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
           "type": "string"
         },
         "system_prompt": {
@@ -12083,6 +12114,10 @@
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
           "type": "string"
         },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
+          "type": "string"
+        },
         "system_prompt": {
           "description": "An additional system prompt used for all chat completions to this model.",
           "type": "string"
@@ -12413,6 +12448,10 @@
         },
         "tool_embedding_model": {
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
+          "type": "string"
+        },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
           "type": "string"
         },
         "system_prompt": {
@@ -12774,6 +12813,10 @@
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
           "type": "string"
         },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
+          "type": "string"
+        },
         "system_prompt": {
           "description": "An additional system prompt used for all chat completions to this model.",
           "type": "string"
@@ -13119,6 +13162,10 @@
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
           "type": "string"
         },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
+          "type": "string"
+        },
         "system_prompt": {
           "description": "An additional system prompt used for all chat completions to this model.",
           "type": "string"
@@ -13451,6 +13498,10 @@
         },
         "tool_embedding_model": {
           "description": "Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable.",
+          "type": "string"
+        },
+        "tool_recursion_limit": {
+          "description": "Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10.",
           "type": "string"
         },
         "system_prompt": {

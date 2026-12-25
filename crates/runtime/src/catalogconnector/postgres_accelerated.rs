@@ -569,7 +569,7 @@ impl AcceleratedCatalogProvider {
         dataset_params.extend(catalog.dataset_params.clone());
 
         let table_acceleration = acceleration.to_dataset_acceleration();
-        let acceleration_mode = &table_acceleration.mode;
+        let acceleration_mode = table_acceleration.mode();
 
         // `mode: memory` (the default) and `mode: file_create` both start empty
         // on every boot. That is a supported configuration, not an error -- but

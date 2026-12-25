@@ -76,7 +76,7 @@ use telemetry::timing::RecordedDuration;
 use axum::{
     Extension,
     body::Body,
-    extract::MatchedPath,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::{Method, Request},
     middleware::{self, Next},
     response::IntoResponse,
@@ -109,6 +109,7 @@ use tower_http::limit::RequestBodyLimitLayer;
         v1::otlp::post_metrics,
         v1::otlp::post_logs,
         v1::otlp::post_traces,
+        v1::otlp::post_profiles,
         v1::catalogs::get,
         v1::ready::get,
         v1::status::get,
@@ -442,10 +443,14 @@ pub(crate) fn routes(
             post(v1::queries::cancel_active),
         )
         .route("/v1/datasets/{name}/cdc", post(v1::cdc::post))
-        // OTLP/HTTP receivers; same handlers as the gRPC receivers on the Flight port.
+        // OTLP/HTTP receivers; same handlers as the gRPC receivers on the Flight port. An
+        // export is bounded by the request body limit of the authenticated routes
+        // (`DEFAULT_REQUEST_BODY_LIMIT`), which is the bound the receiver states for an
+        // OTLP/HTTP body.
         .route(v1::otlp::METRICS_PATH, post(v1::otlp::post_metrics))
         .route(v1::otlp::LOGS_PATH, post(v1::otlp::post_logs))
         .route(v1::otlp::TRACES_PATH, post(v1::otlp::post_traces))
+        .route(v1::otlp::PROFILES_PATH, post(v1::otlp::post_profiles))
         .route(
             "/v1/datasets/{name}/acceleration/refresh",
             post(v1::datasets::refresh),
@@ -667,22 +672,32 @@ pub(crate) fn routes(
         rt.datafusion(),
         Some(Arc::downgrade(rt)),
     ));
+    let otlp_profiles_service = Arc::new(runtime::opentelemetry_profiles::build_profiles_service(
+        rt.datafusion(),
+        Some(Arc::downgrade(rt)),
+    ));
     authenticated_router = authenticated_router
         .layer(Extension(otlp_metrics_service))
         .layer(Extension(otlp_logs_service))
         .layer(Extension(otlp_traces_service))
+        .layer(Extension(otlp_profiles_service))
         .layer(Extension(Arc::clone(rt)))
         // Handlers that report a model's load state take the status on its own, so they can be
         // exercised without building a `Runtime`.
         .layer(Extension(rt.status()))
+        .layer(Extension(rt.zero_data_retention()))
         .layer(Extension(rt.metrics_endpoint()))
         .layer(Extension(v1::status::MetricsTlsEnabled(metrics_tls)))
         .layer(Extension(config));
 
     // Apply request body size limit to prevent DoS attacks via unbounded request payloads
     // This must be applied as a route layer before auth
-    authenticated_router =
-        authenticated_router.route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
+    //
+    // axum's extractors (`Bytes`, `String`, `Json`) also refuse a body over 2 MiB unless that
+    // default is disabled, which would make 2 MiB the limit whatever this layer is given.
+    authenticated_router = authenticated_router
+        .route_layer(DefaultBodyLimit::disable())
+        .route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
 
     // Inside the auth and mTLS layers added below, so only a caller they admitted learns the
     // instance; the probe routes merged in later are open to anyone and never name it.
@@ -720,7 +735,7 @@ pub(crate) fn routes(
     authenticated_router = authenticated_router
         .route_layer(middleware::from_fn(super::mtls::require_channel_identity));
 
-    // OTLP/HTTP needs every `/v1/metrics`, `/v1/logs` and `/v1/traces` error as a
+    // OTLP/HTTP needs every `/v1/metrics`, `/v1/logs`, `/v1/traces` and `/v1development/profiles` error as a
     // `google.rpc.Status` in the request's encoding, including the auth, mTLS, and body-limit
     // rejections above, so this wraps them.
     authenticated_router =

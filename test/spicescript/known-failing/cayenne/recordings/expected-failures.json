@@ -27,24 +27,6 @@
       "group": "cayenne"
     }
   ],
-  "delete-timestamp-nanosecond-precision": [
-    {
-      "run": "delete-timestamp-nanosecond-precision",
-      "who": "default",
-      "key": "query: SELECT id FROM ts WHERE k = arrow_cast('2026-01-01T00:00:00.000000001','Timestamp(Nanosecond, None)')",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: expected an empty answer, got 1 rows from Spice and 0 expected",
-      "group": "cayenne"
-    },
-    {
-      "run": "delete-timestamp-nanosecond-precision",
-      "who": "default",
-      "key": "query: SELECT id FROM ts #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
-      "group": "cayenne"
-    }
-  ],
   "partitioned-in-subquery": [
     {
       "run": "partitioned-in-subquery",
@@ -1303,13 +1285,37 @@
       "group": "cayenne"
     }
   ],
-  "object-native-data-file-damage": [
+  "cayenne-full-refresh-repeated-keys": [
     {
-      "run": "object-native-data-file-damage",
-      "who": "local",
-      "key": "query: SELECT * FROM facts #2",
-      "kind": "error",
-      "signature": "the query succeeded, but the script expected an error:",
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "default",
+      "key": "query: SELECT id, val FROM items ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"val\", row_number: 2, expected: \"\\\"-1\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "default",
+      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
+      "kind": "other",
+      "signature": "2 log problems in <path>",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "one-cpu",
+      "key": "query: SELECT id, val FROM items ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"val\", row_number: 2, expected: \"\\\"-1\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "one-cpu",
+      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
+      "kind": "other",
+      "signature": "2 log problems in <path>",
       "group": "cayenne"
     }
   ]

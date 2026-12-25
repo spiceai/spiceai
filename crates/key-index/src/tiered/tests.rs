@@ -1004,6 +1004,1195 @@ fn a_merge_drops_retired_files_from_the_merged_run() {
     assert_eq!(found(13), vec![("same".to_string(), 0)]);
 }
 
+/// A budget that answers as it is told and records what it was asked: the
+/// bytes, and for a reservation how many runs the index held at the time.
+struct Asked<'a> {
+    index: &'a TieredIndex,
+    largest: usize,
+    reserve: bool,
+    reserved: Vec<(usize, usize)>,
+}
+
+impl<'a> Asked<'a> {
+    fn answering(index: &'a TieredIndex, reserve: bool) -> Self {
+        Self {
+            index,
+            largest: usize::MAX,
+            reserve,
+            reserved: Vec::new(),
+        }
+    }
+
+    /// A budget that reserves what it is asked, for merges of runs that keep
+    /// at most `largest` bytes between them.
+    fn bounded(index: &'a TieredIndex, largest: usize) -> Self {
+        Self {
+            largest,
+            ..Self::answering(index, true)
+        }
+    }
+}
+
+impl MergeBudget for Asked<'_> {
+    fn largest(&self) -> usize {
+        self.largest
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        self.reserved.push((bytes, self.index.view().runs()));
+        self.reserve
+    }
+}
+
+/// Every row of `runs`' files in `live`, as `(word, file, position)`, sorted.
+fn live_rows(runs: &[Arc<IndexRun>], live: &BTreeSet<&str>) -> Vec<(u64, String, u64)> {
+    let mut rows = Vec::new();
+    for run in runs {
+        run.for_each_row(|word, file, position| {
+            if live.contains(file) {
+                rows.push((word, file.to_string(), position));
+            }
+        });
+    }
+    rows.sort();
+    rows
+}
+
+/// A merge step asks its budget once it has counted the merged run, with
+/// exactly that run's bytes, while its sources are still in the index.
+/// Refused, the index keeps exactly the runs it had.
+#[test]
+fn a_merge_step_merges_only_when_its_budget_reserves_its_run() {
+    let index = TieredIndex::new(encoder());
+    // Three keys of each run are its own; 100 and 101 are in all four, so
+    // the merged run holds fewer words than its sources do.
+    let runs: Vec<IndexRun> = (0..4_i64)
+        .map(|run| {
+            run_of(
+                &format!("f{run}"),
+                &[run * 10, run * 10 + 1, run * 10 + 2, 100, 101, 100],
+            )
+        })
+        .collect();
+    let source_bytes: usize = runs.iter().map(IndexRun::heap_bytes).sum();
+    index.publish(runs, &[]);
+    let before = index.view().run_list();
+    let unchanged = |what: &str| {
+        let after = index.view().run_list();
+        assert_eq!(after.len(), 4, "{what}");
+        assert!(
+            before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)),
+            "{what}: the same four runs"
+        );
+    };
+
+    let mut unreserved = Asked::answering(&index, false);
+    assert!(
+        !index.merge_step_within(&mut unreserved).expect("no error"),
+        "a step whose run was not reserved did nothing"
+    );
+    let [(merged_bytes, 4)] = unreserved.reserved[..] else {
+        panic!(
+            "one reservation, asked with the four runs in place: {:?}",
+            unreserved.reserved
+        );
+    };
+    assert!(
+        merged_bytes < source_bytes,
+        "the merged run stores the shared keys once: {merged_bytes} of {source_bytes} bytes"
+    );
+    unchanged("not reserved");
+
+    let mut granted = Asked::answering(&index, true);
+    assert!(index.merge_step_within(&mut granted).expect("merge"));
+    assert_eq!(
+        granted.reserved,
+        [(merged_bytes, 4)],
+        "the same count, asked before the merged run replaced its sources"
+    );
+    let merged = index.view().run_list();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        merged[0].heap_bytes(),
+        merged_bytes,
+        "the merged run takes exactly the bytes that were reserved for it"
+    );
+    let live: BTreeSet<&str> = ["f0", "f1", "f2", "f3"].into();
+    assert_eq!(live_rows(&merged, &live), live_rows(&before, &live));
+    for key in [0, 12, 21, 32, 100, 101] {
+        let mut found = Vec::new();
+        index.candidates(&encoded(key), |candidate| {
+            found.push((candidate.file.to_string(), candidate.position));
+        });
+        found.sort();
+        let expected: Vec<(String, u64)> = match key {
+            100 => (0..4)
+                .flat_map(|run| [(format!("f{run}"), 3), (format!("f{run}"), 5)])
+                .collect(),
+            101 => (0..4).map(|run| (format!("f{run}"), 4)).collect(),
+            _ => vec![(
+                format!("f{}", key / 10),
+                u64::try_from(key % 10).expect("a row"),
+            )],
+        };
+        assert_eq!(found, expected, "key {key}");
+    }
+}
+
+/// `runs` runs of `files` files each, fifty keys a file: file `f` of run `r`
+/// is named `r{r}f{f}`, and no two files share a key.
+fn runs_of_files(runs: i64, files: i64) -> Vec<IndexRun> {
+    (0..runs)
+        .map(|run| {
+            let mut builder = RunBuilder::new(encoder());
+            for file in 0..files {
+                let keys: Vec<i64> = (0..50).map(|key| run * 1_000 + file * 100 + key).collect();
+                builder
+                    .add_batch(&format!("r{run}f{file}"), 0, &column(&keys))
+                    .expect("add");
+            }
+            builder.finish().expect("finish")
+        })
+        .collect()
+}
+
+/// A budget with `free` bytes of room, which records what it was asked.
+struct Room {
+    free: usize,
+    reserved: Vec<usize>,
+}
+
+impl Room {
+    fn of(free: usize) -> Self {
+        Self {
+            free,
+            reserved: Vec::new(),
+        }
+    }
+}
+
+impl MergeBudget for Room {
+    fn largest(&self) -> usize {
+        usize::MAX
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        self.reserved.push(bytes);
+        bytes <= self.free
+    }
+}
+
+/// The run of `runs` that names exactly `files`.
+fn run_over<'a>(runs: &'a [Arc<IndexRun>], files: &[&str]) -> &'a Arc<IndexRun> {
+    runs.iter()
+        .find(|run| {
+            run.files()
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(files.iter().copied())
+        })
+        .unwrap_or_else(|| panic!("no run over {files:?}"))
+}
+
+/// With no merge due, a run that has lost at least a quarter of its rows is
+/// rewritten alone without them: the one that gives the most back first,
+/// each reserved at exactly its new size. A run that lost fewer is left as it
+/// is.
+#[test]
+fn a_run_that_lost_a_quarter_of_its_rows_is_rewritten_without_them() {
+    let index = TieredIndex::new(encoder());
+    index.publish(runs_of_files(3, 5), &[]);
+    let before = index.view().run_list();
+    // Of five files of fifty rows each, the first run loses two, the second
+    // three, the third one.
+    index.publish(vec![], &["r0f0", "r0f1", "r1f0", "r1f1", "r1f3", "r2f2"]);
+    let live: BTreeSet<&str> = [
+        "r0f2", "r0f3", "r0f4", "r1f2", "r1f4", "r2f0", "r2f1", "r2f3", "r2f4",
+    ]
+    .into();
+    let rows = live_rows(&before, &live);
+    assert_eq!(rows.len(), 450, "fifty rows of each of the nine live files");
+    assert!(index.rewrite_due());
+
+    let mut asked = Asked::answering(&index, true);
+    assert!(index.merge_step_within(&mut asked).expect("rewrite"));
+    assert!(index.rewrite_step_within(&mut asked).expect("rewrite"));
+    assert!(
+        !index.rewrite_due(),
+        "no run is left that lost a quarter of its rows"
+    );
+    assert!(
+        !index.merge_step_within(&mut asked).expect("no error"),
+        "the run that lost one file of five is left as it is"
+    );
+    assert!(!index.rewrite_step_within(&mut asked).expect("no error"));
+
+    let after = index.view().run_list();
+    assert_eq!(after.len(), 3);
+    assert!(
+        Arc::ptr_eq(
+            run_over(&after, &["r2f0", "r2f1", "r2f2", "r2f3", "r2f4"]),
+            &before[2]
+        ),
+        "the third run is the same run"
+    );
+    assert_eq!(
+        asked.reserved,
+        [
+            (run_over(&after, &["r1f2", "r1f4"]).heap_bytes(), 3),
+            (run_over(&after, &["r0f2", "r0f3", "r0f4"]).heap_bytes(), 3),
+        ],
+        "the run that lost three of its five files first, each at exactly its new size, and \
+         nothing asked for the third"
+    );
+    assert_eq!(
+        live_rows(&after, &live),
+        rows,
+        "every live row, and no other"
+    );
+    for files in [&["r1f2", "r1f4"][..], &["r0f2", "r0f3", "r0f4"][..]] {
+        let run = run_over(&after, files);
+        assert_eq!(run.len(), 50 * files.len(), "fifty rows a file");
+        let restored = IndexRun::from_bytes(&run.to_bytes()).expect("a rewritten run reads back");
+        assert_eq!(restored.to_bytes(), run.to_bytes());
+    }
+}
+
+/// A merge the budget has no room for gives way to the rewrite of a run
+/// that lost half its files, which takes less; with room, the merge is made
+/// from the count kept when it was refused, and keeps every live row.
+#[test]
+fn a_merge_without_room_gives_way_to_a_rewrite() {
+    let index = TieredIndex::new(encoder());
+    let runs = runs_of_files(4, 4);
+    let one_run = runs[1].heap_bytes();
+    index.publish(runs, &[]);
+    let before = index.view().run_list();
+    // The first run loses three of its four files.
+    index.publish(vec![], &["r0f0", "r0f1", "r0f2"]);
+    let live: BTreeSet<&str> = (0..4)
+        .flat_map(|run| (0..4).map(move |file| (run, file)))
+        .filter(|&(run, file)| run != 0 || file == 3)
+        .map(|(run, file)| before[run].files()[file].as_ref())
+        .collect();
+    let rows = live_rows(&before, &live);
+    assert_eq!(
+        rows.len(),
+        650,
+        "fifty rows of each of the thirteen live files"
+    );
+
+    // Room for one whole run: less than the merge of four, more than the
+    // quarter the first run keeps.
+    let mut tight = Room::of(one_run);
+    assert!(index.merge_step_within(&mut tight).expect("rewrite"));
+    let rewritten = index.view().run_list();
+    assert_eq!(rewritten.len(), 4, "no merge was made");
+    let small = run_over(&rewritten, &["r0f3"]);
+    assert_eq!(small.len(), 50, "the fifty rows of the file it keeps");
+    let [merge, rewrite] = tight.reserved[..] else {
+        panic!("the merge, then the rewrite: {:?}", tight.reserved);
+    };
+    assert!(merge > one_run, "the merge of {merge} bytes had no room");
+    assert_eq!(rewrite, small.heap_bytes(), "the rewrite at its exact size");
+    assert_eq!(live_rows(&rewritten, &live), rows);
+
+    assert!(
+        !index.merge_step_within(&mut tight).expect("no error"),
+        "still no room for the merge, and nothing left to rewrite"
+    );
+    let [_, _, merge_again] = tight.reserved[..] else {
+        panic!("only the merge was asked for: {:?}", tight.reserved);
+    };
+    assert!(merge_again > one_run);
+    assert_eq!(index.view().runs(), 4);
+
+    let mut roomy = Room::of(usize::MAX);
+    assert!(index.merge_step_within(&mut roomy).expect("merge"));
+    let merged = index.view().run_list();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        roomy.reserved,
+        [merge_again],
+        "the count kept from the refusal"
+    );
+    assert_eq!(merged[0].heap_bytes(), merge_again, "and it is exact");
+    assert_eq!(
+        live_rows(&merged, &live),
+        rows,
+        "every live row, and no other"
+    );
+}
+
+/// A run over `files`, each `(name, keys)`: one row per key, at the position
+/// the key is given at.
+fn run_of_keys(files: &[(&str, Vec<i64>)]) -> IndexRun {
+    let mut builder = RunBuilder::new(encoder());
+    for (file, keys) in files {
+        builder.add_batch(file, 0, &column(keys)).expect("add");
+    }
+    builder.finish().expect("finish")
+}
+
+/// The rows of each of `run`'s files, counted by reading every row.
+fn rows_by_file(run: &IndexRun) -> Vec<u64> {
+    let mut rows = vec![0_u64; run.files().len()];
+    run.for_each_row(|_, file, _| {
+        let at = run
+            .files()
+            .iter()
+            .position(|name| &**name == file)
+            .expect("one of the run's files");
+        rows[at] += 1;
+    });
+    rows
+}
+
+/// A run knows the rows of each of its files however it was made: built,
+/// read back (counted when first asked), merged without a retired file, or
+/// rewritten without one. A merge or a rewrite weighs the run's retired files
+/// by them.
+#[test]
+fn a_run_counts_the_rows_of_each_file() {
+    // Files of 300, 7 and 40 rows; `b`'s keys are all `a`'s too, so their
+    // words hold rows of both files.
+    let built = run_of_keys(&[
+        ("a", (0..300).collect()),
+        ("b", (0..7).collect()),
+        ("c", (1_000..1_040).collect()),
+    ]);
+    assert_eq!(built.counted_file_rows(), Some(&[300, 7, 40][..]));
+    assert_eq!(rows_by_file(&built), [300, 7, 40]);
+    let read_back = IndexRun::from_bytes(&built.to_bytes()).expect("reads back");
+    assert_eq!(
+        read_back.counted_file_rows(),
+        None,
+        "reading a run back does not count it"
+    );
+    assert_eq!(read_back.heap_bytes(), built.heap_bytes());
+    assert_eq!(read_back.file_rows(), [300, 7, 40]);
+    assert_eq!(read_back.counted_file_rows(), Some(&[300, 7, 40][..]));
+    assert_eq!(read_back.heap_bytes(), built.heap_bytes());
+
+    let index = TieredIndex::new(encoder());
+    let other = run_of_keys(&[("d", (0..11).collect()), ("e", (500..520).collect())]);
+    index.publish(vec![built, other], &[]);
+    index.publish(vec![], &["a", "d"]);
+    assert!(index.merge_all().expect("merge"));
+    let [merged] = &index.view().run_list()[..] else {
+        panic!("one run");
+    };
+    assert_eq!(merged.files().len(), 3);
+    assert_eq!(
+        merged.counted_file_rows(),
+        Some(&[7, 40, 20][..]),
+        "b, c and e keep every row"
+    );
+    assert_eq!(rows_by_file(merged), [7, 40, 20]);
+
+    // `c` and `e` retire: 60 of the run's 67 rows.
+    index.publish(vec![], &["c", "e"]);
+    assert!(
+        index
+            .rewrite_step_within(&mut Asked::answering(&index, true))
+            .expect("rewrite")
+    );
+    let [rewritten] = &index.view().run_list()[..] else {
+        panic!("one run");
+    };
+    assert_eq!(rewritten.counted_file_rows(), Some(&[7][..]));
+    assert_eq!(rows_by_file(rewritten), [7]);
+}
+
+/// The bytes of each of `index`'s runs, by the run's first file.
+fn run_bytes(index: &TieredIndex) -> BTreeMap<String, Vec<u8>> {
+    index
+        .view()
+        .run_list()
+        .iter()
+        .map(|run| (run.files()[0].to_string(), run.to_bytes()))
+        .collect()
+}
+
+/// The first file of each of `index`'s runs that has the rows of each of its
+/// files counted.
+fn counted(index: &TieredIndex) -> Vec<String> {
+    let mut counted: Vec<String> = index
+        .view()
+        .run_list()
+        .iter()
+        .filter(|run| run.counted_file_rows().is_some())
+        .map(|run| run.files()[0].to_string())
+        .collect();
+    counted.sort();
+    counted
+}
+
+/// Runs read back are not counted when they are read, published or looked
+/// at: only a merge or a rewrite step counts one, and only one that has lost
+/// a file. The steps then choose exactly as they do for the same runs built
+/// in place, whose rows were counted as they were written.
+#[test]
+fn runs_read_back_are_counted_by_a_step_and_merge_and_rewrite_as_built_ones_do() {
+    // Three runs: of files with 300, 7 and 40 rows; of 11 and 20; of 50.
+    let runs = || {
+        vec![
+            run_of_keys(&[
+                ("a", (0..300).collect()),
+                ("b", (0..7).collect()),
+                ("c", (1_000..1_040).collect()),
+            ]),
+            run_of_keys(&[("d", (0..11).collect()), ("e", (500..520).collect())]),
+            run_of_keys(&[("f", (2_000..2_050).collect())]),
+        ]
+    };
+    let built = TieredIndex::new(encoder());
+    built.publish(runs(), &[]);
+    let read_back = TieredIndex::new(encoder());
+    read_back.publish(
+        runs()
+            .iter()
+            .map(|run| IndexRun::from_bytes(&run.to_bytes()).expect("reads back"))
+            .collect(),
+        &[],
+    );
+    assert_eq!(counted(&built), ["a", "d", "f"]);
+    assert_eq!(counted(&read_back), [""; 0]);
+
+    // With every file live there is nothing to weigh: no step is due, a
+    // step does nothing, and no run is read to be counted.
+    for index in [&built, &read_back] {
+        assert!(!index.rewrite_due());
+        assert!(!index.merge_due(usize::MAX));
+        assert!(
+            !index
+                .rewrite_step_within(&mut Asked::answering(index, true))
+                .expect("rewrite")
+        );
+    }
+    assert_eq!(counted(&read_back), [""; 0]);
+
+    // `b` retires: 7 of the first run's 347 rows, far short of a quarter.
+    // Built, the run is known not to be due. Read back, what it lost is not
+    // known until a step counts it, so a step is due; the step counts that
+    // run alone, rewrites nothing, and no step is due afterwards.
+    for index in [&built, &read_back] {
+        index.publish(vec![], &["b"]);
+    }
+    assert!(!built.rewrite_due());
+    assert!(!built.merge_due(usize::MAX));
+    assert!(read_back.rewrite_due(), "a step has to count the run");
+    assert!(
+        read_back.merge_due(usize::MAX),
+        "a step has to count the run"
+    );
+    for index in [&built, &read_back] {
+        assert!(
+            !index
+                .rewrite_step_within(&mut Asked::answering(index, true))
+                .expect("rewrite")
+        );
+        assert!(!index.rewrite_due());
+        assert!(!index.merge_due(usize::MAX));
+    }
+    assert_eq!(counted(&read_back), ["a"]);
+    assert_eq!(run_bytes(&read_back), run_bytes(&built));
+
+    // `e` retires: 20 of the second run's 31 rows. Both indexes rewrite
+    // that run, to the same bytes, and leave the third as it was read.
+    for index in [&built, &read_back] {
+        index.publish(vec![], &["e"]);
+        assert!(index.rewrite_due());
+        assert!(
+            index
+                .rewrite_step_within(&mut Asked::answering(index, true))
+                .expect("rewrite")
+        );
+        assert!(!index.rewrite_due());
+    }
+    let files = |index: &TieredIndex| -> BTreeSet<Vec<String>> {
+        index
+            .view()
+            .run_list()
+            .iter()
+            .map(|run| run.files().iter().map(ToString::to_string).collect())
+            .collect()
+    };
+    let expected: BTreeSet<Vec<String>> = [vec!["a", "b", "c"], vec!["d"], vec!["f"]]
+        .into_iter()
+        .map(|run| run.into_iter().map(String::from).collect())
+        .collect();
+    assert_eq!(files(&read_back), expected);
+    assert_eq!(files(&built), expected);
+    assert_eq!(run_bytes(&read_back), run_bytes(&built));
+    assert_eq!(counted(&read_back), ["a", "d"], "`f`'s run lost nothing");
+
+    // A merge of every run counts the runs it reads, and the two indexes
+    // end on the same run.
+    for index in [&built, &read_back] {
+        assert!(index.merge_all().expect("merge all"));
+    }
+    assert_eq!(run_bytes(&read_back), run_bytes(&built));
+    let [merged] = &read_back.view().run_list()[..] else {
+        panic!("one run");
+    };
+    assert_eq!(
+        merged.counted_file_rows().map(<[u64]>::to_vec),
+        Some(rows_by_file(merged))
+    );
+    let by_file: BTreeMap<String, u64> = merged
+        .files()
+        .iter()
+        .map(ToString::to_string)
+        .zip(merged.file_rows().iter().copied())
+        .collect();
+    let expected: BTreeMap<String, u64> = [("a", 300), ("c", 40), ("d", 11), ("f", 50)]
+        .into_iter()
+        .map(|(file, rows)| (file.to_string(), rows))
+        .collect();
+    assert_eq!(by_file, expected, "each kept file keeps every row");
+}
+
+/// A merge step counts a run read back that has lost a file, as a rewrite
+/// step does, whether the file retired after the run was published or was
+/// already gone when it was: the step that finds nothing to merge or rewrite
+/// asks its budget for nothing, and no step is due after it.
+#[test]
+fn a_merge_step_counts_a_run_read_back_that_lost_a_file() {
+    let read_back = || {
+        let built = run_of_keys(&[
+            ("a", (0..300).collect()),
+            ("b", (0..7).collect()),
+            ("c", (1_000..1_040).collect()),
+        ]);
+        IndexRun::from_bytes(&built.to_bytes()).expect("reads back")
+    };
+    let live = |names: &[&'static str]| names.iter().copied().collect::<HashSet<&str>>();
+    let retired_later = TieredIndex::new(encoder());
+    retired_later.publish(vec![read_back()], &[]);
+    retired_later.publish(vec![], &["b"]);
+    // `b` was compacted away before the run was published.
+    let gone_at_publish = TieredIndex::new(encoder());
+    gone_at_publish.publish_visible(vec![read_back()], &live(&["a", "c"]));
+
+    for index in [&retired_later, &gone_at_publish] {
+        assert!(!index.view().covers("b"));
+        // Kept out of the step: a filter rebuild is a step's work too.
+        while index.rebuild_overfull_filter() {}
+        assert_eq!(counted(index), [""; 0]);
+        assert!(index.rewrite_due(), "a step has to count the run");
+        assert!(index.merge_due(usize::MAX), "a step has to count the run");
+
+        // 7 of the run's 347 rows are retired: nothing to merge or rewrite.
+        let mut budget = Asked::answering(index, true);
+        assert!(!index.merge_step_within(&mut budget).expect("merge step"));
+        assert_eq!(budget.reserved, [], "nothing was built, so nothing asked");
+        let [run] = &index.view().run_list()[..] else {
+            panic!("one run");
+        };
+        assert_eq!(run.counted_file_rows(), Some(&[300, 7, 40][..]));
+        assert!(!index.rewrite_due());
+        assert!(!index.merge_due(usize::MAX));
+    }
+
+    // `a` leaves the files a reader sees: 307 of the 347 rows are retired
+    // now, and the merge step, with no merge to make, rewrites the run.
+    assert_eq!(gone_at_publish.reconcile(&live(&["c"])), 1);
+    assert!(gone_at_publish.rewrite_due());
+    let mut budget = Asked::answering(&gone_at_publish, true);
+    assert!(
+        gone_at_publish
+            .merge_step_within(&mut budget)
+            .expect("merge step")
+    );
+    assert_eq!(budget.reserved.len(), 1, "the rewritten run was reserved");
+    let [rewritten] = &gone_at_publish.view().run_list()[..] else {
+        panic!("one run");
+    };
+    assert_eq!(rewritten.files().len(), 1);
+    assert_eq!(&*rewritten.files()[0], "c");
+    assert_eq!(rewritten.counted_file_rows(), Some(&[40][..]));
+    assert_eq!(rows_by_file(rewritten), [40]);
+    assert!(!gone_at_publish.rewrite_due());
+}
+
+/// A run is rewritten for the rows it lost, not the files: with three small
+/// files of four retired it keeps most of its rows and is left as it is, and
+/// with only its one large file retired it is rewritten without it.
+#[test]
+fn a_rewrite_weighs_retired_files_by_their_rows() {
+    let files = || {
+        run_of_keys(&[
+            ("large", (0..900).collect()),
+            ("s0", (1_000..1_010).collect()),
+            ("s1", (2_000..2_010).collect()),
+            ("s2", (3_000..3_010).collect()),
+        ])
+    };
+    // Three of four files, thirty of 930 rows.
+    let index = TieredIndex::new(encoder());
+    index.publish(vec![files()], &[]);
+    let before = index.view().run_list();
+    index.publish(vec![], &["s0", "s1", "s2"]);
+    assert!(!index.rewrite_due());
+    let mut asked = Asked::answering(&index, true);
+    assert!(!index.rewrite_step_within(&mut asked).expect("no error"));
+    assert!(!index.merge_step_within(&mut asked).expect("no error"));
+    assert_eq!(asked.reserved, [], "nothing was counted or asked for");
+    assert!(Arc::ptr_eq(&index.view().run_list()[0], &before[0]));
+
+    // One of four files, 900 of 930 rows.
+    let index = TieredIndex::new(encoder());
+    index.publish(vec![files()], &[]);
+    let before = index.view().run_list();
+    index.publish(vec![], &["large"]);
+    let live: BTreeSet<&str> = ["s0", "s1", "s2"].into();
+    let rows = live_rows(&before, &live);
+    assert_eq!(rows.len(), 30);
+    assert!(index.rewrite_due());
+    // A bound is on merges: it does not prevent a rewrite.
+    let mut asked = Asked::bounded(&index, 0);
+    assert!(index.rewrite_step_within(&mut asked).expect("rewrite"));
+    let after = index.view().run_list();
+    let [rewritten] = &after[..] else {
+        panic!("one run");
+    };
+    assert_eq!(asked.reserved, [(rewritten.heap_bytes(), 1)]);
+    assert!(rewritten.heap_bytes() * 4 < before[0].heap_bytes());
+    assert_eq!(
+        live_rows(&after, &live),
+        rows,
+        "every live row, and no other"
+    );
+    assert!(!index.rewrite_due());
+
+    // Exactly a quarter of the rows: 225 of 900.
+    let index = TieredIndex::new(encoder());
+    index.publish(
+        vec![run_of_keys(&[
+            ("x", (0..675).collect()),
+            ("y", (1_000..1_224).collect()),
+            ("z", vec![5_000]),
+        ])],
+        &[],
+    );
+    index.publish(vec![], &["y"]);
+    assert!(!index.rewrite_due(), "224 of 900 rows");
+    index.publish(vec![], &["z"]);
+    assert!(index.rewrite_due(), "225 of 900 rows");
+}
+
+/// Four runs of the test below: each two files of `distinct` rows of keys of
+/// their own, and a file of `repeated` rows of one key. A row of the third
+/// file takes far fewer bytes than a row of the others.
+fn runs_of_unequal_rows(distinct: i64, repeated: usize) -> Vec<IndexRun> {
+    (0..4_i64)
+        .map(|run| {
+            let mut builder = RunBuilder::new(encoder());
+            for (file, name) in [(0, "a"), (1, "b")] {
+                let keys: Vec<i64> = (0..distinct)
+                    .map(|key| run * 1_000_000 + file * 100_000 + key)
+                    .collect();
+                builder
+                    .add_batch(&format!("r{run}{name}"), 0, &column(&keys))
+                    .expect("add");
+            }
+            let one = vec![run * 1_000_000 + 999_999; repeated];
+            builder
+                .add_batch(&format!("r{run}one"), 0, &column(&one))
+                .expect("add");
+            builder.finish().expect("finish")
+        })
+        .collect()
+}
+
+/// The bound is on the run a merge makes, counted, not on the estimate the
+/// runs are picked by. Runs whose retired rows are small ones keep more bytes
+/// than their share of rows says: their merge is picked, counted, found over
+/// the bound and not made, the budget is not asked, and the merge is not due
+/// again while the runs stay as they are, whatever is merged below them.
+/// With the bound at the counted run's bytes the merge is made.
+#[test]
+fn a_merge_whose_counted_run_is_over_the_bound_is_not_made() {
+    // Runs of 21,001 rows, a tier above the smallest.
+    const DISTINCT: i64 = 9_000;
+    const REPEATED: usize = 3_001;
+    const ROWS: usize = 21_001;
+    assert_eq!(tier(ROWS), 1);
+    let retired = ["r0one", "r1one", "r2one", "r3one"];
+    let index_of_the_runs = || {
+        let index = TieredIndex::new(encoder());
+        index.publish(runs_of_unequal_rows(DISTINCT, REPEATED), &[]);
+        let before = index.view().run_list();
+        assert!(before.iter().all(|run| run.len() == ROWS));
+        index.publish(vec![], &retired);
+        (index, before)
+    };
+    // The merged run of the four runs without their files of one key.
+    let exact = {
+        let (index, _) = index_of_the_runs();
+        assert!(index.merge_all().expect("merge"));
+        index.view().run_list()[0].heap_bytes()
+    };
+
+    // A third of each run's files and a seventh of its rows are retired, and
+    // far less of its bytes: no run is rewritten.
+    let (index, before) = index_of_the_runs();
+    assert!(!index.rewrite_due());
+    let bound = exact - 1;
+    assert!(index.merge_due(bound), "picked by the estimate");
+    let mut asked = Asked::bounded(&index, bound);
+    assert!(
+        !index.merge_step_within(&mut asked).expect("no error"),
+        "a merge whose run is over the bound is not made"
+    );
+    assert_eq!(asked.reserved, [], "the budget is not asked for it");
+    assert!(!index.merge_due(bound), "counted: it is not due");
+    assert!(!index.merge_step_within(&mut asked).expect("no error"));
+
+    // Four small runs are written and merged below them. The count of the
+    // large runs is kept: their merge is still not due, and nothing reads
+    // them again.
+    let small: Vec<IndexRun> = (0..4_i64)
+        .map(|run| {
+            let keys: Vec<i64> = (0..10).map(|key| 9_000_000 + run * 100 + key).collect();
+            run_of_keys(&[(&format!("s{run}"), keys)])
+        })
+        .collect();
+    index.publish(small, &[]);
+    assert!(index.merge_due(bound), "the small runs");
+    assert!(index.merge_step_within(&mut asked).expect("merge"));
+    // Asked once, with the index's eight runs in place.
+    let [(small_bytes, 8)] = asked.reserved[..] else {
+        panic!("one merge, of the small runs: {:?}", asked.reserved);
+    };
+    assert!(small_bytes < bound / 16);
+    assert!(
+        !index.merge_due(bound),
+        "the large runs' count outlives a merge of other runs"
+    );
+    assert!(!index.merge_step_within(&mut asked).expect("no error"));
+    assert_eq!(
+        asked.reserved,
+        [(small_bytes, 8)],
+        "and nothing more is asked"
+    );
+    for then in &before {
+        assert!(
+            index
+                .view()
+                .run_list()
+                .iter()
+                .any(|now| Arc::ptr_eq(now, then)),
+            "every large run is the same run"
+        );
+    }
+    assert!(index.merge_due(exact), "a larger bound asks again");
+
+    let mut asked = Asked::bounded(&index, exact);
+    assert!(index.merge_step_within(&mut asked).expect("merge"));
+    assert_eq!(asked.reserved, [(exact, 5)]);
+    let after = index.view().run_list();
+    assert_eq!(
+        after.len(),
+        2,
+        "the merged large runs and the merged small ones"
+    );
+    assert!(after.iter().any(|run| run.heap_bytes() == exact));
+    let live: BTreeSet<&str> = ["r0a", "r0b", "r1a", "r1b", "r2a", "r2b", "r3a", "r3b"].into();
+    assert_eq!(live_rows(&after, &live), live_rows(&before, &live));
+    assert_eq!(live_rows(&after, &live).len(), 72_000);
+
+    // The runs are picked by what their rows say they keep, to the byte:
+    // each run's bytes less its retired rows' share of them, rounded up. A
+    // bound under that picks nothing, so nothing is read to be counted.
+    let (index, before) = index_of_the_runs();
+    let estimate: usize = before
+        .iter()
+        .map(|run| run.heap_bytes() - (run.heap_bytes() * REPEATED).div_ceil(ROWS))
+        .sum();
+    assert!(
+        before
+            .iter()
+            .any(|run| !(run.heap_bytes() * REPEATED).is_multiple_of(ROWS)),
+        "premise: the share is not a whole number of bytes"
+    );
+    assert!(
+        estimate < exact - 1,
+        "premise: the estimate of {estimate} bytes is under the {exact} the run takes"
+    );
+    assert!(!index.merge_due(estimate - 1));
+    assert!(index.merge_due(estimate));
+    assert!(
+        index.merging.lock().merge.is_none(),
+        "nothing is counted yet"
+    );
+}
+
+/// With a bound, the runs an index holds grow with what it holds, not with
+/// the number of writes: the smallest runs of a tier keep merging while their
+/// merge is within the bound, so at most three runs of the tier that can no
+/// longer merge hold a quarter of the bound or less. No merge makes a run
+/// over the bound, and every row stays reachable.
+#[test]
+fn the_runs_of_a_bounded_index_grow_with_its_size_not_its_writes() {
+    let index = TieredIndex::new(encoder());
+    let write = |file: i64| {
+        let keys: Vec<i64> = (0..64).map(|key| file * 1_000 + key).collect();
+        run_of_keys(&[(&format!("w{file}"), keys)])
+    };
+    // Room for the merge of about thirty-two writes.
+    let bound = {
+        let index = TieredIndex::new(encoder());
+        index.publish((0..16).map(write).collect(), &[]);
+        assert!(index.merge_all().expect("merge"));
+        index.view().run_list()[0].heap_bytes() * 2
+    };
+
+    let mut most = 0;
+    for file in 0..200 {
+        index.publish(vec![write(file)], &[]);
+        let mut asked = Asked::bounded(&index, bound);
+        while index.merge_step_within(&mut asked).expect("merge") {}
+        assert!(asked.reserved.iter().all(|&(bytes, _)| bytes <= bound));
+        most = most.max(index.view().runs());
+    }
+    let runs = index.view().run_list();
+    assert!(runs.iter().all(|run| run.heap_bytes() <= bound));
+    let mut writes: Vec<usize> = runs.iter().map(|run| run.len() / 64).collect();
+    writes.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(
+        writes,
+        [31, 31, 31, 31, 31, 31, 13, 1],
+        "200 writes in eight runs, six of them as large as the bound allows"
+    );
+    assert_eq!(most, 9, "the six full runs, and three that can still merge");
+    let small = runs
+        .iter()
+        .filter(|run| run.heap_bytes() <= bound / MERGE_FANOUT)
+        .count();
+    assert_eq!(small, 1, "runs of a quarter of the bound or less");
+    let mut rows = 0;
+    for run in &runs {
+        run.for_each_row(|_, _, _| rows += 1);
+    }
+    assert_eq!(rows, 200 * 64);
+}
+
+/// Runs that keep more than the budget's bound between them are left apart,
+/// and the budget is not asked for them. The bound is on what the runs keep
+/// (their bytes by their share of live files), a lower tier under it is
+/// still merged, and it does not bound the rewrite of one run.
+#[test]
+fn a_merge_of_runs_that_keep_more_than_the_bound_is_not_made() {
+    let index = TieredIndex::new(encoder());
+    // Four runs of the second size tier, two files each.
+    let per_file = i64::try_from(SMALLEST_TIER_ROWS / 2).expect("small") + 8;
+    let large: Vec<IndexRun> = (0..4_i64)
+        .map(|run| {
+            let mut builder = RunBuilder::new(encoder());
+            for file in 0..2_i64 {
+                let first = 1_000_000 * (run + 1) + 100_000 * file;
+                let keys: Vec<i64> = (first..first + per_file).collect();
+                builder
+                    .add_batch(&format!("b{run}f{file}"), 0, &column(&keys))
+                    .expect("add");
+            }
+            builder.finish().expect("finish")
+        })
+        .collect();
+    let bytes: Vec<usize> = large.iter().map(IndexRun::heap_bytes).collect();
+    let kept: usize = bytes.iter().sum();
+    index.publish(large, &[]);
+    assert!(index.merge_due(kept), "four runs that keep {kept} bytes");
+    assert!(!index.merge_due(kept - 1), "one byte under what they keep");
+
+    let mut bounded = Asked::bounded(&index, kept - 1);
+    assert!(!index.merge_step_within(&mut bounded).expect("no error"));
+    assert_eq!(bounded.reserved, [], "and the budget was not asked");
+    assert_eq!(index.view().runs(), 4);
+
+    // Four runs of the first tier: these are merged, and then nothing is.
+    index.publish(runs_of_files(4, 1), &[]);
+    assert!(
+        index.merge_due(kept - 1),
+        "the lower tier is under the bound"
+    );
+    assert!(index.merge_step_within(&mut bounded).expect("merge"));
+    assert_eq!(index.view().runs(), 5, "the four small runs are one");
+    assert_eq!(bounded.reserved.len(), 1);
+    assert!(!index.merge_due(kept - 1));
+    assert!(!index.merge_step_within(&mut bounded).expect("no error"));
+    assert_eq!(bounded.reserved.len(), 1, "the budget was not asked again");
+
+    // The first file of each large run retires: what they keep halves.
+    let before = index.view().run_list();
+    index.publish(vec![], &["b0f0", "b1f0", "b2f0", "b3f0"]);
+    let live: BTreeSet<&str> = ["b0f1", "b1f1", "b2f1", "b3f1"].into();
+    let rows = live_rows(&before, &live);
+    assert_eq!(rows.len(), 4 * usize::try_from(per_file).expect("small"));
+    let halved: usize = bytes.iter().map(|bytes| bytes / 2 + bytes % 2).sum();
+    assert!(index.merge_due(halved), "the runs keep {halved} bytes now");
+    assert!(!index.merge_due(halved - 1));
+
+    // Under the bound still, no merge is made; a run that lost half its
+    // files is rewritten alone, which the bound does not prevent.
+    let mut under = Asked::bounded(&index, halved - 1);
+    assert!(index.merge_step_within(&mut under).expect("rewrite"));
+    assert_eq!(index.view().runs(), 5, "a rewrite, not a merge");
+    let [(rewritten, 5)] = under.reserved[..] else {
+        panic!("one rewrite: {:?}", under.reserved);
+    };
+    assert!(
+        rewritten < bytes[0],
+        "the rewritten run of {rewritten} bytes holds one file of two"
+    );
+
+    let mut at = Asked::bounded(&index, halved);
+    while index.rewrite_due() {
+        assert!(index.rewrite_step_within(&mut at).expect("rewrite"));
+    }
+    assert!(index.merge_step_within(&mut at).expect("merge"));
+    let after = index.view().run_list();
+    assert_eq!(after.len(), 2, "the four large runs are one");
+    assert_eq!(
+        live_rows(&after, &live),
+        rows,
+        "every live row, and no other"
+    );
+}
+
+/// The count of a merge that was not made is kept and asked with again, for
+/// as long as the merge is of the same runs with the same files live; once a
+/// source changes, the merge is counted again.
+#[test]
+fn a_merge_that_was_not_made_keeps_its_count_until_its_sources_change() {
+    let index = TieredIndex::new(encoder());
+    index.publish(runs_of_files(4, 5), &[]);
+    let files: Vec<Arc<str>> = index
+        .view()
+        .run_list()
+        .iter()
+        .flat_map(|run| run.files().to_vec())
+        .collect();
+
+    let mut refusing = Asked::answering(&index, false);
+    assert!(!index.merge_step_within(&mut refusing).expect("no error"));
+    let [(counted, 4)] = refusing.reserved[..] else {
+        panic!("one reservation: {:?}", refusing.reserved);
+    };
+    // Mark the kept count, so that asking with it can be told from counting
+    // again: one word more than the merge holds.
+    let marked = {
+        let mut planned = index.merging.lock();
+        let kept = planned.merge.as_mut().expect("the count is kept");
+        assert_eq!(kept.size.heap_bytes(&files), counted);
+        kept.size.words += 1;
+        kept.size.heap_bytes(&files)
+    };
+    assert_ne!(marked, counted);
+    assert!(!index.merge_step_within(&mut refusing).expect("no error"));
+    assert_eq!(
+        refusing.reserved,
+        [(counted, 4), (marked, 4)],
+        "asked with the kept count, not a new one"
+    );
+    assert!(index.merging.lock().merge.is_some(), "and it is kept again");
+
+    // One file of one source retires, a fifth of its rows, so the run is not
+    // rewritten alone: the kept count is of other sources.
+    index.publish(vec![], &["r3f4"]);
+    assert!(!index.rewrite_due());
+    assert!(!index.merge_step_within(&mut refusing).expect("no error"));
+    let [_, _, (recounted, 4)] = refusing.reserved[..] else {
+        panic!("a third reservation: {:?}", refusing.reserved);
+    };
+    assert!(
+        recounted < counted,
+        "counted again without the retired file's fifty keys: {recounted} of {counted} bytes"
+    );
+    let mut granting = Asked::answering(&index, true);
+    assert!(index.merge_step_within(&mut granting).expect("merge"));
+    let merged = index.view().run_list();
+    assert_eq!(granting.reserved, [(recounted, 4)]);
+    assert_eq!(merged[0].heap_bytes(), recounted, "the true count");
+    assert_eq!(merged[0].len(), 950, "fifty rows of each of nineteen files");
+    assert!(
+        index.merging.lock().merge.is_none(),
+        "a merge made keeps no count"
+    );
+}
+
+/// A merged run can hold more bytes than the runs it replaces: a row's
+/// posting counts its file among the run's files, so in a run of more files
+/// the gaps between one key's rows take more bytes. Counting the run before
+/// it is built is what makes the reservation exact either way.
+#[test]
+fn a_merged_run_larger_than_its_sources_is_still_reserved_exactly() {
+    let index = TieredIndex::new(encoder());
+    // In each of four one-file runs, one key holds every 40th row of 4,000.
+    // Alone in its file a gap of 40 rows takes one byte; among four files it
+    // is 160 and takes two.
+    let runs: Vec<IndexRun> = (0..4_i64)
+        .map(|run| {
+            let keys: Vec<i64> = (0..4_000_i64)
+                .map(|row| {
+                    if row % 40 == 0 {
+                        run
+                    } else {
+                        1_000_000 * (run + 1) + row
+                    }
+                })
+                .collect();
+            run_of(&format!("f{run}"), &keys)
+        })
+        .collect();
+    let source_bytes: usize = runs.iter().map(IndexRun::heap_bytes).sum();
+    index.publish(runs, &[]);
+
+    let mut asked = Asked::answering(&index, true);
+    assert!(index.merge_step_within(&mut asked).expect("merge"));
+    let merged = index.view().run_list();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].len(), 16_000, "every row");
+    assert_eq!(
+        asked.reserved,
+        [(merged[0].heap_bytes(), 4)],
+        "exactly the merged run"
+    );
+    assert!(
+        merged[0].heap_bytes() > source_bytes,
+        "the merged run is the larger: {} bytes of {source_bytes}",
+        merged[0].heap_bytes()
+    );
+}
+
+/// A merge of runs whose keys repeat, within a run and across runs, with one
+/// file retired: every key's rows come from several runs, interleaved, and
+/// one source is read without the rows of its retired file. The merged run
+/// holds exactly the live rows; it takes exactly the bytes counted for it,
+/// in vectors allocated once at that size; and it reads back from its bytes
+/// with the same rows.
+#[test]
+fn a_merge_of_repeated_keys_is_counted_exactly_and_keeps_every_live_row() {
+    const KEYS: i64 = 1_000;
+    const FILE_ROWS: i64 = 150_000;
+    let index = TieredIndex::new(encoder());
+    let mut runs = Vec::new();
+    for run in 0..4_i64 {
+        let mut builder = RunBuilder::new(encoder());
+        for file in 0..2_i64 {
+            // Each run starts its keys elsewhere, so a key's rows differ in
+            // position from run to run.
+            let keys: Vec<i64> = (0..FILE_ROWS)
+                .map(|row| (row * 7 + run * 13 + file) % KEYS)
+                .collect();
+            builder
+                .add_batch(&format!("r{run}f{file}"), 0, &column(&keys))
+                .expect("add batch");
+        }
+        runs.push(builder.finish().expect("run"));
+    }
+    index.publish(runs, &[]);
+    index.publish(vec![], &["r2f0"]);
+    let before = index.view().run_list();
+    let live: BTreeSet<&str> = ["r0f0", "r0f1", "r1f0", "r1f1", "r2f1", "r3f0", "r3f1"].into();
+    let expected = live_rows(&before, &live);
+    assert_eq!(expected.len(), 7 * 150_000);
+
+    // The merge itself, as a step runs it over the runs it picks, in its
+    // order (a file's id in the merged run follows from it, and so do the
+    // bytes its rows take): counted, then written.
+    let layers = index.layers.load_full();
+    let picked = pick_merge(&layers.runs).expect("four runs of one tier");
+    let sources: Vec<&RunEntry> = picked.iter().map(|&i| &layers.runs[i]).collect();
+    let plan = MergePlan::new(&sources).expect("plan");
+    let size = plan.size().expect("size");
+    assert_eq!(size.words, 1_000);
+    assert_eq!(size.rows, expected.len());
+    let mut writer = RunWriter::sized(index.encoder().word_identity(), &size);
+    let allocated = (
+        writer.words.as_ptr(),
+        writer.slots.as_ptr(),
+        writer.postings.as_ptr(),
+    );
+    plan.feed(&mut writer).expect("write");
+    assert_eq!(writer.size(), size, "the run written is the run counted");
+    assert_eq!(
+        (
+            writer.words.as_ptr(),
+            writer.slots.as_ptr(),
+            writer.postings.as_ptr()
+        ),
+        allocated,
+        "no vector was moved to grow"
+    );
+    assert_eq!(
+        (
+            writer.words.capacity(),
+            writer.slots.capacity(),
+            writer.postings.capacity()
+        ),
+        (size.words, size.words, size.postings.0),
+        "each vector holds what it was allocated for, and no more"
+    );
+    assert!(
+        size.postings.0 > 1 << 20,
+        "the posting lists are most of the run: {} bytes",
+        size.postings.0
+    );
+
+    let mut asked = Asked::answering(&index, true);
+    assert!(index.merge_step_within(&mut asked).expect("merge"));
+    let merged = index.view().run_list();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        asked.reserved,
+        [(merged[0].heap_bytes(), 4)],
+        "exactly the merged run's bytes were reserved"
+    );
+    assert_eq!(merged[0].heap_bytes(), size.heap_bytes(merged[0].files()));
+    assert!(
+        live_rows(&merged, &live) == expected,
+        "the live rows, and no other"
+    );
+    let mut names: Vec<&str> = merged[0].files().iter().map(AsRef::as_ref).collect();
+    names.sort_unstable();
+    assert_eq!(names, live.iter().copied().collect::<Vec<_>>());
+    let restored =
+        Arc::new(IndexRun::from_bytes(&merged[0].to_bytes()).expect("the merged run reads back"));
+    assert!(
+        live_rows(&[restored], &live) == expected,
+        "the run read back from its bytes holds the same rows"
+    );
+}
+
+/// A run asked to store one key's rows out of order, twice, or miscounted
+/// refuses: stored so, a lookup would miss rows.
+#[test]
+fn a_word_whose_rows_are_out_of_order_or_miscounted_is_refused() {
+    let refused = |count: usize, postings: &[u64]| {
+        let mut writer = RunWriter::with_capacity(0, 1);
+        let mut size = RunSize::default();
+        let written = writer.word(7, count, postings.iter().copied());
+        let counted = size.word(7, count, postings.iter().copied());
+        assert_eq!(
+            written.is_ok(),
+            counted.is_ok(),
+            "counting and writing agree on {postings:?}"
+        );
+        matches!(written, Err(Error::Disordered))
+    };
+    assert!(refused(2, &[9, 4]), "descending");
+    assert!(refused(2, &[4, 4]), "one row twice");
+    assert!(refused(3, &[4, 9]), "fewer rows than counted");
+    assert!(refused(1, &[4, 9]), "more rows than counted, in a slot");
+    assert!(refused(2, &[4, 9, 11]), "more rows than counted, in a list");
+    assert!(refused(1, &[]), "no row");
+    assert!(!refused(2, &[4, 9]));
+    assert!(!refused(1, &[4]));
+}
+
 mod persist {
     use std::collections::BTreeMap;
 
@@ -1107,6 +2296,8 @@ mod persist {
         rows: usize,
     ) -> Vec<u8> {
         let files: Vec<Arc<str>> = files.iter().map(|&file| Arc::from(file)).collect();
+        // The rows of each file are not stored, and these parts may be
+        // damaged, so that nothing could count them.
         IndexRun::from_parts(
             0,
             files.into(),
@@ -1114,6 +2305,7 @@ mod persist {
             slots.into(),
             postings.into(),
             rows,
+            None,
         )
         .to_bytes()
     }

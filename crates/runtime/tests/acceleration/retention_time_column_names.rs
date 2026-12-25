@@ -87,7 +87,7 @@ fn dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         // Wide enough that the stale rows load, so retention is what hides them.
         refresh_data_window: Some("3650d".to_string()),

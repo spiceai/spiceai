@@ -65,7 +65,7 @@ async fn cayenne_refresh_matches_source(
                 get_acceleration_config_full("cayenne", Some(params))
             }
         };
-        acceleration.mode = Mode::File;
+        acceleration.mode = Some(Mode::File);
         acceleration
     })
     .await
@@ -81,7 +81,7 @@ async fn test_cayenne_append_mode_with_pk_and_time_column() -> Result<(), anyhow
     let (_temp_dir, params) = cayenne_params();
     super::refresh_modes::upsert_history_matches_postgres_source("cayenne", move |_port| {
         let mut acceleration = get_acceleration_config_append("cayenne", Some(params));
-        acceleration.mode = Mode::File;
+        acceleration.mode = Some(Mode::File);
         acceleration
     })
     .await
@@ -111,7 +111,7 @@ async fn test_cayenne_partitioned_append_on_conflict_upsert() -> Result<(), anyh
         "cayenne-partitioned",
         move |_port| {
             let mut acceleration = get_acceleration_config_append("cayenne", Some(params));
-            acceleration.mode = Mode::File;
+            acceleration.mode = Some(Mode::File);
             acceleration.partition_by = vec![PartitionedBy {
                 name: "id_bucket".to_string(),
                 expression: "bucket(4, id)".to_string(),
@@ -146,7 +146,7 @@ async fn test_cayenne_append_mode_requires_constraint() -> Result<(), anyhow::Er
 
             let mut acceleration_config =
                 get_acceleration_config_append("cayenne", Some(Params::from_string_map(params)));
-            acceleration_config.mode = Mode::File;
+            acceleration_config.mode = Some(Mode::File);
 
             // Remove primary_key (combined with no time_column from the dataset)
             // so that append mode has neither constraint - this should cause
@@ -246,7 +246,7 @@ async fn cayenne_time_format_matches_source(format: TimeFormatCase) -> Result<()
         format,
         move |_port| {
             let mut acceleration = get_acceleration_config_append("cayenne", Some(params));
-            acceleration.mode = Mode::File;
+            acceleration.mode = Some(Mode::File);
             acceleration
         },
     )

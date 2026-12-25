@@ -100,6 +100,7 @@ impl SplitBlockBloomFilter {
         }
     }
 
+    /// Blocks of a filter sized for `expected_items`.
     fn blocks_for(expected_items: usize) -> usize {
         expected_items
             .saturating_mul(BITS_PER_ITEM)
@@ -107,11 +108,11 @@ impl SplitBlockBloomFilter {
             .max(1)
     }
 
-    /// Memory the bit array of a filter created for `expected_items` uses, in
-    /// bytes, without creating it.
+    /// [`Self::memory_usage_bytes`] of a filter sized for `expected_items`,
+    /// without building it.
     #[must_use]
-    pub fn memory_bytes_for(expected_items: usize) -> usize {
-        Self::blocks_for(expected_items).saturating_mul(size_of::<Block>())
+    pub fn memory_usage_bytes_for(expected_items: usize) -> usize {
+        Self::blocks_for(expected_items) * size_of::<Block>()
     }
 
     /// Number of items this filter was sized for at the design FPR.
