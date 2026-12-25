@@ -573,25 +573,40 @@ impl Spiced {
     }
 
     /// Stops this instance's container at once, if it runs in one. A container
-    /// `docker kill` did not stop, such as one a failed unpause left frozen,
-    /// stays tracked, so teardown force-removes it.
-    async fn kill_container(&self) {
-        if let Some(run) = &self.container {
-            let killed = Command::new("docker")
-                .args(["kill", &run.name])
-                .output()
-                .await
-                .is_ok_and(|output| output.status.success());
-            if killed {
-                crate::cleanup::untrack_container(&run.name);
-            } else {
-                let name = run.name.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::cleanup::remove_if_tracked(&name);
-                })
-                .await;
-            }
+    /// `docker kill` did not stop, such as one a failed unpause left frozen, is
+    /// force-removed, whatever `--keep` says: the script asked for it to die.
+    /// It stays tracked, so teardown retries, until it is gone.
+    async fn kill_container(&self) -> Result<()> {
+        let Some(run) = &self.container else {
+            return Ok(());
+        };
+        let killed = Command::new("docker")
+            .args(["kill", &run.name])
+            .output()
+            .await
+            .is_ok_and(|output| output.status.success());
+        if killed {
+            crate::cleanup::untrack_container(&run.name);
+            return Ok(());
         }
+        let removed = Command::new("docker")
+            .args(["rm", "-f", "-v", &run.name])
+            .output()
+            .await
+            .with_context(|| format!("Failed to run `docker rm -f {}`", run.name))?;
+        let stderr = String::from_utf8_lossy(&removed.stderr).to_lowercase();
+        // A `--rm` container that already exited is gone, or going, which is
+        // the goal.
+        ensure!(
+            removed.status.success()
+                || stderr.contains("no such container")
+                || stderr.contains("already in progress"),
+            "could not kill or remove container {}: {}",
+            run.name,
+            stderr.trim()
+        );
+        crate::cleanup::untrack_container(&run.name);
+        Ok(())
     }
 
     /// Waits until a scheduler has at least `count` executors ready to take work
@@ -936,8 +951,11 @@ impl Spiced {
         };
         self.child = None;
         self.flight_client = None;
-        self.kill_container().await;
-        outcome
+        let removed = self.kill_container().await;
+        if let (Err(_), Err(e)) = (&outcome, &removed) {
+            eprintln!("{e:#}");
+        }
+        outcome.and(removed)
     }
 
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
@@ -956,10 +974,10 @@ impl Spiced {
                 nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
             }
         }
-        self.kill_container().await;
+        let removed = self.kill_container().await;
         child.kill().await?;
         self.flight_client = None;
-        Ok(())
+        removed
     }
 
     /// Freezes `spiced` where it is, as a long pause in the process would:
