@@ -52,7 +52,8 @@ mod volume;
 
 pub use error::{Error, Result};
 pub use node_cache::{
-    BLOCKS_DIR, NodeCache, NodeCacheConfig, NodeCacheStats, default_file_bytes, volume_floor_bytes,
+    BLOCKS_DIR, NodeCache, NodeCacheConfig, NodeCacheStats, VolumeRoom, default_file_bytes,
+    volume_floor_bytes,
 };
 pub use store::Cacheable;
 pub use volume::{Space, Statvfs, VolumeSpace};
