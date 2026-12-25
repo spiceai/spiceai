@@ -1,5 +1,5 @@
 name: append-iso-day
-duration: 5s
+duration: 7s
 description: >
   Append refresh with a day held as ISO 8601 text ('2031-05-02') as the
   partition column beside a timestamp time column: every row arriving later
@@ -9,6 +9,10 @@ description: >
   skips them, for good once a later day arrives (regression test for
   #15542). The same rows load with the day as a `date` column, or with the
   text as the time column itself (append-time-partition.yaml).
+  Among stored rows at the newest time, the partition value that names the
+  earliest instant bounds the append, not the one whose text sorts first:
+  `hours` holds two such rows in partitions '…T01:00:00Z' and
+  '…T00:00:00-02:00' (02:00 UTC), and a later row in '…T01:30:00Z' loads.
 
 sources:
   src: { kind: postgres }
@@ -30,7 +34,15 @@ spicepod:
       time_format: timestamptz
       time_partition_column: day_text
       time_partition_format: ISO8601
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+      acceleration: &append { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: postgres:public.hours
+      name: hours
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      time_partition_column: hour_text
+      time_partition_format: ISO8601
+      acceleration: *append
 
 defaults:
   expect: { oracle: src }
@@ -40,6 +52,8 @@ steps:
       src: |
         CREATE TABLE events (id int NOT NULL, ts timestamptz NOT NULL, day_text text NOT NULL);
         INSERT INTO events VALUES (1, '2031-05-01 10:00Z', '2031-05-01'), (2, '2031-05-01 11:00Z', '2031-05-01');
+        CREATE TABLE hours (id int NOT NULL, ts timestamptz NOT NULL, hour_text text NOT NULL);
+        INSERT INTO hours VALUES (1, '2031-05-02 06:00Z', '2031-05-02T01:00:00Z'), (2, '2031-05-02 06:00Z', '2031-05-02T00:00:00-02:00');
   - start: {}
   - query: SELECT * FROM events
   - source-exec: { src: "INSERT INTO events VALUES (3, '2031-05-01 12:00Z', '2031-05-01'), (4, '2031-05-02 01:00Z', '2031-05-02')" }
@@ -52,3 +66,11 @@ steps:
   - source-exec: { src: "INSERT INTO events VALUES (6, '2031-05-03 00:30Z', '2031-05-03')" }
   - refresh: events
   - query: SELECT * FROM events
+  # Two rows at the newest time, in two partitions an hour apart.
+  - query: SELECT * FROM hours
+  - source-exec: { src: "INSERT INTO hours VALUES (3, '2031-05-02 07:00Z', '2031-05-02T01:30:00Z')" }
+  - refresh: hours
+  - query: SELECT * FROM hours
+  - source-exec: { src: "INSERT INTO hours VALUES (4, '2031-05-02 08:00Z', '2031-05-02T03:00:00Z')" }
+  - refresh: hours
+  - query: SELECT * FROM hours

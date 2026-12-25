@@ -705,6 +705,27 @@ impl TimestampFilterConvert {
         })
     }
 
+    /// A plain text comparison that every row at or after a mark passes, when the
+    /// time column is ISO 8601 text: the bound that
+    /// [`convert_at_or_after_mark`](TimestampFilterConvert::convert_at_or_after_mark)
+    /// puts in front of its exact comparison, alone.
+    ///
+    /// It parses nothing, so a stored value that is not a time passes or fails it as
+    /// text and never fails the filter. `None` for a time column that is not text, and
+    /// for a mark with no such bound: every row is then a candidate.
+    #[must_use]
+    pub fn iso8601_text_at_or_after_mark(&self, timestamp_in_nanos: i128) -> Option<Expr> {
+        let TimestampFormat::Iso8601(string_type) = &self.time_format else {
+            return None;
+        };
+        iso8601_text_superset(
+            &self.time_column,
+            string_type,
+            timestamp_in_nanos,
+            Operator::GtEq,
+        )
+    }
+
     /// The time column's half of a filter.
     fn time_expr(&self, time: Bound) -> Expr {
         convert_timestamp_expr(
@@ -1290,6 +1311,36 @@ mod tests {
                 .convert_at_or_after_mark(TS_MIDDAY_NANOS)
                 .to_string(),
             "CAST(ts AS Timestamp(ns)) >= TimestampNanosecond(1620043200000000000, None)",
+        );
+    }
+
+    #[test]
+    fn the_text_bound_at_or_after_a_mark_is_the_day_before_it_for_iso_text_alone() {
+        let iso_text = |string_type: DataType| {
+            TimestampFilterConvert::new(
+                "ts".to_string(),
+                TimestampFormat::Iso8601(string_type),
+                None,
+                None,
+            )
+            .iso8601_text_at_or_after_mark(TS_MIDDAY_NANOS)
+            .map(|bound| bound.to_string())
+        };
+        assert_eq!(
+            [
+                iso_text(DataType::Utf8),
+                iso_text(DataType::LargeUtf8),
+                iso_text(DataType::Utf8View),
+            ],
+            [
+                Some("ts >= Utf8(\"2021-05-02\")".to_string()),
+                Some("ts >= LargeUtf8(\"2021-05-02\")".to_string()),
+                Some("ts >= Utf8View(\"2021-05-02\")".to_string()),
+            ],
+        );
+        assert_eq!(
+            sub_day_time_with_day_partition().iso8601_text_at_or_after_mark(TS_MIDDAY_NANOS),
+            None,
         );
     }
 

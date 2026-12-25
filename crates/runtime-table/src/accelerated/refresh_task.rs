@@ -52,7 +52,7 @@ use datafusion::execution::context::{SessionContext, SessionState};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_planner::ExtensionPlanner;
 use datafusion::{
-    common::{Column, DFSchema, TableReference},
+    common::{Column, DFSchema, ScalarValue, TableReference},
     dataframe::DataFrame,
     datasource::TableProvider,
     error::DataFusionError,
@@ -3308,24 +3308,35 @@ impl RefreshTask {
     async fn partition_mark_or_unbounded(&self, refresh: &Refresh, mark: i128) -> PartitionMark {
         self.partition_mark(refresh, mark)
             .await
-            .unwrap_or_else(|e| {
-                tracing::debug!(
-                    "The refresh of {} {} reads its source without a bound on its partition column, because its stored rows could not be read: {e}",
-                    self.component_type(),
-                    self.dataset_name,
-                );
-                PartitionMark::Unbounded
-            })
+            .unwrap_or_else(|e| self.partition_unbounded(&e))
     }
 
-    /// What the stored rows say about `time_partition_column` at `mark`: the partition
-    /// value of the newest stored row at or before it.
+    /// No bound on the partition column, because the stored rows could not be read.
+    fn partition_unbounded(&self, e: &super::Error) -> PartitionMark {
+        tracing::debug!(
+            "The refresh of {} {} reads its source without a bound on its partition column, because its stored rows could not be read: {e}",
+            self.component_type(),
+            self.dataset_name,
+        );
+        PartitionMark::Unbounded
+    }
+
+    /// What the stored rows say about `time_partition_column` at `mark`: the lowest
+    /// partition value of the newest stored rows at or before it.
     ///
     /// A partition value never decreases as the time advances, so every row after the
     /// mark is in that partition or a later one. Anything short of such a value leaves
     /// the partition unbounded, which reads more of the source and never fewer rows:
     /// no partition column, no stored row at or before the mark, a NULL partition
     /// value, or one that is not a time Spice can compare.
+    ///
+    /// Lowest is by the instant a partition value names, among every row at the
+    /// instant of the row the sorted read returns. Columns that are not text sort as
+    /// the instants they name, so that row answers. Text does not
+    /// ([`RowsAtInstant`]): the row is the last by text, at an instant no later than
+    /// the newest, and the rows at its instant are read for the partition values
+    /// they name. A row no later than the newest is in no later a partition, so its
+    /// bound is as safe.
     async fn partition_mark(&self, refresh: &Refresh, mark: i128) -> super::Result<PartitionMark> {
         let Some((time_column, partition_column, converter)) = self.partition_mark_source(refresh)
         else {
@@ -3342,6 +3353,12 @@ impl RefreshTask {
         .await;
         // Sorted on the raw columns, as `max_timestamp_df` sorts its own. Among rows
         // at one time the lowest partition value is the safe bound.
+        let time_is_text = self.stored_as_text(time_column);
+        let rows = if time_is_text {
+            1
+        } else {
+            self.rows_that_show_one_time(partition_column)
+        };
         let newest = accelerator_df(&Arc::clone(&self.accelerator), &ctx)
             .and_then(|df| df.filter(converter.convert_at_or_before_mark(mark)))
             .and_then(|df| {
@@ -3356,18 +3373,201 @@ impl RefreshTask {
                     col("p").sort(true, false),
                 ])
             })
-            .and_then(|df| df.limit(0, Some(1)))
+            .and_then(|df| df.limit(0, Some(rows)))
             .map_err(find_datafusion_root)
             .context(super::UnableToScanTableProviderSnafu)?
             .collect()
             .await
             .map_err(find_datafusion_root)
             .context(super::FailedToQueryLatestTimestampSnafu)?;
-        let Some(newest) = newest.iter().find(|batch| batch.num_rows() > 0) else {
+        let Some(newest) = rows_read(&newest)
+            .map_err(DataFusionError::from)
+            .context(super::FailedToQueryLatestTimestampSnafu)?
+        else {
             return Ok(PartitionMark::Unbounded);
         };
 
-        Ok(self.partition_mark_of(newest.column(1).as_ref(), partition_column, refresh))
+        if time_is_text {
+            let Some(last_by_text) = self.stored_value_as_nanos(
+                newest.column(0).as_ref(),
+                time_column,
+                refresh.time_format,
+            )?
+            else {
+                return Ok(PartitionMark::Unbounded);
+            };
+            return self
+                .partition_mark_at_instant(
+                    &ctx,
+                    refresh,
+                    &converter,
+                    (time_column, partition_column),
+                    last_by_text,
+                )
+                .await;
+        }
+
+        Ok(self
+            .partition_mark_at_time_of(&ctx, refresh, (time_column, partition_column), &newest)
+            .await)
+    }
+
+    /// Whether the acceleration holds `column` as text: ISO 8601 spellings of times.
+    fn stored_as_text(&self, column: &str) -> bool {
+        self.accelerator
+            .schema()
+            .field_with_name(column)
+            .is_ok_and(|field| is_text(field.data_type()))
+    }
+
+    /// How many of the newest rows a sorted read returns for a [`PartitionMark`].
+    ///
+    /// The first row holds the lowest partition value of its time, unless the column
+    /// is text, whose order is not that of the instants it names. A second row then
+    /// shows whether another row is at that time.
+    fn rows_that_show_one_time(&self, partition_column: &str) -> usize {
+        if self.stored_as_text(partition_column) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// What the stored rows at one time say about `partition_column`. `newest` holds
+    /// the newest of them, the lowest partition value first by the column's own order:
+    /// each row's time, then its partition value.
+    ///
+    /// The first row answers, unless the column is text and a second row is at its
+    /// time: all the rows at that time are then read for the instants they name.
+    async fn partition_mark_at_time_of(
+        &self,
+        ctx: &SessionContext,
+        refresh: &Refresh,
+        (time_column, partition_column): (&str, &str),
+        newest: &RecordBatch,
+    ) -> PartitionMark {
+        if !self.stored_as_text(partition_column) || !first_two_rows_are_equal(newest.column(0)) {
+            return self.partition_mark_of(newest.column(1).as_ref(), partition_column, refresh);
+        }
+
+        let rows = match ScalarValue::try_from_array(newest.column(0), 0) {
+            Ok(time) => {
+                self.rows_at_instant(
+                    ctx,
+                    ident(time_column).eq(Expr::Literal(time, None)),
+                    None,
+                    partition_column,
+                )
+                .await
+            }
+            Err(e) => Err(e).context(super::FailedToQueryLatestTimestampSnafu),
+        };
+        match rows {
+            Ok(rows) => self.partition_mark_at(&rows, partition_column, refresh),
+            Err(e) => {
+                tracing::debug!(
+                    "The refresh of {} {} reads its source without a bound on partition column '{partition_column}', because the stored rows at its newest time could not be read: {e}",
+                    self.component_type(),
+                    self.dataset_name,
+                );
+                PartitionMark::Unbounded
+            }
+        }
+    }
+
+    /// What the stored rows of a text time column at `instant` say about
+    /// `partition_column`.
+    ///
+    /// The rows at one instant can spell it in several ways, so no filter on the text
+    /// selects them alone. Each of them passes the text bound of
+    /// [`TimestampFilterConvert::iso8601_text_at_or_after_mark`]: the rows that pass
+    /// it are read once, and the ones at the instant counted.
+    async fn partition_mark_at_instant(
+        &self,
+        ctx: &SessionContext,
+        refresh: &Refresh,
+        converter: &TimestampFilterConvert,
+        (time_column, partition_column): (&str, &str),
+        instant: i128,
+    ) -> super::Result<PartitionMark> {
+        let Some(candidates) = converter.iso8601_text_at_or_after_mark(instant) else {
+            return Ok(PartitionMark::Unbounded);
+        };
+        let rows = self
+            .rows_at_instant(
+                ctx,
+                candidates,
+                Some((time_column, instant)),
+                partition_column,
+            )
+            .await?;
+        Ok(self.partition_mark_at(&rows, partition_column, refresh))
+    }
+
+    /// The stored rows `candidates` selects, read a batch at a time into
+    /// [`RowsAtInstant`].
+    ///
+    /// With `time`, a text time column and an instant, the rows at that instant
+    /// count. Without one the caller selected the rows of one time, and each counts.
+    async fn rows_at_instant(
+        &self,
+        ctx: &SessionContext,
+        candidates: Expr,
+        time: Option<(&str, i128)>,
+        partition_column: &str,
+    ) -> super::Result<RowsAtInstant> {
+        let columns = time
+            .map(|(column, _)| ident(column).alias("t"))
+            .into_iter()
+            .chain(std::iter::once(ident(partition_column).alias("p")))
+            .collect::<Vec<_>>();
+        let mut stored = accelerator_df(&self.accelerator, ctx)
+            .and_then(|df| df.filter(candidates))
+            .and_then(|df| df.select(columns))
+            .map_err(find_datafusion_root)
+            .context(super::UnableToScanTableProviderSnafu)?
+            .execute_stream()
+            .await
+            .map_err(find_datafusion_root)
+            .context(super::FailedToQueryLatestTimestampSnafu)?;
+
+        let mut rows = RowsAtInstant::default();
+        while let Some(batch) = stored.next().await {
+            let batch = batch
+                .map_err(find_datafusion_root)
+                .context(super::FailedToQueryLatestTimestampSnafu)?;
+            match time {
+                Some((_, instant)) => rows.read(instant, batch.column(0).as_ref(), batch.column(1)),
+                None => rows.read_partitions(batch.column(0)),
+            }
+            .map_err(DataFusionError::from)
+            .context(super::FailedToQueryLatestTimestampSnafu)?;
+        }
+        Ok(rows)
+    }
+
+    /// The [`PartitionMark`] the rows at one instant give.
+    fn partition_mark_at(
+        &self,
+        rows: &RowsAtInstant,
+        partition_column: &str,
+        refresh: &Refresh,
+    ) -> PartitionMark {
+        match rows.partition() {
+            PartitionAtInstant::Instant(instant) => PartitionMark::At(*instant),
+            PartitionAtInstant::Lowest(value) => {
+                self.partition_mark_of(value.as_ref(), partition_column, refresh)
+            }
+            PartitionAtInstant::NoValue => PartitionMark::Unbounded,
+            PartitionAtInstant::NotATime => {
+                tracing::debug!(
+                    "The refresh of {} {} reads its source without a bound on partition column '{partition_column}', because a stored row near the newest one holds a value that is not a time.",
+                    self.component_type(),
+                    self.dataset_name,
+                );
+                PartitionMark::Unbounded
+            }
+        }
     }
 
     /// The time column and the partition column a [`PartitionMark`] is read from,
@@ -3409,12 +3609,13 @@ impl RefreshTask {
         }
     }
 
-    /// What the newest stored row says about `partition_column` at the mark read
-    /// from it. `newest` holds that row's time, then its partition value.
+    /// What the newest stored rows say about `partition_column` at the mark read
+    /// from them. `newest` holds them as [`Self::partition_mark_at_time_of`] reads
+    /// them.
     ///
-    /// `None` when the row is after the mark, or cannot be compared with it: the
-    /// row a [`PartitionMark`] is read from is then another one.
-    fn partition_mark_of_newest_row(
+    /// `None` when the newest row is after the mark, or cannot be compared with it:
+    /// the row a [`PartitionMark`] is read from is then another one.
+    async fn partition_mark_of_newest_row(
         &self,
         ctx: &SessionContext,
         refresh: &Refresh,
@@ -3422,10 +3623,17 @@ impl RefreshTask {
         (time_column, partition_column): (&str, &str),
         newest: &RecordBatch,
     ) -> Option<PartitionMark> {
-        match stored_value_passes(ctx, at_or_before_mark, time_column, newest.column(0)) {
-            Ok(true) => {
-                Some(self.partition_mark_of(newest.column(1).as_ref(), partition_column, refresh))
-            }
+        let newest_time = newest.column(0).slice(0, 1);
+        match stored_value_passes(ctx, at_or_before_mark, time_column, &newest_time) {
+            Ok(true) => Some(
+                self.partition_mark_at_time_of(
+                    ctx,
+                    refresh,
+                    (time_column, partition_column),
+                    newest,
+                )
+                .await,
+            ),
             Ok(false) => None,
             Err(e) => {
                 tracing::debug!(
@@ -3463,6 +3671,14 @@ impl RefreshTask {
     /// [`Self::partition_mark`].
     ///
     /// A refresh without a partition column to read reads the time column alone.
+    ///
+    /// A text time column does not sort as the instants it names, so its last value
+    /// by text names an instant no later than the newest one. That instant is the
+    /// mark: a refresh loads the rows of its source after the mark and drops the ones
+    /// it has stored, so a mark before the newest stored row reads more and loses
+    /// none, and finding the newest instant would cost every refresh a read of the
+    /// rows near it. The partition is read from the rows at the mark's instant
+    /// ([`Self::partition_mark_at_instant`]), however they spell it.
     async fn newest_stored(
         &self,
         refresh: &Refresh,
@@ -3503,11 +3719,18 @@ impl RefreshTask {
             PartitionOfNewestRow::Read | PartitionOfNewestRow::NotRead => None,
         };
 
+        let time_is_text = self.stored_as_text(&column);
         let df = match &partition_source {
-            Some((_, partition_column, _)) => {
-                newest_row_df(&self.accelerator, &ctx, &column, partition_column)
+            Some((_, partition_column, _)) if !time_is_text => newest_row_df(
+                &self.accelerator,
+                &ctx,
+                &column,
+                partition_column,
+                self.rows_that_show_one_time(partition_column),
+            ),
+            Some(_) | None => {
+                max_timestamp_df(&Arc::clone(&self.accelerator), ctx.clone(), &column)
             }
-            None => max_timestamp_df(&Arc::clone(&self.accelerator), ctx.clone(), &column),
         }
         .map_err(find_datafusion_root)
         .context(super::UnableToScanTableProviderSnafu)?;
@@ -3517,13 +3740,12 @@ impl RefreshTask {
             .map_err(find_datafusion_root)
             .context(super::FailedToQueryLatestTimestampSnafu)?;
 
-        let Some(result) = result.first() else {
+        let Some(result) = rows_read(result)
+            .map_err(DataFusionError::from)
+            .context(super::FailedToQueryLatestTimestampSnafu)?
+        else {
             return Ok(None);
         };
-
-        if result.num_rows() == 0 {
-            return Ok(None);
-        }
 
         let Some(value) =
             self.stored_value_as_nanos(result.column(0).as_ref(), &column, refresh.time_format)?
@@ -3532,15 +3754,30 @@ impl RefreshTask {
         };
 
         let mark = value.saturating_sub(overlap);
-        let partition = partition_source.and_then(|(time_column, partition_column, converter)| {
-            self.partition_mark_of_newest_row(
-                &ctx,
-                refresh,
-                converter.convert_at_or_before_mark(mark),
-                (time_column, partition_column),
-                result,
-            )
-        });
+        let partition = match partition_source {
+            Some((time_column, partition_column, converter)) if time_is_text => Some(
+                self.partition_mark_at_instant(
+                    &ctx,
+                    refresh,
+                    &converter,
+                    (time_column, partition_column),
+                    value,
+                )
+                .await
+                .unwrap_or_else(|e| self.partition_unbounded(&e)),
+            ),
+            Some((time_column, partition_column, converter)) => {
+                self.partition_mark_of_newest_row(
+                    &ctx,
+                    refresh,
+                    converter.convert_at_or_before_mark(mark),
+                    (time_column, partition_column),
+                    &result,
+                )
+                .await
+            }
+            None => None,
+        };
         Ok(Some(NewestStored { mark, partition }))
     }
 
@@ -4226,15 +4463,18 @@ pub fn max_timestamp_df(
 }
 
 /// [`max_timestamp_df`] with the partition column beside the time: the newest stored
-/// row, and among rows at one time the one with the lowest partition value, which is
-/// the safe bound.
+/// rows, `rows` of them, and among rows at one time the lowest partition value first,
+/// which is the safe bound.
 ///
-/// Sorted on the raw columns, as `max_timestamp_df` sorts its own.
+/// Sorted on the raw columns, as `max_timestamp_df` sorts its own. That is the order
+/// of the instants the values name only for a column that is not text
+/// ([`RowsAtInstant`]).
 fn newest_row_df(
     accelerator: &Arc<dyn TableProvider>,
     ctx: &SessionContext,
     time_column: &str,
     partition_column: &str,
+    rows: usize,
 ) -> Result<DataFrame, DataFusionError> {
     accelerator_df(accelerator, ctx)?
         .select(vec![
@@ -4245,7 +4485,261 @@ fn newest_row_df(
             col("a").sort(false, false),
             col("p").sort(true, false),
         ])?
-        .limit(0, Some(1))
+        .limit(0, Some(rows))
+}
+
+/// The rows a read returned, as one batch. `None` when it returned no row.
+fn rows_read(batches: &[RecordBatch]) -> Result<Option<RecordBatch>, ArrowError> {
+    let mut with_rows = batches.iter().filter(|batch| batch.num_rows() > 0);
+    match (with_rows.next(), with_rows.next()) {
+        (None, _) => Ok(None),
+        (Some(only), None) => Ok(Some(only.clone())),
+        (Some(first), Some(_)) => arrow::compute::concat_batches(
+            &first.schema(),
+            batches.iter().filter(|batch| batch.num_rows() > 0),
+        )
+        .map(Some),
+    }
+}
+
+/// Whether `values` holds at least two rows and its first two are one value. Values
+/// that cannot be compared count as one.
+fn first_two_rows_are_equal(values: &ArrayRef) -> bool {
+    values.len() > 1
+        && match (
+            ScalarValue::try_from_array(values, 0),
+            ScalarValue::try_from_array(values, 1),
+        ) {
+            (Ok(first), Ok(second)) => first == second,
+            _ => true,
+        }
+}
+
+/// Whether a stored column of this type holds text: ISO 8601 spellings of its times.
+fn is_text(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// The values of one stored text column, in whichever string type it is held.
+enum TextValues<'a> {
+    Utf8(&'a arrow::array::StringArray),
+    LargeUtf8(&'a arrow::array::LargeStringArray),
+    Utf8View(&'a arrow::array::StringViewArray),
+}
+
+impl<'a> TextValues<'a> {
+    /// `None` for a column that is not text.
+    fn of(values: &'a dyn Array) -> Option<Self> {
+        match values.data_type() {
+            DataType::Utf8 => values.as_string_opt::<i32>().map(Self::Utf8),
+            DataType::LargeUtf8 => values.as_string_opt::<i64>().map(Self::LargeUtf8),
+            DataType::Utf8View => values.as_string_view_opt().map(Self::Utf8View),
+            _ => None,
+        }
+    }
+
+    /// The text of one row, `None` for NULL.
+    fn value(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Utf8(values) => values.is_valid(row).then(|| values.value(row)),
+            Self::LargeUtf8(values) => values.is_valid(row).then(|| values.value(row)),
+            Self::Utf8View(values) => values.is_valid(row).then(|| values.value(row)),
+        }
+    }
+}
+
+/// The instant an ISO 8601 text names, as nanoseconds since 1970: `None` for text
+/// that is not a time. It keeps the last text it read, because stored neighbours
+/// often hold one text: the rows of a day hold one partition value.
+#[derive(Debug, Default)]
+struct TextInstants {
+    last: Option<(String, Option<i128>)>,
+}
+
+impl TextInstants {
+    fn of(&mut self, text: &str) -> Option<i128> {
+        match &mut self.last {
+            Some((last, instant)) if last.as_str() == text => *instant,
+            Some((last, instant)) => {
+                last.clear();
+                last.push_str(text);
+                *instant = util::timestamp_filter::parse_iso8601_to_nanos(text);
+                *instant
+            }
+            None => {
+                let instant = util::timestamp_filter::parse_iso8601_to_nanos(text);
+                self.last = Some((text.to_string(), instant));
+                instant
+            }
+        }
+    }
+}
+
+/// What the stored rows at one instant say about the partition column.
+#[derive(Debug, Clone, Default)]
+enum PartitionAtInstant {
+    /// None of those rows holds a partition value, or one of the rows at the
+    /// instant of a text time column holds none.
+    #[default]
+    NoValue,
+    /// The earliest instant their partition values name, for a text partition column.
+    Instant(i128),
+    /// Their lowest partition value, as one row of a partition column that is not
+    /// text.
+    Lowest(ArrayRef),
+    /// One of the rows read holds a value that is not a time, so the rows cannot
+    /// say which partition bounds the ones still to load.
+    NotATime,
+}
+
+/// The stored rows at one instant, read for the lowest partition value among them.
+///
+/// ISO 8601 text does not sort as the instants it names, and it spells one instant
+/// in many ways: `2031-05-01T12:00:00+00:00`, `2031-05-01t12:00:00z` and
+/// `20310501T120000Z` are all `2031-05-01T12:00:00Z`, and of two partition values
+/// `2031-05-02T00:00:00-02:00` sorts before `2031-05-02T01:00:00Z` and is later.
+/// So the rows at an instant are not the rows that hold one text, and their lowest
+/// partition value is not the first by text: each value is read as the instant it
+/// names.
+///
+/// A row whose time is NULL is at no instant and is passed over. A time or a
+/// partition value that is not a time leaves the partition without a bound: such a
+/// row can be at the instant, or hold the lowest partition, and nothing read here
+/// can say.
+///
+/// A row at the instant of a text time column that holds no partition value leaves
+/// the partition without a bound too. The mark is the instant of the last text,
+/// and a mark read from that row alone has no bound; which spelling is last by
+/// text does not change what the rows at one instant say.
+#[derive(Debug, Default)]
+struct RowsAtInstant {
+    partition: PartitionAtInstant,
+    time_is_not_a_time: bool,
+    /// A row at the instant of a text time column holds no partition value.
+    a_partition_is_null: bool,
+    times: TextInstants,
+    partitions: TextInstants,
+    /// The rows of the batch being read that are at the instant.
+    at_instant: Vec<u32>,
+}
+
+impl RowsAtInstant {
+    /// What the rows read say about the partition column.
+    fn partition(&self) -> &PartitionAtInstant {
+        if self.time_is_not_a_time {
+            &PartitionAtInstant::NotATime
+        } else if self.a_partition_is_null {
+            &PartitionAtInstant::NoValue
+        } else {
+            &self.partition
+        }
+    }
+
+    /// Reads one batch of a text time column and the partition values of its rows:
+    /// the rows at `instant` count.
+    fn read(
+        &mut self,
+        instant: i128,
+        time: &dyn Array,
+        partition: &ArrayRef,
+    ) -> Result<(), ArrowError> {
+        let Some(times) = TextValues::of(time) else {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "The stored times to read as instants are {}, not text",
+                time.data_type()
+            )));
+        };
+        self.at_instant.clear();
+        for row in 0..time.len() {
+            let Some(text) = times.value(row) else {
+                continue;
+            };
+            match self.times.of(text) {
+                None => self.time_is_not_a_time = true,
+                Some(at) if at == instant => {
+                    self.at_instant.push(u32::try_from(row).map_err(|_| {
+                        ArrowError::InvalidArgumentError(format!(
+                            "A batch of {} stored rows is too large to read",
+                            time.len()
+                        ))
+                    })?);
+                }
+                Some(_) => {}
+            }
+        }
+        if self.at_instant.is_empty() {
+            return Ok(());
+        }
+        let at_instant = arrow::array::UInt32Array::from(std::mem::take(&mut self.at_instant));
+        let at_instant = arrow::compute::take(partition.as_ref(), &at_instant, None)?;
+        if at_instant.logical_null_count() > 0 {
+            self.a_partition_is_null = true;
+        }
+        self.read_partitions(&at_instant)
+    }
+
+    /// Reads the partition values of rows that are all at the instant. A NULL among
+    /// them is passed over, as the sorted read of a time column that is not text
+    /// passes it over.
+    fn read_partitions(&mut self, partition: &ArrayRef) -> Result<(), ArrowError> {
+        if matches!(self.partition, PartitionAtInstant::NotATime) {
+            return Ok(());
+        }
+        if let Some(texts) = TextValues::of(partition.as_ref()) {
+            for row in 0..partition.len() {
+                let Some(text) = texts.value(row) else {
+                    continue;
+                };
+                let Some(instant) = self.partitions.of(text) else {
+                    self.partition = PartitionAtInstant::NotATime;
+                    return Ok(());
+                };
+                if !matches!(self.partition, PartitionAtInstant::Instant(lowest) if lowest <= instant)
+                {
+                    self.partition = PartitionAtInstant::Instant(instant);
+                }
+            }
+            return Ok(());
+        }
+
+        let Some(lowest) = lowest_value(partition)? else {
+            return Ok(());
+        };
+        let is_lower = match &self.partition {
+            PartitionAtInstant::Lowest(current) => {
+                let lower = arrow::compute::kernels::cmp::lt(&lowest, current)?;
+                lower.len() == 1 && lower.is_valid(0) && lower.value(0)
+            }
+            PartitionAtInstant::NoValue
+            | PartitionAtInstant::Instant(_)
+            | PartitionAtInstant::NotATime => true,
+        };
+        if is_lower {
+            self.partition = PartitionAtInstant::Lowest(lowest);
+        }
+        Ok(())
+    }
+}
+
+/// The lowest value of `values` that is not NULL, as one row of it.
+fn lowest_value(values: &ArrayRef) -> Result<Option<ArrayRef>, ArrowError> {
+    let lowest_first = arrow::compute::SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    let first = arrow::compute::sort_to_indices(values.as_ref(), Some(lowest_first), Some(1))?;
+    let Some(row) = first
+        .iter()
+        .next()
+        .flatten()
+        .and_then(|row| usize::try_from(row).ok())
+    else {
+        return Ok(None);
+    };
+    Ok(values.is_valid(row).then(|| values.slice(row, 1)))
 }
 
 /// Whether `value`, one stored value of `column`, passes `filter`, which reads no
@@ -8737,7 +9231,8 @@ mod tests {
             let rows: Vec<(i64, i64, Option<i64>)> = (0..count)
                 .map(|id| {
                     let ts = 7_000 + 100 * i64::try_from(next(&mut state) % 4).expect("a time");
-                    let part = (next(&mut state) % 2 == 0)
+                    let part = next(&mut state)
+                        .is_multiple_of(2)
                         .then(|| 600 * i64::try_from(next(&mut state) % 8).expect("a partition"));
                     (i64::try_from(id).expect("an id"), ts, part)
                 })
@@ -8784,6 +9279,600 @@ mod tests {
         assert!(
             bounded >= 20 && unbounded >= 20,
             "{bounded} cases with a bound and {unbounded} without"
+        );
+    }
+
+    /// Rows of an id, an ISO 8601 text time and an ISO 8601 text partition value.
+    fn rows_in_text(rows: &[(i64, &str, Option<&str>)]) -> RecordBatch {
+        partitioned_rows(
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(StringArray::from_iter(rows.iter().map(|row| row.2))),
+            &rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        )
+    }
+
+    /// An append on `ts`, with `part` as its partition column, both ISO 8601 text.
+    fn text_append() -> Refresh {
+        Refresh::new(RefreshMode::Append)
+            .time_column("ts".to_string())
+            .time_format(TimeFormat::ISO8601)
+            .time_partition_column("part".to_string())
+            .time_partition_format(TimeFormat::ISO8601)
+    }
+
+    /// The task of an acceleration that stores `stored`.
+    fn task_storing(stored: RecordBatch) -> RefreshTask {
+        let source = event_memory(stored.clone());
+        event_task(&source, &event_memory(stored))
+    }
+
+    // Nanoseconds since 1970 of the instants the stored rows below name, counted
+    // from the calendar and not read back from the parser under test.
+    const SECOND: i128 = 1_000_000_000;
+    /// 2031-04-30T00:00:00Z.
+    const APR_30: i128 = 1_935_273_600 * SECOND;
+    /// 2031-05-01T00:00:00Z.
+    const MAY_1: i128 = 1_935_360_000 * SECOND;
+    /// 2031-05-01T12:00:00Z.
+    const MAY_1_NOON: i128 = 1_935_403_200 * SECOND;
+    /// 2031-05-02T01:00:00Z.
+    const MAY_2_0100: i128 = 1_935_450_000 * SECOND;
+    /// 2031-05-02T06:00:00Z.
+    const MAY_2_0600: i128 = 1_935_468_000 * SECOND;
+
+    /// Stored rows whose order by text is not the order of the instants they name.
+    struct TextCase {
+        name: &'static str,
+        stored: [(i64, &'static str, Option<&'static str>); 2],
+        /// A row of the source after the mark, in the earliest partition a row after
+        /// it can be in.
+        later: (i64, &'static str, Option<&'static str>),
+        /// The instant the last stored time by text names: the mark.
+        mark: i128,
+        /// The earliest partition among the stored rows at the mark.
+        partition: i128,
+    }
+
+    fn text_cases() -> Vec<TextCase> {
+        vec![
+            TextCase {
+                name: "two partitions one instant apart, spelled with two offsets",
+                stored: [
+                    (1, "2031-05-02T06:00:00Z", Some("2031-05-02T01:00:00Z")),
+                    (2, "2031-05-02T06:00:00Z", Some("2031-05-02T00:00:00-02:00")),
+                ],
+                later: (3, "2031-05-02T07:00:00Z", Some("2031-05-02T01:30:00Z")),
+                mark: MAY_2_0600,
+                partition: MAY_2_0100,
+            },
+            TextCase {
+                name: "one instant spelled with `+00:00` and with `Z`",
+                stored: [
+                    (1, "2031-05-01T12:00:00+00:00", Some("2031-04-30")),
+                    (2, "2031-05-01T12:00:00Z", Some("2031-05-01")),
+                ],
+                later: (3, "2031-05-01T13:00:00Z", Some("2031-04-30")),
+                mark: MAY_1_NOON,
+                partition: APR_30,
+            },
+            TextCase {
+                name: "lower-case `t` and `z`",
+                stored: [
+                    (1, "2031-05-01T12:00:00Z", Some("2031-04-30")),
+                    (2, "2031-05-01t12:00:00z", Some("2031-05-01")),
+                ],
+                later: (3, "2031-05-01T13:00:00Z", Some("2031-04-30")),
+                mark: MAY_1_NOON,
+                partition: APR_30,
+            },
+            TextCase {
+                name: "a space for the `T`",
+                stored: [
+                    (1, "2031-05-01 12:00:00Z", Some("2031-04-30")),
+                    (2, "2031-05-01T12:00:00Z", Some("2031-05-01")),
+                ],
+                later: (3, "2031-05-01T13:00:00Z", Some("2031-04-30")),
+                mark: MAY_1_NOON,
+                partition: APR_30,
+            },
+            TextCase {
+                name: "the compact spelling, which sorts after every other of its year",
+                stored: [
+                    (1, "2031-05-01T12:00:00Z", Some("2031-04-30")),
+                    (2, "20310501T120000Z", Some("2031-05-01")),
+                ],
+                later: (3, "2031-05-01T13:00:00Z", Some("2031-04-30")),
+                mark: MAY_1_NOON,
+                partition: APR_30,
+            },
+            // The last text is not the newest instant in the two cases below: the mark
+            // is behind the newest stored row, and the bound is of the rows at the mark.
+            TextCase {
+                name: "a fraction of a second, which sorts before the whole second",
+                stored: [
+                    (1, "2031-05-01T12:00:00Z", Some("2031-04-30")),
+                    (2, "2031-05-01T12:00:00.5Z", Some("2031-05-01")),
+                ],
+                later: (3, "2031-05-01T13:00:00Z", Some("2031-05-01")),
+                mark: MAY_1_NOON,
+                partition: APR_30,
+            },
+            TextCase {
+                name: "an offset that sorts its instant before an earlier one",
+                stored: [
+                    (1, "2031-05-01T23:00:00-05:00", Some("2031-05-02")),
+                    (2, "2031-05-02T01:00:00Z", Some("2031-05-01")),
+                ],
+                // After the mark and before the newest stored instant, 04:00Z.
+                later: (3, "2031-05-02T02:00:00Z", Some("2031-05-01")),
+                mark: MAY_2_0100,
+                partition: MAY_1,
+            },
+        ]
+    }
+
+    /// The mark of a text time column is the instant its last value by text names,
+    /// read with a partition bound or alone. The bound is the earliest partition
+    /// among the stored rows at that instant, whatever their texts sort as.
+    #[tokio::test]
+    async fn text_columns_are_bounded_by_the_earliest_partition_at_the_instant_of_the_last_text() {
+        for case in text_cases() {
+            let task = task_storing(rows_in_text(&case.stored));
+
+            assert_eq!(
+                task.newest_stored(&text_append(), PartitionOfNewestRow::Read)
+                    .await
+                    .expect("the newest stored row"),
+                Some(NewestStored {
+                    mark: case.mark,
+                    partition: Some(PartitionMark::At(case.partition)),
+                }),
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                task.timestamp_nanos_for_append_query(&text_append())
+                    .await
+                    .expect("the newest stored time"),
+                Some(case.mark),
+                "{}, the time alone",
+                case.name
+            );
+        }
+    }
+
+    /// The partition bound at a mark is read from the rows at the instant of the last
+    /// text at or before it: the mark is a second after each case's own, and a row a
+    /// day later is after it.
+    #[tokio::test]
+    async fn the_partition_bound_at_a_mark_of_text_columns_is_read_at_the_instant_of_the_last_text()
+    {
+        for case in text_cases() {
+            let mut stored = case.stored.to_vec();
+            stored.push((9, "2031-05-04T00:00:00Z", Some("2031-05-04")));
+            let task = task_storing(rows_in_text(&stored));
+
+            assert_eq!(
+                task.partition_mark(&text_append(), case.mark + SECOND)
+                    .await
+                    .expect("the partition bound"),
+                PartitionMark::At(case.partition),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    /// An append loads a row after the mark in the earliest partition a row after it
+    /// can be in: id 3 of each case.
+    #[tokio::test]
+    async fn an_append_on_text_columns_loads_a_later_row_of_the_earliest_partition() {
+        for case in text_cases() {
+            let mut source = case.stored.to_vec();
+            source.push(case.later);
+
+            let seen = append_once(
+                rows_in_text(&source),
+                rows_in_text(&case.stored),
+                text_append(),
+            )
+            .await;
+
+            assert_eq!(seen.stored_ids, [1, 2, 3], "{}", case.name);
+        }
+    }
+
+    /// With a `refresh_append_overlap` the bound is looked up at the mark, ten
+    /// seconds before the newest stored row (id 8). The last text at or before it is
+    /// id 2's, ids 1 and 2 are at its instant, and id 3 is after the mark in the
+    /// earlier of their partitions.
+    #[tokio::test]
+    async fn an_append_with_an_overlap_on_text_columns_loads_a_later_row_of_the_earliest_partition()
+    {
+        let stored = [
+            (1, "2031-05-01T12:00:00+00:00", Some("2031-04-30")),
+            (2, "2031-05-01T12:00:00Z", Some("2031-05-01")),
+            (8, "2031-05-01T12:00:30Z", Some("2031-05-01")),
+        ];
+        let mut source = stored.to_vec();
+        source.push((3, "2031-05-01T12:00:25Z", Some("2031-04-30")));
+
+        let seen = append_once(
+            rows_in_text(&source),
+            rows_in_text(&stored),
+            text_append().append_overlap(Duration::from_secs(10)),
+        )
+        .await;
+
+        assert_eq!(seen.stored_ids, [1, 2, 3, 8]);
+    }
+
+    /// A text time column with no partition column is read once, for its last value
+    /// by text.
+    #[tokio::test]
+    async fn an_append_on_a_text_time_column_alone_reads_the_stored_rows_once() {
+        let stored = [
+            (1, "2031-05-01T23:00:00-05:00", Some("2031-05-02")),
+            (2, "2031-05-02T01:00:00Z", Some("2031-05-01")),
+        ];
+        let mut source = stored.to_vec();
+        source.push((3, "2031-05-02T02:00:00Z", Some("2031-05-01")));
+
+        let seen = append_once(
+            rows_in_text(&source),
+            rows_in_text(&stored),
+            Refresh::new(RefreshMode::Append)
+                .time_column("ts".to_string())
+                .time_format(TimeFormat::ISO8601),
+        )
+        .await;
+
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(seen.mark_scans, [ScanAsked::of(&["ts"], &[])]);
+    }
+
+    /// A stored value that is not a time leaves the partition without a bound and
+    /// the refresh running: the partition value of a row at the mark (id 2, the mark
+    /// in another spelling), and a time among the rows read for it (id 2 again, on
+    /// the mark's day).
+    #[tokio::test]
+    async fn a_stored_text_that_is_not_a_time_leaves_the_partition_unbounded() {
+        for (case, unreadable) in [
+            (
+                "the partition value",
+                (2, "2031-05-01T12:00:00+00:00", Some("not-a-date")),
+            ),
+            ("the time", (2, "2031-05-01T00:99:00Z", Some("2031-04-30"))),
+        ] {
+            let stored = [(1, "2031-05-01T12:00:00Z", Some("2031-05-01")), unreadable];
+
+            assert_eq!(
+                task_storing(rows_in_text(&stored))
+                    .newest_stored(&text_append(), PartitionOfNewestRow::Read)
+                    .await
+                    .expect("the newest stored row"),
+                Some(NewestStored {
+                    mark: MAY_1_NOON,
+                    partition: Some(PartitionMark::Unbounded),
+                }),
+                "{case}"
+            );
+        }
+    }
+
+    /// A stored row at the instant of the mark with no partition value leaves the
+    /// partition without a bound, whichever spelling is the last by text: id 3,
+    /// after the mark and in a partition before the one stored value, is loaded.
+    #[tokio::test]
+    async fn a_null_partition_at_the_instant_of_the_mark_leaves_the_partition_unbounded() {
+        for (case, with_a_value, with_none) in [
+            (
+                "the last text holds no partition value",
+                "2031-05-01T12:00:00+00:00",
+                "2031-05-01T12:00:00Z",
+            ),
+            (
+                "the last text holds the partition value",
+                "2031-05-01T12:00:00Z",
+                "2031-05-01T12:00:00+00:00",
+            ),
+            (
+                "one spelling",
+                "2031-05-01T12:00:00Z",
+                "2031-05-01T12:00:00Z",
+            ),
+        ] {
+            let stored = [(1, with_a_value, Some("2031-05-01")), (2, with_none, None)];
+
+            assert_eq!(
+                task_storing(rows_in_text(&stored))
+                    .newest_stored(&text_append(), PartitionOfNewestRow::Read)
+                    .await
+                    .expect("the newest stored row"),
+                Some(NewestStored {
+                    mark: MAY_1_NOON,
+                    partition: Some(PartitionMark::Unbounded),
+                }),
+                "{case}"
+            );
+
+            let mut source = stored.to_vec();
+            source.push((3, "2031-05-01T13:00:00Z", Some("2031-04-30")));
+            let seen =
+                append_once(rows_in_text(&source), rows_in_text(&stored), text_append()).await;
+            assert_eq!(seen.stored_ids, [1, 2, 3], "{case}");
+        }
+    }
+
+    /// Rows of an id, a unix time in seconds and an ISO 8601 text partition value.
+    fn rows_in_seconds_with_text_partition(rows: &[(i64, i128, Option<&str>)]) -> RecordBatch {
+        partitioned_rows(
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter()
+                    .map(|row| i64::try_from(row.1 / SECOND).expect("seconds fit")),
+            )),
+            Arc::new(StringArray::from_iter(rows.iter().map(|row| row.2))),
+            &rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        )
+    }
+
+    /// An append on `ts` in seconds, with `part` as its ISO 8601 text partition column.
+    fn seconds_append_with_text_partition() -> Refresh {
+        Refresh::new(RefreshMode::Append)
+            .time_column("ts".to_string())
+            .time_format(TimeFormat::UnixSeconds)
+            .time_partition_column("part".to_string())
+            .time_partition_format(TimeFormat::ISO8601)
+    }
+
+    /// A time column that is not text sorts as its instants, and a text partition
+    /// column beside it does not: of two rows at the newest time, the one whose
+    /// partition text sorts first (`00:00:00-02:00`, which is 02:00Z) is not in the
+    /// earliest partition (01:00Z). The rows at that time are read for the instants
+    /// they name, and id 3, after the mark in a partition between the two, is loaded.
+    #[tokio::test]
+    async fn a_text_partition_beside_a_numeric_time_is_bounded_by_its_earliest_instant() {
+        let stored = [
+            (1, MAY_2_0600, Some("2031-05-02T01:00:00Z")),
+            (2, MAY_2_0600, Some("2031-05-02T00:00:00-02:00")),
+        ];
+        let mut source = stored.to_vec();
+        source.push((3, MAY_2_0600 + 3_600 * SECOND, Some("2031-05-02T01:30:00Z")));
+
+        assert_eq!(
+            task_storing(rows_in_seconds_with_text_partition(&stored))
+                .newest_stored(
+                    &seconds_append_with_text_partition(),
+                    PartitionOfNewestRow::Read
+                )
+                .await
+                .expect("the newest stored row"),
+            Some(NewestStored {
+                mark: MAY_2_0600,
+                partition: Some(PartitionMark::At(MAY_2_0100)),
+            }),
+        );
+        assert_eq!(
+            task_storing(rows_in_seconds_with_text_partition(&stored))
+                .partition_mark(&seconds_append_with_text_partition(), MAY_2_0600 + SECOND)
+                .await
+                .expect("the partition bound"),
+            PartitionMark::At(MAY_2_0100),
+        );
+
+        let seen = append_once(
+            rows_in_seconds_with_text_partition(&source),
+            rows_in_seconds_with_text_partition(&stored),
+            seconds_append_with_text_partition(),
+        )
+        .await;
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(seen.mark_scans.len(), 2, "{:?}", seen.mark_scans);
+    }
+
+    /// One row at the newest time holds the lowest partition value of that time, so
+    /// the read that finds it is the only one: no second row is at its time.
+    #[tokio::test]
+    async fn a_text_partition_of_the_only_row_at_the_newest_time_is_read_with_it() {
+        let stored = [
+            (1, MAY_2_0600 - SECOND, Some("2031-05-02T00:00:00-02:00")),
+            (2, MAY_2_0600, Some("2031-05-02T01:00:00Z")),
+        ];
+        let mut source = stored.to_vec();
+        source.push((3, MAY_2_0600 + 3_600 * SECOND, Some("2031-05-02T01:30:00Z")));
+
+        let seen = append_once(
+            rows_in_seconds_with_text_partition(&source),
+            rows_in_seconds_with_text_partition(&stored),
+            seconds_append_with_text_partition(),
+        )
+        .await;
+
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(seen.mark_scans, [ScanAsked::of(&["ts", "part"], &[])]);
+    }
+
+    /// What [`RowsAtInstant`] read, in words.
+    fn partition_read(rows: &RowsAtInstant) -> String {
+        match rows.partition() {
+            PartitionAtInstant::NoValue => "no value".to_string(),
+            PartitionAtInstant::Instant(instant) => format!("instant {instant}"),
+            PartitionAtInstant::Lowest(value) => format!(
+                "lowest {}",
+                arrow::util::display::array_value_to_string(value, 0).expect("a value")
+            ),
+            PartitionAtInstant::NotATime => "not a time".to_string(),
+        }
+    }
+
+    fn text(values: &[Option<&str>]) -> ArrayRef {
+        Arc::new(StringArray::from(values.to_vec()))
+    }
+
+    /// The rows at an instant are found across batches, spellings and string types.
+    /// Rows before and after it and NULL times are passed over, with the partition
+    /// values they hold. A row at the instant with no partition value leaves no
+    /// bound.
+    #[test]
+    fn the_rows_at_an_instant_are_read_across_batches() {
+        let mut rows = RowsAtInstant::default();
+        // A row before the instant in an earlier partition, one at it, a NULL time.
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec![
+                Some("2031-05-01T11:00:00Z"),
+                Some("2031-05-01T12:00:00Z"),
+                None,
+            ]),
+            &text(&[Some("2031-04-29"), Some("2031-05-01"), Some("2031-04-28")]),
+        )
+        .expect("the first batch");
+        assert_eq!(partition_read(&rows), format!("instant {MAY_1}"));
+
+        // The instant in another spelling and string type, in an earlier partition,
+        // beside a row after it in an earlier one still.
+        rows.read(
+            MAY_1_NOON,
+            &LargeStringArray::from(vec!["2031-05-01T08:00:00-04:00", "2031-05-01T12:00:00.5Z"]),
+            &(Arc::new(StringViewArray::from(vec![
+                Some("2031-04-30"),
+                Some("2031-04-29"),
+            ])) as ArrayRef),
+        )
+        .expect("the second batch");
+        assert_eq!(partition_read(&rows), format!("instant {APR_30}"));
+
+        // A later partition is not lower, and a row before the instant with no
+        // partition value is not at it.
+        rows.read(
+            MAY_1_NOON,
+            &StringViewArray::from(vec!["20310501T120000Z", "2031-05-01t11:00:00z"]),
+            &text(&[Some("2031-05-02"), None]),
+        )
+        .expect("the third batch");
+        assert_eq!(partition_read(&rows), format!("instant {APR_30}"));
+
+        // A row at the instant with no partition value leaves no bound, and no later
+        // batch brings one back.
+        rows.read(
+            MAY_1_NOON,
+            &StringViewArray::from(vec!["2031-05-01t12:00:00z"]),
+            &text(&[None]),
+        )
+        .expect("the fourth batch");
+        assert_eq!(partition_read(&rows), "no value");
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T12:00:00Z"]),
+            &text(&[Some("2031-04-29")]),
+        )
+        .expect("the fifth batch");
+        assert_eq!(partition_read(&rows), "no value");
+
+        let mut none_with_a_value = RowsAtInstant::default();
+        none_with_a_value
+            .read(
+                MAY_1_NOON,
+                &StringArray::from(vec!["2031-05-01T12:00:00.5Z", "2031-05-01T12:00:00Z"]),
+                &text(&[Some("2031-04-30"), None]),
+            )
+            .expect("the batch");
+        assert_eq!(partition_read(&none_with_a_value), "no value");
+    }
+
+    /// A partition value that is not a time counts only on a row at the instant, and
+    /// from then on no later batch gives a bound. A time that is not a time leaves no
+    /// bound either, whichever row holds it.
+    #[test]
+    fn a_value_that_is_not_a_time_gives_no_partition_bound() {
+        let mut rows = RowsAtInstant::default();
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T11:00:00Z", "2031-05-01T12:00:00Z"]),
+            &text(&[Some("not-a-date"), Some("2031-05-01")]),
+        )
+        .expect("an older row with a partition value that is not a time");
+        assert_eq!(partition_read(&rows), format!("instant {MAY_1}"));
+
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T12:00:00+00:00"]),
+            &text(&[Some("2031-02-30")]),
+        )
+        .expect("a row at the instant with one");
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T12:00:00Z"]),
+            &text(&[Some("2031-04-30")]),
+        )
+        .expect("another row at the instant");
+        assert_eq!(partition_read(&rows), "not a time");
+
+        let mut rows = RowsAtInstant::default();
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T12:00:00Z", "2031-05-01T25:00:00Z"]),
+            &text(&[Some("2031-05-01"), Some("2031-05-01")]),
+        )
+        .expect("a time that is not a time");
+        assert_eq!(partition_read(&rows), "not a time");
+    }
+
+    /// A partition column that is not text keeps its own order: the lowest value
+    /// among the rows at the instant, across batches. A row at the instant of a text
+    /// time column with no partition value leaves no bound; among rows the caller
+    /// selected at one time, a NULL is passed over.
+    #[test]
+    fn the_lowest_partition_of_a_column_that_is_not_text_is_by_its_own_order() {
+        let dates = |days: &[Option<i32>]| Arc::new(Date32Array::from(days.to_vec())) as ArrayRef;
+        let mut rows = RowsAtInstant::default();
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec![
+                "2031-05-01T12:00:00Z",
+                "2031-05-01T12:00:00+00:00",
+                "2031-05-01T13:00:00Z",
+                "2031-05-01T11:00:00Z",
+            ]),
+            &dates(&[Some(22_401), Some(22_400), None, Some(22_000)]),
+        )
+        .expect("the first batch");
+        assert_eq!(partition_read(&rows), "lowest 2031-05-01");
+
+        // A lower value in a later batch replaces it, and a higher one does not.
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T08:00:00-04:00"]),
+            &dates(&[Some(22_399)]),
+        )
+        .expect("the second batch");
+        assert_eq!(partition_read(&rows), "lowest 2031-04-30");
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T12:00:00Z"]),
+            &dates(&[Some(22_402)]),
+        )
+        .expect("the third batch");
+        assert_eq!(partition_read(&rows), "lowest 2031-04-30");
+        rows.read(
+            MAY_1_NOON,
+            &StringArray::from(vec!["2031-05-01T12:00:00.000Z"]),
+            &dates(&[None]),
+        )
+        .expect("the fourth batch");
+        assert_eq!(partition_read(&rows), "no value");
+
+        // Rows the caller selected at one time are read for their partitions alone.
+        let mut at_one_time = RowsAtInstant::default();
+        at_one_time
+            .read_partitions(&text(&[Some("2031-05-02T01:00:00Z"), None]))
+            .expect("the first batch");
+        at_one_time
+            .read_partitions(&text(&[Some("2031-05-02T00:00:00-02:00")]))
+            .expect("the second batch");
+        assert_eq!(
+            partition_read(&at_one_time),
+            format!("instant {MAY_2_0100}")
         );
     }
 

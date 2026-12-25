@@ -1,5 +1,5 @@
 name: append-iso-offset
-duration: 6s
+duration: 15s
 description: >
   Append refresh with an ISO 8601 text time column compares each value with the
   stored maximum as the instant it names, not by its digits: a value written with
@@ -7,6 +7,15 @@ description: >
   loads although it sorts before the stored '…T10:00:05' as text. Values in UTC,
   with or without fractional seconds, load, and a refresh with nothing new adds
   nothing.
+  With a partition column that is ISO 8601 text too, the stored rows at the
+  instant of the mark bound the partition by the earliest instant their
+  partition values name, whichever text sorts first: two rows at one instant
+  written with '+00:00' and with 'Z' (`spellings`), one of them in the compact
+  spelling (`compact`), and two partition values an hour apart written with two
+  offsets (`offsets`). A later row in the earlier partition loads (id 3 of each).
+  Rows at two instants are not such a case: `fractions` holds '…T12:00:00Z'
+  and the later '…T12:00:00.5Z', which sorts before it as text, in a later
+  partition. A refresh with nothing new adds nothing, and later rows load once.
 sources:
   src: { kind: postgres }
 variants:
@@ -24,7 +33,39 @@ spicepod:
       params: ${sources.src.params}
       time_column: iso
       time_format: ISO8601
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+      acceleration: &append { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: postgres:public.spellings
+      name: spellings
+      params: ${sources.src.params}
+      time_column: iso
+      time_format: ISO8601
+      time_partition_column: part
+      time_partition_format: ISO8601
+      acceleration: *append
+    - from: postgres:public.compact
+      name: compact
+      params: ${sources.src.params}
+      time_column: iso
+      time_format: ISO8601
+      time_partition_column: part
+      time_partition_format: ISO8601
+      acceleration: *append
+    - from: postgres:public.offsets
+      name: offsets
+      params: ${sources.src.params}
+      time_column: iso
+      time_format: ISO8601
+      time_partition_column: part
+      time_partition_format: ISO8601
+      acceleration: *append
+    - from: postgres:public.fractions
+      name: fractions
+      params: ${sources.src.params}
+      time_column: iso
+      time_format: ISO8601
+      time_partition_column: part
+      time_partition_format: ISO8601
+      acceleration: *append
 defaults:
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
@@ -34,6 +75,14 @@ steps:
       src: |
         CREATE TABLE events (id int PRIMARY KEY, iso text NOT NULL);
         INSERT INTO events VALUES (1, '2031-05-01T10:00:00Z'), (2, '2031-05-01T10:00:05Z');
+        CREATE TABLE spellings (id int NOT NULL, iso text NOT NULL, part text NOT NULL);
+        INSERT INTO spellings VALUES (1, '2031-05-01T12:00:00+00:00', '2031-04-30'), (2, '2031-05-01T12:00:00Z', '2031-05-01');
+        CREATE TABLE compact (LIKE spellings);
+        INSERT INTO compact VALUES (1, '2031-05-01T12:00:00Z', '2031-04-30'), (2, '20310501T120000Z', '2031-05-01');
+        CREATE TABLE offsets (LIKE spellings);
+        INSERT INTO offsets VALUES (1, '2031-05-02T06:00:00Z', '2031-05-02T01:00:00Z'), (2, '2031-05-02T06:00:00Z', '2031-05-02T00:00:00-02:00');
+        CREATE TABLE fractions (LIKE spellings);
+        INSERT INTO fractions VALUES (1, '2031-05-01T12:00:00Z', '2031-04-30'), (2, '2031-05-01T12:00:00.5Z', '2031-05-01');
   - start: {}
   - query: SELECT * FROM events
   # Nothing new.
@@ -45,3 +94,40 @@ steps:
   - source-exec: { src: "INSERT INTO events VALUES (3, '2031-05-01T10:00:06.5Z'), (4, '2031-05-01T06:00:00-05:00'), (5, '2031-05-01T10:00:07+00:00')" }
   - refresh: events
   - query: SELECT * FROM events
+  # Rows at one instant in two partitions. A later row in the earlier one loads,
+  # and so does a row later still in the other.
+  - query: SELECT * FROM spellings
+  - query: SELECT * FROM compact
+  - query: SELECT * FROM offsets
+  - query: SELECT * FROM fractions
+  # Nothing new: the row with the fraction is not loaded a second time.
+  - refresh: fractions
+  - query: SELECT * FROM fractions
+  - source-exec:
+      src: |
+        INSERT INTO spellings VALUES (3, '2031-05-01T13:00:00Z', '2031-04-30');
+        INSERT INTO compact VALUES (3, '2031-05-01T13:00:00Z', '2031-04-30');
+        INSERT INTO offsets VALUES (3, '2031-05-02T07:00:00Z', '2031-05-02T01:30:00Z');
+        INSERT INTO fractions VALUES (3, '2031-05-01T12:00:00.75Z', '2031-05-01');
+  - refresh: spellings
+  - refresh: compact
+  - refresh: offsets
+  - refresh: fractions
+  - query: SELECT * FROM spellings
+  - query: SELECT * FROM compact
+  - query: SELECT * FROM offsets
+  - query: SELECT * FROM fractions
+  - source-exec:
+      src: |
+        INSERT INTO spellings VALUES (4, '2031-05-01T14:00:00Z', '2031-05-01');
+        INSERT INTO compact VALUES (4, '2031-05-01T14:00:00Z', '2031-05-01');
+        INSERT INTO offsets VALUES (4, '2031-05-02T08:00:00Z', '2031-05-02T03:00:00Z');
+        INSERT INTO fractions VALUES (4, '2031-05-01T14:00:00Z', '2031-05-01');
+  - refresh: spellings
+  - refresh: compact
+  - refresh: offsets
+  - refresh: fractions
+  - query: SELECT * FROM spellings
+  - query: SELECT * FROM compact
+  - query: SELECT * FROM offsets
+  - query: SELECT * FROM fractions
