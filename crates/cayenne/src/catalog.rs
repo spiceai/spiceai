@@ -1419,6 +1419,53 @@ struct LeftForCommit<T> {
     /// Called instead of `run` when the step is not taken: the record did not
     /// commit, an earlier delete failed, or the owner dropped the steps.
     abandon: Box<dyn FnOnce() + Send>,
+    /// The held change of the [`with_one_change_commits`] scope that left the
+    /// step, if any.
+    held: Option<Arc<HeldChanges>>,
+}
+
+impl<T> LeftForCommit<T> {
+    /// A step for the enclosing scope, which is held if the task is in a
+    /// [`with_one_change_commits`] scope.
+    fn new(run: futures::future::BoxFuture<'static, T>, abandon: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            run,
+            abandon,
+            held: held_changes(),
+        }
+    }
+
+    /// Call the step's `abandon`, then drop its `run` and what it owns. While
+    /// the scope's held change has not reached the log, both happen as one
+    /// abandon of that change ([`Abandoning::current`]), so a mark of an
+    /// unknown outcome either asks for, the drop of `run` included, waits for
+    /// [`AfterCommit`]'s drop to settle it ([`defer_outcome_mark`]). The
+    /// change never committed then; the mark is still made if a hold of the
+    /// scope ([`HeldChanges::count_hold`]) is still outstanding, since that
+    /// hold keeps the table's in-memory view from matching its catalog.
+    fn abandon(self) {
+        let Self { run, abandon, held } = self;
+        let abandon = move || {
+            abandon();
+            drop(run);
+        };
+        match held {
+            Some(held) if !held.reached_log() => {
+                let set = |current: Option<Arc<HeldChanges>>| {
+                    ABANDONING
+                        .try_with(|abandoning| abandoning.borrow_mut().current = current)
+                        .is_ok()
+                };
+                if set(Some(held)) {
+                    abandon();
+                    set(None);
+                } else {
+                    abandon();
+                }
+            }
+            _ => abandon(),
+        }
+    }
 }
 
 /// Source of [`AfterCommit::scope`] ids.
@@ -1570,14 +1617,14 @@ impl AfterCommit {
     pub async fn run(self) {
         self.publish().await;
         let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
-        while let Some(delete) = pending.next() {
-            if let Err(error) = delete.run.await {
+        while let Some(LeftForCommit { run, abandon, .. }) = pending.next() {
+            if let Err(error) = run.await {
                 tracing::debug!(
                     "Cayenne could not delete the staging objects of a committed write; the next write's recovery removes them: {error}"
                 );
-                (delete.abandon)();
+                abandon();
                 for rest in pending.by_ref() {
-                    (rest.abandon)();
+                    rest.abandon();
                 }
                 return;
             }
@@ -1636,10 +1683,10 @@ impl Drop for AfterCommit {
         // before the deferred marks are settled.
         let deferred = ABANDONING.sync_scope(std::cell::RefCell::default(), || {
             for publish in publishes {
-                (publish.abandon)();
+                publish.abandon();
             }
             for delete in deletes {
-                (delete.abandon)();
+                delete.abandon();
             }
             ABANDONING.with(|abandoning| std::mem::take(&mut abandoning.borrow_mut().deferred))
         });
@@ -1669,37 +1716,9 @@ tokio::task_local! {
     static ABANDONING: std::cell::RefCell<Abandoning>;
 }
 
-/// In a [`with_one_change_commits`] scope, wrap `abandon` so that, while the
-/// scope's change has not reached the log, a mark of an unknown outcome it
-/// asks for ([`defer_outcome_mark`]) waits until every step of the scope is
-/// abandoned. The change never committed then; the mark is still made if a
-/// hold of the scope ([`HeldChanges::count_hold`]) is still outstanding, since
-/// that hold keeps the table's in-memory view from matching its catalog.
-fn abandon_in_held_scope(abandon: Box<dyn FnOnce() + Send>) -> Box<dyn FnOnce() + Send> {
-    match held_changes() {
-        Some(held) => Box::new(move || {
-            if held.reached_log() {
-                return abandon();
-            }
-            let set = |current: Option<Arc<HeldChanges>>| {
-                ABANDONING
-                    .try_with(|abandoning| abandoning.borrow_mut().current = current)
-                    .is_ok()
-            };
-            if set(Some(held)) {
-                abandon();
-                set(None);
-            } else {
-                abandon();
-            }
-        }),
-        None => abandon,
-    }
-}
-
 /// Leave `mark`, a mark of an unknown outcome, for the dropped
 /// [`AfterCommit`] whose held change is being abandoned before it reached the
-/// log ([`abandon_in_held_scope`]); `false`, with `mark` not made, outside
+/// log ([`LeftForCommit::abandon`]); `false`, with `mark` not made, outside
 /// such an abandon, where the caller marks now.
 pub(crate) fn defer_outcome_mark(mark: impl FnOnce() -> Box<dyn FnOnce() + Send>) -> bool {
     ABANDONING
@@ -1734,8 +1753,7 @@ pub(crate) fn delete_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
-            let abandon = abandon_in_held_scope(abandon);
-            after.deletes.lock().push(LeftForCommit { run, abandon });
+            after.deletes.lock().push(LeftForCommit::new(run, abandon));
             None
         }
         Err(_) => Some(run),
@@ -1752,8 +1770,10 @@ pub(crate) fn publish_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, ()>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
-            let abandon = abandon_in_held_scope(abandon);
-            after.publishes.lock().push(LeftForCommit { run, abandon });
+            after
+                .publishes
+                .lock()
+                .push(LeftForCommit::new(run, abandon));
             None
         }
         Err(_) => Some(run),
