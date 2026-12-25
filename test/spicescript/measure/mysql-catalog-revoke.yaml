@@ -1,0 +1,68 @@
+name: mysql-catalog-revoke
+duration: 120s
+tags: [long]
+description: >
+  Measures when a revoked database grant ends a MySQL catalog's access, and the pool size a connection string sets.
+sources:
+  src: { kind: mysql }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog-revoke
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  catalogs:
+    - from: mysql
+      name: dflt
+      params: { $merge: '${sources.src.params}', mysql_user: 'a_${sources.src.namespace}', mysql_pass: pw }
+    - from: mysql
+      name: other
+      params: { $merge: '${sources.src.params}', mysql_user: 'b_${sources.src.namespace}', mysql_pass: pw, mysql_db: '${sources.src.namespace}_b' }
+    - from: mysql
+      name: url
+      params:
+        mysql_connection_string: 'mysql://c_${sources.src.namespace}:pw@127.0.0.1:${sources.src.params.mysql_tcp_port}/${sources.src.namespace}?pool_min=1&pool_max=7'
+        mysql_sslmode: disabled
+steps:
+  - source-exec:
+      src: |
+        SET GLOBAL max_connections = 500;
+        CREATE TABLE t (id INT PRIMARY KEY);
+        INSERT INTO t VALUES (1);
+        CREATE VIEW slow AS SELECT SLEEP(5) AS s;
+        CREATE DATABASE `${sources.src.namespace}_b`;
+        CREATE USER 'a_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        CREATE USER 'b_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        CREATE USER 'c_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        GRANT SELECT ON `${sources.src.namespace}`.* TO 'a_${sources.src.namespace}'@'%', 'b_${sources.src.namespace}'@'%', 'c_${sources.src.namespace}'@'%';
+        GRANT SELECT ON `${sources.src.namespace}_b`.* TO 'b_${sources.src.namespace}'@'%';
+  - start: {}
+  - background: { id: url, query: 'SELECT * FROM url."${sources.src.namespace}".slow', concurrency: 20 }
+  - sleep: 3s
+  - source-query: { src: "SELECT command, COUNT(*) AS n FROM information_schema.processlist WHERE user LIKE 'c\\_%' GROUP BY command" }
+    expect: { rows: [[print]] }
+  - stop-background: url
+  - query: SELECT * FROM dflt."${sources.src.namespace}".t
+    expect: { rows: [[1]] }
+  - query: SELECT * FROM other."${sources.src.namespace}".t
+    expect: { rows: [[1]] }
+  - background: { id: dflt, query: 'SELECT * FROM dflt."${sources.src.namespace}".t', concurrency: 1, every: 1s }
+  - background: { id: other, query: 'SELECT * FROM other."${sources.src.namespace}".t', concurrency: 1, every: 1s }
+  - sleep: 3s
+  - source-exec:
+      src: |
+        REVOKE SELECT ON `${sources.src.namespace}`.* FROM 'a_${sources.src.namespace}'@'%';
+        REVOKE SELECT ON `${sources.src.namespace}`.* FROM 'b_${sources.src.namespace}'@'%';
+  - query: SELECT id FROM dflt."${sources.src.namespace}".t
+    expect-error: print
+  - query: SELECT id FROM other."${sources.src.namespace}".t
+    expect-error: print
+  - sleep: 85s
+  # Text not asked before, then the text asked throughout.
+  - query: SELECT id + 0 FROM dflt."${sources.src.namespace}".t
+    expect-error: print
+  - query: SELECT * FROM dflt."${sources.src.namespace}".t
+    expect-error: print
+  - stop-background: dflt
+  - stop-background: other
+  - assert-log: { contains: [print] }
