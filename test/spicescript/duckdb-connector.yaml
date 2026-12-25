@@ -135,6 +135,19 @@ steps:
     contains: [VirtualExecutionPlan]
     omits: [score]
     only: federated
+  # `SELECT *` in an EXISTS asks for no column, so only the correlated key is read.
+  - query: >-
+      SELECT region FROM diff_regions r WHERE length(arrow_typeof(grp)) > 3
+        AND NOT EXISTS (SELECT * FROM diff_items i WHERE i.grp = r.grp) ORDER BY region
+    oracle-sql: >-
+      SELECT region FROM diff_regions r
+        WHERE NOT EXISTS (SELECT * FROM diff_items i WHERE i.grp = r.grp) ORDER BY region
+  - explain: >-
+      SELECT region FROM diff_regions r WHERE length(arrow_typeof(grp)) > 3
+        AND NOT EXISTS (SELECT * FROM diff_items i WHERE i.grp = r.grp)
+    contains: [VirtualExecutionPlan]
+    omits: [score]
+    only: federated
   # The kernel's non-finite contract (#13787) is NULL. The CLI's raw
   # array_inner_product returns infinity/NaN, so this uses that explicit
   # contract rather than treating DuckDB's non-finite answers as the oracle.

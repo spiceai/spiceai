@@ -117,8 +117,8 @@ own section below — a count here would be one more thing to keep true by hand.
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `e27b6ce50ef48501e43fdd8152e86238f968c88b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion#357) |
 | [datafusion-ballista](#datafusion-ballista) | `dcdc45a0a40fa155d51df54e6576616ace0b86fe` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `c7fa3042081e8caba49279198eef32fa2cd09e82` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `4ab28dcd69ac32fd7e809e745f24ec68e8537f25` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `d97152b52daa63853779066b0370abbd568d454c` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `03c14342385a8b899f8a30edcada8ed0d044517a` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `1df339426b4bf81064e2c510b89d33330302ad05` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
@@ -618,7 +618,7 @@ Between `d16a4c8` and `e1457fa` (spiceai/datafusion-table-providers#139, #140 an
 #151 for DataFusion 56), it adds the PostgreSQL and ADBC rows at the end of the table, drops its ADBC patch lines for
 the 0.25 crates on crates.io, and does not build its `duckdb` features, for lack of an Arrow 60 `duckdb-rs`.
 Between `e1457fa` and `07f67f0` (also #151), it adds the `= ANY` row at the end of the table.
-Between `1f12127` and `c7fa304` (spiceai/datafusion-federation#98), `datafusion-federation` moves to DataFusion 56 and
+Between `1f12127` and `d97152b` (spiceai/datafusion-federation#98), `datafusion-federation` moves to DataFusion 56 and
 adds the federation rows at the end of the table. Both forks now carry an audit, `SPICE_PATCHES.md`.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
