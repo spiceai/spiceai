@@ -138,8 +138,8 @@ async fn test_postgres_avg_rounds_to_declared_scale_instead_of_erroring()
         .await
 }
 
-/// A `NUMERIC` with no declared scale keeps the decimals of every row, not only
-/// as many as the first row has.
+/// A `NUMERIC` with no declared scale keeps up to 20 decimals of every row, not
+/// only as many as the first row has.
 #[tokio::test]
 async fn test_postgres_undeclared_numeric_keeps_every_rows_decimals() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
