@@ -116,6 +116,8 @@ struct AdmissionState {
     /// Set by a replacement's [`HandOver::take_over`], and cleared again only
     /// when that take-over is cancelled before the writes it waits for end.
     closed: bool,
+    /// Set for good once a take-over's wait for those writes has ended.
+    replaced: bool,
     /// Writes admitted and not yet ended.
     writes: usize,
     /// Catalog changes [`FencedCatalog`] let through that have not returned.
@@ -220,6 +222,12 @@ impl WriteAdmission {
     /// Whether a replacement has taken the table over from this instance.
     pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().closed
+    }
+
+    /// Whether a replacement has taken the table over for good: every later
+    /// commit is the replacement's.
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.state.lock().replaced
     }
 
     /// Refuse every write from now on. Returns whether this call closed it,
@@ -428,6 +436,7 @@ impl HandOver {
         reopen.closed_here = None;
         // Drained once is drained for good: closed, nothing new is let through.
         for admission in &replaced {
+            admission.state.lock().replaced = true;
             admission.close_maintenance();
         }
         self.admissions
@@ -1690,6 +1699,36 @@ mod tests {
              admitted a write again, the next take-over waited for the first instance's \
              writes, then the first is closed with its maintenance, the third writes and is \
              the only one registered)"
+        );
+    }
+
+    /// A take-over can still be cancelled after the last write it waits for has
+    /// ended, so the instance it closed is replaced only once it goes on.
+    #[tokio::test]
+    async fn an_instance_is_replaced_only_once_the_take_over_goes_on() {
+        let hand_over = Arc::new(HandOver::default());
+        let first = admission();
+        drop(hand_over.take_over(&first).await);
+        let running = first.admit("t").expect("the first instance writes");
+        let taking = spawn_take_over(&hand_over, &admission());
+        eventually("the take-over closes the first admission", || {
+            first.is_closed()
+        })
+        .await;
+        drop(running);
+        let replaced_while_waiting = first.is_replaced();
+        taking.abort();
+        let aborted = taking.await.is_err_and(|error| error.is_cancelled());
+        let admits_again = first.admit("t").is_ok();
+        drop(hand_over.take_over(&admission()).await);
+        assert_eq!(
+            (
+                aborted,
+                replaced_while_waiting,
+                admits_again,
+                first.is_replaced()
+            ),
+            (true, false, true, true)
         );
     }
 

@@ -190,6 +190,7 @@ impl PreparedResolvedAppend {
         if let Some(inlined_id) = held_tombstone.as_deref() {
             self.table.hold_tombstone_until_publish(inlined_id);
         }
+        let _unpublished = self.table.hold_until_published();
         if let Err(failure) = commit_metadata(
             catalog,
             &mut prepared,
