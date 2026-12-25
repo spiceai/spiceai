@@ -103,35 +103,42 @@ fn file_id(path: &Path) -> Option<FileId> {
     }
 }
 
-/// The identity of the lake file at `path`, or `None` when there is none.
+/// `path` written so that `DuckDB` and the system find the same file at it:
+/// without `..`, `.`, or, outside Windows, `\`. It is what `DuckDB` is given,
+/// so the file it opens is the one [`file_id`] identifies.
 ///
-/// `DuckDB` resolves `..` in the text of the path. The system instead follows a
-/// link before a `..` after it, and needs each directory to exist.
+/// `DuckDB` resolves `..` in the text of the path and reads `\` as a separator,
+/// and so does this. The system instead follows a link before a `..` after it,
+/// needs each directory to exist, and allows `\` in a name.
 ///
 /// # Errors
 ///
-/// When the two find different files, so that the file `DuckDB` opens is not
-/// certain.
-fn lake_file_id(path: &Path) -> Result<Option<FileId>, Error> {
-    let mut by_text = PathBuf::new();
-    for component in path.components() {
+/// When the system finds another file at `path` as it was written, so that the
+/// file meant is not certain.
+fn resolve_lake_path(path: &Path) -> Result<PathBuf, Error> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut resolved = PathBuf::new();
+    for component in Path::new(&text).components() {
         match component {
+            Component::CurDir => {}
             Component::ParentDir
-                if matches!(by_text.components().next_back(), Some(Component::Normal(_))) =>
+                if matches!(
+                    resolved.components().next_back(),
+                    Some(Component::Normal(_))
+                ) =>
             {
-                by_text.pop();
+                resolved.pop();
             }
             Component::ParentDir
-                if matches!(by_text.components().next_back(), Some(Component::RootDir)) => {}
-            component => by_text.push(component),
+                if matches!(resolved.components().next_back(), Some(Component::RootDir)) => {}
+            component => resolved.push(component),
         }
     }
-    let id = file_id(&by_text);
     match file_id(path) {
-        Some(other) if id.as_ref() != Some(&other) => Err(Error::AmbiguousPath {
+        Some(written) if file_id(&resolved) != Some(written) => Err(Error::AmbiguousPath {
             path: path.to_path_buf(),
         }),
-        _ => Ok(id),
+        _ => Ok(resolved),
     }
 }
 
@@ -147,7 +154,7 @@ fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
     // `duckdb:` only names the kind of database: what follows is any path
     // DuckDB opens, a URL included.
     let path = after(metadata_path, "duckdb").map_or(metadata_path, |at| &metadata_path[at..]);
-    let path = if let Some(at) = after(path, "file") {
+    let path = if let Some(at) = after(path, "file").filter(|&at| path[at..].starts_with('/')) {
         let rest = &path[at..];
         let rest = rest.strip_prefix("//").unwrap_or(rest);
         rest.strip_prefix("localhost").unwrap_or(rest)
@@ -195,7 +202,7 @@ pub enum Error {
     #[snafu(display("The DuckLake metadata file '{}' was not found after it was attached", path.display()))]
     MissingMetadataFile { path: PathBuf },
     #[snafu(display(
-        "The DuckLake metadata path '{}' has a `..` after a link, so it can name two files. Write the path without `..`. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
+        "The DuckLake metadata path '{}' can name two files, because it has a `\` or a `..` after a link. Write the path without them. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
         path.display()
     ))]
     AmbiguousPath { path: PathBuf },
@@ -292,24 +299,26 @@ pub fn create_ducklake_pool(
     let path = path.unwrap_or(":memory:");
     // An in-memory database cannot be opened read-only.
     let read_only = read_only && path != ":memory:";
-    let attach = || {
+    let attach = |metadata_path: &str| {
         attach_lake(
             path,
             read_only,
             connection_string,
-            &metadata,
+            metadata_path,
+            metadata.password.as_ref(),
             catalog_name,
             automatic_migration,
             s3,
         )
     };
     let Some(file) = local_metadata_file(&metadata.path) else {
-        return DuckLakePool::new(attach()?);
+        return DuckLakePool::new(attach(&metadata.path)?);
     };
+    let file = resolve_lake_path(&file)?;
     // Held until the lake is attached and recorded, so that connectors loading
     // at the same time cannot each open the file.
     let mut lakes = LOCAL_LAKES.lock();
-    let attached = lake_file_id(&file)?.and_then(|id| lakes.get(&id).cloned());
+    let attached = file_id(&file).and_then(|id| lakes.get(&id).cloned());
     let lake = if let Some(lake) = attached {
         if lake.read_only && !read_only {
             return Err(Error::OpenedReadOnly { path: file }.into());
@@ -326,8 +335,8 @@ pub fn create_ducklake_pool(
         }
         lake
     } else {
-        let lake = attach()?;
-        let Some(id) = lake_file_id(&file)? else {
+        let lake = attach(&file.to_string_lossy())?;
+        let Some(id) = file_id(&file) else {
             return Err(Error::MissingMetadataFile { path: file }.into());
         };
         lakes.insert(id, lake.clone());
@@ -342,7 +351,8 @@ fn attach_lake(
     path: &str,
     read_only: bool,
     connection_string: &str,
-    metadata: &MetadataConnection,
+    metadata_path: &str,
+    metadata_password: Option<&(MetadataDatabase, String)>,
     catalog_name: &str,
     automatic_migration: bool,
     s3: &DuckLakeS3Params,
@@ -366,8 +376,7 @@ fn attach_lake(
     if let Some(sql) = build_ducklake_s3_secret_sql(s3) {
         execute_sql(&mut connection, &sql)?;
     }
-    let has_metadata_secret = metadata.password.is_some();
-    if let Some((metadata_database, password)) = &metadata.password {
+    if let Some((metadata_database, password)) = metadata_password {
         install_extensions(&mut connection, &[metadata_database.extension()])?;
         execute_sql(
             &mut connection,
@@ -377,10 +386,10 @@ fn attach_lake(
     execute_sql(
         &mut connection,
         &build_ducklake_attach_sql(
-            &metadata.path,
+            metadata_path,
             catalog_name,
             automatic_migration,
-            has_metadata_secret,
+            metadata_password.is_some(),
         ),
     )?;
     Ok(AttachedLake {
@@ -728,8 +737,8 @@ pub fn build_ducklake_attach_sql(
 mod tests {
     use super::{
         DuckLakeS3Params, Error, MetadataDatabase, build_ducklake_attach_sql,
-        build_ducklake_s3_secret_sql, build_metadata_secret_sql, lake_file_id, local_metadata_file,
-        session_token_is_ignored,
+        build_ducklake_s3_secret_sql, build_metadata_secret_sql, file_id, local_metadata_file,
+        resolve_lake_path, session_token_is_ignored,
     };
     use std::path::{Path, PathBuf};
 
@@ -762,6 +771,7 @@ mod tests {
             "sqlite:/lake/m.sqlite",
             ":memory:",
             "duckdb::memory:",
+            "file:m.ducklake",
             "duckdb:s3://bucket/m.ducklake",
         ] {
             assert_eq!(local_metadata_file(metadata), None, "{metadata}");
@@ -781,29 +791,52 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::write(&other, "").expect("write the other file");
 
-        let id = |path: &Path| lake_file_id(path).expect("one file");
+        let id = |path: &Path| file_id(&resolve_lake_path(path).expect("one file"));
         let lake = id(&file);
         assert!(lake.is_some());
         assert_eq!(id(&symlink), lake);
         assert_eq!(id(&hard_link), lake);
-        assert_eq!(id(&dir.path().join("./m.ducklake")), lake);
-        // `DuckDB` opens this path, which the system does not find.
-        assert_eq!(id(&dir.path().join("missing/../m.ducklake")), lake);
+        // `DuckDB` opens the last two, which the system does not find.
+        for spelling in [
+            "./m.ducklake",
+            ".//m.ducklake",
+            "missing/../m.ducklake",
+            "missing\\..\\m.ducklake",
+        ] {
+            let path = dir.path().join(spelling);
+            assert_eq!(
+                resolve_lake_path(&path).expect("one file"),
+                file,
+                "{spelling}"
+            );
+            assert_eq!(id(&path), lake, "{spelling}");
+        }
         assert_ne!(id(&other), lake);
         assert_eq!(id(Path::new("/nonexistent/m.ducklake")), None);
+        for (written, resolved) in [("../m", "../m"), ("a/../../m", "../m"), ("/../m", "/m")] {
+            assert_eq!(
+                resolve_lake_path(Path::new(written)).expect("one file"),
+                Path::new(resolved)
+            );
+        }
 
         // Through a linked directory, `..` names one file to the system and
-        // another, or none, in the text.
+        // another, or none, in the text. So does a `\` in a file's name.
         let elsewhere = tempfile::tempdir().expect("create a temporary directory");
         let below = elsewhere.path().join("below");
         std::fs::create_dir(&below).expect("create the directory");
         std::fs::write(elsewhere.path().join("m.ducklake"), "").expect("write the file");
         std::fs::write(elsewhere.path().join("n.ducklake"), "").expect("write the file");
         std::os::unix::fs::symlink(&below, dir.path().join("linked")).expect("link to it");
-        for ambiguous in ["linked/../m.ducklake", "linked/../n.ducklake"] {
+        std::fs::write(dir.path().join("a\\m.ducklake"), "").expect("write the file");
+        for ambiguous in [
+            "linked/../m.ducklake",
+            "linked/../n.ducklake",
+            "a\\m.ducklake",
+        ] {
             assert!(
                 matches!(
-                    lake_file_id(&dir.path().join(ambiguous)),
+                    resolve_lake_path(&dir.path().join(ambiguous)),
                     Err(Error::AmbiguousPath { .. })
                 ),
                 "{ambiguous}"
