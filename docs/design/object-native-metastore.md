@@ -745,10 +745,6 @@ deleted object or a query within the retention fails.
   are not deleted until it stays up for T. A durable removal time is deferred.
 - *Every instance polls its heads,* so a query on any instance, the writer's or
   another's, reads its files for at least T − max(S, G).
-- *A retired file leaves an instance's caches before its delete,* once every
-  scan planned before the retirement was published in that instance has ended,
-  whatever snapshot the scan reads: a compaction committed in place retires
-  files from a snapshot that stays current. Deletion at T is unchanged.
 - *Orphans* follow decision D2, not T_O.
 - *Why about an hour.* Delta Lake keeps removed files for 7 days and Iceberg
   keeps snapshots for 5 days by default, because both serve time travel. Here
