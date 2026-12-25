@@ -9,8 +9,9 @@
 # throws away the warm cache that is the difference between a sign-off finishing
 # in minutes and one taking hours. The exclusions are therefore tested as
 # closely as the removals: this job's own scratch, this job's own workspace,
-# anything modified inside the threshold, and anything a cargo target directory
-# has not disowned.
+# anything modified inside the threshold, anything a cargo target directory
+# has not disowned, and every tool-cache entry that is not a superseded CodeQL
+# version.
 #
 # No runner and no network: every case is a temporary directory tree with mtimes
 # set to whatever the case needs.
@@ -84,6 +85,16 @@ make_cargo_target() {
   printf '%s\n' \
     'Signature: 8a477f597d28d172789f06886806bc55' \
     '# This file is a cache directory tag created by cargo.' >"$dir/CACHEDIR.TAG"
+}
+
+# One CodeQL tool-cache version, laid out the way codeql-action writes it:
+# `<work>/_tool/CodeQL/<version>/<arch>/` and `<arch>.complete` beside that
+# directory. The marker is what makes a half-removed version look installed.
+make_codeql_version() {
+  local root="$1" version="$2"
+  mkdir -p "$root/_tool/CodeQL/$version/arm64"
+  printf 'bundle\n' >"$root/_tool/CodeQL/$version/arm64/codeql"
+  : >"$root/_tool/CodeQL/$version/arm64.complete"
 }
 
 # Runs one function from the subject in a fresh shell. Sourcing reaches a single
@@ -586,6 +597,133 @@ output="$(env "PATH=$stub_dir:$PATH" "RUNNER_WORKSPACE=$inv_run/spiceai" \
 pass_or_fail "prints the inventory when free space cannot be measured" \
   "$([[ "$output" == *"could not measure free space — printing disk inventory"* ]] && echo 1 || echo 0)" \
   "got: $output"
+
+echo "codeql tool cache"
+
+# Four stale versions. Version sort, not lexical sort, decides the newest two:
+# "2.9.0" sorts after "2.25.2" as text and before it as a version.
+codeql_root="$tmp/codeql-root"
+make_codeql_version "$codeql_root" "2.9.0"
+make_codeql_version "$codeql_root" "2.20.0"
+make_codeql_version "$codeql_root" "2.25.1"
+make_codeql_version "$codeql_root" "2.25.2"
+mkdir -p "$codeql_root/_tool/node/20.0.0" "$codeql_root/_tool/protoc/28.0/arm64"
+printf 'node\n' >"$codeql_root/_tool/node/20.0.0/node"
+printf 'protoc\n' >"$codeql_root/_tool/protoc/28.0/arm64/protoc"
+mkdir -p "$codeql_root/_tool/CodeQL/not-a-version/arm64"
+printf 'other\n' >"$codeql_root/_tool/CodeQL/not-a-version/arm64/codeql"
+age_tree "$codeql_root/_tool" 30
+
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$codeql_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "removes a superseded CodeQL version older than the age limit" \
+  "$([[ ! -e "$codeql_root/_tool/CodeQL/2.9.0" && ! -e "$codeql_root/_tool/CodeQL/2.20.0" ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "removes the completion marker with the version directory" \
+  "$([[ ! -e "$codeql_root/_tool/CodeQL/2.9.0/arm64.complete" && ! -e "$codeql_root/_tool/CodeQL/2.20.0/arm64.complete" ]] && echo 1 || echo 0)" \
+  "a marker survived the version it belonged to: $output"
+pass_or_fail "keeps the newest two CodeQL versions by version sort" \
+  "$([[ -f "$codeql_root/_tool/CodeQL/2.25.2/arm64.complete" && -f "$codeql_root/_tool/CodeQL/2.25.1/arm64.complete" ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "prints each removed CodeQL version with its size" \
+  "$([[ "$output" == *"CodeQL 2.9.0"* && "$output" == *"KiB"* && "$output" == *"CodeQL 2.20.0"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "leaves every other tool under _tool alone" \
+  "$([[ -f "$codeql_root/_tool/node/20.0.0/node" && -f "$codeql_root/_tool/protoc/28.0/arm64/protoc" ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "leaves a CodeQL directory whose name is not a version" \
+  "$([[ -f "$codeql_root/_tool/CodeQL/not-a-version/arm64/codeql" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# A superseded version touched inside the age limit stays, even though it is
+# not one of the newest two.
+recent_root="$tmp/codeql-recent"
+make_codeql_version "$recent_root" "2.20.0"
+make_codeql_version "$recent_root" "2.25.1"
+make_codeql_version "$recent_root" "2.25.2"
+age_tree "$recent_root/_tool" 30
+touch "$recent_root/_tool/CodeQL/2.20.0/arm64/codeql"
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$recent_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "keeps a superseded CodeQL version touched within the age limit" \
+  "$([[ -f "$recent_root/_tool/CodeQL/2.20.0/arm64/codeql" && -f "$recent_root/_tool/CodeQL/2.20.0/arm64.complete" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# Dry-run names the version and its size and deletes nothing.
+dry_codeql="$tmp/codeql-dry"
+make_codeql_version "$dry_codeql" "2.9.0"
+make_codeql_version "$dry_codeql" "2.25.1"
+make_codeql_version "$dry_codeql" "2.25.2"
+age_tree "$dry_codeql/_tool" 30
+output="$(env DRY_RUN=1 bash -c 'source "$1"; DRY_RUN=1; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$dry_codeql" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "dry-run prints the CodeQL version and size without removing it" \
+  "$([[ "$output" == *"would remove CodeQL 2.9.0"* && "$output" == *"KiB"* && -d "$dry_codeql/_tool/CodeQL/2.9.0" && -f "$dry_codeql/_tool/CodeQL/2.9.0/arm64.complete" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# Above the floor the cache stays, including versions the age rule would drop.
+above_codeql="$tmp/codeql-above"
+make_codeql_version "$above_codeql" "2.9.0"
+make_codeql_version "$above_codeql" "2.25.1"
+make_codeql_version "$above_codeql" "2.25.2"
+age_tree "$above_codeql/_tool" 30
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$above_codeql" 7 0 2>&1)"
+pass_or_fail "above the floor a superseded CodeQL version stays" \
+  "$([[ -d "$above_codeql/_tool/CodeQL/2.9.0" && "$output" == *"leaving CodeQL"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# A version directory that is a symlink must not take the target with it, and
+# a symlinked CodeQL directory must not be walked at all.
+outside_codeql="$tmp/outside-codeql"
+mkdir -p "$outside_codeql/arm64"
+printf 'outside\n' >"$outside_codeql/arm64/codeql"
+link_root="$tmp/codeql-link"
+make_codeql_version "$link_root" "2.25.1"
+make_codeql_version "$link_root" "2.25.2"
+ln -s "$outside_codeql" "$link_root/_tool/CodeQL/2.9.0"
+age_tree "$link_root/_tool/CodeQL/2.25.1" 30
+age_tree "$link_root/_tool/CodeQL/2.25.2" 30
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$link_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "does not follow a CodeQL version symlink out of the work root" \
+  "$([[ -f "$outside_codeql/arm64/codeql" && -L "$link_root/_tool/CodeQL/2.9.0" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+symlink_cache="$tmp/codeql-symlink-cache"
+mkdir -p "$symlink_cache/_tool"
+ln -s "$outside_codeql" "$symlink_cache/_tool/CodeQL"
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$symlink_cache" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "does not walk a symlinked CodeQL cache directory" \
+  "$([[ -f "$outside_codeql/arm64/codeql" && -L "$symlink_cache/_tool/CodeQL" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# The full sweep honours the same gate and dry-run, and does not reach a
+# sibling directory outside the work root it was given.
+sweep_codeql="$tmp/codeql-sweep"
+make_codeql_version "$sweep_codeql" "2.9.0"
+make_codeql_version "$sweep_codeql" "2.25.1"
+make_codeql_version "$sweep_codeql" "2.25.2"
+mkdir -p "$sweep_codeql/spiceai/spiceai"
+touch "$sweep_codeql/spiceai/spiceai/Cargo.toml"
+age_tree "$sweep_codeql/_tool" 30
+sibling="$tmp/codeql-sibling"
+make_codeql_version "$sibling" "2.9.0"
+age_tree "$sibling/_tool" 30
+output="$(env "RUNNER_WORKSPACE=$sweep_codeql/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$sweep_codeql" --dry-run --free-gib "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "the sweep dry-run reports the superseded CodeQL version" \
+  "$([[ "$output" == *"would remove CodeQL 2.9.0"* && -d "$sweep_codeql/_tool/CodeQL/2.9.0" ]] && echo 1 || echo 0)" \
+  "got: $output"
+env "RUNNER_WORKSPACE=$sweep_codeql/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$sweep_codeql" --free-gib "$ALWAYS_PRUNE_FLOOR" >/dev/null 2>&1
+pass_or_fail "the sweep removes the superseded CodeQL version and its marker" \
+  "$([[ ! -e "$sweep_codeql/_tool/CodeQL/2.9.0" && -f "$sweep_codeql/_tool/CodeQL/2.25.2/arm64.complete" ]] && echo 1 || echo 0)" \
+  "sweep left the superseded version or dropped a kept marker"
+pass_or_fail "the sweep does not remove CodeQL from a directory outside its root" \
+  "$([[ -d "$sibling/_tool/CodeQL/2.9.0" ]] && echo 1 || echo 0)" \
+  "a sibling CodeQL cache was removed"
 
 echo "argument handling"
 

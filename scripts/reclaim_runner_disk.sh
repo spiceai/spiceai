@@ -33,6 +33,13 @@
 #      script there, so an age filter cannot select it -- but the rule is
 #      enforced explicitly as well rather than relying on that.
 #
+# The one exception to leaving `_tool` alone is a superseded CodeQL CLI under
+# this instance's `_tool/CodeQL`. `github/codeql-action` looks that version up
+# by name and, when the directory or its `.complete` marker is missing,
+# downloads the bundle again. The newest two versions stay, and so does any
+# version touched within the age threshold. Every other tool under `_tool`
+# stays. See `reclaim_superseded_codeql`.
+#
 # When free space is below the floor, the sweep first prints a read-only disk
 # inventory: `df`, then the largest directories it can measure. The inventory
 # never deletes, never follows symlinks, never crosses filesystems, and never
@@ -55,9 +62,11 @@
 #                        that makes an incremental sign-off finish in minutes
 #                        rather than hours, and drops what no branch built on
 #                        this host has needed since.
-#   RECLAIM_FREE_GIB     Free space (GiB) at or above which build output is left
-#                        alone entirely (default: 100), overridden by
-#                        --free-gib. See `reclaim_stale_build_output`.
+#   RECLAIM_FREE_GIB     Free space (GiB) at or above which build output and
+#                        superseded CodeQL bundles are left alone entirely
+#                        (default: 100), overridden by --free-gib. See
+#                        `reclaim_stale_build_output` and
+#                        `reclaim_superseded_codeql`.
 #   RECLAIM_INVENTORY_PATH_TIMEOUT
 #                        Seconds one inventory walk may run (default: 45).
 #   RECLAIM_INVENTORY_BUDGET_SEC
@@ -80,6 +89,13 @@
 set -uo pipefail
 
 readonly DEFAULT_MAX_AGE_DAYS=7
+
+# How many CodeQL CLI versions to keep, newest first by version sort, even
+# when those directories are older than the age threshold. The action asks
+# for one version at a time and downloads a missing one; keeping two covers
+# the version a current job wants and the one a job already in flight may
+# still have resolved.
+readonly CODEQL_VERSIONS_KEPT=2
 
 # Free space at or above which a host's build output is left alone entirely.
 #
@@ -315,9 +331,12 @@ reclaim_workspaces() {
     [[ -n "$entry" ]] || continue
     base=$(basename "$entry")
     # Runner-internal state: `_temp` is handled above with its own exclusion,
-    # and `_actions`/`_tool` hold checkouts and toolchains a running job
-    # resolves lazily, so an old-but-in-use entry is reachable there in a way it
-    # is not for a workspace. Left alone.
+    # and `_actions` holds action checkouts a running job resolves lazily, so
+    # an old-but-in-use entry is reachable there in a way it is not for a
+    # workspace. `_tool` is left alone here too: superseded CodeQL versions
+    # are the only entries under it this sweep removes, and only through
+    # `reclaim_superseded_codeql`, which keeps the newest versions and every
+    # other tool.
     [[ "$base" == _* ]] && continue
     [[ -n "$live" && "${entry%/}" == "$live" ]] && continue
     workspace_is_stale "$entry" "$days" || continue
@@ -415,6 +434,169 @@ reclaim_stale_build_output() {
   done
 
   info "build output directories swept: ${pruned}"
+}
+
+# True when "$1" is a CodeQL tool-cache version directory name. The action
+# stores a bundle at `_tool/CodeQL/<version>/`, and `findAllVersions` only
+# recognises a name `semver` accepts. Anything else under that directory is
+# left alone.
+codeql_version_name() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# Size of "$1" in KiB, without following symlinks. Prints nothing when `du`
+# cannot measure the tree.
+codeql_tree_kib() {
+  local path="$1" kib
+  kib=$(du -sk -P "$path" 2>/dev/null | awk 'NR==1 { print $1 }') || return 1
+  [[ "$kib" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$kib"
+}
+
+# Remove one CodeQL version directory and the `.complete` markers that make
+# the action treat it as installed. Markers come off first: if the directory
+# removal then fails, the leftover tree no longer looks complete, and the
+# next CodeQL job downloads the version again. The marker lives inside the
+# version directory (`<version>/<arch>.complete`); a sibling
+# `<version>.complete` is removed too if one is there.
+remove_codeql_version() {
+  local codeql_dir="$1" version="$2" kib="$3"
+  local version_dir="$codeql_dir/$version"
+  local marker
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    info "would remove CodeQL ${version} (${kib} KiB): ${version_dir}"
+    return 0
+  fi
+
+  info "removing CodeQL ${version} (${kib} KiB): ${version_dir}"
+
+  while IFS= read -r marker; do
+    [[ -n "$marker" ]] || continue
+    # `rm -f` on a symlink removes the link, not the target.
+    if ! rm -f "$marker"; then
+      info "failed to remove: ${marker}"
+      SWEEP_FAILURES=$((SWEEP_FAILURES + 1))
+      return 1
+    fi
+  done < <(find "$version_dir" -maxdepth 1 -name '*.complete' -print 2>/dev/null)
+
+  if [[ -e "$codeql_dir/${version}.complete" || -L "$codeql_dir/${version}.complete" ]]; then
+    if ! rm -f "$codeql_dir/${version}.complete"; then
+      info "failed to remove: ${codeql_dir}/${version}.complete"
+      SWEEP_FAILURES=$((SWEEP_FAILURES + 1))
+      return 1
+    fi
+  fi
+
+  if ! rm -rf "$version_dir"; then
+    info "failed to remove: ${version_dir}"
+    SWEEP_FAILURES=$((SWEEP_FAILURES + 1))
+    return 1
+  fi
+}
+
+# Superseded CodeQL CLI bundles in this runner instance's own tool cache.
+#
+# `github/codeql-action` at the pin this repository uses writes a combined
+# bundle to `$RUNNER_TOOL_CACHE/CodeQL/<version>/<arch>` and then writes
+# `<arch>.complete` beside that directory. On these runners the tool cache is
+# `<work root>/_tool`. A later job calls `toolcache.find("CodeQL", version)`,
+# which requires both the architecture directory and the marker. A miss
+# downloads the bundle again and rewrites both. The workflow does not set
+# `tools: toolcache`, so a missing version is not treated as "use whatever is
+# already cached". The action deletes tool-cache bundles only on GitHub-hosted
+# runners, which is why superseded versions accumulate here.
+#
+# A runner instance runs one job at a time, so this sweep and a CodeQL job
+# never occupy the same instance together. The next CodeQL job on the
+# instance downloads any version this removed.
+#
+# Only when free space is below the floor, matching the build-output gate: a
+# host that already has the space keeps the cache. The newest
+# CODEQL_VERSIONS_KEPT versions by version sort stay, and so does any version
+# with a file touched inside the age threshold. Symlinks are not followed,
+# and nothing outside `<work root>/_tool/CodeQL` is a candidate. Other tools
+# under `_tool` are not named here and are not removed.
+reclaim_superseded_codeql() {
+  local root="$1" days="$2" floor="$3"
+  local free tool_dir codeql_dir entry base version kib ordered_text
+  local -a versions=()
+  local -a ordered=()
+  local -i index=0
+  local -i kept=0
+
+  if free=$(free_gib "$root"); then
+    if (( 10#$free >= 10#$floor )); then
+      info "free space is ${free} GiB, at or above the ${floor} GiB floor — leaving CodeQL tool cache alone"
+      return 0
+    fi
+    info "free space is ${free} GiB, below the ${floor} GiB floor — pruning superseded CodeQL versions"
+  else
+    info "could not measure free space — pruning superseded CodeQL versions anyway"
+  fi
+
+  tool_dir="$root/_tool"
+  codeql_dir="$tool_dir/CodeQL"
+
+  # A symlink here would make every path below it resolve somewhere this
+  # sweep is not allowed to delete. Leave the link and whatever it points at.
+  if [[ -L "$tool_dir" || -L "$codeql_dir" ]]; then
+    info "leaving CodeQL tool cache alone: ${codeql_dir} is reached through a symlink"
+    return 0
+  fi
+  [[ -d "$codeql_dir" ]] || return 0
+
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    base=$(basename "$entry")
+    codeql_version_name "$base" || continue
+    # `find` without -L does not report a symlink as a directory, but the
+    # check stays so a later change to the walk cannot follow one.
+    [[ -L "$entry" ]] && continue
+    [[ -d "$entry" ]] || continue
+    versions+=("$base")
+  done < <(find "$codeql_dir" -mindepth 1 -maxdepth 1 -print 2>/dev/null)
+
+  (( ${#versions[@]} > 0 )) || return 0
+
+  if ! ordered_text=$(printf '%s\n' "${versions[@]}" | sort -V -r); then
+    info "leaving CodeQL tool cache alone: version sort failed"
+    return 0
+  fi
+  while IFS= read -r version; do
+    [[ -n "$version" ]] || continue
+    ordered+=("$version")
+  done <<< "$ordered_text"
+
+  for version in ${ordered[@]+"${ordered[@]}"}; do
+    index=$((index + 1))
+    entry="$codeql_dir/$version"
+    # Re-check immediately before measuring or removing. The listing above is
+    # not a lock, and a path that became a symlink must not be followed.
+    if [[ -L "$entry" || ! -d "$entry" ]]; then
+      info "leaving CodeQL ${version} alone: ${entry} is not a directory in this tool cache"
+      continue
+    fi
+    if ! kib=$(codeql_tree_kib "$entry"); then
+      info "leaving CodeQL ${version} alone: could not measure ${entry}"
+      continue
+    fi
+
+    if (( index <= CODEQL_VERSIONS_KEPT )); then
+      info "keeping CodeQL ${version} (${kib} KiB): newest ${CODEQL_VERSIONS_KEPT} versions"
+      kept=$((kept + 1))
+      continue
+    fi
+    if ! tree_is_stale "$entry" "$days"; then
+      info "keeping CodeQL ${version} (${kib} KiB): touched within ${days}d"
+      kept=$((kept + 1))
+      continue
+    fi
+    remove_codeql_version "$codeql_dir" "$version" "$kib" || true
+  done
+
+  info "CodeQL versions kept: ${kept}"
 }
 
 # Kill "$1" and every descendant. `ps` argument spelling differs between
@@ -830,6 +1012,7 @@ main() {
   reclaim_temp "$root" "$days"
   reclaim_workspaces "$root" "$days"
   reclaim_stale_build_output "$root" "$days" "$floor"
+  reclaim_superseded_codeql "$root" "$days" "$floor"
 
   after=$(free_gib "$root") || after=""
   if [[ -n "$before" && -n "$after" ]]; then

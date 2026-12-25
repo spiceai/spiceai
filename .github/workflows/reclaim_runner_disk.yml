@@ -1,7 +1,11 @@
 ---
 name: Reclaim Runner Disk
 
-# Takes stale build output and dead workspaces off the self-hosted runners.
+# Takes stale build output, dead workspaces, and superseded CodeQL bundles
+# off the self-hosted runners. CodeQL versions are removed only from this
+# instance's `_tool/CodeQL`, only below the free-space floor, and only after
+# the newest two versions and anything touched inside the age limit are kept.
+# A later CodeQL job downloads a version that is no longer cached.
 #
 # The pool's hosts are long-lived and nothing ever removed anything from them,
 # so free space only moved one way. #12794 is where that ends: two volumes below
@@ -35,7 +39,7 @@ on:
         type: string
         default: '7'
       free_gib:
-        description: 'Leave build output alone on a host with at least this many GiB free'
+        description: 'Leave build output and superseded CodeQL bundles alone on a host with at least this many GiB free'
         type: string
         default: '100'
 
