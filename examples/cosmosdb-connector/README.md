@@ -61,11 +61,14 @@ Full scan over a single container using the default query
 Custom Cosmos SQL query with a WHERE clause. Useful when the container is
 large and you only want a subset surfaced as a dataset.
 
-### `products_pinned`
+### `products_heavy_load`
 
-Dataset with an explicit Arrow schema via `columns:`. Use this pattern when
-the sample-based inference disagrees with your production schema (e.g. an
-optional field that is null in the first N documents but not in general).
+The same container as `products`, with a higher concurrency budget, more
+retries, and a larger schema sample.
+
+If a field is null, or holds only whole numbers, in every sampled document but
+not in general, declare its type in the dataset's `columns:`, for example
+`{ name: price, type: Float64 }`.
 
 ## Parameters used in this example
 
@@ -127,13 +130,13 @@ keep retrying every failure.
 
 Schema is inferred from the sample. If your query returns zero documents at
 load time, the connector cannot produce a schema. Either populate the
-container, widen the `query`, or pin a schema via `columns:`.
+container or widen the `query`. Declaring `columns:` does not help.
 
 ### High RU consumption on load
 
 Each dataset registration samples up to `schema_infer_max_records`
-documents. Lower that value — or pin a schema — if you want to avoid the
-upfront RU cost.
+documents. Lower that value to reduce the upfront RU cost, keeping the sample
+large enough to contain every field you query.
 
 ## Learn more
 
