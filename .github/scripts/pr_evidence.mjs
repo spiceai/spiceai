@@ -32,6 +32,9 @@ const FILES_PER_PAGE = 100;
 const MAX_FILE_PAGES = 30;
 // A comparison returns at most this many files.
 const MAX_COMPARED_FILES = 300;
+// A base merge whose PR side GitHub cannot compare is checked file by file, two
+// reads a file; past this many files it is not.
+const MAX_FILES_READ_ONE_BY_ONE = 100;
 
 // The files that need a developer sign-off: the same pattern Attestation's no-Rust
 // fast-track uses in pr.yml. test_pr_evidence.mjs fails if the two copies differ.
@@ -217,10 +220,23 @@ async function comparedFiles(github, owner, repo, base, head) {
   return { status: data.status, files };
 }
 
+/** The blob a path holds at a commit, or null when it holds none there. */
+async function blobAt(github, owner, repo, path, ref) {
+  try {
+    const { data } = await github.rest.repos.getContent({ owner, repo, path, ref });
+    return Array.isArray(data) ? null : data.sha;
+  } catch (error) {
+    if (error.status === 404) return null;
+    throw error;
+  }
+}
+
 /**
  * The staleness inputs a later commit changes, or a reason it cannot be told. A
  * merge whose second parent is on the base branch counts only for files it changes
  * against both parents: files both sides touched, or edited by hand while merging.
+ * When the base brought in more files than GitHub compares, each staleness input
+ * the merge changes against the base is read at the merge and at its PR side.
  * Any other merge counts for everything it brings in.
  */
 async function laterChanges(github, owner, repo, commit, baseSha) {
@@ -233,15 +249,25 @@ async function laterChanges(github, owner, repo, commit, baseSha) {
   }
   const [prSide, otherSide] = parents;
   const fromPr = await comparedFiles(github, owner, repo, prSide, commit.sha);
-  if (fromPr.files === null) return { unknown: 'more files than GitHub compares' };
   const onBase = await comparedFiles(github, owner, repo, otherSide, baseSha);
   if (onBase.status !== 'ahead' && onBase.status !== 'identical') {
+    if (fromPr.files === null) return { unknown: 'more files than GitHub compares' };
     return { paths: fromPr.files.filter(touchesStalenessInput).map((file) => file.filename) };
   }
   const fromBase = await comparedFiles(github, owner, repo, otherSide, commit.sha);
   if (fromBase.files === null) return { unknown: 'more files than GitHub compares' };
   const changedAgainstBase = new Set(fromBase.files.filter(touchesStalenessInput).map((file) => file.filename));
-  return { paths: fromPr.files.filter(touchesStalenessInput).map((file) => file.filename).filter((name) => changedAgainstBase.has(name)) };
+  if (fromPr.files !== null) {
+    return { paths: fromPr.files.filter(touchesStalenessInput).map((file) => file.filename).filter((name) => changedAgainstBase.has(name)) };
+  }
+  if (changedAgainstBase.size > MAX_FILES_READ_ONE_BY_ONE) return { unknown: 'more files than GitHub compares' };
+  const paths = [];
+  for (const name of changedAgainstBase) {
+    // eslint-disable-next-line no-await-in-loop
+    const [before, after] = await Promise.all([blobAt(github, owner, repo, name, prSide), blobAt(github, owner, repo, name, commit.sha)]);
+    if (before !== after) paths.push(name);
+  }
+  return { paths };
 }
 
 /**

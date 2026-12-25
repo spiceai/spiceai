@@ -60,10 +60,11 @@ const files = (...names) => names.map((filename) => ({ filename }));
  * A stub of the Octokit calls checkEvidence makes. `commits` are listed oldest
  * first as { sha, parents? }; `changes` maps a commit SHA to the files it changes
  * against its first parent (or null for a response without a file list);
- * `compares` maps "base...head" to { status, files }; `runs` maps a run id to the
- * commit it ran at.
+ * `compares` maps "base...head" to { status, files }; `blobs` maps "ref:path" to
+ * the blob that path holds at that commit (absent: none); `runs` maps a run id to
+ * the commit it ran at.
  */
-function stubGithub({ body, commits = [{ sha: HEAD }], changes = {}, compares = {}, runs = RUN_AT, fail }) {
+function stubGithub({ body, commits = [{ sha: HEAD }], changes = {}, compares = {}, blobs = {}, runs = RUN_AT, fail }) {
   const reads = [];
   const github = {
     paginate: async (method, params) => (await method(params)).data,
@@ -83,6 +84,13 @@ function stubGithub({ body, commits = [{ sha: HEAD }], changes = {}, compares = 
           if (changes[ref] === null) return { data: {} };
           const all = changes[ref] ?? [];
           return { data: { files: all.slice((page - 1) * perPage, page * perPage) } };
+        },
+        getContent: async ({ owner, repo, path, ref }) => {
+          assert.equal(`${owner}/${repo}`, 'o/r', 'only this repository is read');
+          reads.push(`blob ${ref}:${path}`);
+          const sha = blobs[`${ref}:${path}`];
+          if (sha === undefined) throw Object.assign(new Error('Not Found'), { status: 404 });
+          return { data: { type: 'file', sha } };
         },
         compareCommitsWithBasehead: async ({ basehead }) => {
           reads.push(`compare ${basehead}`);
@@ -402,6 +410,93 @@ test('a base merge that changes a shipped file against both parents makes the ev
   });
   assert.equal(result.problems.length, 1);
   assert.match(result.problems[0], /3c3c3c3c3c3c \(crates\/runtime\/src\/conflict\.rs\)/);
+});
+
+const pastCompareLimit = (...extra) => [...Array.from({ length: 300 }, (_, index) => ({ filename: `crates/from_base/src/f${index}.rs` })), ...files(...extra)];
+
+test('a clean base merge past the compare limit keeps the evidence current, read file by file', async () => {
+  const { github, reads } = stubGithub({
+    body: describe(ran(FIRST)),
+    commits: [{ sha: FIRST }, { sha: MERGE, parents: [FIRST, ON_BASE] }],
+    compares: {
+      [`${FIRST}...${MERGE}`]: { status: 'ahead', files: pastCompareLimit() },
+      [`${ON_BASE}...${BASE}`]: { status: 'ahead', files: [] },
+      [`${ON_BASE}...${MERGE}`]: { status: 'ahead', files: files('crates/runtime/src/fix.rs', 'docs/dev/testing.md') },
+    },
+    blobs: { [`${FIRST}:crates/runtime/src/fix.rs`]: 'a1', [`${MERGE}:crates/runtime/src/fix.rs`]: 'a1' },
+  });
+  const result = await checkEvidence({ github, owner: 'o', repo: 'r', pullNumber: 7 });
+  assert.deepEqual(result.problems, []);
+  assert.deepEqual(reads, [
+    `compare ${FIRST}...${MERGE}`,
+    `compare ${ON_BASE}...${BASE}`,
+    `compare ${ON_BASE}...${MERGE}`,
+    `blob ${FIRST}:crates/runtime/src/fix.rs`,
+    `blob ${MERGE}:crates/runtime/src/fix.rs`,
+  ]);
+});
+
+test('a base merge past the compare limit that changes a shipped file against both parents makes the evidence stale', async () => {
+  const result = await check({
+    body: describe(ran(FIRST)),
+    commits: [{ sha: FIRST }, { sha: MERGE, parents: [FIRST, ON_BASE] }],
+    compares: {
+      [`${FIRST}...${MERGE}`]: { status: 'ahead', files: pastCompareLimit('crates/runtime/src/conflict.rs') },
+      [`${ON_BASE}...${BASE}`]: { status: 'identical', files: [] },
+      [`${ON_BASE}...${MERGE}`]: { status: 'ahead', files: files('crates/runtime/src/conflict.rs', 'crates/runtime/src/fix.rs') },
+    },
+    blobs: {
+      [`${FIRST}:crates/runtime/src/conflict.rs`]: 'b1',
+      [`${MERGE}:crates/runtime/src/conflict.rs`]: 'b2',
+      [`${FIRST}:crates/runtime/src/fix.rs`]: 'a1',
+      [`${MERGE}:crates/runtime/src/fix.rs`]: 'a1',
+    },
+  });
+  assert.deepEqual(result.problems, [stale(`Ran at ${FIRST.slice(0, 12)}:`, FIRST, '3c3c3c3c3c3c (crates/runtime/src/conflict.rs)')]);
+});
+
+test('a file the merge adds or removes against its PR side counts as changed', async () => {
+  const result = await check({
+    body: describe(ran(FIRST)),
+    commits: [{ sha: FIRST }, { sha: MERGE, parents: [FIRST, ON_BASE] }],
+    compares: {
+      [`${FIRST}...${MERGE}`]: { status: 'ahead', files: pastCompareLimit() },
+      [`${ON_BASE}...${BASE}`]: { status: 'ahead', files: [] },
+      [`${ON_BASE}...${MERGE}`]: { status: 'ahead', files: files('test/spicescript/added.yaml', 'crates/runtime/src/removed.rs') },
+    },
+    blobs: { [`${MERGE}:test/spicescript/added.yaml`]: 'c1', [`${FIRST}:crates/runtime/src/removed.rs`]: 'd1' },
+  });
+  assert.deepEqual(result.problems, [
+    stale(`Ran at ${FIRST.slice(0, 12)}:`, FIRST, '3c3c3c3c3c3c (test/spicescript/added.yaml, crates/runtime/src/removed.rs)'),
+  ]);
+});
+
+test('a base merge past the compare limit with too many files to read one by one cannot be shown current', async () => {
+  const many = Array.from({ length: 101 }, (_, index) => ({ filename: `crates/runtime/src/f${index}.rs` }));
+  const { github, reads } = stubGithub({
+    body: describe(ran(FIRST)),
+    commits: [{ sha: FIRST }, { sha: MERGE, parents: [FIRST, ON_BASE] }],
+    compares: {
+      [`${FIRST}...${MERGE}`]: { status: 'ahead', files: pastCompareLimit() },
+      [`${ON_BASE}...${BASE}`]: { status: 'ahead', files: [] },
+      [`${ON_BASE}...${MERGE}`]: { status: 'ahead', files: many },
+    },
+  });
+  const result = await checkEvidence({ github, owner: 'o', repo: 'r', pullNumber: 7 });
+  assert.match(result.problems[0], /3c3c3c3c3c3c \(more files than GitHub compares, so it cannot be checked\)/);
+  assert.ok(!reads.some((read) => read.startsWith('blob ')), 'no file is read past the limit');
+});
+
+test('a merge of another branch past the compare limit cannot be shown current', async () => {
+  const result = await check({
+    body: describe(ran(FIRST)),
+    commits: [{ sha: FIRST }, { sha: MERGE, parents: [FIRST, ELSEWHERE] }],
+    compares: {
+      [`${FIRST}...${MERGE}`]: { status: 'ahead', files: pastCompareLimit() },
+      [`${ELSEWHERE}...${BASE}`]: { status: 'diverged', files: [] },
+    },
+  });
+  assert.match(result.problems[0], /3c3c3c3c3c3c \(more files than GitHub compares, so it cannot be checked\)/);
 });
 
 test('a merge of a branch other than the base counts everything it brings in', async () => {
