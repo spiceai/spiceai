@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 use snafu::prelude::*;
 
-use crate::client;
+use crate::client::{self, AccessRequest};
 use crate::download::FetchError;
 use crate::location::{RepoId, RepoType};
 use crate::settings::{self, Offline, Settings, TokenScope, TokenSource, display_path};
@@ -484,6 +484,38 @@ fn hub_cause_and_fix(
                 Some(fix),
             )
         }
+        (
+            client::Error::Gated {
+                repo_url,
+                request: AccessRequest::Pending,
+                ..
+            },
+            Some(source),
+        ) => (
+            format!(
+                "the repo is gated, and its authors have not yet reviewed the access request of the account the token from {source} belongs to"
+            ),
+            Some(if retried {
+                format!("Spice retries the download; check the request at {repo_url}")
+            } else {
+                format!("Check the request at {repo_url}, then restart Spice once it is approved")
+            }),
+        ),
+        (
+            client::Error::Gated {
+                repo_url,
+                request: AccessRequest::Rejected,
+                ..
+            },
+            Some(source),
+        ) => (
+            format!(
+                "the repo is gated, and its authors rejected the access request of the account the token from {source} belongs to"
+            ),
+            Some(format!(
+                "Use a token of an account with access to {repo_url}"
+            )),
+        ),
         (client::Error::Gated { repo_url, .. }, Some(source)) => (
             "the repo is gated".to_string(),
             Some(format!(
@@ -597,7 +629,12 @@ pub(crate) fn unreachable_reason(error: &client::Error) -> String {
         client::Error::Status { status, .. } => format!("HTTP {status}"),
         client::Error::RateLimited { .. } => "rate limited".to_string(),
         client::Error::TokenRejected { status, .. } => format!("token rejected, HTTP {status}"),
-        client::Error::Gated { .. } => "the repo is gated".to_string(),
+        client::Error::Gated { request, .. } => match request {
+            AccessRequest::Pending => "the repo is gated, access request not yet reviewed",
+            AccessRequest::Rejected => "the repo is gated, access request rejected",
+            AccessRequest::NotReported => "the repo is gated",
+        }
+        .to_string(),
         error => lowercase_first(&error.to_string()),
     }
 }
@@ -708,6 +745,7 @@ mod tests {
                 Cause::Hub(client::Error::Gated {
                     repo: repo(),
                     repo_url: "https://huggingface.co/o/m".to_string(),
+                    request: AccessRequest::NotReported,
                     token: secret(),
                     token_scope: TokenScope::Any,
                 })
@@ -742,6 +780,68 @@ mod tests {
             fallback_warning("Model 'test'", &rejected, "main", &repo(), "abc1234"),
             "Model 'test' was refused by the Hugging Face Hub (token rejected, HTTP 401), so it loads revision 'main' of 'o/m' from the cache at commit abc1234. Changes to 'main' are not seen until the Hub accepts its requests."
         );
+    }
+
+    /// A load that falls back to the cache because the repository is gated says how far the
+    /// account's access request has come.
+    #[test]
+    fn the_fallback_warning_names_the_state_of_the_access_request() {
+        for (request, reason) in [
+            (AccessRequest::NotReported, "the repo is gated"),
+            (
+                AccessRequest::Pending,
+                "the repo is gated, access request not yet reviewed",
+            ),
+            (
+                AccessRequest::Rejected,
+                "the repo is gated, access request rejected",
+            ),
+        ] {
+            let gated = client::Error::Gated {
+                repo: repo(),
+                repo_url: "https://huggingface.co/o/m".to_string(),
+                request,
+                token: Some(TokenSource::Env("HF_TOKEN")),
+                token_scope: TokenScope::Any,
+            };
+            assert_eq!(
+                fallback_warning("Model 'test'", &gated, "main", &repo(), "abc1234"),
+                format!(
+                    "Model 'test' was refused by the Hugging Face Hub ({reason}), so it loads revision 'main' of 'o/m' from the cache at commit abc1234. Changes to 'main' are not seen until the Hub accepts its requests."
+                )
+            );
+        }
+    }
+
+    /// A component Spice does not load again needs a restart once the authors approve the
+    /// request, and one Spice loads again does not.
+    #[test]
+    fn a_pending_access_request_says_whether_a_restart_is_needed() {
+        for (retried, advice) in [
+            (
+                true,
+                "Spice retries the download; check the request at https://huggingface.co/o/m.",
+            ),
+            (
+                false,
+                "Check the request at https://huggingface.co/o/m, then restart Spice once it is approved.",
+            ),
+        ] {
+            let token = Some(TokenSource::Param);
+            let pending = Cause::Hub(client::Error::Gated {
+                repo: repo(),
+                repo_url: "https://huggingface.co/o/m".to_string(),
+                request: AccessRequest::Pending,
+                token: token.clone(),
+                token_scope: TokenScope::Any,
+            });
+            assert_eq!(
+                error(retried, token, pending),
+                format!(
+                    "Failed to download embedding model 'e5' from Hugging Face repo 'o/m' (revision 'main'): the repo is gated, and its authors have not yet reviewed the access request of the account the token from `hf_token` belongs to. {advice} See: https://spiceai.org/docs/components/embeddings/huggingface"
+                )
+            );
+        }
     }
 
     /// Each piece of advice that depends on whether Spice loads the component again after a
@@ -799,6 +899,7 @@ mod tests {
                 error: std::sync::Arc::new(client::Error::Gated {
                     repo: repo(),
                     repo_url: "https://huggingface.co/o/m".to_string(),
+                    request: AccessRequest::NotReported,
                     token: env_token(),
                     token_scope: TokenScope::Any,
                 }),

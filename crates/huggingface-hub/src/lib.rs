@@ -36,7 +36,9 @@ pub mod settings;
 pub mod snapshot;
 mod text;
 
-pub use client::{Commit, EntryKind, Error, FileRead, Hub, HubConfig, Result, TreeEntry};
+pub use client::{
+    AccessRequest, Commit, EntryKind, Error, FileRead, Hub, HubConfig, Result, TreeEntry,
+};
 pub use error::DownloadError;
 pub use location::{RepoId, RepoType};
 pub use settings::{ParamToken, Settings};
