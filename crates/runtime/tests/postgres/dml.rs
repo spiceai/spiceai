@@ -35,8 +35,15 @@ limitations under the License.
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use app::AppBuilder;
-use datafusion::{assert_batches_eq, common::TableReference};
-use datafusion_table_providers::sql::db_connection_pool::dbconnection::DbConnection;
+use datafusion::{
+    assert_batches_eq, common::TableReference, execution::context::SessionContext,
+    logical_expr::dml::InsertOp, physical_plan::collect,
+};
+use datafusion_table_providers::{
+    postgres::PostgresTableFactory,
+    sql::db_connection_pool::dbconnection::DbConnection,
+    util::{column_reference::ColumnReference, on_conflict::OnConflict},
+};
 use futures::TryStreamExt;
 use secrecy::ExposeSecret;
 use spicepod::{
@@ -54,7 +61,7 @@ use crate::{
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 /// Build a Postgres-backed dataset with `access: ReadWrite` (no acceleration).
-fn write_through_dataset(port: usize, table: &str, name: &str) -> Dataset {
+pub(super) fn write_through_dataset(port: usize, table: &str, name: &str) -> Dataset {
     let mut ds = Dataset::new(format!("postgres:{table}"), name.to_string());
     ds.access = AccessMode::ReadWrite;
     ds.params = Some(Params::from_string_map(
@@ -81,7 +88,9 @@ fn write_through_duckdb_dataset(port: usize, table: &str, name: &str) -> Dataset
 }
 
 /// Start the runtime with a single dataset and wait until it is ready.
-async fn start_runtime(dataset: Dataset) -> Result<Arc<runtime::Runtime>, anyhow::Error> {
+pub(super) async fn start_runtime(
+    dataset: Dataset,
+) -> Result<Arc<runtime::Runtime>, anyhow::Error> {
     register_test_connectors().await;
     let app = AppBuilder::new("postgres_dml_test")
         .with_dataset(dataset)
@@ -540,6 +549,175 @@ async fn test_postgres_cayenne_accel_update_all() -> Result<(), anyhow::Error> {
                 &rows
             );
 
+            Ok(())
+        })
+        .await
+}
+
+// ── names and write modes ────────────────────────────────────────────────────
+
+/// `UPDATE` and `DELETE` address the table the dataset names: the schema, table
+/// and column names reach `PostgreSQL` as given, quotes included. A table of the
+/// same name in the default schema keeps its rows, and `PostgreSQL` running the
+/// same statements itself on a copy ends with the same rows.
+#[tokio::test]
+async fn test_postgres_dml_addresses_quoted_names_in_their_schema() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+
+            let (target, decoy, oracle) =
+                (r#"sales."it""ems""#, r#"public."it""ems""#, "sales.oracle");
+            client.batch_execute("CREATE SCHEMA sales").await?;
+            for table in [target, decoy, oracle] {
+                client
+                    .batch_execute(&format!(
+                        r#"CREATE TABLE {table} (id INT PRIMARY KEY, "na""me" TEXT);
+                           INSERT INTO {table} VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')"#
+                    ))
+                    .await?;
+            }
+
+            let rt = start_runtime(write_through_dataset(
+                usize::from(port),
+                target,
+                "quoted_items",
+            ))
+            .await?;
+            for statement in [
+                r#"UPDATE {t} SET "na""me" = 'changed' WHERE "na""me" = 'beta'"#,
+                r#"DELETE FROM {t} WHERE "na""me" = 'alpha'"#,
+            ] {
+                run_query(&rt, &statement.replace("{t}", "quoted_items")).await?;
+                let changed = client
+                    .execute(&statement.replace("{t}", oracle), &[])
+                    .await?;
+                assert_eq!(changed, 1, "{statement}");
+            }
+
+            let mut rows = Vec::new();
+            for table in [target, decoy, oracle] {
+                rows.push(
+                    client
+                        .query(
+                            &format!(r#"SELECT id, "na""me" FROM {table} ORDER BY id"#),
+                            &[],
+                        )
+                        .await?
+                        .iter()
+                        .map(|row| (row.get(0), row.get(1)))
+                        .collect::<Vec<(i32, String)>>(),
+                );
+            }
+            assert_eq!(rows[0], rows[2], "the rows of the dataset's table");
+            assert_eq!(
+                rows[1],
+                [
+                    (1, "alpha".to_string()),
+                    (2, "beta".to_string()),
+                    (3, "gamma".to_string())
+                ],
+                "the table of the same name in the default schema has to keep its rows"
+            );
+
+            rt.shutdown().await;
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+/// `InsertOp::Replace` promises that an incoming row takes the place of the one
+/// with its key. The writer can keep that promise only with an upsert target, so
+/// without one it refuses instead of appending a second row or keeping the old.
+#[tokio::test]
+async fn test_postgres_replace_needs_an_upsert_target() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+            let pool =
+                Arc::new(common::get_postgres_connection_pool(usize::from(port), None).await?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture: only writes through the factory"
+            )]
+            let factory = PostgresTableFactory::new(Arc::clone(&pool));
+            let ctx = SessionContext::new();
+
+            let id = || ColumnReference::new(vec!["id".to_string()]);
+            for (label, on_conflict, refused) in [
+                ("no target", None, true),
+                ("do nothing", Some(OnConflict::DoNothing(id())), true),
+                ("upsert", Some(OnConflict::Upsert(id())), false),
+            ] {
+                // Without a unique key a plain append would go through, so a
+                // refusal can only come from the writer.
+                let key = if refused { "" } else { "PRIMARY KEY" };
+                client
+                    .batch_execute(&format!(
+                        "DROP TABLE IF EXISTS replaced; \
+                         CREATE TABLE replaced (id INT {key}, name TEXT); \
+                         INSERT INTO replaced VALUES (1, 'old')"
+                    ))
+                    .await?;
+                let provider = factory
+                    .read_write_table_provider_with_on_conflict(
+                        TableReference::bare("replaced"),
+                        on_conflict,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let input = ctx
+                    .sql("SELECT arrow_cast(1, 'Int32') AS id, arrow_cast('new', 'Utf8') AS name")
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+
+                let error = match provider
+                    .insert_into(&ctx.state(), input, InsertOp::Replace)
+                    .await
+                {
+                    Ok(plan) => {
+                        collect(plan, ctx.task_ctx()).await?;
+                        None
+                    }
+                    Err(e) => Some(e.strip_backtrace()),
+                };
+                let rows = client
+                    .query("SELECT id, name FROM replaced ORDER BY id, name", &[])
+                    .await?
+                    .iter()
+                    .map(|row| (row.get(0), row.get(1)))
+                    .collect::<Vec<(i32, String)>>();
+
+                let (expected_error, expected_name) = if refused {
+                    (
+                        Some(
+                            "This feature is not implemented: InsertOp::Replace requires an \
+                             on_conflict upsert target on the Postgres writer"
+                                .to_string(),
+                        ),
+                        "old",
+                    )
+                } else {
+                    (None, "new")
+                };
+                assert_eq!(
+                    (error, rows),
+                    (expected_error, vec![(1, expected_name.to_string())]),
+                    "{label}"
+                );
+            }
+
+            container.cleanup().await;
             Ok(())
         })
         .await

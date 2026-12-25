@@ -10549,6 +10549,143 @@ mod tests {
         }
     }
 
+    /// A Parquet file with an `Id` and a `Name` column, stored in `store`, and what the
+    /// store reports about it.
+    async fn put_two_column_parquet(store: &VersionRecordingStore) -> (RecordBatch, ObjectMeta) {
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("Id", arrow::datatypes::DataType::Int32, false),
+            arrow::datatypes::Field::new("Name", arrow::datatypes::DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![1, 2, 3])),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .expect("builds a batch");
+
+        let mut buffer = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, schema, None).expect("creates a Parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        let location = Path::from("versioned.parquet");
+        store
+            .put(&location, buffer.into())
+            .await
+            .expect("stores the file");
+        let meta = store.head(&location).await.expect("heads the file");
+        store.forget_reads();
+        (batch, meta)
+    }
+
+    /// A footer read by suffix range, for a caller that does not know the file's size, names
+    /// the object version too: otherwise the footer can come from a newer file than the pages.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_versioned_parquet_suffix_read_pins_the_object_version() {
+        use datafusion::parquet::arrow::async_reader::{ObjectVersionType, ParquetObjectReader};
+        use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+
+        const VERSION: &str = "the-listed-version";
+
+        let store = Arc::new(VersionRecordingStore::new(VERSION));
+        let (_, meta) = put_two_column_parquet(&store).await;
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+
+        let metadata = ParquetMetaDataReader::new()
+            .load_via_suffix_and_finish(&mut reader)
+            .await
+            .expect("reads the footer by suffix");
+        assert_eq!(metadata.file_metadata().num_rows(), 3);
+
+        let reads = store.reads();
+        assert!(!reads.is_empty(), "the footer read reached the store");
+        for options in &reads {
+            assert!(
+                matches!(options.range, Some(object_store::GetRange::Suffix(_))),
+                "the footer is read by suffix range: {options:?}"
+            );
+            assert_eq!(
+                (options.version.as_deref(), options.if_match.as_deref()),
+                (Some(VERSION), None),
+                "a suffix read did not pin the object version: {options:?}"
+            );
+        }
+    }
+
+    /// `set_object_version` applies to the page reads that follow it. A listing carries no
+    /// version id, so until it is called the pin is the listed `ETag`.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_parquet_version_set_after_the_footer_pins_the_page_reads() {
+        use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+        use datafusion::parquet::arrow::async_reader::{
+            AsyncFileReader, ObjectVersionType, ParquetObjectReader,
+            ParquetRecordBatchStreamBuilder,
+        };
+        use futures::TryStreamExt;
+
+        const VERSION: &str = "the-version-from-the-head";
+
+        let store = Arc::new(VersionRecordingStore::new(VERSION));
+        let (batch, mut meta) = put_two_column_parquet(&store).await;
+        meta.version = None;
+        let etag = meta.e_tag.clone().expect("the listing carries an ETag");
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+
+        let metadata = reader.get_metadata(None).await.expect("reads the footer");
+        let footer_reads = store.reads();
+        assert!(
+            !footer_reads.is_empty(),
+            "the footer read reached the store"
+        );
+        for options in &footer_reads {
+            assert_eq!(
+                (options.version.as_deref(), options.if_match.as_deref()),
+                (None, Some(etag.as_str())),
+                "a footer read did not pin the listed ETag: {options:?}"
+            );
+        }
+        store.forget_reads();
+
+        reader.set_object_version(VERSION);
+        let metadata = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::default())
+            .expect("converts the footer's schema");
+        let batches: Vec<RecordBatch> =
+            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
+                .build()
+                .expect("builds the record-batch stream")
+                .try_collect()
+                .await
+                .expect("reads the pages");
+        assert_eq!(batches, vec![batch]);
+
+        let page_reads = store.reads();
+        assert!(!page_reads.is_empty(), "the page reads reached the store");
+        for options in &page_reads {
+            assert_eq!(
+                (options.version.as_deref(), options.if_match.as_deref()),
+                (Some(VERSION), None),
+                "a page read did not pin the version that was set: {options:?}"
+            );
+        }
+    }
+
     /// Like [`VersionRecordingStore`], but the listing has an `ETag` and no version
     /// id — the unversioned-bucket shape.
     #[derive(Debug)]
