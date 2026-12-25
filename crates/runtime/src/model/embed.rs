@@ -79,19 +79,7 @@ pub async fn try_to_embedding(
     token_provider_registry: Arc<TokenProviderRegistry>,
     embeddings_cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
 ) -> Result<Arc<dyn Embed>, EmbedError> {
-    let string_params: HashMap<String, String> = component
-        .params
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                },
-            )
-        })
-        .collect();
+    let string_params = crate::model::provider_params(&component.params);
 
     let model_id = component.get_model_id();
     let prefix = component

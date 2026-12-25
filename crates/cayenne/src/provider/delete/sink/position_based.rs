@@ -1199,6 +1199,7 @@ impl CayenneDeletionSink {
             }
             _ => None,
         };
+        crate::provider::finish_when_dropped::commit_may_start();
         prepared.catalog_commit_started(
             &self.catalog,
             &self.table_metadata.table_id,

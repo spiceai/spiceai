@@ -1230,6 +1230,12 @@ const _: () = assert!(STAMP_REFRESH.as_secs() == 15);
 const ROWS_OVER_LIMITS: &str =
     "its rows were staged without data files under the dataset's write-buffer limits";
 
+/// Why a batch does not carry its rows into a dataset whose write buffer is
+/// behind its flushes
+/// ([`CayenneTableProvider::inline_backlog_stops_staged_rows`]).
+const ROWS_BUFFER_BEHIND: &str =
+    "the dataset's write buffer holds more rows than its flushes have moved into data files";
+
 /// Why a batch that carries its rows conflicts with a dataset whose schema is
 /// not the one the rows were encoded under.
 const ROWS_OF_ANOTHER_SCHEMA: &str = "its rows are not for the dataset's current schema";
@@ -1619,8 +1625,9 @@ impl CayenneTableProvider {
     ///
     /// A batch is staged as its rows ([`StagedRows`]) when all of this holds:
     /// the dataset keeps an append's rows in its inline tier
-    /// ([`Self::append_inline_policy`]); the batch is within the limits that
-    /// tier puts on an append, the ones an append written where it commits is
+    /// ([`Self::append_inline_policy`]); that tier is not behind its flushes
+    /// ([`Self::inline_backlog_stops_staged_rows`]); the batch is within the
+    /// limits that tier puts on an append, the ones an append written where it commits is
     /// judged by; its rows are in the dataset's schema; its stored payload is
     /// at most `max_rows_bytes`, what its sender can carry to the dataset's
     /// publisher in one message; and this process read a time of the store
@@ -1663,13 +1670,17 @@ impl CayenneTableProvider {
     /// The largest batch [`Self::stage_append`] stages carrying its rows: the
     /// inline tier's limits on an append. `None` for a table none of whose
     /// batches carries its rows: one that stages no batch, keeps no rows
-    /// inline, or writes every append as data files
-    /// ([`Self::append_inline_policy`]). A stager that keeps several batches
-    /// in flight reads it to tell the batches that are staged as files
-    /// whatever happens.
+    /// inline, writes every append as data files
+    /// ([`Self::append_inline_policy`]), or whose write buffer is behind its
+    /// flushes ([`Self::inline_backlog_stops_staged_rows`]). A stager that
+    /// keeps several batches in flight reads it to tell the batches that are
+    /// staged as files whatever happens.
     #[must_use]
     pub fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
-        if !self.stages_files() || !self.append_inline_policy().can_inline() {
+        if !self.stages_files()
+            || !self.append_inline_policy().can_inline()
+            || self.inline_backlog_stops_staged_rows()
+        {
             return None;
         }
         self.inline_append_bound()
@@ -1693,6 +1704,15 @@ impl CayenneTableProvider {
             return Ok(Err(NotStagedAsRows {
                 data,
                 reason: "the dataset writes every append as data files",
+            }));
+        }
+        // Rows carried into the buffer are encoded by its one flush, after
+        // their exports were answered; as data files they are encoded here,
+        // before the answer, which is the wait that lets the flush catch up.
+        if self.inline_backlog_stops_staged_rows() {
+            return Ok(Err(NotStagedAsRows {
+                data,
+                reason: ROWS_BUFFER_BEHIND,
             }));
         }
         // A batch that carries its rows names no file whose time the store
@@ -2692,7 +2712,9 @@ impl CayenneTableProvider {
     ///
     /// The refusal of [`Self::check_staged_rows`];
     /// [`Error::StagedBatchConflict`] when the dataset no longer keeps such
-    /// an append inline or its schema changed; [`Error::StagedBatchRefused`]
+    /// an append inline, its write buffer is behind its flushes
+    /// ([`Self::inline_backlog_refuses_staged_rows`]) or its schema changed;
+    /// [`Error::StagedBatchRefused`]
     /// for a batch that declares files too, has no stamp, or is stamped
     /// before the retirement mark.
     #[expect(
@@ -2741,6 +2763,16 @@ impl CayenneTableProvider {
                 table,
                 rows,
                 reason: ROWS_OVER_LIMITS,
+            }
+        );
+        // The stager of another instance does not see this table's buffer:
+        // the conflict makes it stage the batch again as data files.
+        ensure!(
+            !self.inline_backlog_refuses_staged_rows(),
+            StagedBatchConflictSnafu {
+                table,
+                rows,
+                reason: ROWS_BUFFER_BEHIND,
             }
         );
         ensure!(
@@ -3255,8 +3287,11 @@ impl CayenneTableProvider {
         if retention {
             self.clear_cached_pk_keyset();
         }
-        if appended_rows {
-            // As an inline append does once its rows are visible.
+        if appended_rows || self.inline_backlog_stops_staged_rows() {
+            // As an inline append does once its rows are visible. A table
+            // whose buffer is behind stages no rows, so no append would raise
+            // the signal a flush that failed is retried on: its rounds of
+            // file batches raise it.
             self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
         }
         recorded

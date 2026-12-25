@@ -13,7 +13,7 @@ autotests = false
 
 [dependencies]
 aho-corasick = "1.1.4"
-llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "1d1d48874943d128ee77dc72fb9cef256822eef8" } # branch: spiceai-v1.2.0 (spiceai/llama.cpp#56)
+llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "ae6713cbe257c75bb191108f83a2f7aeb0d50d9e" } # branch: spiceai-v1.3.0 (spiceai/llama.cpp#59)
 snafu.workspace = true
 tracing.workspace = true
 

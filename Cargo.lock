@@ -475,6 +475,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "percent-encoding",
  "serde",
+ "serde_json",
  "snafu",
  "spicepod",
  "tempfile",
@@ -577,7 +578,7 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 [[package]]
 name = "arrow"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -597,7 +598,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -610,7 +611,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "ahash 0.8.12",
  "arrow-buffer",
@@ -629,7 +630,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "bytes",
  "half",
@@ -640,7 +641,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -661,7 +662,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -675,7 +676,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -687,7 +688,7 @@ dependencies = [
 [[package]]
 name = "arrow-flight"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -713,7 +714,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -728,7 +729,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -768,7 +769,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -780,7 +781,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -792,7 +793,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "bitflags 2.13.0",
  "serde",
@@ -803,7 +804,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
@@ -816,7 +817,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4461,6 +4462,7 @@ dependencies = [
  "snafu",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -11961,8 +11963,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-src"
-version = "1.2.0"
-source = "git+https://github.com/spiceai/llama.cpp?rev=1d1d48874943d128ee77dc72fb9cef256822eef8#1d1d48874943d128ee77dc72fb9cef256822eef8"
+version = "1.2.13702"
+source = "git+https://github.com/spiceai/llama.cpp?rev=ae6713cbe257c75bb191108f83a2f7aeb0d50d9e#ae6713cbe257c75bb191108f83a2f7aeb0d50d9e"
 
 [[package]]
 name = "llguidance"
@@ -14996,6 +14998,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-profiles"
+version = "2.5.0-unstable"
+dependencies = [
+ "arrow",
+ "base64 0.22.1",
+ "opentelemetry-proto 0.32.0",
+ "opentelemetry-proto 0.33.1",
+ "prost 0.14.3",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "snafu",
+ "twox-hash",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15132,7 +15150,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.3.2"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=ca5de5e072ffd9e85a7281244bb92aa48506db32#ca5de5e072ffd9e85a7281244bb92aa48506db32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=4118f701321f088eca0caac910856211e09d20b3#4118f701321f088eca0caac910856211e09d20b3"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
@@ -17984,6 +18002,7 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
  "otlp-logs-decode",
+ "otlp-profiles",
  "parking_lot",
  "paste",
  "pem",
@@ -21167,6 +21186,7 @@ dependencies = [
  "flight_client",
  "futures",
  "hex",
+ "http 1.4.1",
  "humantime",
  "indexmap 2.15.0",
  "md-5 0.10.6",
@@ -26323,6 +26343,7 @@ dependencies = [
  "llms",
  "model-capabilities",
  "rand 0.10.4",
+ "serde_json",
  "spicepod",
  "tokio",
  "tracing",

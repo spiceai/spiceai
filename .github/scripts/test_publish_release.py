@@ -243,10 +243,105 @@ class LatestTests(unittest.TestCase):
         self.assertFalse(publish_release.is_latest(self.api("v2.4.1"), REPO, "v2.5.0-rc.1", True))
         self.assertFalse(publish_release.is_latest(self.api("v2.4.1"), REPO, "v2.5.0", True))
 
+    def test_pre_release_lists_no_releases(self):
+        """A release listing that fails cannot stop a pre-release from publishing."""
+        api = self.api("v2.4.1")
+
+        def get_all(path, params=None, key=None):
+            raise publish_release.PublishError(f"Failed to list {path}: HTTP 502")
+
+        api.get_all = get_all
+        self.assertFalse(publish_release.is_latest(api, REPO, "v2.5.0-rc.1", True))
+        self.assertFalse(publish_release.is_latest(api, REPO, "v2.5.0", True))
+        self.assertFalse(publish_release.is_latest(api, REPO, "v2.5.0-preview", False))
+
     def test_enterprise_tags_compare_only_with_enterprise_tags(self):
         api = self.api("v2.5.0", "v2.4.1-enterprise", "v1.11.9-enterprise")
         self.assertTrue(publish_release.is_latest(api, REPO, "v2.4.2-enterprise", False))
         self.assertFalse(publish_release.is_latest(api, REPO, "v1.11.10-enterprise", False))
+
+
+class IsLatestCommandTests(unittest.TestCase):
+    """`is-latest`, which the image push job runs right before it moves `latest`.
+
+    Each expected value is worked out by hand from the rule: a stable release
+    is the latest when no published release that is not a pre-release, and
+    whose tag is a stable tag of the same kind, has a higher version, compared
+    number by number.
+    """
+
+    def is_latest(self, tag, releases):
+        """Run `main ... is-latest` against releases, as (tag, state) pairs."""
+        api = FakeApi(releases=[
+            {"id": i, "tag_name": t, "draft": state == "draft", "prerelease": state == "prerelease"}
+            for i, (t, state) in enumerate(releases, 1)
+        ])
+        with tempfile.TemporaryDirectory() as d:
+            output = os.path.join(d, "output")
+            open(output, "w").close()
+            env = {"GITHUB_TOKEN": "t", "GITHUB_OUTPUT": output}
+            with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(publish_release, "Api", lambda token: api):
+                code = publish_release.main(["--repo", REPO, "--tag", tag, "is-latest"])
+            with open(output) as f:
+                return code, dict(line.split("=", 1) for line in f.read().splitlines())
+
+    def test_an_older_release_re_run_after_a_newer_one_is_not_latest(self):
+        releases = [("v2.4.3", "published"), ("v2.5.0", "published"), ("v2.5.1", "published")]
+        self.assertEqual(self.is_latest("v2.5.0", releases), (0, {"latest": "false"}))
+
+    def test_the_newest_release_is_latest(self):
+        releases = [("v2.4.3", "published"), ("v2.5.0", "published"), ("v2.5.1", "published")]
+        self.assertEqual(self.is_latest("v2.5.1", releases), (0, {"latest": "true"}))
+
+    def test_a_higher_prerelease_or_draft_does_not_count(self):
+        for case, other in (
+            ("a stable tag published as a pre-release", ("v2.5.1", "prerelease")),
+            ("a release candidate", ("v2.6.0-rc.1", "prerelease")),
+            ("a draft", ("v2.5.1", "draft")),
+        ):
+            with self.subTest(case):
+                releases = [("v2.5.0", "published"), other]
+                self.assertEqual(self.is_latest("v2.5.0", releases), (0, {"latest": "true"}))
+
+    def test_versions_compare_by_number_not_by_text(self):
+        releases = [("v2.9.0", "published"), ("v2.10.0", "published")]
+        self.assertEqual(self.is_latest("v2.9.0", releases), (0, {"latest": "false"}))
+        self.assertEqual(self.is_latest("v2.10.0", releases), (0, {"latest": "true"}))
+
+    def test_a_release_published_as_a_prerelease_is_never_latest(self):
+        for tag in ("v2.5.0", "v2.5.0-rc.1"):
+            with self.subTest(tag):
+                releases = [("v2.4.3", "published"), (tag, "prerelease")]
+                self.assertEqual(self.is_latest(tag, releases), (0, {"latest": "false"}))
+
+    def test_decides_from_one_listing(self):
+        """A later listing that no longer shows the newer release must not make the older one latest."""
+        listings = [
+            [{"id": 1, "tag_name": "v2.5.0", "draft": False, "prerelease": False},
+             {"id": 2, "tag_name": "v2.5.1", "draft": False, "prerelease": False}],
+            [{"id": 1, "tag_name": "v2.5.0", "draft": False, "prerelease": False}],
+        ]
+        api = FakeApi()
+        reads = []
+
+        def get_all(path, params=None, key=None):
+            reads.append(path)
+            return [dict(r) for r in listings[min(len(reads), len(listings)) - 1]]
+
+        api.get_all = get_all
+        with tempfile.TemporaryDirectory() as d:
+            output = os.path.join(d, "output")
+            env = {"GITHUB_TOKEN": "t", "GITHUB_OUTPUT": output}
+            with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(publish_release, "Api", lambda token: api):
+                code = publish_release.main(["--repo", REPO, "--tag", "v2.5.0", "is-latest"])
+            with open(output) as f:
+                written = f.read()
+        self.assertEqual((code, written, reads), (0, "latest=false\n", [f"repos/{REPO}/releases"]))
+
+    def test_a_release_that_is_not_published_fails(self):
+        for case, releases in (("a draft", [("v2.5.0", "draft")]), ("missing", [("v2.4.3", "published")])):
+            with self.subTest(case):
+                self.assertEqual(self.is_latest("v2.5.0", releases), (1, {}))
 
 
 class FindBuildTests(unittest.TestCase):

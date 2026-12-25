@@ -31,6 +31,7 @@ limitations under the License.
 
 pub mod accelerated;
 mod connector;
+pub mod declared_types;
 pub mod federated;
 pub mod listing;
 pub mod parameters;
