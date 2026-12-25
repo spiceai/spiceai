@@ -5447,7 +5447,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 43, "{:?}", render.families);
+        assert_eq!(render.families.len(), 44, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
