@@ -2425,11 +2425,12 @@ mod tests {
                 ]
             };
             let columns = (0..schema.len()).collect();
-            LogicalPlanBuilder::scan_with_filters(
-                name,
-                table_source(schema),
-                Some(columns),
-                filter.into_iter().collect(),
+            LogicalPlanBuilder::table_scan(
+                datafusion::logical_expr::TableScanBuilder::new(name, table_source(schema))
+                    .with_projection(Some(columns))
+                    .with_filters(filter.into_iter().collect::<Vec<_>>())
+                    .build()
+                    .expect("scan builds"),
             )
             .expect("scan")
         };
