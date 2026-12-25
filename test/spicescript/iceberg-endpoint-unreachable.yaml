@@ -7,7 +7,8 @@ description: >
   the source's rows, new ones included, once S3 comes back. A catalog with one
   table whose metadata files are gone also registers at startup: the runtime
   becomes ready, the other table answers, and the broken table is left out with
-  a warning that names it and its cause.
+  a warning that names it and its cause. A query through a catalog with a wrong
+  S3 secret fails with an error that names the table and the settings.
 
 sources:
   ice: { kind: iceberg }
@@ -28,6 +29,14 @@ spicepod:
       name: ice
       include: ['${sources.ice.namespace}.*']
       params: ${sources.ice.params}
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
+      name: wrong_secret
+      include: ['${sources.ice.namespace}.orders']
+      params:
+        iceberg_s3_endpoint: '${sources.ice.params.iceberg_s3_endpoint}'
+        iceberg_s3_region: us-east-1
+        iceberg_s3_access_key_id: '${sources.ice.params.iceberg_s3_access_key_id}'
+        iceberg_s3_secret_access_key: wrong
   datasets:
     - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/orders'
       name: orders
@@ -83,6 +92,9 @@ steps:
       contains: ["Cannot load Iceberg table '[^']*\\bbroken', skipping it: .+"]
   - http: { path: /v1/catalogs }
     expect: { status: 200, body-contains: '"ice"' }
+  # The store refuses a wrong secret, and the error says which table and settings.
+  - query: 'SELECT * FROM wrong_secret.${sources.ice.namespace}.orders'
+    expect-error: "Failed to read the Iceberg table 'wrong_secret.${sources.ice.namespace}.orders'. The object store denied access to the table's files (SignatureDoesNotMatch). Verify that `iceberg_s3_access_key_id` and `iceberg_s3_secret_access_key`"
 
   # Reopening the checkpoint attaches the source that reports refresh outages.
   - stop: {}
