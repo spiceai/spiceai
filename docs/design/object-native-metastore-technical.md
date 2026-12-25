@@ -1015,7 +1015,7 @@ Two numbers order things, and they are kept apart (decision L4):
 | Density | Dense | Sparse: a buffer lost in a crash leaves a gap |
 | Scope | Per dataset (one head) | Per table: the parent and each partition child have their own allocator |
 | Assigned by | The CAS that accepts the record | Cayenne's allocator, while buffering |
-| Used for | Naming states in the log: batches, checkpoints, the floor, polls and unknown-outcome resolution. A table's caches track a separate in-memory revision of the catalog, not the commit number | Visibility, and compaction and bake cutoffs |
+| Used for | Naming states in the log: batches, checkpoints, the floor, polls and unknown-outcome resolution; when a retired file's cached segments may be released. A table's caches track a separate in-memory revision of the catalog, not the commit number | Visibility, and compaction and bake cutoffs |
 
 `seq`s are `i64`s drawn per write operation, per table, while buffering, and
 stamped into the mem-tier, the deletion index, the PK keyset, and file and
@@ -1694,7 +1694,10 @@ reads afterwards (row counts, runs, statistics, deletes, the sorted-run claim)
 comes from that capture, never from a second read by snapshot id, which can
 name other files. Caches that outlive a view are keyed
 by immutable objects (a data file, a run) or by the listing generation an
-in-place commit bumps.
+in-place commit bumps. The release of a retired input's cached segments waits
+for every view whose files were listed before the commit that retired it,
+whatever snapshot the view names
+([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 
 With a primary key, model: `replace-in-place-keyed` holds;
 `replace-in-place-keyed-no-tombstones-kept` (the pass retires the tombstones it
@@ -2082,6 +2085,43 @@ their own (decision D2). The sweeps run in the writer's process.
   T; a durable removal time is deferred.
 - Scans hold nothing back: T alone protects a query, on the sweeping instance as
   on any other. A restore point holds the table's file deletions.
+- **A retired file leaves the process's caches at its retirement, not at its
+  deletion,** once no scan that may still open it runs (#17365). Released while
+  such a scan runs, the file is read from the store again and its segments are
+  cached again until it is deleted. The rule uses the log's commit numbers.
+  Each state the catalog serves carries the commit of the last record it
+  holds: a writer's state the commit its last accepted record carries (records
+  joined into one commit arrive as one), a replica's the last entry it followed,
+  a copy's the version it switched to, and a reload or takeover the last record
+  it replayed. Each table's state also carries the commit at which its retired
+  set last changed; commits that leave the set alone, of appends, positions or
+  other tables, do not move it. A listing of a snapshot carries the commit of
+  the state it was read from, taken from the same state as its files, and only
+  when that state holds the snapshot live: a state can still resolve a
+  snapshot it replaced, and that listing carries none. A scan, or a cached scan
+  view, pins the lowest commit of the listings it captured, or none if one
+  carries none. A release carries the commit at which the retired set changed,
+  read with the retired keys. A file retired by commit c is in no listing of a
+  live snapshot read at c or later, since a later state holds every record of
+  an earlier one and a retired file is never live again. So the release waits
+  only for pins below c or without a commit, whatever snapshot they name: a
+  compaction committed in place retires files from a snapshot that stays
+  current ([Compaction in place](#compaction-in-place)). A capture can also
+  still list below c before it pins: it may reuse a listing cached before the
+  commit, or list a snapshot memory names before the publish. So the release
+  waits too until a capture starting then would list at c or later (the
+  reusable cached listing, and every current and protected snapshot memory
+  names live in the state, on a replica in both the followed and the adopted
+  state), and then for every capture already started, each holding a ticket
+  from before it takes the listing fence until its pin is taken. Scans and
+  views listed at c or later never hold the release, so a steady query load
+  does not defer it. A release with no commit, of a retired snapshot directory
+  on local disk, keeps the pin order: it fixes a boundary, the next pin
+  number, under the listing fence, and waits for the pins before it that name a
+  snapshot neither current nor protected. Either way the release is made at T
+  at the latest. Only what the caches hold waits; query results do not depend
+  on it, and deletion at T is unchanged, so the protocol model does not cover
+  it.
 - **Snapshots share files.** A record that makes a new snapshot keeps the files
   it carries in place, so several snapshots can name one file. A compaction
   committed in place makes no snapshot ([Compaction in place](#compaction-in-place)).
