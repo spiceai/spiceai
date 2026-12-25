@@ -1684,16 +1684,26 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
             .is_err_and(tokio::task::JoinError::is_cancelled),
         "premise: the {rewrite:?} compaction was cancelled while its checkpoint uploaded: {outcome:?}"
     );
-    let in_catalog = provider
-        .catalog()
-        .get_table(name)
-        .await
-        .expect("read the table from its catalog")
-        .current_snapshot_id;
     // Accepted: the catalog's current snapshot is the compaction's, or, for one
-    // committed in place, the same snapshot with the compaction's files.
-    let replaced = in_catalog != snapshot;
-    let changed_in_place = !replaced && catalog_files(&snapshot).await != files_before;
+    // committed in place, the same snapshot with the compaction's files. The
+    // catalog serves an accepted commit once the writer that applied it has
+    // returned its state, which the cancelled commit's held checkpoint upload
+    // can delay past the abort, so the read is retried for a bounded time.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (replaced, changed_in_place) = loop {
+        let in_catalog = provider
+            .catalog()
+            .get_table(name)
+            .await
+            .expect("read the table from its catalog")
+            .current_snapshot_id;
+        let replaced = in_catalog != snapshot;
+        let changed_in_place = !replaced && catalog_files(&snapshot).await != files_before;
+        if replaced || changed_in_place || tokio::time::Instant::now() >= deadline {
+            break (replaced, changed_in_place);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     assert!(
         replaced || changed_in_place,
         "premise: the catalog holds the {rewrite:?} compaction's commit (snapshot replaced: \
