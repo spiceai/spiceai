@@ -69,18 +69,22 @@ impl fmt::Display for AccessRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Catalog { status, reason } => {
-                let reason = reason
-                    .as_deref()
-                    .map_or_default(|reason| format!(": {}", reason.trim_end_matches('.')));
+                // The reason is quoted as sent, final period included, because secrets
+                // are redacted from the finished message by matching them whole.
+                let reason = match reason.as_deref() {
+                    Some(reason) if reason.ends_with('.') => format!(": {reason}"),
+                    Some(reason) => format!(": {reason}."),
+                    None => ".".to_string(),
+                };
                 if *status == 403 {
                     write!(
                         f,
-                        "The Iceberg catalog denied access (HTTP 403){reason}. Grant the configured identity access to the catalog's namespaces and tables, or change the credentials: "
+                        "The Iceberg catalog denied access (HTTP 403){reason} Grant the configured identity access to the catalog's namespaces and tables, or change the credentials: "
                     )?;
                 } else {
                     write!(
                         f,
-                        "The Iceberg catalog did not accept the credentials (HTTP {status}){reason}. Verify the credentials: "
+                        "The Iceberg catalog did not accept the credentials (HTTP {status}){reason} Verify the credentials: "
                     )?;
                 }
                 write!(
@@ -297,14 +301,16 @@ mod tests {
         );
 
         // A quoted reason is whole, so that redaction can find a token echoed in it.
-        let echoed = format!("Invalid bearer token: {}", "x".repeat(400));
-        let answer = ResponseTemplate::new(401).set_body_string(echoed.clone());
-        assert_eq!(
-            load_message(config, answer, &token).await,
-            format!(
-                "The Iceberg catalog did not accept the credentials (HTTP 401): {echoed}. Verify the credentials: {FIX}"
-            )
-        );
+        for (end, period) in [("", "."), ("..", "")] {
+            let echoed = format!("Invalid bearer token: {}{end}", "x".repeat(400));
+            let answer = ResponseTemplate::new(401).set_body_string(echoed.clone());
+            assert_eq!(
+                load_message(config, answer, &token).await,
+                format!(
+                    "The Iceberg catalog did not accept the credentials (HTTP 401): {echoed}{period} Verify the credentials: {FIX}"
+                )
+            );
+        }
 
         // An empty body, a proxy's web page and an overlong body give no reason.
         for answer in [
