@@ -2470,8 +2470,8 @@ async fn avg_of_wide_decimals_is_exact_or_an_error() {
     );
 }
 
-/// spiceai/datafusion#315. `avg(DISTINCT …)` has a running sum of its own, and so
-/// does a sliding window, which also takes out the values that leave its frame.
+/// spiceai/datafusion#315. `avg(DISTINCT …)` adds up its values in code of its own,
+/// and a sliding window also takes out the values that leave its frame.
 #[tokio::test(flavor = "multi_thread")]
 async fn distinct_and_sliding_avg_of_wide_decimals_are_exact_or_an_error() {
     let ctx = spice_session(|config| {
@@ -2513,7 +2513,7 @@ async fn distinct_and_sliding_avg_of_wide_decimals_are_exact_or_an_error() {
     );
 }
 
-/// spiceai/datafusion#162. A file that is overwritten keeps its size and
+/// spiceai/datafusion#162. A file overwritten by one of the same size keeps its
 /// modification time when both writes fall in the store's timestamp granularity,
 /// and only its version or `ETag` says that it changed. Unpatched, the second file
 /// is read with the first one's footer and statistics, so `min` and `max` are the
