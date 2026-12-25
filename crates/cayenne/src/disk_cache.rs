@@ -38,7 +38,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use object_store::ObjectStore;
 use object_store::path::Path;
-use object_store_cache::{Cacheable, NodeCache};
+use object_store_cache::{Cacheable, NodeCache, VolumeRoom};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, OnceCell};
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,15 @@ use crate::dataset_storage::DataFileKind;
 
 /// How often cache errors since the last report are reported, at most once.
 const ERROR_REPORT_PERIOD: Duration = Duration::from_secs(60);
+
+/// How often the room the volume leaves the cache is checked for a report: as
+/// often as the cache reads its volume.
+const ROOM_CHECK_PERIOD: Duration = Duration::from_secs(5);
+
+/// The checks in a row, 5 minutes of them, that must find the cache's full size
+/// before it is reported as back, so a volume that hovers at the limit does not
+/// log on every check.
+const FULL_AGAIN_CHECKS: u32 = 60;
 
 /// The least time a shutdown gives the cache to close, however little of its
 /// timeout is left: closing writes one index file.
@@ -250,6 +259,7 @@ pub fn register_holds_nothing() -> bool {
 /// their checks, or could not write the index of cache files it kept.
 pub fn install(cache: Arc<NodeCache>, dir: PathBuf) -> bool {
     let stats = cache.stats();
+    let room_reports = RoomReports::new(cache.volume_room().as_ref());
     let shown = dir.display().to_string();
     if let Some(message) = quarantine_warning(&shown, stats.quarantined_slabs, stats.slabs_at_open)
     {
@@ -287,7 +297,7 @@ pub fn install(cache: Arc<NodeCache>, dir: PathBuf) -> bool {
         *current = Some(Arc::clone(&installed));
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        let reporter = runtime.spawn(report_errors(Arc::clone(&installed)));
+        let reporter = runtime.spawn(report_errors(Arc::clone(&installed), room_reports));
         *installed.reporter.lock() = Some(reporter);
     }
     true
@@ -450,15 +460,131 @@ fn close_timeout_warning(dir: &str, waited: Duration) -> String {
     )
 }
 
+/// How much of its size the volume leaves the warm tier, from all to nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RoomLeft {
+    Full,
+    Reduced,
+    UnderHalf,
+    Nothing,
+}
+
+impl RoomLeft {
+    fn of(room: &VolumeRoom) -> Self {
+        if room.capacity_bytes == 0 {
+            Self::Nothing
+        } else if room.capacity_bytes < room.budget_bytes / 2 {
+            Self::UnderHalf
+        } else if room.capacity_bytes < room.budget_bytes {
+            Self::Reduced
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// Which changes of the warm tier's room are reported: each loss once until
+/// the full size is back, and that return once.
+#[derive(Debug)]
+struct RoomReports {
+    /// The greatest loss reported since the size was last reported as full.
+    reported: RoomLeft,
+    /// Checks in a row that found the full size after a loss.
+    full_checks: u32,
+}
+
+impl RoomReports {
+    /// `at_open` is the room the line logged at open names.
+    fn new(at_open: Option<&VolumeRoom>) -> Self {
+        Self {
+            reported: at_open.map_or(RoomLeft::Full, RoomLeft::of),
+            full_checks: 0,
+        }
+    }
+
+    /// The change to report after a check that found `left`.
+    fn check(&mut self, left: RoomLeft) -> Option<RoomLeft> {
+        if left != RoomLeft::Full {
+            self.full_checks = 0;
+            if left <= self.reported {
+                return None;
+            }
+        } else if self.reported == RoomLeft::Full {
+            return None;
+        } else {
+            self.full_checks += 1;
+            if self.full_checks < FULL_AGAIN_CHECKS {
+                return None;
+            }
+            self.full_checks = 0;
+        }
+        self.reported = left;
+        Some(left)
+    }
+}
+
+/// `bytes` for a log line: whole MiB below 1 GiB, then GiB below 1 TiB and
+/// TiB above, with one decimal (truncated, so a size is never overstated).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TIB: u64 = 1 << 40;
+    let tenths = |unit: u64| {
+        let tenths = u128::from(bytes) * 10 / u128::from(unit);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    if bytes < GIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes < TIB {
+        format!("{} GiB", tenths(GIB))
+    } else {
+        format!("{} TiB", tenths(TIB))
+    }
+}
+
+/// The line for a warm tier in `dir` that its volume now leaves `left` of its
+/// size: INFO for the full size, WARN for less.
+fn room_message(dir: &str, left: RoomLeft, room: &VolumeRoom) -> String {
+    const WHAT_TO_DO: &str = "Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room.";
+    let size = format_bytes(room.budget_bytes);
+    let capacity = format_bytes(room.capacity_bytes);
+    let free = format_bytes(room.space.available);
+    let reserve = format_bytes(room.reserve_bytes);
+    let below = match left {
+        RoomLeft::Full => {
+            return format!(
+                "The Cayenne warm tier uses up to its full {size} at '{dir}' again: its volume has {free} free, and the warm tier leaves {reserve} free there. See: {CAYENNE_DOCS}"
+            );
+        }
+        RoomLeft::Nothing => {
+            return format!(
+                "The Cayenne warm tier now holds nothing at '{dir}', of its {size} size, until space frees up: other data fills its volume, which has {free} free, and the warm tier leaves {reserve} free there. Queries read from the object store. {WHAT_TO_DO} See: {CAYENNE_DOCS}"
+            );
+        }
+        RoomLeft::UnderHalf => "less than half of",
+        RoomLeft::Reduced => "below",
+    };
+    format!(
+        "The Cayenne warm tier now uses up to {capacity} at '{dir}', {below} its {size} size: other data fills its volume, which has {free} free, and the warm tier leaves {reserve} free there. Queries read what it does not hold from the object store. {WHAT_TO_DO} See: {CAYENNE_DOCS}"
+    )
+}
+
 /// Until `installed` is closed: one WARN, once, as soon as it turns itself
-/// off, and every minute one WARN when it had errors or block reads that
-/// timed out since the last one.
-async fn report_errors(installed: Arc<Installed>) {
+/// off, every minute one WARN when it had errors or block reads that
+/// timed out since the last one, and a line when its volume leaves it less
+/// room or its full size again ([`RoomReports`]).
+async fn report_errors(installed: Arc<Installed>, mut room_reports: RoomReports) {
     // Errors counted at open were logged by `install`.
     let at_open = installed.cache.stats();
     let mut reported = at_open.read_errors + at_open.fill_errors + at_open.evict_errors;
     let mut reported_timeouts = at_open.lookup_timeouts;
     let mut reported_off = false;
+    let mut every_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + ROOM_CHECK_PERIOD,
+        ROOM_CHECK_PERIOD,
+    );
+    every_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let dir = installed.dir.display().to_string();
     let mut every_period = tokio::time::interval_at(
         tokio::time::Instant::now() + ERROR_REPORT_PERIOD,
@@ -471,6 +597,19 @@ async fn report_errors(installed: Arc<Installed>) {
                 if let Some((_, cause)) = installed.cache.disabled().into_iter().next() {
                     reported_off = true;
                     tracing::warn!("{}", turned_off_warning(&dir, &cause));
+                }
+                continue;
+            }
+            _ = every_check.tick(), if !reported_off => {
+                if let Some(room) = installed.cache.volume_room()
+                    && let Some(left) = room_reports.check(RoomLeft::of(&room))
+                {
+                    let message = room_message(&dir, left, &room);
+                    if left == RoomLeft::Full {
+                        tracing::info!("{message}");
+                    } else {
+                        tracing::warn!("{message}");
+                    }
                 }
                 continue;
             }
@@ -778,12 +917,116 @@ mod tests {
             closed: CancellationToken::new(),
             reporter: Mutex::new(None),
         });
-        let reporter = tokio::spawn(report_errors(Arc::clone(&installed)));
+        let reporter = tokio::spawn(report_errors(
+            Arc::clone(&installed),
+            RoomReports::new(None),
+        ));
         tokio::task::yield_now().await;
         let closed_at = tokio::time::Instant::now();
         installed.closed.cancel();
         reporter.await.expect("the reporter task");
         assert_eq!(closed_at.elapsed(), Duration::ZERO);
+    }
+
+    /// A 10 GiB volume, of which the cache leaves 4 GiB free, with a free space
+    /// the test sets.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct FillingVolume(std::sync::atomic::AtomicU64);
+
+    #[cfg(unix)]
+    impl object_store_cache::VolumeSpace for FillingVolume {
+        fn space(&self, _dir: &std::path::Path) -> std::io::Result<object_store_cache::Space> {
+            Ok(object_store_cache::Space {
+                total: 10 << 30,
+                available: self.0.load(Ordering::SeqCst),
+            })
+        }
+    }
+
+    /// While other data fills the volume, each loss of the warm tier's room is
+    /// logged once, however often it is checked, a loss that skips the smaller
+    /// ones is one line, and the full size once it has lasted five minutes.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_filling_volume_is_logged_once_a_loss_and_once_when_the_room_is_back() {
+        const MIB: u64 = 1 << 20;
+        const SIZE: u64 = 64;
+        const RESERVE: u64 = 4 << 10;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let volume = Arc::new(FillingVolume(((RESERVE + SIZE) * MIB).into()));
+        let cache = NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::clone(&volume) as Arc<dyn object_store_cache::VolumeSpace>,
+            ..object_store_cache::NodeCacheConfig::new(dir.path().join("warm"), SIZE * MIB)
+        })
+        .await
+        .expect("open the cache");
+        let log = dir.path().join("log");
+        let writer = Arc::new(std::fs::File::create(&log).expect("create the log"));
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(writer)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .finish(),
+        );
+        // A second dispatcher, so the lines' callsites ask every subscriber
+        // instead of keeping the answer of another test's thread.
+        let _callsites = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let installed = Arc::new(Installed {
+            cache,
+            dir: "/srv/warm".into(),
+            closed: CancellationToken::new(),
+            reporter: Mutex::new(None),
+        });
+        let room_reports = RoomReports::new(installed.cache.volume_room().as_ref());
+        let reporter = tokio::spawn(report_errors(Arc::clone(&installed), room_reports));
+        let less = |now: &str| {
+            format!(
+                " WARN The Cayenne warm tier now uses up to {now} its 64 MiB size: other data fills its volume, which has 4.0 GiB free, and the warm tier leaves 4.0 GiB free there. Queries read what it does not hold from the object store. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room. See: {CAYENNE_DOCS}"
+            )
+        };
+        let nothing = format!(
+            " WARN The Cayenne warm tier now holds nothing at '/srv/warm', of its 64 MiB size, until space frees up: other data fills its volume, which has 3.9 GiB free, and the warm tier leaves 4.0 GiB free there. Queries read from the object store. Free space on that volume, or point `runtime.params.cayenne_warm_tier_path` at a disk with room. See: {CAYENNE_DOCS}"
+        );
+        let full = format!(
+            " INFO The Cayenne warm tier uses up to its full 64 MiB at '/srv/warm' again: its volume has 4.0 GiB free, and the warm tier leaves 4.0 GiB free there. See: {CAYENNE_DOCS}"
+        );
+        let reduced = less("48 MiB at '/srv/warm', below");
+        let half = less("16 MiB at '/srv/warm', less than half of");
+        // The room beside the reserve in MiB, how long it stays, and the line
+        // it logs.
+        for (room, secs, line) in [
+            (64, 60, None),
+            (48, 60, Some(&reduced)),
+            (64, 60, None),
+            (48, 60, None),
+            (16, 60, Some(&half)),
+            (48, 60, None),
+            (16, 60, None),
+            (-8, 60, Some(&nothing)),
+            (16, 60, None),
+            (64, 280, None),
+            (-8, 60, None),
+            (64, 400, Some(&full)),
+            (-8, 60, Some(&nothing)),
+            (64, 400, Some(&full)),
+            (48, 60, Some(&reduced)),
+        ] {
+            let logged = std::fs::read_to_string(&log).expect("read the log").len();
+            let free = RESERVE.checked_add_signed(room).expect("free space") * MIB;
+            volume.0.store(free, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            let text = std::fs::read_to_string(&log).expect("read the log");
+            assert_eq!(
+                text[logged..].lines().collect::<Vec<_>>(),
+                line.map(String::as_str).into_iter().collect::<Vec<_>>(),
+                "{room} MiB for {secs} s"
+            );
+        }
+        installed.closed.cancel();
+        reporter.await.expect("the reporter task");
     }
 
     /// A round runs at once, after each wake, and a period after the last

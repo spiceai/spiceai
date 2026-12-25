@@ -524,6 +524,20 @@ pub struct NodeCacheStats {
     pub entries: u64,
 }
 
+/// What the cache's volume leaves it, as the cache last computed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeRoom {
+    /// The most bytes the cache may use now.
+    pub capacity_bytes: u64,
+    /// The most bytes it may use when its volume has room
+    /// ([`NodeCacheConfig::budget_bytes`]).
+    pub budget_bytes: u64,
+    /// The volume's space.
+    pub space: Space,
+    /// Bytes the cache leaves free on the volume.
+    pub reserve_bytes: u64,
+}
+
 impl NodeCacheStats {
     /// Bytes the cache did not keep, across every reason.
     #[must_use]
@@ -1860,11 +1874,18 @@ impl NodeCache {
         self.core.tuning.block_bytes
     }
 
-    /// The space of the cache's volume as the cache last read it, which its
-    /// current capacity was computed from; `None` until a read succeeded.
+    /// The room the volume leaves the cache, from its last read of the
+    /// volume; `None` until a read succeeded.
     #[must_use]
-    pub fn volume_space(&self) -> Option<Space> {
-        self.core.limits.lock().space
+    pub fn volume_room(&self) -> Option<VolumeRoom> {
+        let limits = *self.core.limits.lock();
+        let space = limits.space?;
+        Some(VolumeRoom {
+            capacity_bytes: limits.marks.high,
+            budget_bytes: self.core.config.budget_bytes,
+            space,
+            reserve_bytes: self.core.reserve.bytes(space.total),
+        })
     }
 
     /// Returns once no entry write is queued or running, and no failed or
