@@ -201,6 +201,16 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
+    /// Whether `snapshot_id` is one a scan of table `table_id` reads in this
+    /// state, its current snapshot or a protected one
+    /// ([`TableState::live_snapshots`]), rather than one a commit replaced,
+    /// whose manifest is kept, retired files and all, for the scans already
+    /// reading it.
+    pub(crate) fn is_live_snapshot(&self, table_id: &str, snapshot_id: &str) -> bool {
+        let table = self.rows(table_id);
+        table.current_snapshot_id == snapshot_id || table.groups.contains_key(snapshot_id)
+    }
+
     /// The key of the directory a new blob of table `table_id` is stored under
     /// ([`blob_dir`]).
     pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {

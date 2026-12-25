@@ -842,10 +842,14 @@ impl ObjectNativeCatalog {
     }
     /// The manifest rows of `snapshot_id` and, when `with_index_runs`, the
     /// table's index runs, read from one committed view of the table's log, for
-    /// a scan that captures both with its files, with the commit of that view
-    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]). Rows
-    /// read as [`crate::catalog::MetadataCatalog::get_snapshot_files`] reads
-    /// them.
+    /// a scan that captures both with its files. Rows read as
+    /// [`crate::catalog::MetadataCatalog::get_snapshot_files`] reads them.
+    ///
+    /// With them, the commit of that view
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]) when
+    /// `snapshot_id` is live in it: the rows then name no file retired at that
+    /// commit or before. `None` for a snapshot the view replaced, whose kept
+    /// manifest can name retired files.
     pub(crate) async fn snapshot_files_and_index_runs(
         &self,
         table_id: &str,
@@ -854,13 +858,15 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<(
         Vec<crate::metadata::SnapshotFile>,
         Option<Vec<crate::metadata::IndexRunRecord>>,
-        u64,
+        Option<u64>,
     )> {
         let reader = self.for_table(table_id).read().await?;
         Ok((
             reader.get_snapshot_files(table_id, snapshot_id),
             with_index_runs.then(|| reader.list_index_runs(table_id)),
-            reader.commit,
+            reader
+                .is_live_snapshot(table_id, snapshot_id)
+                .then_some(reader.commit),
         ))
     }
 

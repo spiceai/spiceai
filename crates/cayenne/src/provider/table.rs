@@ -63094,8 +63094,9 @@ impl CayenneTableProvider {
     }
 
     /// The manifest rows of `snapshot_id` and, in the object-native metastore,
-    /// the table's index runs and the commit of the state they were read from,
-    /// read together from one committed state of the log. A scan captures them
+    /// the table's index runs and the commit of the state they were read from
+    /// while `snapshot_id` is live in it, read together from one committed
+    /// state of the log. A scan captures them
     /// with its files and reads only them afterwards: a compaction committed in
     /// place changes the file set under the same snapshot id, so a later read
     /// by that id can name other files.
@@ -63122,7 +63123,7 @@ impl CayenneTableProvider {
                     self.full_text_write.is_some(),
                 )
                 .await?;
-            return Ok((files, runs.map(Into::into), Some(commit)));
+            return Ok((files, runs.map(Into::into), commit));
         }
         Ok((
             self.catalog
