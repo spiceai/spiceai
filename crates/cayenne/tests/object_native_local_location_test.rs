@@ -1426,6 +1426,20 @@ async fn a_text_search_after_a_full_compaction_of_a_keyed_table_finds_every_matc
     );
     let (after, _) = snapshot_and_files(&catalog, name).await;
     assert_ne!(after, before, "a full compaction publishes a new snapshot");
+    let table_id = catalog
+        .get_table(name)
+        .await
+        .expect("stored table")
+        .table_id;
+    let checkpoint = catalog
+        .get_pk_index(&table_id)
+        .await
+        .expect("key checkpoint");
+    assert_eq!(
+        checkpoint.map(|(snapshot, _)| snapshot),
+        Some(after),
+        "precondition: the compaction read the new snapshot back"
+    );
 
     let fizz: Vec<i64> = (1..=40).filter(|id| id % 3 == 0).collect();
     assert_eq!(text_match_ids(&ctx, &table, "fizz").await, fizz);

@@ -15290,8 +15290,7 @@ impl CayenneTableProvider {
     /// fence that time out.
     const PIN_BOUNDARY_WAIT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-    /// Whether a live scan pin names a snapshot that is neither current nor
-    /// protected now (see [`Self::oldest_stale_scan_pin`]).
+    /// Whether a live scan pin is stale (see [`Self::oldest_stale_scan_pin`]).
     #[cfg(test)]
     fn stale_scans_running(&self) -> bool {
         self.oldest_stale_scan_pin().1.is_some()
@@ -15301,15 +15300,15 @@ impl CayenneTableProvider {
     /// No committed snapshot names a retired file, so only a scan planned
     /// before the retirement can open one. Released while such a scan runs, a
     /// file is read from the store again and its segments cached again, the
-    /// scan paying the misses on the query path. Such a scan pins a snapshot
-    /// the retirement took out of the current and protected set, and so does
-    /// a cached scan view built before it. So the release waits for the pins
-    /// taken before the retirement was in effect that name such a snapshot,
-    /// and only for those: scans planned later do not hold it, so a steady
-    /// query load, or a long scan planned after it, does not defer it. A
-    /// delete that takes files out of the current snapshot leaves it current,
-    /// so no pin waits for their release, and a scan planned before the delete
-    /// reads them from the store.
+    /// scan paying the misses on the query path. Such a scan, or a cached scan
+    /// view built before the retirement, pins a snapshot the retirement took
+    /// out of the current and protected set, or was planned before the
+    /// retirement took files out of the current snapshot and left it current,
+    /// as a compaction in place and a delete do. So the release waits for the
+    /// stale pins ([`Self::oldest_stale_scan_pin`]) taken before the retirement
+    /// was in effect, and only for those: scans planned later do not hold it,
+    /// so a steady query load, or a long scan planned after it, does not defer
+    /// it.
     ///
     /// Which pins came before is fixed after the release was queued (see
     /// [`Self::take_due_releases`]): the writer commits a compaction before it
@@ -15454,7 +15453,7 @@ impl CayenneTableProvider {
 
     /// The paths of every queued release that is due, removed from the
     /// queue: a release is due once no scan pin taken before it was in effect
-    /// names a snapshot that is neither current nor protected now, or once
+    /// is stale (see [`Self::oldest_stale_scan_pin`]), or once
     /// its deadline has passed. Files of a retired directory that is current
     /// or protected again are dropped from the queue without being released.
     /// `None` once the queue is empty, which also ends the draining task.
@@ -15563,14 +15562,16 @@ impl CayenneTableProvider {
     }
 
     /// The place the next scan pin will take, and the place of the oldest
-    /// live pin that names a snapshot neither current nor protected now: a
-    /// scan, or a cached scan view, planned before a retirement the in-memory
-    /// state has since applied.
+    /// live pin that is stale: it names a snapshot neither current nor
+    /// protected now, or was taken before the current snapshot's file set last
+    /// changed. Either way it is a scan, or a cached scan view, planned before a
+    /// retirement the in-memory state may since have applied.
     fn oldest_stale_scan_pin(&self) -> (u64, Option<u64>) {
-        let (next_pin, pins): (u64, Vec<(u64, Vec<String>)>) = {
+        let (next_pin, files_changed_at, pins): (u64, u64, Vec<(u64, Vec<String>)>) = {
             let refs = self.snapshot_scan_refs.lock();
             (
                 refs.next_pin(),
+                refs.files_changed_at(),
                 refs.pins().map(|(pin, ids)| (pin, ids.to_vec())).collect(),
             )
         };
@@ -15578,9 +15579,11 @@ impl CayenneTableProvider {
         let current = self.get_current_snapshot_id();
         let oldest = pins
             .iter()
-            .find(|(_, ids)| {
-                ids.iter()
-                    .any(|id| *id != current && !protected.contains_key(id))
+            .find(|(pin, ids)| {
+                *pin < files_changed_at
+                    || ids
+                        .iter()
+                        .any(|id| *id != current && !protected.contains_key(id))
             })
             .map(|(pin, _)| *pin);
         (next_pin, oldest)
@@ -49128,6 +49131,7 @@ impl CayenneTableProvider {
         // so a generation-keyed hit would serve the pre-refresh file set.
         Self::invalidate_list_files_cache(self.context.runtime_env(), &snapshot_dir_url);
         self.expire_cached_snapshot_listing();
+        self.snapshot_scan_refs.lock().note_files_changed();
 
         let new_listing_table = Self::create_listing_table(
             &snapshot_dir_url,
@@ -49231,6 +49235,7 @@ impl CayenneTableProvider {
         // under its own commit fence observes every publish that landed during
         // its off-fence re-encode. See [`Self::current_dir_generation`].
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
+        self.snapshot_scan_refs.lock().note_files_changed();
 
         // Fence-held chokepoint where appended files become scan-visible — advance the
         // scan-input version (the delta-apply publish path that does not go through

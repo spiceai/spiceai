@@ -211,6 +211,8 @@ pub(crate) struct SnapshotScanRefs {
     /// Each live guard's snapshot ids, by the order the guards were taken in.
     pins: std::collections::BTreeMap<u64, Vec<String>>,
     next_pin: u64,
+    /// `next_pin` when the current snapshot's file set last changed.
+    files_changed_at: u64,
 }
 
 impl SnapshotScanRefs {
@@ -218,6 +220,20 @@ impl SnapshotScanRefs {
     /// before it.
     pub(crate) fn next_pin(&self) -> u64 {
         self.next_pin
+    }
+
+    /// Record that the current snapshot's file set changed under the same
+    /// snapshot id. The caller holds the listing fence exclusively, so every
+    /// scan that captured the earlier file set already holds its guard.
+    pub(crate) fn note_files_changed(&mut self) {
+        self.files_changed_at = self.next_pin;
+    }
+
+    /// The place of the first guard taken since
+    /// [`Self::note_files_changed`]: an older one may read files the current
+    /// snapshot no longer names.
+    pub(crate) fn files_changed_at(&self) -> u64 {
+        self.files_changed_at
     }
 
     /// Each live guard's place and snapshot ids, oldest first.

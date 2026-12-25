@@ -72,6 +72,21 @@ fn schema() -> SchemaRef {
 /// themselves, so a view cached before a wait is still cached after it however
 /// long the steps before the wait take.
 async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
+    create_with(
+        name,
+        Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "id".to_string(),
+        ]))),
+    )
+    .await
+}
+
+/// [`create`] with the given conflict action. With none, a write appends its
+/// file to the current snapshot, where a compaction replaces it in place.
+async fn create_with(
+    name: &'static str,
+    on_conflict: Option<OnConflict>,
+) -> Arc<CayenneTableProvider> {
     require_process_per_test("it installs the process-wide segment cache");
     // The cache `spiced` installs at startup, which Cayenne's scans share.
     vortex_datafusion::install_process_segment_cache(64 * 1024 * 1024);
@@ -103,9 +118,7 @@ async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
             table_name: name.to_string(),
             schema: schema(),
             primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                "id".to_string(),
-            ]))),
+            on_conflict,
             base_path: data_url,
             partition_column: None,
             vortex_config: VortexConfig {
@@ -118,6 +131,8 @@ async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
                 // the writes publish.
                 compaction_trigger_protected_snapshots: usize::try_from(WRITES)
                     .expect("writes fit usize"),
+                // No append starts a pass over the current snapshot's files.
+                compaction_trigger_files: 1_000,
                 ..VortexConfig::default()
             },
         })
@@ -148,20 +163,10 @@ fn value_of(id: i64) -> i64 {
 /// Upserts the keys of write `k`: `k * ROWS_PER_WRITE + 1 ..= (k + 1) *
 /// ROWS_PER_WRITE`, each with `v = value_of(id)`.
 async fn upsert_write(provider: &CayenneTableProvider, k: i64) {
-    let ids: Vec<i64> = (k * ROWS_PER_WRITE + 1..=(k + 1) * ROWS_PER_WRITE).collect();
-    let values: Vec<i64> = ids.iter().copied().map(value_of).collect();
-    let batch = RecordBatch::try_new(
-        schema(),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(Int64Array::from(values)),
-        ],
-    )
-    .expect("batch");
     let stream: SendableRecordBatchStream = Box::pin(
         datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             schema(),
-            futures::stream::iter([Ok(batch)]),
+            futures::stream::iter([Ok(write_rows(k))]),
         ),
     );
     let ctx = SessionContext::new();
@@ -172,6 +177,20 @@ async fn upsert_write(provider: &CayenneTableProvider, k: i64) {
         .finish()
         .await
         .expect("publish the upsert");
+}
+
+/// The rows of write `k`: see [`upsert_write`].
+fn write_rows(k: i64) -> RecordBatch {
+    let ids: Vec<i64> = (k * ROWS_PER_WRITE + 1..=(k + 1) * ROWS_PER_WRITE).collect();
+    let values: Vec<i64> = ids.iter().copied().map(value_of).collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(values)),
+        ],
+    )
+    .expect("batch")
 }
 
 /// `sum(v % 1000)` through a full scan of `provider` itself, so the scan uses
@@ -366,6 +385,99 @@ async fn a_running_scan_holds_the_release_of_files_it_may_read() {
         "precondition: nothing pins a retired snapshot once the scan ends"
     );
     wait_for_release(&retired, "after the scan ended").await;
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+}
+
+/// A compaction in place retires files and leaves the snapshot current. A scan
+/// planned before it still holds the release of the files it may read, and a
+/// scan planned after it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_planned_before_a_compaction_in_place_holds_the_release_of_its_inputs() {
+    let provider = create_with("held_in_place", None).await;
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&provider) as Arc<dyn TableProvider>)
+        .expect("register");
+    for k in 0..WRITES {
+        ctx.read_batch(write_rows(k))
+            .expect("the write's rows")
+            .write_table("t", datafusion::dataframe::DataFrameWriteOptions::new())
+            .await
+            .expect("append");
+    }
+    provider.drain_in_flight_maintenance().await.expect("drain");
+    let snapshot = provider.get_current_snapshot_id();
+    assert_eq!(scan_sum(&provider).await, expected_sum());
+    let root = provider
+        .snapshot_root_key_prefix()
+        .expect("the table's object prefix");
+
+    let before = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan before the compaction");
+    // Only the planned scan pins the snapshot from here on.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let generation = provider.current_dir_generation.load(Ordering::Relaxed);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
+    let files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the current snapshot");
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: files
+            .iter()
+            .take(2)
+            .map(|(path, _)| path.as_str())
+            .collect(),
+        total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate, &files, &snapshot, generation, credits,
+            )
+            .await
+            .expect("compact"),
+        "precondition: the compaction committed"
+    );
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        snapshot,
+        "precondition: the compaction committed in place"
+    );
+    provider.adopt_durable_retirements().await;
+    let retired: HashSet<ObjectStorePath> = provider
+        .catalog
+        .retired_files(&provider.table_metadata.table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("the catalog keeps a retirement record")
+        .iter()
+        .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+        .collect();
+    let cached = cached_for(&retired).await;
+    assert!(
+        cached > 0,
+        "precondition: the retired files have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        cached,
+        "the retired files' segments stay cached while a scan that may read them runs"
+    );
+    wait_until_pins_fixed(&provider).await;
+
+    let after = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan after the compaction");
+    drop(before);
+    wait_for_release(&retired, "with only a scan planned after it running").await;
+    drop(after);
     assert_eq!(scan_sum(&provider).await, expected_sum());
 }
 
