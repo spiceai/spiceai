@@ -4209,6 +4209,11 @@ pub struct CayenneTableProvider {
     /// `listing_fence.read()`. Consumed on first fire.
     #[cfg(test)]
     test_pre_scan_capture_fence_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired in `reload_from_catalog` after it read the
+    /// protected snapshots from the catalog, before it publishes them in
+    /// memory. Consumed on first fire.
+    #[cfg(test)]
+    test_reload_before_publish_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam after selecting a scan view, before building its file plan.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
@@ -18496,6 +18501,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_scan_capture_fence_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_reload_before_publish_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_snapshot_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -21688,6 +21695,8 @@ impl CayenneTableProvider {
             test_post_scan_input_capture_hook: Arc::clone(&self.test_post_scan_input_capture_hook),
             #[cfg(test)]
             test_pre_scan_capture_fence_hook: Arc::clone(&self.test_pre_scan_capture_fence_hook),
+            #[cfg(test)]
+            test_reload_before_publish_hook: Arc::clone(&self.test_reload_before_publish_hook),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::clone(
                 &self.test_post_scan_view_selection_hook,
@@ -49174,6 +49183,13 @@ impl CayenneTableProvider {
             table: self.table_metadata.table_name.clone(),
             message: format!("Failed to reload protected snapshots during refresh: {e}"),
         })?;
+        #[cfg(test)]
+        {
+            let hook = self.test_reload_before_publish_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
 
         self.protected_snapshots
             .store(Arc::new(fresh_protected_snapshots));

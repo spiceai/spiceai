@@ -90,6 +90,15 @@ enum Keys {
 }
 
 async fn create_with(name: &'static str, keys: Keys) -> Arc<CayenneTableProvider> {
+    create_in(name, keys).await.0
+}
+
+/// [`create_with`], with the store and data URL the table is in, for another
+/// instance to open.
+async fn create_in(
+    name: &'static str,
+    keys: Keys,
+) -> (Arc<CayenneTableProvider>, Arc<dyn ObjectStore>, String) {
     require_process_per_test("it installs the process-wide segment cache");
     // The cache `spiced` installs at startup, which Cayenne's scans share.
     vortex_datafusion::install_process_segment_cache(64 * 1024 * 1024);
@@ -130,7 +139,7 @@ async fn create_with(name: &'static str, keys: Keys) -> Arc<CayenneTableProvider
                 ]))),
                 Keys::KeyedAppends | Keys::Keyless => None,
             },
-            base_path: data_url,
+            base_path: data_url.clone(),
             partition_column: None,
             vortex_config: VortexConfig {
                 cdc_durability: CdcDurability::File,
@@ -161,7 +170,7 @@ async fn create_with(name: &'static str, keys: Keys) -> Arc<CayenneTableProvider
         .weak_self
         .set(Arc::downgrade(&provider))
         .expect("precondition: nothing set the weak self-reference yet");
-    provider
+    (provider, bucket, data_url)
 }
 
 /// A value for `id` that does not compress: a multiplicative hash, below
@@ -1257,4 +1266,128 @@ async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
         rows_and_sum(&ctx, running).await,
         (expected_rows, expected_sum())
     );
+}
+
+/// A keyed table on a writer that merges protected snapshots only when told
+/// to, and the same table opened on a replica of the same location, in one
+/// process: both read through the process-wide segment cache.
+async fn writer_and_replica(
+    name: &'static str,
+) -> (Arc<CayenneTableProvider>, Arc<CayenneTableProvider>) {
+    let (writer, bucket, data_url) = create_in(name, Keys::Keyed).await;
+    // As if a write-driven compaction task were running, so no write starts
+    // one that merges the protected snapshots before the test does.
+    writer
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(&bucket),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        LOCATION,
+        crate::metastore::object_native::NativeCatalogConfig {
+            access: crate::metastore::object_native::Access::Replica,
+            ..crate::metastore::object_native::NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("open the replica's catalog");
+    catalog.init().await.expect("init the replica's catalog");
+    let ctx = SessionContext::new();
+    let replica = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: bucket,
+        })
+        .open(name)
+        .await
+        .expect("open the replica's table");
+    assert!(
+        replica.serves_from_writer(),
+        "precondition: the replica serves the writer's commits"
+    );
+    let replica = Arc::new(replica);
+    replica
+        .weak_self
+        .set(Arc::downgrade(&replica))
+        .expect("precondition: nothing set the weak self-reference yet");
+    (writer, replica)
+}
+
+/// A replica reload reads the protected snapshots from the catalog, then
+/// publishes them in memory. A retirement of those snapshots that the
+/// replica's log follows in between is released only once nothing can still
+/// read their files: the reload is about to publish them, and a capture after
+/// that lists them, so the release waits for the reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
+    let (writer, replica) = writer_and_replica("held_by_replica_reload").await;
+    let root = write_and_warm(&writer).await;
+    // The writer's own release of what its merge retires waits for this scan,
+    // so only the replica's release can drop the files' cached segments.
+    let writer_ctx = SessionContext::new();
+    let writer_hold = writer
+        .scan(&writer_ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan on the writer before the merge");
+
+    let seen: Arc<parking_lot::Mutex<Option<(usize, usize)>>> = Arc::default();
+    *replica.test_reload_before_publish_hook.lock() = Some({
+        let (writer, replica, seen) =
+            (Arc::clone(&writer), Arc::clone(&replica), Arc::clone(&seen));
+        Box::new(move || {
+            Box::pin(async move {
+                assert!(
+                    writer
+                        .compact_protected_snapshots_subset(usize::MAX)
+                        .await
+                        .expect("merge the protected snapshots"),
+                    "precondition: the merge committed"
+                );
+                let table_id = replica.table_metadata.table_id.clone();
+                replica
+                    .catalog
+                    .follow_commits(&table_id, 0)
+                    .await
+                    .expect("the replica's log follows the merge");
+                // As a replica reads them to release what it followed.
+                let (keys, at_commit) = replica
+                    .catalog
+                    .as_any()
+                    .downcast_ref::<ObjectNativeCatalog>()
+                    .expect("an object-native catalog")
+                    .retired_files_to_release(&table_id)
+                    .await
+                    .expect("read the retirement record")
+                    .expect("the replica's log holds the retirement record");
+                assert!(!keys.is_empty(), "precondition: the merge retired files");
+                let at_commit = Some(at_commit);
+                let paths: HashSet<ObjectStorePath> = keys
+                    .iter()
+                    .map(|key| CayenneTableProvider::retired_file_location(&root, key))
+                    .collect();
+                let before = cached_for(&paths).await;
+                replica.release_after_stale_scans(paths.clone(), None, at_commit);
+                tokio::time::sleep(HELD_FOR).await;
+                *seen.lock() = Some((before, cached_for(&paths).await));
+            })
+        })
+    });
+    replica
+        .follow_committed_revision()
+        .await
+        .expect("the replica follows the writes");
+    let (before, during) = seen
+        .lock()
+        .take()
+        .expect("the hook ran in the replica's reload");
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    assert_eq!(
+        during, before,
+        "the retired files' segments stay cached while a replica reload that read their \
+         snapshots before the retirement has not published them"
+    );
+    drop(writer_hold);
 }
