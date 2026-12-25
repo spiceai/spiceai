@@ -1,4 +1,15 @@
 {
+  "cluster-executor-reload-before-rediscovery": [
+    {
+      "run": "cluster-executor-reload-before-rediscovery",
+      "who": "default",
+      "key": "stop-background: {\"allow\":[\"no ready executor serves \\\\d+ of its \\\\d+ partitions; retry the query\"],\"id\":\"counter\",\"known\":[\"invariant broken: (n|ids) = \"]}",
+      "kind": "other",
+      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: ids = below expected Some(\"100\")",
+      "pattern": "<n> of <m> iterations failed with the known failure; first: invariant broken: (n|ids) = (below|above) expected Some\\(\"100\"\\)",
+      "group": "cluster-sql"
+    }
+  ],
   "cluster-ice-ddl": [
     {
       "run": "cluster-ice-ddl",
@@ -39,17 +50,6 @@
       "kind": "error",
       "signature": "Spice rejected the query: Query execution failed. Plan: [\"GlobalLimitExec: skip=0, fetch=18\",\"  ProjectionExec: expr=[c3366@0 as c3372, c3369@3 as c3373, CASE WHEN c3368@2 IS NOT NULL THEN c3368@2 ELSE CAST(c3367@1 AS Int64) END as c3374]\",\"    RepartitionExec: partitioning=RoundRobinBatch(32), inpu",
       "pattern": "does not satisfy distribution requirements: SinglePartition",
-      "group": "cluster-sql"
-    }
-  ],
-  "cluster-stale-partition-reassignment": [
-    {
-      "run": "cluster-stale-partition-reassignment",
-      "who": "default",
-      "key": "stop-background: {\"allow\":[\"no ready executor serves \\\\d+ of its \\\\d+ partitions; retry the query\"],\"id\":\"counter\",\"known\":[\"invariant broken: (n|ids) = \"]}",
-      "kind": "other",
-      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: ids = below expected Some(\"100\")",
-      "pattern": "<n> of <m> iterations failed with the known failure; first: invariant broken: (n|ids) = (below|above) expected Some\\(\"100\"\\)",
       "group": "cluster-sql"
     }
   ],
