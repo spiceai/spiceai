@@ -799,7 +799,6 @@ impl Model for Protocol {
                 Action::TakeHead(i) | Action::Commit(i) | Action::Rewrite(i) => {
                     Event::on(i, label).to(head)
                 }
-                Action::Install(i) => Event::on(i, label).tone(Tone::Actor),
                 Action::Query(i) if after.instances[i].query.is_some() => {
                     Event::on(i, "query confirms the head")
                         .to(head)
@@ -812,7 +811,7 @@ impl Model for Protocol {
                 Action::Pause(i) => Event::on(i, "PAUSE").tone(Tone::Bad),
                 Action::Resume(i) => Event::on(i, "resume"),
                 Action::Delete(_) => Event::on(after.sweeper, label).tone(Tone::Gone),
-                Action::ReadLocal(i) => Event::on(i, label).tone(Tone::Actor),
+                Action::Install(i) | Action::ReadLocal(i) => Event::on(i, label).tone(Tone::Actor),
                 Action::Suspend(i) => Event::on(i, "SUSPEND").tone(Tone::Bad),
                 Action::Wake(i) => Event::on(i, "wake"),
             };

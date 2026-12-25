@@ -1,4 +1,5 @@
 name: object-native-takeover-serves-reads
+duration: 222s
 description: >
   An instance that cannot finish taking a dataset over keeps answering queries
   while it tries. Two instances share one local-directory state location. The
