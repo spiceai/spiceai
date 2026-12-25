@@ -278,6 +278,19 @@ impl InlineStoredDelta {
         }
     }
 
+    /// A rewrite: `deleted` entries removed, and the payloads of the entries
+    /// it replaced, `replaced_bytes` long together, stored again in
+    /// `kept_bytes`. The change in bytes is signed and can be an increase: a
+    /// replaced payload may be stored compressed, and the rows kept of it are
+    /// stored as a raw stream.
+    #[must_use]
+    pub(crate) fn rewritten(deleted: usize, replaced_bytes: i64, kept_bytes: i64) -> Self {
+        Self {
+            entries: i64::try_from(deleted).unwrap_or(i64::MAX).saturating_neg(),
+            bytes: kept_bytes.saturating_sub(replaced_bytes),
+        }
+    }
+
     #[must_use]
     pub(crate) fn plus(self, other: Self) -> Self {
         Self {

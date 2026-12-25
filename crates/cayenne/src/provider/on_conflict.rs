@@ -442,10 +442,7 @@ impl InlinedDataRewrite {
         };
         let replaced = stored(&mut self.replaced.iter().map(|entry| entry.data_ipc.len()));
         let kept = stored(&mut self.updated_data.iter().map(|entry| entry.data_ipc.len()));
-        InlineStoredDelta::removed(
-            self.deleted_inlined_ids.len(),
-            replaced.saturating_sub(kept),
-        )
+        InlineStoredDelta::rewritten(self.deleted_inlined_ids.len(), replaced, kept)
     }
 }
 

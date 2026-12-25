@@ -692,6 +692,18 @@ struct InFlight {
     _turn: Turn,
 }
 
+/// A batch a lane starts: its exports and its turn, with the form it is
+/// staged in and the count the lane keeps for its answer, both picked as the
+/// batch is taken ([`Lane::form_of_next_batch`]).
+struct TakenBatch {
+    exports: Vec<Export>,
+    turn: Turn,
+    stage_as: StageBatchAs,
+    /// How many times the dataset's writer had been heard to take no rows
+    /// when the batch's form was picked ([`RowsBackOff`]).
+    heard_none_taken: u64,
+}
+
 /// The batch a lane is staging.
 struct Staging {
     /// The slice's generation it is staged for.
@@ -781,8 +793,8 @@ async fn run_lane(
             } else {
                 state.carried_rows_bound().await
             };
-            if let Some((exports, turn)) = state.take_batch(carried) {
-                state.start_staging(exports, turn);
+            if let Some(batch) = state.take_batch(carried) {
+                state.start_staging(batch);
                 continue;
             }
             late_at = state.late_wake(carried);
@@ -998,15 +1010,24 @@ impl Lane {
     }
 
     /// The lane's next batch, when it starts one now: `carried` is the
-    /// largest batch its dataset stages as rows ([`starts_batch`]).
-    fn take_batch(&mut self, carried: Option<StagedRowsBound>) -> Option<(Vec<Export>, Turn)> {
+    /// largest batch its dataset stages as rows ([`starts_batch`]). The
+    /// batch's form is picked here, once, with the unanswered batches that
+    /// let it start ([`Self::form_of_next_batch`]).
+    fn take_batch(&mut self, carried: Option<StagedRowsBound>) -> Option<TakenBatch> {
         let unanswered = self.in_flight.len();
-        take_if(
+        let (exports, turn) = take_if(
             &self.stager,
             self.index,
             &mut self.waiting,
             |rows, bytes| starts_batch(unanswered, rows, bytes, carried),
-        )
+        )?;
+        let (stage_as, heard_none_taken) = self.form_of_next_batch();
+        Some(TakenBatch {
+            exports,
+            turn,
+            stage_as,
+            heard_none_taken,
+        })
     }
 
     /// When the lane, with room for a batch it did not take, looks again
@@ -1048,8 +1069,15 @@ impl Lane {
         self.last_staged = None;
     }
 
-    /// Stage `exports` as the slice's next batch, in a task of its own.
-    fn start_staging(&mut self, exports: Vec<Export>, turn: Turn) {
+    /// Stage `batch` as the slice's next batch, in a task of its own, in the
+    /// form picked when it was taken.
+    fn start_staging(&mut self, batch: TakenBatch) {
+        let TakenBatch {
+            exports,
+            turn,
+            stage_as,
+            heard_none_taken,
+        } = batch;
         let now = tokio::time::Instant::now();
         self.roll_idle_slice(now);
         let slice = self.slice();
@@ -1079,7 +1107,6 @@ impl Lane {
         let df = Arc::clone(&self.df);
         let dataset = self.dataset.get();
         let signal = self.signal;
-        let (stage_as, heard_none_taken) = self.form_of_next_batch();
         let stager = Arc::clone(&self.stager);
         let task = tokio::spawn(async move {
             let started = tokio::time::Instant::now();
@@ -1713,8 +1740,8 @@ mod tests {
         let sent = tokio::time::Instant::now();
         lane.last_staged = Some(sent);
         stager.queue(export(&stager, 1));
-        let (exports, turn) = lane.take_batch(None).expect("a batch");
-        lane.start_staging(exports, turn);
+        let batch = lane.take_batch(None).expect("a batch");
+        lane.start_staging(batch);
         let attempt = staged_batch(&mut lane.staging).await;
         assert!(
             attempt.is_err(),
@@ -1929,7 +1956,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(
             lane.take_batch(Some(CARRIED))
-                .map(|(exports, _turn)| taken(&exports)),
+                .map(|batch| taken(&batch.exports)),
             None,
             "premise: the late batch waits for the lane's batch to be answered"
         );
@@ -2091,10 +2118,8 @@ mod tests {
     async fn a_lane_keeps_one_small_batch_in_flight_and_then_takes_all_that_waited() {
         let stager = empty_stager();
         let mut lane = idle_lane(&stager).await;
-        let took = |lane: &mut Lane, carried| {
-            lane.take_batch(carried)
-                .map(|(exports, _turn)| taken(&exports))
-        };
+        let took =
+            |lane: &mut Lane, carried| lane.take_batch(carried).map(|batch| taken(&batch.exports));
 
         unanswered(&mut lane, &stager);
         stager.queue(export(&stager, 10));
@@ -2162,33 +2187,52 @@ mod tests {
 
     /// A lane starts a batch behind unanswered batches only when the batch
     /// cannot carry its rows, so that batch is staged as data files even when
-    /// the dataset's writer takes rows by the time its staging starts.
+    /// the dataset's writer takes rows by the time the batch is taken. The
+    /// form is the one the lane's loop stages the batch in
+    /// ([`Lane::take_batch`]).
     #[tokio::test]
     async fn a_batch_started_behind_unanswered_batches_is_staged_as_data_files() {
         let stager = empty_stager();
         let mut lane = idle_lane(&stager).await;
+        stager.queue(export(&stager, 10));
+        let first = lane
+            .take_batch(Some(CARRIED))
+            .expect("a lane with no batch unanswered starts one");
         assert_eq!(
-            lane.form_of_next_batch().0,
+            first.stage_as,
             StageBatchAs::EngineChoice,
             "with no batch unanswered the lane picks the form"
         );
-        let (export, _answer) = answered_export(&stager, 5);
-        unanswered_with(&mut lane, &stager, vec![export]);
+        drop(first);
+
+        // The dataset carried no rows when the lane last looked (`None`), so
+        // a batch small enough to carry its rows starts behind the unanswered
+        // one. By now its writer takes rows again.
+        unanswered(&mut lane, &stager);
+        stager.queue(export(&stager, 10));
         assert_eq!(
             lane.stage_as(),
             StageBatchAs::EngineChoice,
             "precondition: the dataset's writer takes rows"
         );
+        let behind = lane
+            .take_batch(None)
+            .expect("a batch starts behind an unanswered one while the dataset carries no rows");
+        assert_eq!(taken(&behind.exports), vec![10]);
         assert_eq!(
-            lane.form_of_next_batch().0,
+            behind.stage_as,
             StageBatchAs::Files,
             "behind an unanswered batch"
         );
-        lane.answer_front(Outcome::Committed {
-            writer_takes_no_rows: false,
-        });
+        drop(behind);
+
+        lane.in_flight.clear();
+        stager.queue(export(&stager, 10));
+        let after = lane
+            .take_batch(Some(CARRIED))
+            .expect("a lane whose batches are answered starts one");
         assert_eq!(
-            lane.form_of_next_batch().0,
+            after.stage_as,
             StageBatchAs::EngineChoice,
             "once its batches are answered"
         );
@@ -2350,7 +2394,8 @@ mod tests {
             );
         }
 
-        let (exports, turn) = lane.take_batch(None).expect("the lane's next batch");
+        let TakenBatch { exports, turn, .. } =
+            lane.take_batch(None).expect("the lane's next batch");
         assert_eq!(taken(&exports), vec![10, 20, 30, 40]);
         let number = lane.next;
         lane.next += 1;
@@ -2399,7 +2444,7 @@ mod tests {
             (2, true, StageBatchAs::Files),
             (3, false, StageBatchAs::EngineChoice),
         ] {
-            let (exports, turn) = lane
+            let TakenBatch { exports, turn, .. } = lane
                 .take_batch(None)
                 .or_else(|| {
                     let (export, _answer) = answered_export(&stager, 1);
