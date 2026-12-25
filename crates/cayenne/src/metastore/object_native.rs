@@ -336,18 +336,6 @@ impl Pending {
 /// fills first.
 pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
 
-/// How many of a checkpoint's pages upload at once to a local directory.
-///
-/// A local store makes each page durable with a flush of the device, which the
-/// device takes one at a time. Many at once only form a queue, and the next
-/// commit's own flushes wait behind all of it; two keep the upload moving
-/// while a commit waits behind at most those two. An object store takes pages
-/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
-/// on one local disk; a directory on a network file system gets the same two,
-/// which its upload outlasts well within the batches a commit lets it fall
-/// behind.
-pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
-
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCatalogConfig {
@@ -359,9 +347,6 @@ pub struct NativeCatalogConfig {
     /// newest one; at most half of what the head can list
     /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
-    /// How many of a checkpoint's pages upload at once
-    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
-    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -409,7 +394,6 @@ impl Default for NativeCatalogConfig {
             log: HeadLogConfig::default(),
             access: Access::Writer,
             checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
-            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),

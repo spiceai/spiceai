@@ -1730,19 +1730,29 @@ impl Kafka {
         let batching = self.batching;
         changes_after_catch_up(consumer, Arc::clone(&self.schema), move |mut catch_up| {
             let signal_schema = Arc::clone(&schema);
-            let to_envelope = move |messages: &[BorrowedMessage<'static>],
-                                    catch_up: &mut CatchUp| {
-                let change_batch =
-                    messages_to_change_batch(messages, flatten_json.as_ref(), &schema)?;
-
-                let committer = MessageBatchCommitter::from_borrowed_messages(consumer, messages)
-                    .with_offset_commit_hook(offset_commit_hook.clone());
-
-                Ok(ChangeEnvelope::new(
-                    Box::new(committer),
-                    change_batch,
-                    catch_up.mark_ready(),
-                ))
+            let push_envelopes = move |items: &mut Vec<Result<ChangeEnvelope, _>>,
+                                       messages: &[BorrowedMessage<'static>],
+                                       catch_up: &mut CatchUp| {
+                let mut decoded = Vec::with_capacity(1);
+                let refused = decode_runs(
+                    messages,
+                    &|run| messages_to_change_batch(run, flatten_json.as_ref(), &schema),
+                    &mut decoded,
+                );
+                let last = decoded.len().saturating_sub(1);
+                for (i, (run, change_batch)) in decoded.into_iter().enumerate() {
+                    let committer = MessageBatchCommitter::from_borrowed_messages(consumer, run)
+                        .with_offset_commit_hook(offset_commit_hook.clone());
+                    // Every message here has been observed, so only the last envelope can
+                    // say that the messages up to it are handed over.
+                    let ready = i == last && catch_up.mark_ready();
+                    items.push(Ok(ChangeEnvelope::new(
+                        Box::new(committer),
+                        change_batch,
+                        ready,
+                    )));
+                }
+                items.extend(refused.map(Err));
             };
             let chunks = consumer
                 .consumer
@@ -1773,7 +1783,7 @@ impl Kafka {
                         }
                         Err(source) => {
                             if !messages.is_empty() {
-                                items.push(to_envelope(&messages, &mut catch_up));
+                                push_envelopes(&mut items, &messages, &mut catch_up);
                                 messages.clear();
                             }
                             items.push(Err(cdc::StreamError::Kafka(
@@ -1783,12 +1793,36 @@ impl Kafka {
                     }
                 }
                 if !messages.is_empty() {
-                    items.push(to_envelope(&messages, &mut catch_up));
+                    push_envelopes(&mut items, &messages, &mut catch_up);
                 }
                 items.extend(catch_up.ready_signal(&signal_schema));
                 futures::stream::iter(items)
             })
         })
+    }
+}
+
+/// Decodes `messages` into as few batches as it can, each with the messages it holds, in
+/// order, and returns the first error. A batch decodes as a whole or not at all, so one that
+/// fails is halved until the messages that cannot be decoded are on their own: the consumer
+/// has read past every message, so one dropped with a neighbor's error is lost.
+fn decode_runs<'m, M, T, E>(
+    messages: &'m [M],
+    decode: &impl Fn(&[M]) -> Result<T, E>,
+    decoded: &mut Vec<(&'m [M], T)>,
+) -> Option<E> {
+    match decode(messages) {
+        Ok(batch) => {
+            decoded.push((messages, batch));
+            None
+        }
+        Err(e) if messages.len() <= 1 => Some(e),
+        Err(_) => {
+            let (first, second) = messages.split_at(messages.len() / 2);
+            let error = decode_runs(first, decode, decoded);
+            let later_error = decode_runs(second, decode, decoded);
+            error.or(later_error)
+        }
     }
 }
 
@@ -3075,6 +3109,77 @@ mod tests {
         );
     }
 
+    /// A message that does not decode costs only itself: the messages batched with it are
+    /// handed over, in order, and the error is reported once however many are refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stream_changes_keeps_the_messages_batched_with_an_undecodable_one() {
+        let cluster = cluster_holding_payloads(&[
+            r#"{"id": 1}"#,
+            r#"{"id": 2.5}"#,
+            r#"{"id": 3}"#,
+            r#"{"id": "x"}"#,
+            r#"{"id": 5}"#,
+        ]);
+        let consumer = consumer_subscribed_to_t(&cluster);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let kafka = Kafka::new(schema, consumer).with_batching((5, Duration::from_secs(10)));
+        let mut stream = kafka.stream_changes();
+
+        let mut ids = Vec::new();
+        let mut errors = Vec::new();
+        let mut ready_after = None;
+        while errors.is_empty() || ready_after.is_none() {
+            let item = tokio::time::timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("an item within 30s")
+                .expect("the stream continues");
+            match item {
+                Ok(envelope) => {
+                    ids.extend(change_ids(&envelope));
+                    if envelope.is_dataset_ready() {
+                        ready_after.get_or_insert(ids.len());
+                    }
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+
+        assert_eq!(ids, [1, 3, 5]);
+        assert_eq!(
+            errors,
+            [
+                "Arrow error: Failed to decode field 'id' of a Kafka message: a value could not be parsed as the column's type (the value is not shown)"
+            ]
+        );
+        assert_eq!(
+            ready_after,
+            Some(3),
+            "ready before every message was handed over"
+        );
+    }
+
+    #[test]
+    fn decode_runs_isolates_each_undecodable_message() {
+        let decode = |run: &[i32]| match run.iter().find(|m| **m < 0) {
+            Some(bad) => Err(*bad),
+            None => Ok(run.to_vec()),
+        };
+        let run = |messages: &[i32]| {
+            let mut decoded = Vec::new();
+            let error = decode_runs(messages, &decode, &mut decoded);
+            for (messages, batch) in &decoded {
+                assert_eq!(messages, batch, "a batch is paired with its own messages");
+            }
+            let kept: Vec<i32> = decoded.into_iter().flat_map(|(_, batch)| batch).collect();
+            (kept, error)
+        };
+
+        assert_eq!(run(&[1, 2, 3]), (vec![1, 2, 3], None));
+        assert_eq!(run(&[1, -2, 3, 4, -5]), (vec![1, 3, 4], Some(-2)));
+        assert_eq!(run(&[-1, -2]), (vec![], Some(-1)));
+        assert_eq!(run(&[-1]), (vec![], Some(-1)));
+    }
+
     /// A Debezium change fetched in one batching window with a transient consumption
     /// error is handed over, and the dataset is not reported ready before it.
     #[cfg(feature = "debezium")]
@@ -3148,7 +3253,6 @@ mod tests {
         format!(r#"{{"payload": {{"after": {{"id": {id}}}, "op": "c"}}}}"#)
     }
 
-    #[cfg(feature = "debezium")]
     fn change_ids(envelope: &ChangeEnvelope) -> Vec<i64> {
         use arrow::array::{Array, Int64Array, StructArray};
 
