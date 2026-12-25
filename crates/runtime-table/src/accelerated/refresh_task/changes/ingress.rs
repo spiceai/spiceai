@@ -401,9 +401,10 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
-                        // The snapshot consumes `held` and whatever is in `built`.
+                        // The snapshot consumes `held`. It may also consume the
+                        // front of `built`; the rest keeps its charge, and what the
+                        // consumed envelopes held is released once `built` is empty.
                         held_charge = None;
-                        built_charge = BufferCharge::default();
                         match self
                             .consume_snapshot(
                                 envelope,

@@ -5483,6 +5483,20 @@ mod tests {
             }
         }
 
+        /// Opens the build gate when dropped, so a failed assertion cannot leave a
+        /// build blocked and the runtime waiting on it.
+        struct OpenOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                let (open, opened) = &*self.0;
+                *open
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                opened.notify_all();
+            }
+        }
+
         const INPUT: usize = 64 * 1024;
         const QUEUED: usize = 10;
 
@@ -5515,24 +5529,45 @@ mod tests {
             delete_subbatch_max: CDC_DELETE_SUBBATCH_MAX_DEFAULT,
         };
 
+        // The source hands out its first input, then waits for `backlog` before
+        // the rest, so the whole backlog is ready at once when it opens.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let pulled = Arc::new(AtomicUsize::new(0));
-        let source = counted_source(rx, Arc::clone(&pulled));
+        let backlog = Arc::new(tokio::sync::Semaphore::new(0));
+        let source: ChangesStream = {
+            let pulled = Arc::clone(&pulled);
+            let backlog = Arc::clone(&backlog);
+            futures::stream::unfold(rx, move |mut rx| {
+                let pulled = Arc::clone(&pulled);
+                let backlog = Arc::clone(&backlog);
+                async move {
+                    if pulled.load(AtomicOrdering::SeqCst) == 1 {
+                        backlog.acquire().await.ok()?.forget();
+                    }
+                    let envelope = rx.recv().await?;
+                    pulled.fetch_add(1, AtomicOrdering::SeqCst);
+                    Some((Ok(envelope), rx))
+                }
+            })
+            .boxed()
+        };
+        let gate = OpenOnDrop(Arc::clone(&open));
         let stream =
             tokio::spawn(async move { run_changes_stream_with_config(&task, cfg, source).await });
 
         // The first burst takes half the budget, and its apply waits on the gate,
         // so the lane stays applying.
         tx.send(input(2 * INPUT)).expect("the stream is running");
-        wait_for_pulled(&applies, 1, "the first burst reaches the sink's apply").await;
-        let built_before = builds.load(AtomicOrdering::SeqCst);
-
-        // Ten more inputs are ready at once. The budget has room for two: the
-        // stream builds those two ahead, then reads one more, which waits for
-        // room unbuilt.
         for _ in 0..QUEUED {
             tx.send(input(INPUT)).expect("the stream is running");
         }
+        wait_for_pulled(&applies, 1, "the first burst reaches the sink's apply").await;
+        let built_before = builds.load(AtomicOrdering::SeqCst);
+
+        // The ten other inputs become ready at once. The budget has room for two:
+        // the stream builds those two ahead, then reads one more, which waits
+        // for room unbuilt.
+        backlog.add_permits(1);
         // While the group is still building, its rows already hold their room:
         // the budget has none left for another stream on the same sink.
         wait_for_pulled(&builds, built_before + 1, "building ahead starts").await;
@@ -5546,11 +5581,7 @@ mod tests {
             0,
             "rows being built ahead must hold their room in the buffer budget"
         );
-        {
-            let (gate, opened) = &*open;
-            *gate.lock().expect("build gate lock") = true;
-            opened.notify_all();
-        }
+        drop(gate);
         wait_for_pulled(&pulled, 4, "the stream reads past the first burst").await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
