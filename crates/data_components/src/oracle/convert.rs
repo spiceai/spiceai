@@ -35,9 +35,7 @@ use arrow::{
     datatypes::{DataType, SchemaRef},
 };
 use bigdecimal::BigDecimal;
-use chrono::FixedOffset;
 use oracle::Row;
-use oracle::sql_type::OracleType;
 use snafu::OptionExt;
 use snafu::ResultExt;
 
@@ -263,9 +261,9 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
                         }
                     );
                 }
-                // If TIMESTAMP WITH LOCAL TIME ZONE or TIMESTAMP WITHOUT TIME ZONE (seconds precision)
-                (DataType::Timestamp(TimeUnit::Second, _), OracleType::TimestampLTZ(_))
-                | (DataType::Timestamp(TimeUnit::Second, None), _) => {
+                // Values with a time zone arrive in UTC and without a zone, because the query wraps their
+                // columns in SYS_EXTRACT_UTC. A plain TIMESTAMP has no zone and is kept as written.
+                (DataType::Timestamp(TimeUnit::Second, _), _) => {
                     handle_primitive_type!(
                         builder,
                         field,
@@ -274,33 +272,10 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
                         chrono::NaiveDateTime,
                         row,
                         idx,
-                        |v: chrono::NaiveDateTime| {
-                            // Assumes input is in session/local time and should be interpreted as UTC
-                            let t = v.and_utc().timestamp();
-                            Ok::<_, super::Error>(t)
-                        }
+                        |v: chrono::NaiveDateTime| Ok::<_, super::Error>(v.and_utc().timestamp())
                     );
                 }
-                // TIMESTAMP WITH TIME ZONE (seconds precision)
-                (DataType::Timestamp(TimeUnit::Second, Some(_)), _) => {
-                    handle_primitive_type!(
-                        builder,
-                        field,
-                        col,
-                        TimestampSecondBuilder,
-                        chrono::DateTime<FixedOffset>,
-                        row,
-                        idx,
-                        |v: chrono::DateTime<FixedOffset>| {
-                            // Normalize to UTC before converting to epoch seconds
-                            let utc_value = v.with_timezone(&chrono::Utc);
-                            Ok::<_, super::Error>(utc_value.timestamp())
-                        }
-                    );
-                }
-                // If TIMESTAMP WITH LOCAL TIME ZONE or TIMESTAMP WITHOUT TIME ZONE (nanoseconds precision)
-                (DataType::Timestamp(TimeUnit::Nanosecond, _), OracleType::TimestampLTZ(_))
-                | (DataType::Timestamp(TimeUnit::Nanosecond, None), _) => {
+                (DataType::Timestamp(TimeUnit::Nanosecond, _), _) => {
                     handle_primitive_type!(
                         builder,
                         field,
@@ -309,25 +284,7 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
                         chrono::NaiveDateTime,
                         row,
                         idx,
-                        |v: chrono::NaiveDateTime| {
-                            // Assumes input is in session/local time and should be interpreted as UTC
-                            v.and_utc()
-                                .timestamp_nanos_opt()
-                                .context(FailedToConvertNaiveDateTimeToNanosSnafu { v })
-                        }
-                    );
-                }
-                // TIMESTAMP WITH TIME ZONE (nanoseconds precision)
-                (DataType::Timestamp(TimeUnit::Nanosecond, Some(_)), _) => {
-                    handle_primitive_type!(
-                        builder,
-                        field,
-                        col,
-                        TimestampNanosecondBuilder,
-                        chrono::DateTime<FixedOffset>,
-                        row,
-                        idx,
-                        fixed_offset_to_nanos
+                        utc_to_nanos
                     );
                 }
                 (DataType::Binary, _) => {
@@ -390,17 +347,11 @@ fn big_decimal_to_i128(decimal: &BigDecimal, scale: i8) -> Option<i128> {
     unscaled.to_i128()
 }
 
-/// Convert an Oracle `TIMESTAMP WITH TIME ZONE` value to nanoseconds since epoch (UTC).
-/// Returns an error if the value is outside the i64 nanosecond range (~1677-2262).
-/// Previously used `unwrap_or_default()` which silently converted out-of-range
-/// timestamps to epoch 0 (1970-01-01 UTC), corrupting query results.
-fn fixed_offset_to_nanos(v: chrono::DateTime<FixedOffset>) -> super::Result<i64> {
-    let utc_value = v.with_timezone(&chrono::Utc);
-    utc_value
+/// Nanoseconds since the epoch, or an error outside the `i64` range (about 1677 to 2262).
+fn utc_to_nanos(v: chrono::NaiveDateTime) -> super::Result<i64> {
+    v.and_utc()
         .timestamp_nanos_opt()
-        .context(FailedToConvertNaiveDateTimeToNanosSnafu {
-            v: utc_value.naive_utc(),
-        })
+        .context(FailedToConvertNaiveDateTimeToNanosSnafu { v })
 }
 
 #[cfg(test)]
@@ -551,53 +502,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_fixed_offset_to_nanos_in_range() {
-        use chrono::TimeZone;
-
-        let offset = FixedOffset::east_opt(3600).expect("valid offset");
-        let v = offset
-            .with_ymd_and_hms(2020, 1, 1, 12, 34, 56)
-            .single()
-            .expect("valid datetime");
-        let nanos = fixed_offset_to_nanos(v).expect("in-range timestamp should convert");
-        assert_eq!(
-            nanos,
-            v.with_timezone(&chrono::Utc)
-                .timestamp_nanos_opt()
-                .expect("chrono nanos")
-        );
+    fn june_15_noon(year: i32) -> chrono::NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(year, 6, 15)
+            .and_then(|date| date.and_hms_opt(12, 0, 0))
+            .expect("valid datetime")
     }
 
     #[test]
-    fn test_fixed_offset_to_nanos_overflow_errors_not_silent() {
-        use chrono::TimeZone;
+    fn timestamps_in_range_convert_to_nanos() {
+        // `date -u -d 2020-06-15T12:00:00Z +%s` is 1592222400.
+        let nanos = utc_to_nanos(june_15_noon(2020)).expect("in-range timestamp should convert");
+        assert_eq!(nanos, 1_592_222_400_000_000_000);
+    }
 
-        // Year 2300 overflows i64 nanoseconds. Previously `unwrap_or_default()`
-        // silently returned 0 (epoch 1970-01-01), corrupting query results for
-        // Oracle `TIMESTAMP WITH TIME ZONE` values outside ~1677-2262.
-        let offset = FixedOffset::east_opt(3600).expect("valid offset");
-        let v = offset
-            .with_ymd_and_hms(2300, 6, 15, 12, 0, 0)
-            .single()
-            .expect("valid datetime");
-
-        let result = fixed_offset_to_nanos(v);
-
-        match result {
-            Err(super::super::Error::FailedToConvertNaiveDateTimeToNanos { v: offending }) => {
-                assert_eq!(
-                    offending.date().format("%Y").to_string(),
-                    "2300",
-                    "error should carry the offending value"
-                );
+    /// Year 2300 does not fit in `i64` nanoseconds, and must not read as another time.
+    #[test]
+    fn timestamps_out_of_range_are_an_error() {
+        let year_2300 = june_15_noon(2300);
+        match utc_to_nanos(year_2300) {
+            Err(super::super::Error::FailedToConvertNaiveDateTimeToNanos { v }) => {
+                assert_eq!(v, year_2300, "the error carries the value");
             }
-            Err(other) => panic!("expected FailedToConvertNaiveDateTimeToNanos, got {other:?}"),
-            Ok(nanos) => panic!(
-                "expected error for year-2300 TIMESTAMP WITH TIME ZONE, but got \
-                 nanos={nanos} (this indicates the bug has regressed — \
-                 out-of-range timestamps are silently converting to epoch 0)"
-            ),
+            other => panic!("expected FailedToConvertNaiveDateTimeToNanos, got {other:?}"),
         }
     }
 }

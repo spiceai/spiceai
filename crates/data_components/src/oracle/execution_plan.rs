@@ -16,7 +16,7 @@ limitations under the License.
 
 use std::{fmt, sync::Arc};
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::{
     common::TableReference,
     error::{DataFusionError, Result as DataFusionResult},
@@ -99,7 +99,7 @@ impl OracleExecPlan {
             .projected_schema
             .fields()
             .iter()
-            .map(|f| quote_oracle_identifier(f.name()))
+            .map(|f| select_expression(f))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -341,6 +341,19 @@ async fn query_arrow(
         projected_schema,
         stream,
     )))
+}
+
+/// The expression that reads a column.
+///
+/// Oracle converts a value with a time zone to UTC before it sends it. The client cannot always do
+/// that: a value stored with a region name (`America/Chicago`) needs the client's own time zone
+/// file, and the read fails with `ORA-01805` when that file's version differs from the server's.
+fn select_expression(field: &Field) -> String {
+    let column = quote_oracle_identifier(field.name());
+    match field.data_type() {
+        DataType::Timestamp(_, Some(_)) => format!("SYS_EXTRACT_UTC({column}) AS {column}"),
+        _ => column,
+    }
 }
 
 /// Quotes a name so that Oracle matches it exactly.
