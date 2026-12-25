@@ -1482,3 +1482,99 @@ async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
     )
     .await;
 }
+
+/// A recovery's publish reads the protected snapshots from the catalog, then
+/// stores them in memory. When a merge of those snapshots commits and publishes
+/// in between, the recovery stores the snapshots the merge retired. Once their
+/// files' retention has passed and the sweep deletes them, a scan must still
+/// return every row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_publish_overtaken_by_a_merge_keeps_every_row_readable() {
+    let (provider, bucket, _) = create_in("stale_recovery_publish", Keys::Keyed).await;
+    let root = write_and_warm(&provider).await;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let before_merge: HashSet<String> = provider
+        .protected_snapshots
+        .load()
+        .keys()
+        .cloned()
+        .collect();
+
+    let retired: Arc<parking_lot::Mutex<Option<HashSet<ObjectStorePath>>>> = Arc::default();
+    *provider.test_recovery_before_publish_hook.lock() = Some({
+        let (provider, root, retired) = (Arc::clone(&provider), root.clone(), Arc::clone(&retired));
+        Box::new(move || {
+            Box::pin(async move {
+                let paths = merge_and_observe(&provider, &root).await;
+                *retired.lock() = Some(paths);
+            })
+        })
+    });
+    provider
+        .publish_recovered_protected_snapshots()
+        .await
+        .expect("publish the recovered protected snapshots");
+    let retired = retired
+        .lock()
+        .take()
+        .expect("the hook ran in the recovery's publish");
+    let published: HashSet<String> = provider
+        .protected_snapshots
+        .load()
+        .keys()
+        .cloned()
+        .collect();
+    eprintln!(
+        "protected before the merge {before_merge:?}, after the recovery's publish {published:?}"
+    );
+
+    // As once the retention of the retired files has passed.
+    provider.reclaim_retired_snapshots_now().await;
+    let mut deleted = 0;
+    for path in &retired {
+        if matches!(
+            bucket.head(path).await,
+            Err(object_store::Error::NotFound { .. })
+        ) {
+            deleted += 1;
+        }
+    }
+    assert_eq!(
+        deleted,
+        retired.len(),
+        "precondition: the sweep deleted every file the merge retired"
+    );
+
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&provider) as Arc<dyn TableProvider>)
+        .expect("register");
+    let result = async {
+        ctx.sql("SELECT count(*), coalesce(sum(v % 1000), 0) FROM t")
+            .await?
+            .collect()
+            .await
+    }
+    .await;
+    let batches = result.expect(
+        "a scan after the sweep reads the table, though a recovery's publish overtaken by a \
+         merge stored the snapshots the merge retired",
+    );
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count is Int64")
+        .value(0);
+    let sum = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("sum is Int64")
+        .value(0);
+    assert_eq!(
+        (count, sum),
+        (WRITES * ROWS_PER_WRITE, expected_sum()),
+        "every row once after the sweep"
+    );
+}
