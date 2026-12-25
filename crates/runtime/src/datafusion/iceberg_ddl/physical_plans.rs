@@ -84,6 +84,9 @@ struct IcebergDdlAccelerationSource {
     name: TableReference,
     acceleration: RuntimeAcceleration,
     time_column: Option<String>,
+    /// The `dataset.time_format` of the `CREATE TABLE`, which says whether
+    /// `time_column` holds unix-epoch numbers and in which unit.
+    time_format: Option<crate::component::dataset::TimeFormat>,
     state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
 }
 
@@ -93,6 +96,7 @@ impl IcebergDdlAccelerationSource {
         name: TableReference,
         mut acceleration: RuntimeAcceleration,
         time_column: Option<String>,
+        time_format: Option<crate::component::dataset::TimeFormat>,
         state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     ) -> Self {
         let app = App {
@@ -108,6 +112,7 @@ impl IcebergDdlAccelerationSource {
             name,
             acceleration,
             time_column,
+            time_format,
             state_location_check,
         }
     }
@@ -120,6 +125,7 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
             name: self.name.clone(),
             acceleration: self.acceleration.clone(),
             time_column: self.time_column.clone(),
+            time_format: self.time_format,
             state_location_check: self.state_location_check.clone(),
         })
     }
@@ -191,7 +197,8 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
     }
 
     fn unix_timestamp_scale(&self) -> Option<u128> {
-        None
+        self.time_format
+            .and_then(crate::component::dataset::TimeFormat::unix_timestamp_scale)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -908,6 +915,7 @@ async fn create_accelerated_iceberg_table(
         dataset_name.clone(),
         runtime_accel.clone(),
         dataset_options.time_column.clone(),
+        dataset_options.time_format.clone().map(TimeFormat::from),
         df.state_location_check.clone(),
     );
 
@@ -1565,6 +1573,7 @@ mod tests {
             "app".to_string(),
             TableReference::bare("t"),
             acceleration,
+            None,
             None,
             None,
         );
