@@ -2421,9 +2421,8 @@ struct RawScanInput {
     /// captured in one fenced instant: a scan that pairs a warm snapshot captured
     /// before that publish with a cold manifest read after it counts every promoted
     /// row TWICE. Carrying the file set on the capture is what makes the pair
-    /// atomic — every plan branch descends from this one instant. Needs no separate
-    /// [`ScanViewKey`] component: a cold-manifest change always mints a new snapshot
-    /// id, which the key already carries.
+    /// atomic — every plan branch descends from this one instant. A datalake merge
+    /// replaces this set without a new snapshot id, so [`ScanViewKey`] carries it.
     cold_files: Option<Arc<Vec<crate::metadata::ColdTierFile>>>,
     /// Inline-memtable structural epoch (`inlined_structural_epoch`) observed at
     /// capture. Part of the [`Self::changed`] key — the same key the retired memos
@@ -2472,6 +2471,10 @@ impl RawScanInput {
             position_deletions_ptr: Arc::as_ptr(&self.warm_files.positions).addr(),
             protected_map_ptr: Arc::as_ptr(&self.protected_map).addr(),
             inlined_view_ptr: Arc::as_ptr(&self.inlined_view).addr(),
+            cold_files_ptr: self
+                .cold_files
+                .as_ref()
+                .map(|files| Arc::as_ptr(files).addr()),
             lookup_index_ptr: self
                 .lookup_index
                 .as_ref()
@@ -2637,6 +2640,9 @@ struct ScanViewKey {
     position_deletions_ptr: usize,
     protected_map_ptr: usize,
     inlined_view_ptr: usize,
+    /// The datalake files the view reads. The GC deletes the files a datalake
+    /// merge replaced, so a view that names them must not outlive the merge.
+    cold_files_ptr: Option<usize>,
     /// A background build publishing for the same snapshot must mint a new
     /// view, or cached views would keep scanning without it.
     lookup_index_ptr: Option<usize>,
