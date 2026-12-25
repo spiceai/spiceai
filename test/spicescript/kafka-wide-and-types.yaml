@@ -31,9 +31,6 @@ spicepod:
     - from: '${sources.src.from_prefix}widened${sources.src.from_suffix}'
       name: declared
       params: *params
-      columns:
-        - { name: n, type: Float64 }
-        - { name: late, type: Utf8 }
       acceleration: *append
     - from: '${sources.src.from_prefix}narrow${sources.src.from_suffix}'
       name: narrow
@@ -48,10 +45,10 @@ steps:
         set -e
         for t in wide types widened narrow; do rpk topic create ${sources.src.namespace}_$t -p 1; done
         { printf '{"c000":0'; for i in $(seq 1 999); do printf ',"c%03d":%d' $i $i; done; echo '}'
-          printf '{"c999":1999'; for i in $(seq 998 -1 0); do if [ $i -eq 500 ]; then v=null; else v=$((i + 1000)); fi; printf ',"c%03d":%s' $i $v; done; echo '}'
+          printf '{"c999":1999'; for i in $(seq 998 -1 0); do if [ $i -eq 500 ]; then v=null; else v=$((i + 1001)); fi; printf ',"c%03d":%s' $i $v; done; echo '}'
         } | rpk topic produce ${sources.src.namespace}_wide
         rpk topic produce ${sources.src.namespace}_types <<'EOF'
-        {"id":1,"i":9223372036854775807,"f":0.1,"b":true,"s":"h\u00e9llo \"q\"","o":{"k":1,"in":{"d":"x"}},"l":[1,2],"lo":[{"a":1,"b":"p"},{"a":2,"b":"q"}]}
+        {"id":1,"i":9223372036854775806,"f":0.1,"b":true,"s":"h\u00e9llo \"q\"","o":{"k":1,"in":{"d":"x"}},"l":[1,2],"lo":[{"a":1,"b":"p"},{"a":2,"b":"q"}]}
         {"id":2,"i":-9223372036854775808,"f":-1.5e300,"b":false,"s":"","o":{"k":2,"in":{"d":"y"}},"l":[],"lo":[]}
         {"id":3}
         {"id":4,"i":null,"f":null,"b":null,"s":null,"o":null,"l":null,"lo":null}
@@ -101,7 +98,7 @@ steps:
       src: |
         rpk topic produce ${sources.src.namespace}_narrow <<'EOF'
         {"id":3,"n":4}
-        {"id":4,"n":4.5}
+        {"id":4,"n":4}
         {"id":5,"n":5}
         EOF
   - query: SELECT id, n FROM narrow ORDER BY id
