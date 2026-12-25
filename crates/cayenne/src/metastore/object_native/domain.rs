@@ -202,14 +202,15 @@ impl Domain {
         }
         self.data_writes.set(false);
         self.name_writer(handoff.recipient().map(Arc::from));
+        // Before the flush, which may stop part way, or leave the outcome of
+        // its own commit unknown.
+        inner.settles = Settles::HandedOver;
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
                 subject(&self.name)
             );
         }
-        // After the flush, whose own commit's outcome may be unknown.
-        inner.settles = Settles::HandedOver;
         if let Err(error) = inner.settle_unknown_commit().await {
             tracing::debug!(
                 "{} could not settle a change whose outcome is unknown before handing writing over, so it retries in the background: {error}",

@@ -394,7 +394,9 @@ impl Model for Protocol {
                 state.awaits_takeover = false;
                 if !self.mode("lease-no-bump") {
                     state.version += 1;
-                    state.fenced = true;
+                    state.fenced |= state
+                        .pending
+                        .is_some_and(|batch| !state.log.contains(&batch));
                 }
                 if !self.mode("lease-stale-takeover") {
                     state.resolved.clone_from(&state.log);

@@ -319,23 +319,22 @@ impl Inner {
     /// [`Self::flush`] and [`Self::flush_table`] do: a full flush on a replica
     /// succeeds, and otherwise a log that accepts no change refuses.
     ///
-    /// A write to `table` that ends here on a replica began while this instance
-    /// wrote the log. Its changes either committed or were dropped when another
-    /// instance took over, and nothing here tells which, so it is told that its
+    /// A write to `table` that ends here on a stopped log began while the log
+    /// accepted changes. Its changes either committed or were dropped when the
+    /// log stopped, and nothing here tells which, so it is told that its
     /// outcome is unknown: a plain refusal would invite a retry that repeats
     /// rows which committed.
     fn flush_settled(&self, table: Option<&str>) -> CatalogResult<()> {
-        if self.stop == Some(Stop::Replica) {
-            return if table.is_none() {
-                Ok(())
-            } else {
+        match self.stop {
+            Some(Stop::Replica) if table.is_none() => Ok(()),
+            Some(stop @ (Stop::Unresolved | Stop::Fenced | Stop::Replica)) if table.is_some() => {
                 Err(invalid(super::unknown_outcome_message(
                     &self.dataset,
-                    &self.stop_message(Stop::Replica),
+                    &self.stop_message(stop),
                 )))
-            };
+            }
+            _ => self.ensure_accepting(),
         }
-        self.ensure_accepting()
     }
 }
 
