@@ -1,0 +1,44 @@
+name: iceberg-ddl-unix-time-retention
+duration: 6s
+description: >
+  `CREATE TABLE` over an Iceberg catalog with a Cayenne acceleration, a
+  retention period and a time column of unix seconds or milliseconds
+  (`"dataset.time_format" = 'unix_seconds'`) creates the table, and a query
+  reads it once its first load is done. The format given in the statement
+  reaches the acceleration, which refuses a number column without one
+  (regression test for #15542). The script inserts no row: which rows such
+  a table shows after an insert is not what it checks.
+
+sources:
+  lake: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-ddl-unix-time-retention
+  catalogs:
+    - from: 'iceberg:${sources.lake.catalog}/v1/namespaces'
+      name: ice
+      access: read_write_create
+      include: ['${sources.lake.namespace}.*']
+      params: ${sources.lake.params}
+
+steps:
+  - start: {}
+  - spice-exec: >-
+      CREATE TABLE ice.${sources.lake.namespace}.e (id BIGINT, ts BIGINT)
+      WITH ("acceleration.engine" = 'cayenne', "acceleration.mode" = 'file',
+      "acceleration.retention_period" = '1h',
+      "dataset.time_column" = 'ts', "dataset.time_format" = 'unix_seconds')
+  - query: SELECT count(*) AS n FROM ice.${sources.lake.namespace}.e
+    expect: { rows: [['0']] }
+    eventually: 30s
+  # Milliseconds and nanoseconds take the same path.
+  - spice-exec: >-
+      CREATE TABLE ice.${sources.lake.namespace}.ms (id BIGINT, ts BIGINT)
+      WITH ("acceleration.engine" = 'cayenne', "acceleration.mode" = 'file',
+      "acceleration.retention_period" = '1h',
+      "dataset.time_column" = 'ts', "dataset.time_format" = 'unix_millis')
+  - query: SELECT count(*) AS n FROM ice.${sources.lake.namespace}.ms
+    expect: { rows: [['0']] }
+    eventually: 30s

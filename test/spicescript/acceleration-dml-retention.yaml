@@ -1,5 +1,5 @@
 name: acceleration-dml-retention
-duration: 207s
+duration: 162s
 description: >
   On a writable Cayenne acceleration with a retention period, an UPDATE or
   DELETE whose predicate compares the time column with a literal changes the

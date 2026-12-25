@@ -1,0 +1,60 @@
+name: append-stored-time-not-a-date
+duration: 8s
+description: >
+  Append refresh with ISO 8601 text as the time column and a text day as the
+  partition column, where one old row holds a time that is not a date
+  ('2020-02-30T00:00:00'). Every later row loads, also a row arriving on the
+  day of the stored maximum, and the dataset stays ready: the stored rows
+  cannot say which partition the newest of them is in, so the refresh reads
+  its source by the time column alone (regression test for #15542). The
+  same rows load with no partition column.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  day-partition: {}
+  # The prototype object-native Cayenne metastore.
+  day-partition-object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+  time-only:
+    datasets:
+      events: { time_partition_column: null, time_partition_format: null }
+  time-only-object-native:
+    datasets:
+      events: { time_partition_column: null, time_partition_format: null }
+    spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-stored-time-not-a-date
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts_text
+      time_format: ISO8601
+      time_partition_column: day_text
+      time_partition_format: ISO8601
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts_text text NOT NULL, day_text text NOT NULL);
+        INSERT INTO events VALUES (1, '2020-02-30T00:00:00', '2020-02-30'), (2, '2031-05-01T10:00:00Z', '2031-05-01'), (3, '2031-05-01T11:00:00Z', '2031-05-01');
+  - start: {}
+  - query: SELECT * FROM events
+  # A row later on the day of the stored maximum, and a row of the next day.
+  - source-exec: { src: "INSERT INTO events VALUES (4, '2031-05-01T12:00:00Z', '2031-05-01'), (5, '2031-05-02T01:00:00Z', '2031-05-02')" }
+  - refresh: events
+  - assert-status: { dataset: events, status: Ready }
+  - query: SELECT * FROM events
+  # The refresh after it loads its rows too.
+  - source-exec: { src: "INSERT INTO events VALUES (6, '2031-05-02T02:00:00Z', '2031-05-02'), (7, '2031-05-03T00:30:00Z', '2031-05-03')" }
+  - refresh: events
+  - assert-status: { dataset: events, status: Ready }
+  - query: SELECT * FROM events
