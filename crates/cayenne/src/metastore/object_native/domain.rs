@@ -2756,13 +2756,13 @@ impl Inner {
             }
             _ => false,
         };
-        snafu::ensure!(
-            current,
-            crate::catalog::InvalidOperationNoSourceSnafu {
+        if current {
+            Ok(())
+        } else {
+            Err(CatalogError::InvalidOperationNoSource {
                 message: fenced_message(&self.dataset),
-            }
-        );
-        Ok(())
+            })
+        }
     }
 
     /// The prepared attempt of the commit whose outcome is unknown, if it
