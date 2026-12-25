@@ -170,7 +170,6 @@ impl DuckLakeCatalogProvider {
     ///
     /// # Arguments
     /// * `pool` - `DuckDB` connection pool with `ducklake` extension loaded
-    /// * `catalog_name` - The catalog name as attached in `DuckDB`
     /// * `writable` - Whether write operations (INSERT, UPDATE, DELETE) are allowed
     /// * `ddl_enabled` - Whether DDL operations (CREATE TABLE, DROP TABLE) are allowed
     /// * `selector` - Which discovered tables the catalog registers
@@ -185,12 +184,13 @@ impl DuckLakeCatalogProvider {
     /// Returns an error if the connection pool is closed.
     pub fn new(
         pool: Arc<DuckLakePool>,
-        catalog_name: String,
         writable: bool,
         ddl_enabled: bool,
         selector: TableSelector,
         federation: DuckLakeFederation,
     ) -> Result<Self> {
+        let catalog_name = pool.catalog_name().to_string();
+        let write_lock = pool.write_lock();
         // Create a table factory that uses the same pool (with ducklake already attached)
         #[expect(
             clippy::disallowed_methods,
@@ -215,7 +215,7 @@ impl DuckLakeCatalogProvider {
             writable,
             ddl_enabled,
             selector,
-            write_lock: Arc::new(Mutex::new(())),
+            write_lock,
         })
     }
 

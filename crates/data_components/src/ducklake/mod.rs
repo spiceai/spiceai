@@ -26,17 +26,99 @@ use crate::adbc_helpers::{
 };
 use adbc_core::{Connection as _, Database as _, Statement as _};
 use adbc_driver_manager::{ManagedConnection, ManagedDatabase};
-use connection::MetadataConnection;
+use connection::{MetadataConnection, MetadataDatabase, Unreadable};
 use datafusion_table_providers::sql::db_connection_pool::JoinPushDown;
 use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
     ADBCPool, AdbcConnectionPoolBuilder,
 };
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The installed `DuckDB` database shared by a `DuckLake` catalog's connections.
+/// A connector's connections to the installed `DuckDB` database that has its
+/// lake attached.
 pub struct DuckLakePool {
     resources: Option<(Arc<ADBCPool<ManagedDatabase>>, ManagedDatabase)>,
+    catalog_name: String,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A `DuckDB` database with a lake attached.
+#[derive(Clone)]
+struct AttachedLake {
+    database: ManagedDatabase,
+    /// The name the lake is attached as.
+    catalog_name: String,
+    join_context: String,
+    /// Whether the database was opened read-only, so nothing can write through
+    /// it.
+    read_only: bool,
+    /// Held while a write to the lake runs.
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The lakes this process has attached whose metadata is a local `DuckDB` file.
+///
+/// Two `DuckDB` databases that open one file corrupt it: each caches the file
+/// and commits over the other. `DuckDB` guards against that with a file lock,
+/// but the lock belongs to the process, so it does not keep out a second
+/// database in the same one. Every dataset and catalog on such a lake therefore
+/// uses the one database held here.
+///
+/// An entry lasts as long as the process. Table providers and running queries
+/// keep a database open after its connector is gone, so there is no point at
+/// which it is known to be closed and the file safe to open again.
+static LOCAL_LAKES: LazyLock<parking_lot::Mutex<HashMap<FileId, AttachedLake>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// Identifies a file however its path is written, through links too.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+/// The identity of the file at `path`, or `None` when there is none. Reads the
+/// file's metadata without opening it: closing any handle to a file releases
+/// the locks `DuckDB` holds on it.
+fn file_id(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(path).ok()
+    }
+}
+
+/// The local `DuckDB` file that `metadata_path`, a metadata connection string,
+/// names, read as `DuckDB` reads it. `None` for another database, such as
+/// `postgres:` or `sqlite:`, and for a remote file, which `DuckDB` only reads.
+fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
+    let path = match metadata_path.split_once(':') {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("file") => {
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            rest.strip_prefix("localhost").unwrap_or(rest)
+        }
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("duckdb") => rest,
+        // One letter is a Windows drive.
+        Some((prefix, _))
+            if prefix.len() != 1
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            return None;
+        }
+        _ => metadata_path,
+    };
+    match path.strip_prefix("~/") {
+        Some(rest) => util::home_dir::home_dir().map(|home| home.join(rest)),
+        None => Some(PathBuf::from(path)),
+    }
 }
 
 /// Errors accessing a `DuckLake` database or its query results.
@@ -50,25 +132,54 @@ pub enum Error {
     Metadata { message: &'static str },
     #[snafu(display("Stream terminated before all data was sent to {table}; rolling back"))]
     StreamTerminated { table: String },
+    #[snafu(display(
+        "Failed to read the DuckLake metadata connection string: as a {} connection string, it has {reason}. Correct `ducklake_connection_string`. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
+        match database {
+            MetadataDatabase::Postgres => "PostgreSQL",
+            MetadataDatabase::Mysql => "MySQL",
+        }
+    ))]
+    UnreadableConnectionString {
+        database: MetadataDatabase,
+        reason: &'static str,
+    },
+    #[snafu(display("The DuckLake metadata file '{}' was not found after it was attached", path.display()))]
+    MissingMetadataFile { path: PathBuf },
+    #[snafu(display(
+        "The DuckLake metadata file '{}' is already open read-only, through a catalog that sets `ducklake_open` and `access: read`. Remove `ducklake_open` from that catalog, or give it write access, and restart Spice. For details, visit: https://spiceai.org/docs/components/catalogs/ducklake",
+        path.display()
+    ))]
+    OpenedReadOnly { path: PathBuf },
 }
 
 impl DuckLakePool {
-    /// Creates a pool sharing one database. Call on a blocking thread.
-    ///
-    /// # Errors
-    /// Returns a connection pool initialization error.
-    pub fn new(
-        database: ManagedDatabase,
-        joins: JoinPushDown,
-    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+    /// Creates a pool of connections to `lake`'s database. Call on a blocking
+    /// thread.
+    fn new(lake: AttachedLake) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let pool = Arc::new(
-            AdbcConnectionPoolBuilder::new(database.clone())
-                .with_join_push_down(joins)
+            AdbcConnectionPoolBuilder::new(lake.database.clone())
+                .with_join_push_down(JoinPushDown::AllowedFor(lake.join_context))
                 .build()?,
         );
         Ok(Arc::new(Self {
-            resources: Some((pool, database)),
+            resources: Some((pool, lake.database)),
+            catalog_name: lake.catalog_name,
+            write_lock: lake.write_lock,
         }))
+    }
+
+    /// The name the lake is attached as. It is the name the first connector to
+    /// attach the lake asked for, when several share its database.
+    #[must_use]
+    pub fn catalog_name(&self) -> &str {
+        &self.catalog_name
+    }
+
+    /// The lock that a write to the lake holds, shared by every connector that
+    /// uses the lake's database.
+    #[must_use]
+    pub fn write_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.write_lock)
     }
 
     /// Returns the shared pool for read providers.
@@ -101,11 +212,13 @@ impl Drop for DuckLakePool {
     }
 }
 
-/// Initializes one installed `DuckDB` database and attaches the lake once.
-/// Call on a blocking thread.
+/// Opens a pool of connections to a lake. Connectors on one lake whose metadata
+/// is a local `DuckDB` file share the database that has it attached; any other
+/// lake gets a database of its own. Call on a blocking thread.
 ///
 /// # Errors
-/// Returns driver, version, extension, credential, or attachment errors.
+/// Returns connection string, driver, version, extension, credential, or
+/// attachment errors.
 pub fn create_ducklake_pool(
     path: Option<&str>,
     read_only: bool,
@@ -114,11 +227,62 @@ pub fn create_ducklake_pool(
     automatic_migration: bool,
     s3: &DuckLakeS3Params,
 ) -> Result<Arc<DuckLakePool>, Box<dyn std::error::Error + Send + Sync>> {
+    let metadata = MetadataConnection::parse(connection_string).map_err(
+        |Unreadable { database, reason }| Error::UnreadableConnectionString { database, reason },
+    )?;
     let path = path.unwrap_or(":memory:");
+    // An in-memory database cannot be opened read-only.
+    let read_only = read_only && path != ":memory:";
+    let attach = || {
+        attach_lake(
+            path,
+            read_only,
+            connection_string,
+            &metadata,
+            catalog_name,
+            automatic_migration,
+            s3,
+        )
+    };
+    let Some(file) = local_metadata_file(&metadata.path) else {
+        return DuckLakePool::new(attach()?);
+    };
+    // Held until the lake is attached and recorded, so that connectors loading
+    // at the same time cannot each open the file.
+    let mut lakes = LOCAL_LAKES.lock();
+    let attached = file_id(&file).and_then(|id| lakes.get(&id).cloned());
+    let lake = if let Some(lake) = attached {
+        if lake.read_only && !read_only {
+            return Err(Error::OpenedReadOnly { path: file }.into());
+        }
+        if let Some(sql) = build_ducklake_s3_secret_sql(s3) {
+            execute_sql(&mut lake.database.new_connection()?, &sql)?;
+        }
+        lake
+    } else {
+        let lake = attach()?;
+        let id = file_id(&file).ok_or(Error::MissingMetadataFile { path: file })?;
+        lakes.insert(id, lake.clone());
+        lake
+    };
+    drop(lakes);
+    DuckLakePool::new(lake)
+}
+
+/// Opens an installed `DuckDB` database at `path` and attaches the lake.
+fn attach_lake(
+    path: &str,
+    read_only: bool,
+    connection_string: &str,
+    metadata: &MetadataConnection,
+    catalog_name: &str,
+    automatic_migration: bool,
+    s3: &DuckLakeS3Params,
+) -> Result<AttachedLake, Box<dyn std::error::Error + Send + Sync>> {
     let database = load_adbc_database(
         DUCKDB_DRIVER,
         driver_entrypoint(DUCKDB_DRIVER),
-        managed_duckdb_options(path, read_only && path != ":memory:"),
+        managed_duckdb_options(path, read_only),
     )
     .map_err(|source| match source {
         source @ AdbcInitError::LoadDriver { .. } => Box::new(ManagedDuckDbError::MissingLibrary {
@@ -129,25 +293,40 @@ pub fn create_ducklake_pool(
         source => Box::new(source),
     })?;
     check_duckdb_version(&database, "ducklake")?;
-    // All connections share attachments and secrets in this database. Pools
-    // that open the same file and attach the same lake under the same name
-    // resolve the same tables, so a join between them runs in either one. The
-    // context appears in query plans, so it is a hash, of a connection string
-    // without its password.
-    let pool = DuckLakePool::new(
-        database,
-        JoinPushDown::AllowedFor(join_context(path, connection_string, catalog_name)),
-    )?;
-    let mut connection = pool.connect()?;
+    let mut connection = database.new_connection()?;
     install_ducklake_extensions(&mut connection)?;
     if let Some(sql) = build_ducklake_s3_secret_sql(s3) {
         execute_sql(&mut connection, &sql)?;
     }
+    let has_metadata_secret = metadata.password.is_some();
+    if let Some((metadata_database, password)) = &metadata.password {
+        install_extensions(&mut connection, &[metadata_database.extension()])?;
+        execute_sql(
+            &mut connection,
+            &build_metadata_secret_sql(*metadata_database, password),
+        )?;
+    }
     execute_sql(
         &mut connection,
-        &build_ducklake_attach_sql(connection_string, catalog_name, automatic_migration),
+        &build_ducklake_attach_sql(
+            &metadata.path,
+            catalog_name,
+            automatic_migration,
+            has_metadata_secret,
+        ),
     )?;
-    Ok(pool)
+    Ok(AttachedLake {
+        database,
+        catalog_name: catalog_name.to_string(),
+        // All connections share attachments and secrets in this database. Pools
+        // that open the same file and attach the same lake under the same name
+        // resolve the same tables, so a join between them runs in either one. The
+        // context appears in query plans, so it is a hash, of a connection string
+        // without its password.
+        join_context: join_context(path, connection_string, catalog_name),
+        read_only,
+        write_lock: Arc::new(tokio::sync::Mutex::new(())),
+    })
 }
 
 /// The join context of a pool over `path` with the lake at
@@ -264,6 +443,13 @@ fn query_connection_strings(
 pub fn install_ducklake_extensions(
     connection: &mut ManagedConnection,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    install_extensions(connection, &["ducklake", "httpfs"])
+}
+
+fn install_extensions(
+    connection: &mut ManagedConnection,
+    extensions: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INSTALL_LOCK
         .lock()
@@ -302,7 +488,7 @@ pub fn install_ducklake_extensions(
             .and_then(|file| file.lock().map(|()| file))
             .ok()
     });
-    for extension in ["ducklake", "httpfs"] {
+    for extension in extensions {
         execute_sql(connection, &format!("INSTALL {extension}"))?;
         execute_sql(connection, &format!("LOAD {extension}"))?;
     }
@@ -403,10 +589,27 @@ pub fn build_ducklake_s3_secret_sql(s3: &DuckLakeS3Params) -> Option<String> {
     ))
 }
 
+/// The `DuckDB` secret that holds the metadata database's password.
+const METADATA_SECRET: &str = "__ducklake_metadata";
+
+/// Builds the `CREATE SECRET` statement that gives `DuckDB` the metadata
+/// database's password. `DuckDB`'s errors quote the connection string it
+/// attaches, so the password cannot be part of it.
+fn build_metadata_secret_sql(database: MetadataDatabase, password: &str) -> String {
+    format!(
+        "CREATE OR REPLACE SECRET {METADATA_SECRET} (TYPE {}, PASSWORD '{}')",
+        database.extension(),
+        password.replace('\'', "''")
+    )
+}
+
 /// Builds the `ATTACH` statement used to attach a `DuckLake` catalog in `DuckDB`.
 ///
-/// The connection string is escaped for a single-quoted literal and the catalog
-/// name for a double-quoted identifier. When `automatic_migration` is `true`, the
+/// `metadata_path` is the metadata connection string without its password; when
+/// it had one, `has_metadata_secret` has `DuckDB` read it from
+/// [`METADATA_SECRET`]. The connection string is escaped for a single-quoted
+/// literal and the catalog name for a double-quoted identifier. When
+/// `automatic_migration` is `true`, the
 /// `AUTOMATIC_MIGRATION` attach option is appended so that `DuckDB` migrates an
 /// older `DuckLake` catalog schema in place instead of failing with a
 /// `catalog version mismatch ... the extension requires version` error. Migration
@@ -414,16 +617,24 @@ pub fn build_ducklake_s3_secret_sql(s3: &DuckLakeS3Params) -> Option<String> {
 /// undone, so it is gated behind an explicit opt-in.
 #[must_use]
 pub fn build_ducklake_attach_sql(
-    connection_string: &str,
+    metadata_path: &str,
     catalog_name: &str,
     automatic_migration: bool,
+    has_metadata_secret: bool,
 ) -> String {
-    let escaped_connection_string = connection_string.replace('\'', "''");
+    let escaped_metadata_path = metadata_path.replace('\'', "''");
     let escaped_catalog_name = catalog_name.replace('"', "\"\"");
-    let mut attach_sql =
-        format!("ATTACH 'ducklake:{escaped_connection_string}' AS \"{escaped_catalog_name}\"");
+    let mut options = Vec::new();
     if automatic_migration {
-        attach_sql.push_str(" (AUTOMATIC_MIGRATION TRUE)");
+        options.push("AUTOMATIC_MIGRATION TRUE".to_string());
+    }
+    if has_metadata_secret {
+        options.push(format!("META_SECRET '{METADATA_SECRET}'"));
+    }
+    let mut attach_sql =
+        format!("ATTACH 'ducklake:{escaped_metadata_path}' AS \"{escaped_catalog_name}\"");
+    if !options.is_empty() {
+        attach_sql.push_str(&format!(" ({})", options.join(", ")));
     }
     attach_sql
 }
@@ -431,9 +642,81 @@ pub fn build_ducklake_attach_sql(
 #[cfg(test)]
 mod tests {
     use super::{
-        DuckLakeS3Params, build_ducklake_attach_sql, build_ducklake_s3_secret_sql,
+        DuckLakeS3Params, MetadataDatabase, build_ducklake_attach_sql,
+        build_ducklake_s3_secret_sql, build_metadata_secret_sql, file_id, local_metadata_file,
         session_token_is_ignored,
     };
+    use std::path::{Path, PathBuf};
+
+    /// Only a local `DuckDB` file is shared, so another database or a remote
+    /// file must not be taken for one, nor a local file for another database.
+    #[test]
+    fn only_a_local_duckdb_file_is_a_local_metadata_file() {
+        for (metadata, file) in [
+            ("/lake/m.ducklake", "/lake/m.ducklake"),
+            ("m.ducklake", "m.ducklake"),
+            ("duckdb:/lake/m.ducklake", "/lake/m.ducklake"),
+            ("file:/lake/m.ducklake", "/lake/m.ducklake"),
+            ("file:///lake/m.ducklake", "/lake/m.ducklake"),
+            ("file://localhost/lake/m.ducklake", "/lake/m.ducklake"),
+            ("/lake/a:b.ducklake", "/lake/a:b.ducklake"),
+            ("C:/lake/m.ducklake", "C:/lake/m.ducklake"),
+        ] {
+            assert_eq!(
+                local_metadata_file(metadata),
+                Some(PathBuf::from(file)),
+                "{metadata}"
+            );
+        }
+        for metadata in [
+            "s3://bucket/m.ducklake",
+            "https://host/m.ducklake",
+            "postgres:dbname=x host=h",
+            "mysql:database=x",
+            "sqlite:/lake/m.sqlite",
+            ":memory:",
+        ] {
+            assert_eq!(local_metadata_file(metadata), None, "{metadata}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_has_one_identity_through_every_path_to_it() {
+        let dir = tempfile::tempdir().expect("create a temporary directory");
+        let file = dir.path().join("m.ducklake");
+        std::fs::write(&file, "").expect("write the file");
+        let symlink = dir.path().join("symlink");
+        std::os::unix::fs::symlink(&file, &symlink).expect("link to the file");
+        let hard_link = dir.path().join("hard_link");
+        std::fs::hard_link(&file, &hard_link).expect("link to the file");
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").expect("write the other file");
+
+        let id = file_id(&file);
+        assert!(id.is_some());
+        assert_eq!(file_id(&symlink), id);
+        assert_eq!(file_id(&hard_link), id);
+        assert_eq!(file_id(&dir.path().join(".").join("m.ducklake")), id);
+        assert_ne!(file_id(&other), id);
+        assert_eq!(file_id(Path::new("/nonexistent/m.ducklake")), None);
+    }
+
+    #[test]
+    fn the_metadata_password_is_read_from_a_secret() {
+        assert_eq!(
+            build_metadata_secret_sql(MetadataDatabase::Postgres, r"p'w\d"),
+            r"CREATE OR REPLACE SECRET __ducklake_metadata (TYPE postgres, PASSWORD 'p''w\d')"
+        );
+        assert_eq!(
+            build_metadata_secret_sql(MetadataDatabase::Mysql, "pw"),
+            "CREATE OR REPLACE SECRET __ducklake_metadata (TYPE mysql, PASSWORD 'pw')"
+        );
+        assert_eq!(
+            build_ducklake_attach_sql("postgres:dbname=x", "ducklake", true, true),
+            "ATTACH 'ducklake:postgres:dbname=x' AS \"ducklake\" (AUTOMATIC_MIGRATION TRUE, META_SECRET '__ducklake_metadata')"
+        );
+    }
 
     #[test]
     fn s3_secret_sql_is_none_without_explicit_parameters() {
@@ -562,7 +845,7 @@ mod tests {
     #[test]
     fn attach_sql_without_migration_is_unchanged() {
         assert_eq!(
-            build_ducklake_attach_sql("metadata.ducklake", "ducklake", false),
+            build_ducklake_attach_sql("metadata.ducklake", "ducklake", false, false),
             "ATTACH 'ducklake:metadata.ducklake' AS \"ducklake\""
         );
     }
@@ -570,7 +853,7 @@ mod tests {
     #[test]
     fn attach_sql_with_migration_appends_option() {
         assert_eq!(
-            build_ducklake_attach_sql("metadata.ducklake", "ducklake", true),
+            build_ducklake_attach_sql("metadata.ducklake", "ducklake", true, false),
             "ATTACH 'ducklake:metadata.ducklake' AS \"ducklake\" (AUTOMATIC_MIGRATION TRUE)"
         );
     }
@@ -578,7 +861,7 @@ mod tests {
     #[test]
     fn attach_sql_escapes_connection_string_and_catalog_name() {
         assert_eq!(
-            build_ducklake_attach_sql("s3://b/o'brien.ducklake", "my\"lake", true),
+            build_ducklake_attach_sql("s3://b/o'brien.ducklake", "my\"lake", true, false),
             "ATTACH 'ducklake:s3://b/o''brien.ducklake' AS \"my\"\"lake\" (AUTOMATIC_MIGRATION TRUE)"
         );
     }
