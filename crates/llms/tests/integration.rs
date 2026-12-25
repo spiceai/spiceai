@@ -31,6 +31,8 @@ mod embeddinggemma2;
 mod gguf_hf_cache;
 mod list_models_errors;
 #[cfg(feature = "local_embed")]
+mod local_bert;
+#[cfg(feature = "local_embed")]
 mod model2vec_hf_cache;
 mod openai_errors;
 #[cfg(feature = "local_llm")]

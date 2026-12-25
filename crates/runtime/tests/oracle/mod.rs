@@ -51,19 +51,23 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
     let _ = client.execute("ALTER SESSION SET TIME_ZONE = '-07:00'", &[])?;
 
     // Oracle does not support DROP IF EXISTS syntax
-    let _ = client.execute(
-        r"
+    for table in ["TEST_TABLE", "test_table", "CASE_COLUMNS"] {
+        client.execute(
+            &format!(
+                r#"
         BEGIN
-        EXECUTE IMMEDIATE 'DROP TABLE TEST_TABLE';
+        EXECUTE IMMEDIATE 'DROP TABLE "{table}"';
         EXCEPTION
         WHEN OTHERS THEN
             IF SQLCODE != -942 THEN
                 RAISE;
             END IF;
         END;
-        ",
-        &[],
-    )?;
+        "#
+            ),
+            &[],
+        )?;
+    }
 
     // Create test table
     client.execute(
@@ -160,6 +164,21 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
             &[],
         )?;
 
+    // Names that differ from another name only in case. Oracle folds an unquoted name to upper
+    // case, so an unquoted `test_table` is "TEST_TABLE" and an unquoted `id` is "ID".
+    for statement in [
+        r#"CREATE TABLE "test_table" ("ID" NUMBER(18) PRIMARY KEY, "kind" VARCHAR2(20))"#,
+        r#"INSERT INTO "test_table" VALUES (11, 'b')"#,
+        r#"INSERT INTO "test_table" VALUES (12, 'a')"#,
+        r#"INSERT INTO "test_table" VALUES (13, NULL)"#,
+        r#"CREATE TABLE "CASE_COLUMNS" ("id" NUMBER(18) PRIMARY KEY, "ID" NUMBER(18), "at" VARCHAR2(20), "Mixed Case" VARCHAR2(20))"#,
+        r#"INSERT INTO "CASE_COLUMNS" VALUES (1, 300, 'x', 'p')"#,
+        r#"INSERT INTO "CASE_COLUMNS" VALUES (2, 200, 'y', 'q')"#,
+        r#"INSERT INTO "CASE_COLUMNS" VALUES (3, 100, NULL, NULL)"#,
+    ] {
+        client.execute(statement, &[])?;
+    }
+
     // Commit
     client.execute("COMMIT", &[])?;
 
@@ -203,6 +222,8 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
                 .with_dataset(federated_ds)
                 // Verify that accelerated table can be successfully loaded
                 .with_dataset(accelerated_ds)
+                .with_dataset(make_oracle_dataset("\"test_table\"", "lower_case_table", port))
+                .with_dataset(make_oracle_dataset("\"CASE_COLUMNS\"", "case_columns", port))
                 .build();
 
             configure_test_datafusion();
@@ -288,11 +309,84 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
             )
             .await?;
 
+            let failures = name_case_failures(&rt).await;
+
             running_container.cleanup().await;
+
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n\n"));
 
             Ok(())
         })
         .await
+}
+
+/// Reads tables and columns whose names differ from another name only in case, and returns every
+/// query that failed or whose rows are not the ones `init_oracle_db` inserted.
+async fn name_case_failures(rt: &Runtime) -> Vec<String> {
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            r#"select "ID"::BIGINT as n from lower_case_table order by "ID""#,
+            &[
+                "+----+", "| n  |", "+----+", "| 11 |", "| 12 |", "| 13 |", "+----+",
+            ],
+        ),
+        (
+            r#"select "ID"::BIGINT as n, "kind" from lower_case_table order by "kind" nulls first"#,
+            &[
+                "+----+------+",
+                "| n  | kind |",
+                "+----+------+",
+                "| 13 |      |",
+                "| 12 | a    |",
+                "| 11 | b    |",
+                "+----+------+",
+            ],
+        ),
+        (
+            r#"select "id"::BIGINT as lower, "ID"::BIGINT as upper from case_columns order by "id""#,
+            &[
+                "+-------+-------+",
+                "| lower | upper |",
+                "+-------+-------+",
+                "| 1     | 300   |",
+                "| 2     | 200   |",
+                "| 3     | 100   |",
+                "+-------+-------+",
+            ],
+        ),
+        (
+            r#"select "id"::BIGINT as lower from case_columns order by "id" desc limit 2"#,
+            &[
+                "+-------+",
+                "| lower |",
+                "+-------+",
+                "| 3     |",
+                "| 2     |",
+                "+-------+",
+            ],
+        ),
+        (
+            r#"select "at", "Mixed Case" from case_columns where "at" = 'y' and "id" = 2"#,
+            &[
+                "+----+------------+",
+                "| at | Mixed Case |",
+                "+----+------------+",
+                "| y  | q          |",
+                "+----+------------+",
+            ],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (query, expected) in cases {
+        let expected = expected.join("\n");
+        match query_to_table(rt, query).await {
+            Ok(actual) if actual == expected => {}
+            Ok(actual) => failures.push(format!("{query}\nexpected\n{expected}\ngot\n{actual}")),
+            Err(e) => failures.push(format!("{query}\nfailed: {e}")),
+        }
+    }
+    failures
 }
 
 #[tokio::test]
@@ -351,6 +445,12 @@ async fn run_and_snapshot_query(
     query: &str,
     test_name: &str,
 ) -> Result<(), anyhow::Error> {
+    let formatted = query_to_table(rt, query).await?;
+    insta::assert_snapshot!(test_name, formatted);
+    Ok(())
+}
+
+async fn query_to_table(rt: &Runtime, query: &str) -> Result<String, anyhow::Error> {
     let query_result = rt
         .datafusion()
         .query_builder(query)
@@ -361,8 +461,7 @@ async fn run_and_snapshot_query(
 
     let data = query_result.data.try_collect::<Vec<_>>().await?;
 
-    let formatted = arrow::util::pretty::pretty_format_batches(&data)
-        .map_err(|e| anyhow::Error::msg(e.to_string()))?;
-    insta::assert_snapshot!(test_name, formatted);
-    Ok(())
+    Ok(arrow::util::pretty::pretty_format_batches(&data)
+        .map_err(|e| anyhow::Error::msg(e.to_string()))?
+        .to_string())
 }
