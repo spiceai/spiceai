@@ -33896,8 +33896,13 @@ impl CayenneTableProvider {
 
     /// Test-only: run the retired-directory sweep as if the grace had elapsed,
     /// and wait for its deletions.
+    ///
+    /// Waits first for a scheduled orphan sweep, such as the one an open of an
+    /// existing table runs: this sweep skips its pass while that one holds the
+    /// deletion claim.
     #[doc(hidden)]
     pub async fn sweep_retired_snapshot_dirs_now(&self) {
+        self.wait_for_orphan_sweep().await;
         self.elapse_snapshot_cleanup_grace();
         self.sweep_retired_snapshot_dirs();
         drop(Arc::clone(&self.file_deletion_fence).read_owned().await);
