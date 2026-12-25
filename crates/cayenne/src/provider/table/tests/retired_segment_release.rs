@@ -1408,3 +1408,66 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
     .await;
     drop(writer_hold);
 }
+
+/// Recovery of a committed write whose in-memory publication was cut short
+/// reads the protected snapshots from the catalog, then publishes them in
+/// memory. A merge of those snapshots that commits in between is released
+/// only once nothing can still read their files: the recovery is about to
+/// publish them, and a capture after that lists them, so the release waits
+/// for the recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
+    let provider = create("held_by_recovery_publish").await;
+    let root = write_and_warm(&provider).await;
+    // The view the warming scan cached pins the snapshots the merge retires;
+    // the runtime's evictor drops a view left unserved for its idle window,
+    // and this table has no evictor.
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert!(
+        !provider.scans_running(),
+        "precondition: no scan or cached view pins a snapshot"
+    );
+
+    let seen: Arc<parking_lot::Mutex<Option<ReleaseSeen>>> = Arc::default();
+    *provider.test_recovery_before_publish_hook.lock() = Some({
+        let (provider, root, seen) = (Arc::clone(&provider), root.clone(), Arc::clone(&seen));
+        Box::new(move || {
+            Box::pin(async move {
+                let paths = merge_and_observe(&provider, &root).await;
+                let before = cached_for(&paths).await;
+                tokio::time::sleep(HELD_FOR).await;
+                let during = cached_for(&paths).await;
+                *seen.lock() = Some((paths, before, during));
+            })
+        })
+    });
+    provider
+        .publish_recovered_protected_snapshots()
+        .await
+        .expect("publish the recovered protected snapshots");
+    let (paths, before, during) = seen
+        .lock()
+        .take()
+        .expect("the hook ran in the recovery's publish");
+    assert!(
+        before > 0,
+        "precondition: the retired files have cached segments"
+    );
+    assert_eq!(
+        during, before,
+        "the retired files' segments stay cached while a recovery that read their \
+         snapshots before the merge has not published them"
+    );
+    // The recovery published the snapshots it read, which the catalog no
+    // longer holds; the next one publishes the merge's, and the release is
+    // made.
+    provider
+        .publish_recovered_protected_snapshots()
+        .await
+        .expect("publish the protected snapshots after the merge");
+    wait_for_release(
+        &paths,
+        "once a recovery published the protected snapshots after the merge",
+    )
+    .await;
+}

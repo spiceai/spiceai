@@ -4214,6 +4214,11 @@ pub struct CayenneTableProvider {
     /// memory. Consumed on first fire.
     #[cfg(test)]
     test_reload_before_publish_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired in `publish_recovered_visibility` after it read the
+    /// protected snapshots from the catalog, before it publishes them in
+    /// memory. Consumed on first fire.
+    #[cfg(test)]
+    test_recovery_before_publish_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam after selecting a scan view, before building its file plan.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
@@ -18503,6 +18508,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_reload_before_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_recovery_before_publish_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_snapshot_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -21697,6 +21704,8 @@ impl CayenneTableProvider {
             test_pre_scan_capture_fence_hook: Arc::clone(&self.test_pre_scan_capture_fence_hook),
             #[cfg(test)]
             test_reload_before_publish_hook: Arc::clone(&self.test_reload_before_publish_hook),
+            #[cfg(test)]
+            test_recovery_before_publish_hook: Arc::clone(&self.test_recovery_before_publish_hook),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::clone(
                 &self.test_post_scan_view_selection_hook,
@@ -49602,6 +49611,13 @@ impl CayenneTableProvider {
         )
         .await
         .map_err(|source| Error::Catalog { source })?;
+        #[cfg(test)]
+        {
+            let hook = self.test_recovery_before_publish_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         let recovered_inline_tombstone_ids = if fresh_strategy.is_position_based() {
             Vec::new()
         } else {
