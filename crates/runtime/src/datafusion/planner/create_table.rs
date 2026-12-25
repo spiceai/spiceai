@@ -676,7 +676,7 @@ mod tests {
             .expect("should have entry");
         let accel = ext.acceleration.expect("should have acceleration");
         assert_eq!(accel.engine.as_deref(), Some("arrow"));
-        assert_eq!(accel.mode, spicepod::acceleration::Mode::Memory);
+        assert_eq!(accel.mode, Some(spicepod::acceleration::Mode::Memory));
     }
 
     #[test]

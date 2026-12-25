@@ -212,7 +212,7 @@ async fn run_inner_workload() -> Result<(), anyhow::Error> {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         primary_key: Some("id".to_string()),
         retention_sql: Some("DELETE FROM oom_events WHERE id >= 0".to_string()),

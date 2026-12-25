@@ -35,6 +35,7 @@ pub struct GraphQLClientBuilder {
     user: Option<String>,
     pass: Option<String>,
     schema: Option<SchemaRef>,
+    declared_types: Option<SchemaRef>,
     rate_limiter: Option<Arc<dyn RateLimiter>>,
     rate_controller: Option<Arc<RateController>>,
     semaphore: Option<Arc<Semaphore>>,
@@ -56,6 +57,7 @@ impl GraphQLClientBuilder {
             user: None,
             pass: None,
             schema: None,
+            declared_types: None,
             rate_limiter: None,
             rate_controller: None,
             semaphore: None,
@@ -94,6 +96,14 @@ impl GraphQLClientBuilder {
     #[must_use]
     pub fn with_schema(mut self, schema: Option<SchemaRef>) -> Self {
         self.schema = schema;
+        self
+    }
+
+    /// The types the dataset declares for its columns, applied to a schema inferred from the
+    /// response. A schema set with [`Self::with_schema`] is used as it is.
+    #[must_use]
+    pub fn with_declared_types(mut self, declared_types: Option<SchemaRef>) -> Self {
+        self.declared_types = declared_types;
         self
     }
 
@@ -186,6 +196,7 @@ impl GraphQLClientBuilder {
         )?;
         let graphql_client = graphql_client
             .with_nested_pager(self.nested_pager)
+            .with_declared_types(self.declared_types)
             .with_source(self.dataset, self.connector);
         Ok(match self.egress {
             Some((egress, on_origin_change)) => {

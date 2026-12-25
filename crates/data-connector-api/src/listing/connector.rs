@@ -2071,10 +2071,12 @@ pub trait ListingTableConnector: DataConnector {
                 },
             })?;
 
-        let resolved_schema = with_declared_types(
+        let resolved_schema = crate::declared_types::with_declared_types(
             resolved_schema,
-            dataset.schema.as_deref(),
-            file_format.as_ref(),
+            dataset
+                .schema
+                .as_deref()
+                .filter(|_| decodes_text(file_format.as_ref())),
         );
         let expanded_schema = Arc::new(expand_views_schema(&resolved_schema));
 
@@ -2578,65 +2580,13 @@ fn listing_suffix(
     }
 }
 
-/// `inferred` with each column that the dataset declares in `columns[].type` and that inference
-/// saw no value of given its declared type, for a format whose reader decodes text values into
-/// the file schema's types (JSON and CSV). Their inference reads only a sample of records, so a
-/// field that is empty in every sampled record is inferred as `Null`: the JSON reader then
-/// rejects the first later value and the CSV reader reads it as NULL. A column that inference
-/// typed from its values keeps that type, so a dataset that loads today reads the same types.
-/// Parquet, ORC and Vortex files store their own types.
-fn with_declared_types(
-    inferred: SchemaRef,
-    declared: Option<&Schema>,
-    format: &dyn FileFormat,
-) -> SchemaRef {
-    let decodes_text = format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
+/// Whether `format` decodes text values into the file schema's types (JSON and CSV), which it
+/// infers from a sample of records. Parquet, ORC and Vortex files store their own types.
+fn decodes_text(format: &dyn FileFormat) -> bool {
+    format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
         || format.downcast_ref::<CsvFormat>().is_some()
         || format.downcast_ref::<JsonFormat>().is_some()
-        || format.downcast_ref::<SpiceJsonFormat>().is_some();
-    let Some(declared) = declared.filter(|_| decodes_text) else {
-        return inferred;
-    };
-    let fields: Vec<Field> = inferred
-        .fields()
-        .iter()
-        .map(|field| match declared.field_with_name(field.name()) {
-            Ok(declared) if inferred_from_no_values(field.data_type(), declared.data_type()) => {
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(declared.data_type().clone())
-            }
-            _ => field.as_ref().clone(),
-        })
-        .collect();
-    Arc::new(Schema::new_with_metadata(
-        fields,
-        inferred.metadata().clone(),
-    ))
-}
-
-/// Whether inference saw no value of a column it typed `inferred`, and `declared` has its shape:
-/// `inferred` is `Null`, or a list or struct made only of `Null` (an array that is empty in every
-/// sampled record infers a list of `Null`) and `declared` is a list or struct of the same names.
-fn inferred_from_no_values(inferred: &DataType, declared: &DataType) -> bool {
-    match (inferred, declared) {
-        (DataType::Null, _) => true,
-        (
-            DataType::List(inferred)
-            | DataType::LargeList(inferred)
-            | DataType::FixedSizeList(inferred, _),
-            DataType::List(declared)
-            | DataType::LargeList(declared)
-            | DataType::FixedSizeList(declared, _),
-        ) => inferred_from_no_values(inferred.data_type(), declared.data_type()),
-        (DataType::Struct(inferred), DataType::Struct(declared)) => inferred.iter().all(|field| {
-            declared.find(field.name()).is_some_and(|(_, declared)| {
-                inferred_from_no_values(field.data_type(), declared.data_type())
-            })
-        }),
-        _ => false,
-    }
+        || format.downcast_ref::<SpiceJsonFormat>().is_some()
 }
 
 fn default_jsonl_extension(
@@ -7277,6 +7227,265 @@ mod tests {
             pretty_rows(&ctx, "SELECT k FROM t ORDER BY k DESC LIMIT 1").await,
             ["+---+", "| k |", "+---+", "| 6 |", "+---+"].join("\n")
         );
+    }
+
+    /// Four row groups of ten rows and pages of two. `id` counts the rows, `f` is
+    /// `id` but `NaN` at 35, and `tag` has a bloom filter and no odd number.
+    fn write_mixed_parquet(path: &std::path::Path) {
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, true),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..40)),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..40_i32).map(|id| if id == 35 { f64::NAN } else { f64::from(id) }),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..40).map(|id| format!("{:03}", id * 2)),
+                )),
+            ],
+        )
+        .expect("valid batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .set_column_bloom_filter_enabled("tag".into(), true)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(path).expect("create parquet"),
+            schema,
+            Some(properties),
+        )
+        .expect("parquet writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// The rows of `plan` and the scan metric `name` after the run.
+    async fn rows_and_scan_metric(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ctx: &SessionContext,
+        name: &str,
+    ) -> (String, String) {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+        let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .expect("collect rows");
+        let mut metric = None;
+        plan.apply(|node| {
+            if node
+                .as_ref()
+                .is::<datafusion::datasource::source::DataSourceExec>()
+            {
+                metric = node.metrics().and_then(|metrics| {
+                    metrics
+                        .aggregate_by_name()
+                        .iter()
+                        .find(|metric| metric.value().name() == name)
+                        .map(|metric| metric.value().to_string())
+                });
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walk plan");
+        (
+            arrow::util::pretty::pretty_format_batches(&batches)
+                .expect("format rows")
+                .to_string(),
+            metric.unwrap_or_else(|| panic!("the scan must report {name}")),
+        )
+    }
+
+    /// The cells of a formatted table with one column.
+    fn cells(rows: &str) -> Vec<&str> {
+        rows.lines()
+            .skip(3)
+            .filter_map(|line| line.strip_prefix('|'))
+            .map(|line| line.trim_end_matches('|').trim())
+            .collect()
+    }
+
+    async fn plan_of(
+        ctx: &SessionContext,
+        sql: &str,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        ctx.sql(sql)
+            .await
+            .expect("plan sql")
+            .create_physical_plan()
+            .await
+            .expect("physical plan")
+    }
+
+    /// A float column must not cost the other columns their row group, page and
+    /// bloom filter pruning, and a filter on it must still find `NaN`.
+    #[tokio::test]
+    async fn listing_parquet_prunes_by_the_columns_that_are_not_float() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mixed_parquet(&dir.path().join("mixed.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+        for (sql, row, metric, value) in [
+            (
+                "SELECT f FROM t WHERE id = 35",
+                Some("NaN"),
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched",
+            ),
+            (
+                "SELECT f FROM t WHERE id = 35",
+                Some("NaN"),
+                "page_index_rows_pruned",
+                "10 total → 2 matched",
+            ),
+            (
+                "SELECT f FROM t WHERE tag = '033'",
+                None,
+                "row_groups_pruned_bloom_filter",
+                "1 total → 0 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE)",
+                Some("35"),
+                "row_groups_pruned_statistics",
+                "4 total → 4 matched",
+            ),
+            (
+                // The scan's own filter is `id >= 30`, which the row group matches
+                // fully. The limit must stay above the filter on `f`.
+                "SELECT id FROM t WHERE f > CAST('inf' AS DOUBLE) AND id >= 30 LIMIT 1",
+                Some("35"),
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched -> 1 fully matched",
+            ),
+        ] {
+            let (rows, got) = rows_and_scan_metric(plan_of(&ctx, sql).await, &ctx, metric).await;
+            assert_eq!(cells(&rows), row.into_iter().collect::<Vec<_>>(), "{sql}");
+            assert_eq!(got, value, "{metric} of {sql}");
+        }
+    }
+
+    /// The table schema comes from one file. A file that stores the same column
+    /// as `DOUBLE` has bounds without `NaN`, which reads as `true`, also when the
+    /// scan is decoded on a cluster executor.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_nan_of_a_file_with_another_column_type() {
+        use crate::listing::NanSafeListingPhysicalCodec;
+        use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion_proto::physical_plan::AsExecutionPlan;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let write = |path: std::path::PathBuf, ids: std::ops::Range<i64>, column: ArrayRef| {
+            let ids = Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("id", ids), ("b", column)]).expect("batch");
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(10))
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let file = std::fs::File::create(path).expect("create parquet");
+            let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))
+                .expect("parquet writer");
+            writer.write(&batch).expect("write parquet");
+            writer.close().expect("close parquet");
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path().join("bool.parquet"),
+            1..3,
+            Arc::new(BooleanArray::from(vec![true, false])),
+        );
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        // One partition reads the row groups in order, so the top-K filter is
+        // set before the last one.
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+        // `true` in the first and in the last of four row groups, there as `NaN`.
+        write(
+            dir.path().join("double.parquet"),
+            10..50,
+            Arc::new(Float64Array::from_iter_values((10..50).map(
+                |id| match id {
+                    10 => 1.0,
+                    45 => f64::NAN,
+                    _ => 0.0,
+                },
+            ))),
+        );
+
+        let codec = NanSafeListingPhysicalCodec;
+        for (sql, ids, metric, value) in [
+            (
+                "SELECT id FROM (SELECT id, b FROM t ORDER BY b DESC NULLS LAST LIMIT 3) ORDER BY id",
+                vec!["1", "10", "45"],
+                "row_groups_pruned_dynamic_filter",
+                "0",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false ORDER BY id",
+                vec!["1", "10", "45"],
+                "row_groups_pruned_statistics",
+                "5 total → 5 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false AND id >= 40",
+                vec!["45"],
+                "row_groups_pruned_statistics",
+                "4 total → 1 matched",
+            ),
+            (
+                "SELECT id FROM t WHERE b > false AND id >= 44",
+                vec!["45"],
+                "page_index_rows_pruned",
+                "10 total → 6 matched",
+            ),
+        ] {
+            let plan = plan_of(&ctx, sql).await;
+            let decoded = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)
+                .expect("encode")
+                .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+                .expect("decode");
+            for plan in [plan, decoded] {
+                let (rows, got) = rows_and_scan_metric(plan, &ctx, metric).await;
+                assert_eq!(cells(&rows), ids, "{sql}");
+                assert_eq!(got, value, "{metric} of {sql}");
+            }
+        }
+    }
+
+    /// A cluster executor must prune like the scheduler's plan does.
+    #[tokio::test]
+    async fn listing_parquet_scan_still_prunes_after_decode() {
+        use crate::listing::NanSafeListingPhysicalCodec;
+        use datafusion_proto::physical_plan::AsExecutionPlan;
+        use datafusion_proto::protobuf::PhysicalPlanNode;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_mixed_parquet(&dir.path().join("mixed.parquet"));
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        let codec = NanSafeListingPhysicalCodec;
+        let plan = plan_of(&ctx, "SELECT f FROM t WHERE id = 35").await;
+        let decoded = PhysicalPlanNode::try_from_physical_plan(plan, &codec)
+            .expect("encode")
+            .try_into_physical_plan(ctx.task_ctx().as_ref(), &codec)
+            .expect("decode");
+        let (rows, metric) =
+            rows_and_scan_metric(decoded, &ctx, "row_groups_pruned_statistics").await;
+        assert_eq!(cells(&rows), ["NaN"]);
+        assert_eq!(metric, "4 total → 1 matched");
     }
 
     /// Cluster executors must serialize listing parquet and restore the
