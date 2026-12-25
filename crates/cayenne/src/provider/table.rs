@@ -63353,8 +63353,8 @@ impl CayenneTableProvider {
     /// to a short read.
     ///
     /// A table in the object-native location never falls back: its committed
-    /// file set is the only record of its files, so an empty one scans as empty
-    /// and a failed read fails the scan.
+    /// file set is the only record of its files, so an empty one scans as empty,
+    /// and a failed read, or a snapshot the state no longer keeps, fails the scan.
     async fn manifest_partitioned_files(
         &self,
         request: &SnapshotScanListingRequest<'_>,
@@ -63380,7 +63380,8 @@ impl CayenneTableProvider {
             // A snapshot this process is still building (a compaction's input or
             // output, never the current or a protected one) is read by its own
             // writer, from the files that writer put there.
-            Ok(mut rows) if committed_only && self.is_unpublished_snapshot(request.snapshot_id) => {
+            Ok(rows) if committed_only && self.is_unpublished_snapshot(request.snapshot_id) => {
+                let mut rows = rows.unwrap_or_default();
                 uncommitted = true;
                 let named: HashSet<String> =
                     rows.iter().map(|file| file.file_path.clone()).collect();
@@ -63408,7 +63409,19 @@ impl CayenneTableProvider {
                 }
                 rows
             }
-            Ok(rows) => rows,
+            Ok(Some(rows)) => rows,
+            // The current and protected snapshots are the ones memory names,
+            // so the state keeps each of them: one it no longer keeps cannot
+            // be read, and is never read as empty.
+            Ok(None) if committed_only => {
+                return Err(DataFusionError::External(Box::new(
+                    crate::dataset_storage::QueryReadError::SnapshotNotKept {
+                        dataset: self.table_metadata.table_name.clone(),
+                        snapshot_id: request.snapshot_id.to_string(),
+                    },
+                )));
+            }
+            Ok(None) => Vec::new(),
             Err(error) if committed_only => {
                 return Err(DataFusionError::External(Box::new(error)));
             }
@@ -63461,7 +63474,7 @@ impl CayenneTableProvider {
         &self,
         snapshot_id: &str,
     ) -> crate::catalog::CatalogResult<(
-        Vec<SnapshotFile>,
+        Option<Vec<SnapshotFile>>,
         Option<Arc<[crate::metadata::IndexRunRecord]>>,
         Option<u64>,
     )> {
@@ -63483,9 +63496,11 @@ impl CayenneTableProvider {
             return Ok((files, runs.map(Into::into), commit));
         }
         Ok((
-            self.catalog
-                .get_snapshot_files(table_id, snapshot_id)
-                .await?,
+            Some(
+                self.catalog
+                    .get_snapshot_files(table_id, snapshot_id)
+                    .await?,
+            ),
             None,
             None,
         ))

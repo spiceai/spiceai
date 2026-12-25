@@ -500,12 +500,12 @@ impl Domain {
         snapshot_id: &str,
         with_index_runs: bool,
     ) -> CatalogResult<(
-        Vec<crate::metadata::SnapshotFile>,
+        Option<Vec<crate::metadata::SnapshotFile>>,
         Option<Vec<crate::metadata::IndexRunRecord>>,
         Option<u64>,
     )> {
         let reader = self.read().await?;
-        let files = reader.get_snapshot_files(table_id, snapshot_id);
+        let files = reader.snapshot_files_if_kept(table_id, snapshot_id);
         let runs = with_index_runs.then(|| reader.list_index_runs(table_id));
         #[cfg(test)]
         {
@@ -4154,6 +4154,7 @@ mod tests {
         );
         let compacted = head_commit(&store, &prefix).await;
         assert_eq!(compacted, before + 1, "premise: one commit");
+        let files = files.expect("the state keeps the snapshot");
         let mut listed: Vec<_> = files.iter().map(|file| file.file_path.clone()).collect();
         listed.sort_unstable();
         assert_eq!(

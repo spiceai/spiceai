@@ -856,7 +856,7 @@ impl ObjectNativeCatalog {
         snapshot_id: &str,
         with_index_runs: bool,
     ) -> CatalogResult<(
-        Vec<crate::metadata::SnapshotFile>,
+        Option<Vec<crate::metadata::SnapshotFile>>,
         Option<Vec<crate::metadata::IndexRunRecord>>,
         Option<u64>,
     )> {

@@ -623,9 +623,19 @@ impl DatasetStateReader {
         table_id: &str,
         snapshot_id: &str,
     ) -> Vec<SnapshotFile> {
+        self.snapshot_files_if_kept(table_id, snapshot_id)
+            .unwrap_or_default()
+    }
+    /// [`Self::get_snapshot_files`], `None` for a snapshot the state does not
+    /// keep (never written, or forgotten).
+    pub(crate) fn snapshot_files_if_kept(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+    ) -> Option<Vec<SnapshotFile>> {
         self.rows(table_id)
             .snapshot_manifest(snapshot_id)
-            .map_or_default(|manifest| {
+            .map(|manifest| {
                 manifest
                     .values()
                     .map(|f| snapshot_file(table_id, snapshot_id, f))
