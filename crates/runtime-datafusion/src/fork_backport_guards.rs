@@ -22,8 +22,10 @@ limitations under the License.
 
 use std::path::Path;
 
+use arrow::array::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 
 use crate::session_config::get_df_default_config;
 
@@ -55,8 +57,13 @@ async fn answer(ctx: &SessionContext, sql: &str) -> Result<Vec<String>, String> 
         .collect()
         .await
         .map_err(|error| error.to_string())?;
+    render(&batches)
+}
+
+/// The rows of `batches`, rendered as in [`answer`].
+fn render(batches: &[RecordBatch]) -> Result<Vec<String>, String> {
     let mut rows = Vec::new();
-    for batch in &batches {
+    for batch in batches {
         for row in 0..batch.num_rows() {
             let mut rendered = Vec::with_capacity(batch.num_columns());
             for column in batch.columns() {
@@ -1035,5 +1042,53 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
             Ok(owned(&["art,1", "bio,1", "math,1", "art,2"])),
             "distinct values first, target_partitions = {target_partitions}"
         );
+    }
+}
+
+/// spiceai/datafusion#368, a backport of apache/datafusion#27207. Without it, a
+/// window in a plan that is sent to another process loses its `FILTER`, its
+/// `IGNORE NULLS` and that the planner reversed it, so an async query on a
+/// cluster returns other values than the same query on one node.
+#[tokio::test]
+async fn a_window_keeps_its_modifiers_in_a_serialized_plan() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    run_statements(
+        &ctx,
+        &["CREATE TABLE t(id BIGINT) AS SELECT value FROM generate_series(1, 40)"],
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT id, count(*) FILTER (WHERE id > 38) OVER (ORDER BY id) FROM t \
+             ORDER BY id DESC LIMIT 1",
+            "40,2",
+        ),
+        (
+            "SELECT id, lag(CASE WHEN id = 4 THEN id END) IGNORE NULLS OVER (ORDER BY id) FROM t \
+             ORDER BY id DESC LIMIT 1",
+            "40,4",
+        ),
+        (
+            "SELECT id, lead(m) OVER (ORDER BY id DESC) \
+             FROM (SELECT id, max(id) OVER (ORDER BY id) AS m FROM t) \
+             ORDER BY id LIMIT 1 OFFSET 1",
+            "2,1",
+        ),
+    ] {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("query plans")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let bytes = physical_plan_to_bytes(plan).expect("plan serializes");
+        let plan = physical_plan_from_bytes(&bytes, &ctx.task_ctx()).expect("plan deserializes");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("query runs");
+        assert_eq!(render(&batches), Ok(owned(&[expected])), "{sql}");
     }
 }
