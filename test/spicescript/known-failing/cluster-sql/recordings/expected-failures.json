@@ -1,4 +1,15 @@
 {
+  "cluster-executor-reload-before-rediscovery": [
+    {
+      "run": "cluster-executor-reload-before-rediscovery",
+      "who": "default",
+      "key": "stop-background: {\"allow\":[\"no ready executor serves \\\\d+ of its \\\\d+ partitions; retry the query\"],\"id\":\"counter\",\"known\":[\"invariant broken: (n|ids) = \"]}",
+      "kind": "other",
+      "signature": "<n> of <m> iterations failed with the known failure; first: invariant broken: ids = below expected Some(\"100\")",
+      "pattern": "<n> of <m> iterations failed with the known failure; first: invariant broken: (n|ids) = (below|above) expected Some\\(\"100\"\\)",
+      "group": "cluster-sql"
+    }
+  ],
   "cluster-ice-ddl": [
     {
       "run": "cluster-ice-ddl",
