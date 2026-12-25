@@ -3951,6 +3951,179 @@ mod tests {
         }
     }
 
+    /// The commit the log's head names, read from storage: an oracle that
+    /// shares nothing with the state's own stamp.
+    async fn head_commit(store: &Arc<dyn ObjectStore>, prefix: &Path) -> u64 {
+        Reader::open(Arc::clone(store), prefix.clone())
+            .await
+            .expect("open the log from storage")
+            .0
+            .state()
+            .head
+            .commit
+    }
+
+    /// The state a writer serves carries the commit of the last record it
+    /// holds, and each table's retired set the commit that last changed it: a
+    /// commit that retires nothing leaves that commit where it is. The reads
+    /// that release cached files return it with the retired keys, and a replay
+    /// of the log rebuilds both.
+    #[tokio::test]
+    async fn the_served_state_carries_its_commit_and_when_its_retired_set_changed() {
+        use crate::catalog::MetadataCatalog;
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let created = head_commit(&store, &prefix).await;
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, created, "the table's creation is served");
+        assert_eq!(served.retired_changed_at(&table), created);
+
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![1]))])
+            .await
+            .expect("a commit that retires nothing");
+        let positioned = head_commit(&store, &prefix).await;
+        assert_eq!(positioned, created + 1, "premise: one commit");
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, positioned);
+        assert_eq!(
+            served.retired_changed_at(&table),
+            created,
+            "a commit that retires nothing leaves when the retired set changed"
+        );
+
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        let output = [compaction_output(&table, "m")];
+        domain
+            .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+            .await
+            .expect("compact in place");
+        let compacted = head_commit(&store, &prefix).await;
+        assert_eq!(compacted, positioned + 1, "premise: one commit");
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, compacted);
+        assert_eq!(served.retired_changed_at(&table), compacted);
+
+        domain
+            .commit_actions(vec![super::super::position(KEY, "", Some(vec![2]))])
+            .await
+            .expect("a later commit that retires nothing");
+        let later = head_commit(&store, &prefix).await;
+        assert_eq!(later, compacted + 1, "premise: one commit");
+        let served = domain.read().await.expect("the writer's state");
+        assert_eq!(served.commit, later);
+        let retired = (inputs.to_vec(), compacted);
+        assert_eq!(
+            domain.retired_files_at(&table).await.expect("read"),
+            Some(retired.clone()),
+            "the retired keys come with the commit that retired them, not the head's"
+        );
+        assert_eq!(
+            domain.retired_files_to_release(&table).await.expect("read"),
+            Some(retired)
+        );
+        assert_eq!(
+            MetadataCatalog::retired_files(&domain, &table)
+                .await
+                .expect("read"),
+            Some(inputs.to_vec())
+        );
+
+        let replayed = replayed_from(&store).await;
+        assert_eq!(replayed.commit, later, "a replay holds every record");
+        assert_eq!(
+            replayed.retired_changed.get(&table),
+            Some(&compacted),
+            "a replay finds the commit that last changed the retired set"
+        );
+    }
+
+    /// A replica that follows several commits in one poll serves the commit of
+    /// the last, though its revision moves by one, and the commit at which a
+    /// table's retired set last changed among them.
+    #[tokio::test]
+    async fn a_replica_serves_the_commit_of_the_last_entry_it_followed() {
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        use object_store_occ::headlog::{HeadLog, Outcome, Writer};
+        use prost::Message;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let config = NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        };
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config.log)
+            .await
+            .expect("create the writer's log");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, 1)
+            .await
+            .expect("open the writer's log");
+        let replica = Domain::open_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            config,
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the replica");
+        let mut commit_one = async |actions: Vec<Action>| {
+            let commit = writer.state().head.commit + 1;
+            let record = super::Record {
+                committed_unix_ms: 1_000,
+                actions,
+            };
+            let attempt = writer
+                .prepare_group(vec![record.encode_to_vec().into()])
+                .await
+                .expect("prepare the record");
+            assert_eq!(
+                writer.commit(&attempt).await.expect("publish the record"),
+                Outcome::Accepted { commit }
+            );
+            commit
+        };
+        let table = "t";
+        let created = commit_one(vec![Action::new(Kind::CreateTable(proto::CreateTable {
+            table_id: table.into(),
+            name: "t".into(),
+            path: "data".into(),
+            current_snapshot_id: "s0".into(),
+            ..proto::CreateTable::default()
+        }))])
+        .await;
+        let retired_at = commit_one(vec![crate::metastore::actions::retire_files(
+            table,
+            &["data/gone.vortex".to_string()],
+        )])
+        .await;
+        let mut last = 0;
+        for value in 0..3_u8 {
+            last = commit_one(vec![super::super::position(KEY, "", Some(vec![value]))]).await;
+        }
+        assert_eq!(last, created + 4, "premise: five commits");
+        assert_eq!(head_commit(&store, &prefix).await, last);
+
+        let mut inner = replica.inner.take().await;
+        let followed = inner
+            .follow(0)
+            .await
+            .expect("follow every commit in one poll");
+        assert_eq!(
+            followed.revision, 1,
+            "premise: one poll moves the revision once"
+        );
+        assert_eq!(
+            inner.readers_state().commit,
+            last,
+            "the replica serves the commit of the last entry it followed"
+        );
+        assert_eq!(inner.readers_state().retired_changed_at(table), retired_at);
+    }
+
     fn leased_config(identity: &'static str) -> NativeCatalogConfig {
         NativeCatalogConfig {
             access: Access::Leased(LeaseSettings {
@@ -5181,6 +5354,35 @@ mod tests {
         assert_eq!(
             replica.sidecar_value(KEY).await.expect("read writer state"),
             Some(LATEST_VALUE.to_vec())
+        );
+    }
+
+    /// A replica that takes over after another writer committed serves the
+    /// commit that writer's head names, and a takeover that commits nothing
+    /// moves no stamp.
+    #[tokio::test]
+    async fn a_takeover_serves_the_commit_of_the_head_it_took_over() {
+        let instances = replica_ready_to_take_over().await;
+        let replica = &instances.replica;
+        let before = replica.read().await.expect("the replica's state");
+        let (store, prefix) = (Arc::clone(&before.store), before.prefix.clone());
+        let replica_commit = before.commit;
+        drop(before);
+        let head = head_commit(&store, &prefix).await;
+        assert!(
+            replica_commit < head,
+            "premise: the writer committed after the replica's state"
+        );
+
+        take_over(replica).await;
+        assert_eq!(
+            replica.sidecar_value(KEY).await.expect("read writer state"),
+            Some(LATEST_VALUE.to_vec()),
+            "premise: the takeover finished"
+        );
+        assert_eq!(
+            replica.read().await.expect("the writer's state").commit,
+            head_commit(&store, &prefix).await
         );
     }
 
