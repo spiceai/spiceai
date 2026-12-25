@@ -618,7 +618,7 @@ path (`parquet/src/util/push_buffers.rs` and its callers), in the page decoder
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
 | `ParquetObjectReader::new_with_meta` — take `ObjectMeta` so the file size is known up front. The deprecated `new` goes through it with a size of 0, where upstream leaves the size unknown, so its caller has to add `with_file_size` | A caller that has the file's metadata but does not pass its size falls back to suffix range requests, which Azure Blob Storage does not support | build (constructor) | `crates/data-connector-api/src/listing/connector.rs::a_versioned_parquet_read_pins_every_request_to_one_object_version`, which builds the reader with it and refuses any suffix range. `crates/runtime/tests/abfs/mod.rs::test_azure_parquet_reading_with_object_meta` reads through DataFusion's reader, so it does not exercise this patch |
-| `with_object_versioning_type` — attach `if_match`/`version` to every metadata, byte-range and suffix fetch; a `Version` pin with no version id falls back to `If-Match` on the listed ETag; `set_object_version` applies a `HEAD` version id to later page reads. The ETag fallback and `set_object_version` came with [spiceai/arrow-rs#24](https://github.com/spiceai/arrow-rs/pull/24), and upstream has neither | The reader stops pinning the object version. A file replaced between the metadata read and the data reads is read as a mixture of both — the footer of one file, the pages of another. Losing the ETag fallback is quieter still: unversioned buckets never carry a version id, so the pin becomes a no-op | build (API) + silent (behaviour) | `crates/data-connector-api/src/listing/connector.rs::a_versioned_parquet_read_pins_every_request_to_one_object_version`, `…::a_versioned_parquet_read_pins_by_etag_when_the_listing_has_no_version_id` |
+| `with_object_versioning_type` — attach `if_match`/`version` to every metadata, byte-range and suffix fetch; a `Version` pin with no version id falls back to `If-Match` on the listed ETag; `set_object_version` applies a `HEAD` version id to later page reads. The ETag fallback and `set_object_version` came with [spiceai/arrow-rs#24](https://github.com/spiceai/arrow-rs/pull/24), and upstream has neither | The reader stops pinning the object version. A file replaced between the metadata read and the data reads is read as a mixture of both — the footer of one file, the pages of another. Losing the ETag fallback is quieter still: unversioned buckets never carry a version id, so the pin becomes a no-op | build (API) + silent (behaviour) | `crates/data-connector-api/src/listing/connector.rs::a_versioned_parquet_read_pins_every_request_to_one_object_version`, `…::a_versioned_parquet_read_pins_by_etag_when_the_listing_has_no_version_id`; the pin on a suffix fetch and `set_object_version` are **GAP** — see [Open gaps](#open-gaps) |
 | `get_byte_ranges` override — coalesce ranges through `get_opts` rather than `ObjectStore::get_ranges` | With upstream's override instead, version pinning is dropped for the data reads specifically (the metadata read keeps it). With no override, the reads stay pinned but range coalescing is lost, so a scan issues one request per column chunk | silent | as above for the pinning; **GAP** for the coalescing, which neither test counts |
 | `ParquetObjectReader::get_metadata` applies the column-index and offset-index policies of the read options one at a time (commit `0bb8862b4`); upstream replaces both as soon as either is set | A read whose options ask for one index, on a reader told to preload the other, no longer loads the other, so it can skip fewer pages. The rows are the same. No Spice path sets the two apart today: Delta Kernel, the one user of this reader, sets neither | silent (perf) | **GAP** |
 | `decode_page` rejects a page whose header declares more than `max(64 MiB, 1000 × its compressed bytes)` uncompressed, before it allocates ([spiceai/arrow-rs#31](https://github.com/spiceai/arrow-rs/pull/31), apache/arrow-rs#10734) | The reader allocates whatever size a page header declares, up to ~2 GiB per page. A Parquet file of a few KiB whose pages each declare hundreds of MiB makes every scan of it allocate that much per page, and concurrent scans of it can exhaust the runtime's memory | silent (memory) | `crates/data-connector-api/src/listing/connector.rs::tests::a_page_declaring_more_than_its_compressed_bytes_can_back_is_an_error` |
@@ -845,7 +845,7 @@ the casts of lists, structs and intervals, the fallback provider and the public 
 | A filter above a `DISTINCT ON` stays local, and a rewritten `DISTINCT ON` gets its schema rebuilt (federation PR #95) | The filter runs before the duplicates are removed, so another row of a group can be kept, or the query fails on a column of the old schema | silent (wrong rows); query failure | `test/spicescript/distinct-on-scopes.yaml`, whose `federated` variant also checks that the filter is planned locally |
 | A correlated reference in a subquery moves to the remote name with its table and stays bound to the query block it names (federation PRs #39, #81 and #95) | A correlated subquery over a dataset whose name differs from its remote table fails at the source, or binds to another table of the same name | silent (query failure or wrong rows) | **GAP** — `test/spicescript/unparse-projected-exists.yaml` runs correlated subqueries, over tables whose name is the same at the source |
 | Columns, aliases, aggregates, limits and join keys move to the remote table's name, and the plan's schemas are recalculated (federation, `8ba03bd` to `76edd15`) | A federated query over a dataset named differently from its remote table names a relation the source does not have, and fails | silent (query failure) | **GAP** — many federated tests pass through it and none names it |
-| `UNNEST` columns move to the remote name with their table (federation PRs #21 and #28) | A federated `UNNEST` over a dataset named differently from its remote table fails at the source | silent (query failure) | **GAP** — nothing here runs an `UNNEST` in a federated query |
+| `UNNEST` columns move to the remote name with their table (federation PRs #21 and #28) | A federated `UNNEST` over a dataset named differently from its remote table fails at the source | silent (query failure) | **GAP** — nothing here runs an `UNNEST` in a federated query over a dataset named differently from its remote table |
 | A remote table name can have more than three parts, and a table source is built from any federation provider and any type that turns into such a name (`RemoteTableRef`; federation PR #35, `43d8095`) | A Flight dataset at a path such as `a.b.c.d` cannot name its remote table | build | compile-guarded by `crates/data_components/src/flight.rs` and `crates/data_components/src/flight/substrait.rs` |
 | AST rules composed from a list, `AstAnalyzer` (federation, `cdc9e17`) | MySQL loses its rewrite of window functions, and the ClickHouse connector, which forwards the list, stops compiling | build | compile-guarded by `crates/data-connectors/connector-clickhouse/src/federation.rs` |
 | The executor says whether it applies a filter pushed to a federated scan, `SQLFilterPushDown` (federation PR #79) | The API goes, and a scan could take a filter it ignores. Nothing here accepts one yet | build | compile-guarded by `crates/data-connectors/connector-clickhouse/src/federation.rs` |
@@ -874,20 +874,20 @@ the casts of lists, structs and intervals, the fallback provider and the public 
 | The MySQL session time zone can be set (table-providers PR #387) | `mysql_time_zone` is ignored, and timestamps are read in UTC | silent (wrong data) | `crates/runtime/tests/mysql/mod.rs::mysql_timezone_test` |
 | A MySQL zero date reads as NULL or as an error, by option (`with_zero_date_behavior`; table-providers PR #633) | A table with a `0000-00-00` date fails to read | build; silent (query failure) | `crates/runtime/tests/mysql/mod.rs::mysql_zero_date_test` |
 | MySQL values move out of the row instead of being copied when rows become Arrow (table-providers PR #94) | Every text and binary value is copied once more | silent (perf) | **GAP** |
-| An unsigned MySQL integer column reads into the unsigned Arrow type (table-providers PR #30, `451a637`) | It reads as signed, so a value above the signed maximum fails the query | silent (query failure, wrong type) | `test/spicescript/mysql-unsigned-negation.yaml`, which expects `UInt64` for a `BIGINT UNSIGNED` column and reads its largest value; tagged `long`, so it runs after merge. The narrower types have no check |
+| An unsigned MySQL integer column reads into the unsigned Arrow type (table-providers PR #30, `451a637`) | It reads as signed, so a value above the signed maximum fails the query | silent (query failure, wrong type) | `test/spicescript/mysql-unsigned-negation.yaml`, which expects `UInt64` for a `BIGINT UNSIGNED` column and reads 2^63, above the signed maximum; tagged `long`, so it runs after merge. The narrower types have no check |
 | MySQL result columns keep the order the query returns them in (table-providers PR #632, a revert of upstream's reordering) | Some federated MySQL queries fail ([#10557](https://github.com/spiceai/spiceai/pull/10557)) | silent (query failure) | **GAP** |
 | A MySQL column type with no Arrow form is an error, not a panic (table-providers PR #29, `12321c0`) | A table with a `GEOMETRY` or `VECTOR` column panics a worker instead of failing to load with a message | silent (panic) | **GAP** |
 | `pg_sslrootcert` can hold the certificate text (table-providers PR #634) | A dataset configured with the certificate itself fails to connect, because the text is read as a path | silent (connection failure) | **GAP** |
 | The PostgreSQL pool keeps a minimum of idle connections when asked (table-providers PR #451) | `pg_connection_pool_min_idle` is ignored | silent (perf) | **GAP** |
 | A PostgreSQL `name` column reads as text (table-providers PR #441) | A dataset over a system view, or a table with such a column, fails to load | silent (load failure) | **GAP** |
 | Redshift tables, external tables and datashares have schemas, and their `SUPER`, nested and array-of-struct columns are read (table-providers PRs #409 and #18, `a62a11a`, `2d0b4cc`) | A Redshift dataset or catalog table fails to load | silent (load failure) | **GAP** — needs a Redshift cluster |
-| PostgreSQL partitioned and foreign tables take their schema from the catalog (table-providers PR #587, `8cd9b11`) | A foreign table is described by reading one row: an empty one gets no columns, and a `NUMERIC` gets the wrong precision | silent (wrong schema, load failure) | `crates/runtime/tests/postgres/catalog.rs::test_materialized_view_and_foreign_table_discovered` for foreign tables; the partitioned half has no check of its own |
+| PostgreSQL partitioned and foreign tables take their schema from the catalog (table-providers PR #587, `8cd9b11`) | A foreign table is described by reading one row: an empty one gets no columns, and a `NUMERIC` gets the wrong precision | silent (wrong schema, load failure) | `crates/runtime/tests/postgres/catalog.rs::test_materialized_view_and_foreign_table_discovered` for foreign tables; the partitioned half is **GAP** — see [Open gaps](#open-gaps) |
 | A PostgreSQL error shows the server's own message (table-providers, `b14722c`) | The user sees `db error` and not why | silent (error text) | **GAP** |
-| The PostgreSQL pool finds out once whether the server is PostgreSQL or Redshift, from `pg_catalog.version()` (table-providers, `5d3afab` to `e408d07`) | A `version()` function in the source's own schema decides instead, and every table of the catalog fails to resolve | silent (load failure) | `crates/runtime/tests/postgres/catalog.rs::test_catalog_discovery_ignores_a_shadowed_version_function` |
-| The schemas of named PostgreSQL tables are read in one query, `get_schemas_in`, and a provider is built from a known schema (table-providers, `0c4cbbd` to `59539bd`) | A catalog sends several queries for each of its tables at load and refresh | build; silent (perf) | compile-guarded by `crates/data_components/src/postgres/provider.rs`; `crates/runtime/tests/postgres/catalog.rs::test_bulk_schema_resolution_honors_unsupported_type_action` |
+| The PostgreSQL pool finds out once whether the server is PostgreSQL or Redshift, from `pg_catalog.version()` (table-providers, `5d3afab` to `e408d07`) | A `version()` function in the source's own schema decides instead, and every table of the catalog fails to resolve | silent (load failure) | `crates/runtime/tests/postgres/catalog.rs::test_catalog_discovery_ignores_a_shadowed_version_function`; that the server is asked only once is **GAP** — see [Open gaps](#open-gaps) |
+| The schemas of named PostgreSQL tables are read in one query, `get_schemas_in`, and a provider is built from a known schema (table-providers, `0c4cbbd` to `59539bd`) | A catalog sends several queries for each of its tables at load and refresh | build; silent (perf) | compile-guarded by `crates/data_components/src/postgres/provider.rs`; `crates/runtime/tests/postgres/catalog.rs::test_bulk_schema_resolution_honors_unsupported_type_action`; that the schemas take one query is **GAP** — see [Open gaps](#open-gaps) |
 | A PostgreSQL `NUMERIC` value with more decimals than its column is rounded (table-providers, `5fd82a5`) | A pushed-down `AVG` or division over a `NUMERIC` column fails | silent (query failure) | `crates/runtime/tests/postgres/numeric_scale.rs::test_postgres_avg_rounds_to_declared_scale_instead_of_erroring` |
 | A PostgreSQL `NUMERIC` with no declared scale gets a fixed one, not the first row's (table-providers PR #53), and a `NUMERIC` result column is read into the type the plan expects (table-providers PR #74) | Values that need more decimals than the first row lose them, and a pushed-down `avg` or `sum` over a `bigint` column fails on 19-digit results | silent (wrong data); query failure | **GAP** |
-| The schema of a MongoDB collection merges the declared fields into those of the sampled documents, and an empty collection with none declared is an error that is tried again (table-providers, `4771490`, `16c57a7`) | A declared field that no sampled document has is missing, a declared type is ignored, and an empty collection loads with no columns and keeps none | silent (wrong schema) | `crates/runtime/tests/mongo/schema_registration.rs::no_accel_empty_collection_then_docs_added`, `::no_accel_declared_schema_collection_with_documents_uses_merged_schema` |
+| The schema of a MongoDB collection merges the declared fields into those of the sampled documents, and an empty collection with none declared is an error that is tried again (table-providers, `4771490`, `16c57a7`) | A declared field that no sampled document has is missing, a declared type is ignored, and an empty collection loads with no columns and keeps none | silent (wrong schema) | `crates/runtime/tests/mongo/schema_registration.rs::no_accel_empty_collection_then_docs_added`, `::no_accel_declared_schema_collection_with_documents_uses_merged_schema`; a declared field or type that differs from the sampled documents is **GAP** — see [Open gaps](#open-gaps) |
 
 ## arrow-adbc
 
@@ -1304,7 +1304,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**162 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**167 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1372,7 +1372,11 @@ They are not equal in consequence; this is the order to close them in.
 7. `arrow-rs` `Decimal` → `Float32` cast rounding from the exact digits (spiceai/arrow-rs#26) — a
    decimal read back as a 32-bit float is off in the low digits. The `Float64` cast is guarded by
    `decimal_to_float_cast_is_correctly_rounded`; `Float32` has its own code, and a guard needs the
-   same test with a value that rounds twice on the way to `Float32`.
+   same test with a value that rounds twice on the way to `Float32`. The object version pin of
+   `ParquetObjectReader` is guarded in part: a suffix fetch that loses it, or `set_object_version`
+   that stops applying, would let a caller read a replaced file as a mixture of both versions; neither
+   this workspace nor DataFusion uses either today. A guard needs a versioned read through a reader given
+   no file size, and one that sets the version and then reads pages.
 8. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
    a large JSON-format result comes back truncated, or a result comes back in the wrong order.
    Neither needs a Snowflake account: `SnowflakeApiBuilder::with_client` takes a client with
@@ -1387,7 +1391,7 @@ They are not equal in consequence; this is the order to close them in.
     compile-guarded, the refusal is not. `test/spicescript/postgres-dml.yaml` uses no quote and no
     such date, so the first two need an `UPDATE` and a `DELETE` with each there, and the third a
     unit test on the PostgreSQL writer with no target.
-10. `datafusion-table-providers` and `datafusion-federation` reads, five rows:
+10. `datafusion-table-providers` and `datafusion-federation` reads, six rows:
     - a PostgreSQL `NUMERIC` with no declared scale gets a fixed one (table-providers PRs #53 and
       #74): values that need more decimals than the first row's lose them, and a pushed-down `avg`
       or `sum` over a `bigint` column fails on 19-digit results. A guard needs a column whose first
@@ -1405,6 +1409,9 @@ They are not equal in consequence; this is the order to close them in.
     - PostgreSQL columns take the nullability the source declares (table-providers PR #490): a
       `NOT NULL` column is reported as nullable. MySQL is guarded by `mysql_zero_date_test`; a guard
       for PostgreSQL needs a schema check on a `NOT NULL` column.
+    - a MongoDB collection's declared fields are merged into the sampled ones: a declared field that no
+      sampled document has is missing, or a declared type is ignored. A guard needs a collection with
+      documents, and a declared schema that adds a field and changes the type of another.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
@@ -1576,7 +1583,7 @@ They are not equal in consequence; this is the order to close them in.
     source table names a relation the source does not have. A guard needs a pushed-SQL check with a filter
     above a subquery alias, and a federated script whose dataset names differ from the source's, with an
     `UNNEST` in it.
-25. `datafusion-table-providers` connections, schemas and generated SQL, ten rows:
+25. `datafusion-table-providers` connections, schemas and generated SQL, eleven rows:
     - an ADBC schema fetch leaves a query's own `WITH` at the top level (PR #71): BigQuery rejects a
       recursive CTE. Its case in `test/scripts/bigquery_pushdown.py` runs in no workflow; a guard needs
       a driver that uses the query-based schema fallback, today only a real BigQuery.
@@ -1596,6 +1603,9 @@ They are not equal in consequence; this is the order to close them in.
       column in an existing test.
     - Redshift tables, external tables and datashares have schemas (PRs #409 and #18): the dataset or
       catalog table fails to load. A guard needs a Redshift cluster.
+    - PostgreSQL partitioned tables take their schema from the catalog: an empty one gets no columns, and a
+      `NUMERIC` can get the wrong precision. A guard needs an empty partitioned table with a `NUMERIC(10, 2)`
+      column in the catalog test, and a check of its columns.
     - blocking driver calls run off the async runtime (PRs #450 and #22): while an ADBC or ODBC source
       connects or answers, other work waits, health checks included. Asserting that is a timing test.
 
@@ -1707,7 +1717,7 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-36. Thirteen rows not to leave to those suites: a test here could see the loss without timing anything,
+36. Fifteen rows not to leave to those suites: a test here could see the loss without timing anything,
     in a plan, an estimate or a count:
     - `arrow-rs`, two rows: `get_byte_ranges` coalescing, without which a scan issues one request per
       column chunk, needs the requests counted in the recording store of the version-pinning tests; the
@@ -1731,8 +1741,9 @@ without becoming a flaky timing test:
       (fork PR #28) needs a distributed plan without the extra stage; the Parquet `metadata_size_hint`
       restored on an executor (fork PR #29) needs the footer requests counted; and an executor that backs
       off while its scheduler is down (fork PR #6) needs its polls counted.
-    - `datafusion-table-providers`, one row: `pg_connection_pool_min_idle` (PR #451) needs the idle
-      connections counted in `pg_stat_activity`.
+    - `datafusion-table-providers`, three rows: `pg_connection_pool_min_idle` (PR #451) needs the idle
+      connections counted in `pg_stat_activity`; asking a PostgreSQL server what it is only once, and reading
+      the schemas of named tables in one query, need the statements counted in the server's log.
 
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
