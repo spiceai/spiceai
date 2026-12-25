@@ -489,7 +489,13 @@ impl DatasetStorage {
     /// datasets outside the location (S3 Express).
     #[must_use]
     pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
-        self.in_location && !self.recorded_authority.starts_with("file:")
+        self.in_location && self.is_remote()
+    }
+
+    /// Whether the dataset's files are read over a network.
+    #[must_use]
+    pub(crate) fn is_remote(&self) -> bool {
+        !self.recorded_authority.starts_with("file:")
     }
 
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which

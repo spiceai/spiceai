@@ -22,10 +22,10 @@ limitations under the License.
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, Int64Array};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cayenne::metadata::{
@@ -34,12 +34,14 @@ use cayenne::metadata::{
 use cayenne::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use cayenne::optimizer_rules::CayenneFileAggregateCacheRewriter;
 use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::TableProvider;
-use datafusion::prelude::{SessionContext, col, lit};
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
 };
@@ -48,8 +50,9 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions,
 };
 use object_store_sim::Op;
 use object_store_sim::fault::{Fault, FaultStore};
@@ -70,7 +73,14 @@ struct CountingStore {
     forbidden_hits: AtomicUsize,
     /// COPY and RENAME requests, of any key.
     copies: AtomicUsize,
+    /// A GET of this object waits until this many of its bytes are asked for at
+    /// once, for [`HELD_GET`] at most.
+    held: parking_lot::RwLock<(String, u64)>,
+    held_bytes: AtomicU64,
+    most_held_bytes: AtomicU64,
 }
+
+const HELD_GET: Duration = Duration::from_secs(2);
 
 impl CountingStore {
     fn new() -> Self {
@@ -82,7 +92,39 @@ impl CountingStore {
             forbidden: parking_lot::RwLock::new(String::new()),
             forbidden_hits: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
+            held: parking_lot::RwLock::new((String::new(), 0)),
+            held_bytes: AtomicU64::new(0),
+            most_held_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Holds each ranged GET of `key` from now on until `bytes` of it are asked
+    /// for at once, except those too small to read rows.
+    fn hold(&self, key: &str, bytes: u64) {
+        *self.held.write() = (key.to_string(), bytes);
+        self.most_held_bytes.store(0, Ordering::SeqCst);
+    }
+
+    /// The most bytes of the held object asked for at once.
+    fn most_held_bytes(&self) -> u64 {
+        self.most_held_bytes.load(Ordering::SeqCst)
+    }
+
+    async fn wait_if_held(&self, location: &Path, bytes: u64) {
+        let wanted = {
+            let held = self.held.read();
+            if held.0 != location.as_ref() || bytes < 1 << 18 {
+                return;
+            }
+            held.1
+        };
+        let in_flight = self.held_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.most_held_bytes.fetch_max(in_flight, Ordering::SeqCst);
+        let deadline = Instant::now() + HELD_GET;
+        while self.most_held_bytes() < wanted && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.held_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
     /// Count every request under `prefix` from now on.
@@ -175,6 +217,9 @@ impl ObjectStore for CountingStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.note(Some(location));
+        if let Some(GetRange::Bounded(range)) = &options.range {
+            self.wait_if_held(location, range.end - range.start).await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -184,6 +229,8 @@ impl ObjectStore for CountingStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.note(Some(location));
+        let bytes = ranges.iter().map(|range| range.end - range.start).sum();
+        self.wait_if_held(location, bytes).await;
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -7073,4 +7120,171 @@ async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     table.quiesce().await;
+}
+
+/// A repeated aggregate over more files than the scan has partitions takes all
+/// but the newest file from the per-file aggregate cache. It reads that one
+/// file several ranges at a time, not one range after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
+    a_new_file_is_read_several_ranges_at_a_time(1, false).await;
+}
+
+/// With as many new files as the scan has partitions, each file's share of the
+/// decoding is one range at a time. A filtered aggregate still has several ranges
+/// of each in flight, because it waits for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_many_files_an_aggregate_reads_has_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, false).await;
+}
+
+/// Files at the edge of a filter's range are not cached: the ordinary scan reads
+/// them, with several ranges of each in flight too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_at_the_edge_of_a_range_have_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, true).await;
+}
+
+/// Runs a cached aggregate again after `new_files` more files are written. With
+/// `edge`, its filter keeps every `id` of a new file but the last.
+async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool) {
+    const CACHED_FILES: i64 = 12;
+    /// Text that does not compress. The file stores it in ranges of 1 MiB, and a
+    /// scan split of 8,192 rows lies in at most two of them.
+    const BODY_BYTES: usize = 128;
+    const NEW_ROWS: i64 = 32_768;
+    /// 2.5 MiB, more than the two ranges of one split.
+    const MORE_THAN_ONE_SPLIT: u64 = 5 << 19;
+
+    let (setup, catalog, _, _) = create("other").await;
+    let datasets = catalog_datasets_prefix(&setup.data_prefix);
+    let data_prefix = format!("{datasets}/{}/data", new_dataset_folder("logs"));
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(8))
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            // Not through `setup.faults`, which serves one GET at a time.
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&setup.counting) as Arc<dyn ObjectStore>,
+            },
+        )
+        .create(CreateTableOptions {
+            table_name: "logs".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_trigger_files: 1_000_000,
+                compaction_trigger_protected_snapshots: 1_000_000,
+                compaction_trigger_snapshot_age_ms: 0,
+                compaction_background_interval_ms: 0,
+                write_concurrency: Some(1),
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create the table"),
+    );
+    ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut body = || {
+        let mut text = String::with_capacity(BODY_BYTES);
+        while text.len() < BODY_BYTES {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            text.push(char::from(
+                b' ' + u8::try_from(random % 95).expect("below 95"),
+            ));
+        }
+        text
+    };
+    let bound = if edge {
+        1_000_000 + NEW_ROWS - 1
+    } else {
+        i64::MAX
+    };
+    let edge_filter = if edge {
+        format!(" AND id < {bound}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(id), 0) FROM logs WHERE body LIKE '%a7%'{edge_filter}"
+    );
+    let mut expected = (0, 0);
+    let mut write = async |ids: Range<i64>| {
+        // A row past the filter's bound matches its text, so only the bound keeps it out.
+        let bodies: Vec<String> = ids
+            .clone()
+            .map(|id| if id < bound { body() } else { "a7".to_string() })
+            .collect();
+        for (id, body) in ids.clone().zip(&bodies) {
+            if body.contains("a7") && id < bound {
+                expected = (expected.0 + 1, expected.1 + id);
+            }
+        }
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(StringArray::from(bodies)),
+            ],
+        )
+        .expect("rows");
+        crate::common::insert_batch(table.as_ref(), rows)
+            .await
+            .expect("insert a file");
+        expected
+    };
+
+    let mut answer = (0, 0);
+    for file in 0..CACHED_FILES {
+        answer = write(file * 100..(file + 1) * 100).await;
+    }
+    // The second run of a shape keeps its files' states whatever their size.
+    for _ in 0..2 {
+        assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    }
+    let before = objects_under(&setup, &data_prefix, ".vortex").await;
+    for _ in 0..new_files {
+        answer = write(1_000_000..1_000_000 + NEW_ROWS).await;
+    }
+    let new: Vec<String> = objects_under(&setup, &data_prefix, ".vortex")
+        .await
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert_eq!(new.len() as u64, new_files, "an insert writes one file");
+
+    setup.counting.hold(&new[0], MORE_THAN_ONE_SPLIT);
+    let counters = table.file_aggregate_cache_counters();
+    assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    let after = table.file_aggregate_cache_counters();
+    assert_eq!(
+        (after.hits - counters.hits, after.fills - counters.fills),
+        (12, if edge { 0 } else { new_files }),
+        "every file but the new ones is answered from the cache"
+    );
+    let most = setup.counting.most_held_bytes();
+    assert!(
+        most >= MORE_THAN_ONE_SPLIT,
+        "the new file was read one split at a time: at most {most} bytes were asked for at once"
+    );
 }

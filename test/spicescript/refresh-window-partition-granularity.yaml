@@ -1,0 +1,139 @@
+name: refresh-window-partition-granularity
+duration: 14s
+description: >
+  A first load and a full refresh with `refresh_data_window` and a
+  `time_partition_column` load every row inside the window, whatever the
+  partition column holds for it. The partition that holds the window's first
+  rows starts before the window does, by a day, a month or a year, so the
+  start of the window is no bound for the partition column: compared with it,
+  rows inside the window never loaded, and an append refresh never brought
+  them back, because they are older than its mark (found with #15542). A NULL
+  partition value was skipped the same way. One bucket for the whole century
+  stands for every bucket that starts before the window, so this script
+  checks the same thing on every date. The bound is the partition value of a
+  row already stored at or before the start of the window, and one variant
+  narrows its window over stored rows to take it. Another gains its window
+  over a stored row whose time text is not a time: the load replaces that
+  row, so it reads its source by the time column alone. PostgreSQL answers
+  each check.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  century: {}
+  century-epoch: { datasets: { events: { time_partition_column: century_epoch, time_partition_format: unix_seconds } } }
+  null-partition: { datasets: { events: { time_partition_column: day_nullable, time_partition_format: date } } }
+  # The century bucket again, loaded by a full refresh.
+  full: { datasets: { events: { acceleration: { refresh_mode: full } } } }
+  # A full refresh over stored rows older than the start of its window: the
+  # first load takes thirty days, then the window narrows to one day.
+  full-narrowed: { datasets: { events: { acceleration: { refresh_mode: full, refresh_data_window: 30d } } } }
+  # The same with the nullable day as the partition column: the narrowed load
+  # takes its bound from row 1 and still reads row 3, whose day is NULL.
+  full-narrowed-null-partition:
+    datasets:
+      events:
+        time_partition_column: day_nullable
+        time_partition_format: date
+        acceleration: { refresh_mode: full, refresh_data_window: 30d }
+  # The window of `retention_period`, on epoch seconds as the time column.
+  retention-epoch:
+    datasets:
+      events:
+        time_column: ts_epoch
+        time_format: unix_seconds
+        acceleration: { refresh_data_window: null, retention_period: 1d, retention_check_enabled: true }
+  # A full refresh that gains its time column and its window on a restart. The
+  # first load has neither, and stores '2020-99-99' as the time text of row 1:
+  # text that sorts as a date and is not one. The source corrects it before the
+  # restart.
+  stale-time-text:
+    datasets:
+      events:
+        time_column: null
+        time_format: null
+        time_partition_column: null
+        time_partition_format: null
+        acceleration: { refresh_mode: full, refresh_data_window: null }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-window-partition-granularity
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      time_partition_column: century_date
+      time_partition_format: date
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_data_window: 1d
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  # Row 1 is ten days old, outside the window of one day; rows 2 and 3 are one
+  # and two hours old, inside it. `day_nullable` is the UTC day, and NULL for
+  # row 3. `ts_epoch` is `ts` in whole seconds. `ts_text` is `ts` as ISO 8601
+  # text, and no date at all for row 1.
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, ts timestamptz NOT NULL, century_date date NOT NULL,
+          century_epoch bigint NOT NULL, day_nullable date, ts_epoch bigint NOT NULL, ts_text text NOT NULL);
+        INSERT INTO events SELECT i, ts, date_trunc('century', ts AT TIME ZONE 'UTC')::date,
+            extract(epoch FROM date_trunc('century', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::bigint,
+            CASE WHEN i = 3 THEN NULL ELSE (ts AT TIME ZONE 'UTC')::date END, floor(extract(epoch FROM ts))::bigint,
+            CASE WHEN i = 1 THEN '2020-99-99' ELSE to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') END
+          FROM (VALUES (1, now() - INTERVAL '10 days'), (2, now() - INTERVAL '2 hours'),
+                       (3, now() - INTERVAL '1 hour')) AS x(i, ts);
+  - start: {}
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
+    except: [full-narrowed, full-narrowed-null-partition, stale-time-text]
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '30 days' ORDER BY id
+    only: [full-narrowed, full-narrowed-null-partition]
+  - restart: { patch: { datasets: { events: { acceleration: { refresh_data_window: 1d } } } } }
+    only: [full-narrowed, full-narrowed-null-partition]
+  - query: SELECT id, ts_text FROM events ORDER BY id
+    only: stale-time-text
+  - source-exec:
+      src: |
+        UPDATE events SET ts_text = to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') WHERE id = 1;
+    only: stale-time-text
+  - restart:
+      patch:
+        datasets:
+          events:
+            time_column: ts_text
+            time_format: ISO8601
+            time_partition_column: century_date
+            time_partition_format: date
+            acceleration: { refresh_data_window: 1d }
+    only: stale-time-text
+  # A refresh with nothing new changes nothing; in `full-narrowed` it drops the
+  # row that is ten days old and keeps the two inside the window.
+  - refresh: events
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id
+  # A row that arrives later, in the same partition as the rows before it.
+  - source-exec:
+      src: |
+        INSERT INTO events SELECT 4, ts, date_trunc('century', ts AT TIME ZONE 'UTC')::date,
+            extract(epoch FROM date_trunc('century', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::bigint, NULL,
+            floor(extract(epoch FROM ts))::bigint, to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+          FROM (VALUES (now())) AS x(ts);
+  - refresh: events
+  - query: SELECT id FROM events ORDER BY id
+    oracle-sql: SELECT id FROM events WHERE ts >= now() - INTERVAL '1 day' ORDER BY id

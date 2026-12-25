@@ -45440,6 +45440,10 @@ impl CayenneTableProvider {
     ) -> Arc<dyn ExecutionPlan> {
         let overlay = self.optimizer_stats_overlay_for_schema(&plan.schema());
         let table_name = self.table_metadata.table_name.as_str();
+        let remote_store = self
+            .dataset_storage
+            .as_ref()
+            .is_some_and(|storage| storage.is_remote());
         if let Some(epoch) = maintained_aggregate_epoch {
             Arc::new(
                 CayenneAccelerationExec::with_guard_and_maintained_aggregates(
@@ -45452,6 +45456,7 @@ impl CayenneTableProvider {
                 .with_table_name(table_name)
                 .with_lookup_index(lookup_index)
                 .with_file_aggregate_cache(file_aggregate_cache)
+                .with_remote_store(remote_store)
                 .with_read_deadline(read_deadline),
             )
         } else {
@@ -45461,6 +45466,7 @@ impl CayenneTableProvider {
                     .with_table_name(table_name)
                     .with_lookup_index(lookup_index)
                     .with_file_aggregate_cache(file_aggregate_cache)
+                    .with_remote_store(remote_store)
                     .with_read_deadline(read_deadline),
             )
         }

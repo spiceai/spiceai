@@ -1,0 +1,49 @@
+name: append-negative-float-epoch
+duration: 6s
+description: >
+  Append refresh with fractional epoch seconds as the time column over rows
+  before 1970: later rows load on both sides of 1970, and a refresh with
+  nothing new adds nothing. Negative epoch values are ordinary pre-1970
+  times, and the same rows load with a timestamp time column
+  (append-time-partition.yaml); refusing a negative stored maximum fails
+  every refresh after the first (regression test for #15542). PostgreSQL
+  answers each check.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  as-written: {}
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: append-negative-float-epoch
+  datasets:
+    - from: postgres:public.old
+      name: old
+      params: ${sources.src.params}
+      time_column: secs
+      time_format: unix_seconds
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE old (id int NOT NULL, secs double precision NOT NULL);
+        INSERT INTO old VALUES (1, -136800.5), (2, -133200.25);
+  - start: {}
+  - query: SELECT * FROM old
+  # Later than the stored maximum: in its own second, before 1970, and after
+  # 1970.
+  - source-exec: { src: "INSERT INTO old VALUES (3, -133200.125), (4, -129600.75), (5, 1.5)" }
+  - refresh: old
+  - query: SELECT * FROM old
+  # A refresh with nothing new adds nothing.
+  - refresh: old
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM old
