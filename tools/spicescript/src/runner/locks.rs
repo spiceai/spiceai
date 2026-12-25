@@ -36,10 +36,11 @@ use crate::spiced::Spiced;
 /// How long after the freeze the lock is asked for: the signal reaches every
 /// thread within it.
 const SETTLE: Duration = Duration::from_millis(3);
-/// The answer has to stay the same this many times, this far apart. A lock
-/// another running process holds for one publication does not.
-const CONFIRMATIONS: usize = 5;
-const CONFIRM_EVERY: Duration = Duration::from_millis(20);
+/// The answer has to stay the same this many times, this far apart. The probe
+/// cannot tell who holds a lock: a paused process holds it for good, while one
+/// that runs lets it go once it has published, well within this.
+const CONFIRMATIONS: usize = 10;
+const CONFIRM_EVERY: Duration = Duration::from_millis(50);
 
 /// Pauses `spiced` while a file matching `pattern` is locked, or with
 /// `locked: false` while none is, and says what it found.
@@ -65,9 +66,9 @@ pub(super) async fn pause_at_lock(
                 return Ok(format!(
                     "paused at attempt {attempts}, {}",
                     if held.is_empty() {
-                        format!("none of {} lock files held", files.len())
+                        format!("none of {} lock files locked", files.len())
                     } else {
-                        format!("holding {}", names(&held))
+                        format!("with {} locked throughout", names(&held))
                     }
                 ));
             }

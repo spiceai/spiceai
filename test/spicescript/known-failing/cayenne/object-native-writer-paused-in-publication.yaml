@@ -47,6 +47,7 @@ spicepod:
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
 
 defaults:
+  single-node: the writer to pause is this instance; in a cluster an executor writes
   run-variants: side-by-side
   compare-variants: false
   expect: { oracle: src }
