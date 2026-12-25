@@ -929,6 +929,22 @@ pub fn runs() -> Vec<Run> {
             failure: "a takeover discards its writer only after its instance followed a later writer or a later state of the log",
         },
         Run {
+            name: "standby-reads-install-recreate-lease",
+            family: "standby",
+            mode: "standby-reads-install-recreate-lease",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-install-recreate-lease-compare-generation",
+            family: "standby",
+            mode: "standby-reads-install-recreate-lease-compare-generation",
+            bound: 0,
+            seed: None,
+            failure: "a takeover discards its writer only after its instance followed a later writer or a later state of the log",
+        },
+        Run {
             name: "standby-reads-response-time",
             family: "standby",
             mode: "standby-reads-response-time",

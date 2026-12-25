@@ -2745,14 +2745,15 @@ impl Inner {
         let current = match (self.serving_replica_head(), &writer.head) {
             (Some(followed), Head::Writer(opened)) => {
                 let opened = &opened.state().head;
-                followed.lease <= opened.lease
-                    && if followed.incarnation == opened.incarnation {
-                        followed.commit <= opened.commit
-                    } else {
-                        // The log was created again. A replica that has not
-                        // read the new one is behind the writer, not past it.
-                        followed.incarnation == from.incarnation
-                    }
+                if followed.incarnation == opened.incarnation {
+                    followed.lease <= opened.lease && followed.commit <= opened.commit
+                } else {
+                    // The log was created again, and its generations and
+                    // commits started over, so neither compares with the
+                    // dropped log's. A replica that has not read the new one
+                    // is behind the writer, not past it.
+                    followed.incarnation == from.incarnation
+                }
             }
             _ => false,
         };

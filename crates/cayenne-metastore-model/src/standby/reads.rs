@@ -71,10 +71,12 @@
 //! numbers them in creation order to state what going back means.
 //!
 //! At the install the code compares the head the replica followed with the head
-//! the writer opened (`ensure_not_overtaken` in the domain): the writer's
-//! generation must be no lower, and in the same incarnation its commit no
-//! lower; in another incarnation, the replica must still be on the one it
-//! followed when the attempt began. The attempt's start and its open are one
+//! the writer opened (`ensure_not_overtaken` in the domain). In the same
+//! incarnation, the writer's generation and commit must be no lower. In another
+//! incarnation neither compares, and the replica must still be on the one it
+//! followed when the attempt began. With `recreate-lease`, the lease is dropped
+//! with the log, as a dataset's own lease is (it lies under the log's prefix),
+//! and its generations start over. The attempt's start and its open are one
 //! step here: with one recreate, a follow between the two leaves the replica on
 //! the incarnation the writer opens, where the incarnation it began on is not
 //! consulted.
@@ -617,18 +619,19 @@ impl Model for Protocol {
                     (opened.incarnation, opened.pos) < (m.local_incarnation, m.local);
                 n.overtaken |= same_log && opened.pos < m.local;
                 // The code's rule (`ensure_not_overtaken`).
-                let behind = if same_log {
-                    m.local <= opened.pos
+                let current = if same_log {
+                    m.seen <= opened.generation && m.local <= opened.pos
                 } else if self.has("any-incarnation") {
                     true
                 } else if self.has("refuse-incarnation") {
                     false
                 } else {
                     // A replica that has not read the log created again is
-                    // behind the writer, not past it.
+                    // behind the writer, not past it, whatever the
+                    // generations of the two logs.
                     m.local_incarnation == opened.from
+                        && (m.seen <= opened.generation || !self.has("compare-generation"))
                 };
-                let current = m.seen <= opened.generation && behind;
                 if current || self.has("install-unchecked") {
                     n.went_back |= behind_followed;
                     n.recreated_install |= !same_log;
@@ -638,7 +641,8 @@ impl Model for Protocol {
                 } else {
                     // Discarding is needed only if the instance followed a
                     // later writer, or a later state of the log.
-                    n.needless_discard |= m.seen <= opened.generation && !behind_followed;
+                    let later_writer = same_log && m.seen > opened.generation;
+                    n.needless_discard |= !later_writer && !behind_followed;
                     n.recreated_discard |= !same_log;
                     Self::step_down(m);
                 }
@@ -660,6 +664,13 @@ impl Model for Protocol {
                     generation: 0,
                     pos: 0,
                 };
+                if self.has("recreate-lease") {
+                    n.lease = Lease {
+                        version: s.lease.version + 1,
+                        written: s.now,
+                        generation: 0,
+                    };
+                }
                 // The dropped log's commits are no longer owed to a query.
                 n.acknowledged = 0;
             }
