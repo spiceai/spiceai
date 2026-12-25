@@ -5100,13 +5100,14 @@ mod tests {
         let (old_log, _) = Reader::open(Arc::clone(&storage), prefix.clone())
             .await
             .expect("read the old log");
-        let cursor = replica
-            .inner
-            .take()
-            .await
-            .serving_replica_head()
-            .expect("the replica serves reads")
-            .commit;
+        let cursor = soon(
+            "the replica is free while the takeover waits",
+            replica.inner.take(),
+        )
+        .await
+        .serving_replica_head()
+        .expect("the replica serves reads")
+        .commit;
         assert_eq!(cursor, followed.commit, "precondition: no read moved it");
         assert!(
             old_log.state().head.floor > cursor,
@@ -5132,12 +5133,13 @@ mod tests {
             Some(AGAIN_VALUE.to_vec()),
             "precondition: the replica served the log created again"
         );
-        let served = replica
-            .inner
-            .take()
-            .await
-            .serving_replica_head()
-            .expect("the replica serves reads");
+        let served = soon(
+            "the replica is free while the takeover waits",
+            replica.inner.take(),
+        )
+        .await
+        .serving_replica_head()
+        .expect("the replica serves reads");
         assert_ne!(
             served.incarnation, followed.incarnation,
             "precondition: the replica moved to another incarnation"

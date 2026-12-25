@@ -1049,7 +1049,10 @@ for every instance. `standby-reads-install*` add a second takeover;
 `standby-reads-install-recreate*` add one drop and creation of the log during a
 takeover, take the attempt's start and its open as one step (with one recreate
 that loses no case), and leave out a writer answering from a log dropped under
-it, which this rule does not change. The writer's local reads rest on its gate clock running on
+it, which this rule does not change. They also leave out a takeover that spans
+two recreations, and a recreated lease that is absent: in the graph it is a
+record that must stay unchanged for D, while the code takes an absent lease at
+once. The writer's local reads rest on its gate clock running on
 while it is paused and at the other instances' rate within the gate's margin:
 `standby-reads-clock-rate` (a rate difference with no margin) and
 `standby-reads-boot-clock-suspend-monotonic` (a process clock that stops during

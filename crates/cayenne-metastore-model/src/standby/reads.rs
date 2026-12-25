@@ -80,6 +80,11 @@
 //! step here: with one recreate, a follow between the two leaves the replica on
 //! the incarnation the writer opens, where the incarnation it began on is not
 //! consulted.
+//!
+//! The recreate graphs leave out two things the code allows. The log is
+//! recreated once, so no graph covers a takeover that spans two. And a
+//! recreated lease starts as a record that must stay unchanged for D before an
+//! instance takes it, while the code takes an absent lease at once.
 use stateright::{Model, Property};
 
 /// Lease duration.
