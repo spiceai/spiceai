@@ -14,14 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The `otlp` connector: `from: otlp:logs`, `from: otlp:metrics` and `from: otlp:traces`.
+//! The `otlp` connector: `from: otlp:logs`, `from: otlp:metrics`, `from: otlp:traces` and
+//! `from: otlp:profiles`.
 //!
 //! Like `sink`, it has no source: every row arrives by an OpenTelemetry export to Spice and is
 //! stored by the dataset's Cayenne acceleration. A dataset advertises its signal's store schema
 //! (or the columns its `columns:` keeps) from the moment it loads, so it is queryable before
 //! its first export. The receivers that write to it are [`crate::opentelemetry`],
-//! [`crate::opentelemetry_logs`] and [`crate::opentelemetry_traces`]; which datasets they
-//! write to is [`crate::otlp_datasets`].
+//! [`crate::opentelemetry_logs`], [`crate::opentelemetry_traces`] and
+//! [`crate::opentelemetry_profiles`]; which datasets they write to is
+//! [`crate::otlp_datasets`].
 //!
 //! It lives beside `sink`, whose [`SinkConnector`] it builds, rather than in a connector crate:
 //! the store schemas and the receivers are the runtime's.
@@ -188,7 +190,7 @@ mod tests {
     fn a_from_that_names_no_signal_fails_naming_the_signals() {
         assert_eq!(
             connector_for(&spec("otlp:spans", Some(cayenne()), &[])).err(),
-            Some("`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
+            Some("`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp".to_string())
         );
     }
 

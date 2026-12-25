@@ -1962,6 +1962,8 @@ impl<'a> AppendMutationWriter<'a> {
                 )
                 .await?
             {
+                #[cfg(test)]
+                self.table.run_test_post_inline_commit_hook().await;
                 let stats_acc = pending_stats.finish(buffer.batches()).await?;
 
                 // Net live-row delta: inlined inserts minus rows superseded by
