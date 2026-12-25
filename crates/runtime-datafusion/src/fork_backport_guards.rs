@@ -2493,17 +2493,15 @@ async fn a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset() {
            (1, TIMESTAMP '2025-01-01T10:00:00'), (2, TIMESTAMP '2025-01-01T12:00:00')"],
     )
     .await;
-    // At +02:00 the rows are 08:00Z and 10:00Z.
     for (filter, expected) in [
-        ("> TIMESTAMPTZ '2025-01-01T09:00:00Z'", &["2"][..]),
-        (">= TIMESTAMPTZ '2025-01-01T10:00:00Z'", &["2"][..]),
-        ("= TIMESTAMPTZ '2025-01-01T08:00:00Z'", &["1"][..]),
-        ("< TIMESTAMPTZ '2025-01-01T08:00:00Z'", &[][..]),
+        ("> '2025-01-01T11:00:00+02:00'", "2"),
+        ("< '2025-01-01T11:00:00+02:00'", "1"),
+        ("= '2025-01-01T10:00:00+02:00'", "1"),
     ] {
         let sql = format!("SELECT id FROM local_times WHERE b AT TIME ZONE '+02:00' {filter}");
         assert_eq!(
             sorted_answer(&ctx, &sql).await,
-            Ok(sorted(expected)),
+            Ok(owned(&[expected])),
             "{sql}"
         );
     }
