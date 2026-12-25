@@ -262,7 +262,7 @@ row here. Its behaviour is covered where the code lives, by
 ## datafusion
 
 Upstream [apache/datafusion](https://github.com/apache/datafusion), branch
-`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 36 commits on the
+`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 40 commits on the
 upstream tag `56.1.0-rc1`, with the content of the working branch in spiceai/datafusion#357. The
 audit of what happened to each patch in the move is a comment on #357.
 
@@ -484,11 +484,13 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Unparser: a `CASE` whose operand or `ELSE` cannot be written as SQL is an error (`546f1b3e5`, #15538) | The operand or the `ELSE` is left out without an error, so `CASE x WHEN 1 …` reaches the source as `CASE WHEN 1 …` and a missing `ELSE` gives NULL | silent (wrong data) | `crates/data_components/src/federation.rs::tests::a_case_with_an_operand_or_else_that_has_no_sql_form_is_refused` |
 | Unparser: an `EXISTS`-style join whose inner side computes a volatile value is refused (`dd3ff4475`, `5bed62aae`, fork PR #271), and an aggregate, window or higher-order function counts as volatile when its signature says so (`Expr::is_volatile_node` in `expr/src/expr.rs`; `184497ab5`) | The source can run the inner side again for every outer row, so `c < ANY (SELECT random() FROM t)` compares each row with other values | silent (wrong data) | `test/spicescript/unparse-projected-exists.yaml`, steps with `random()`; `crates/data_components/src/federation.rs::tests::an_exists_over_a_volatile_function_that_is_not_scalar_is_refused` for the other kinds of function |
 | BigQuery dialect: `date_part` of `doy`, `week` and `quarter` renders as `EXTRACT` with `DAYOFYEAR`, `ISOWEEK` and `QUARTER` (`bigquery_date_part_to_sql` in `unparser/dialect.rs`; `d5ba18b80`, spiceai/datafusion#219) | The call reaches BigQuery as `date_part(…)`, which it does not have. BigQuery's own `WEEK` starts on Sunday, so the plain name would give another week number with no error | silent (query failure) | `crates/runtime-datafusion/src/dialect/bigquery.rs::tests::the_wrapper_forwards_every_bigquery_specific_rendering` for `week`; `doy` and `quarter` are **GAP** — see [Open gaps](#open-gaps) |
+| The filter that an `ORDER BY … LIMIT` passes to a scan is rewritten to the scan's columns starting from the whole sort keys, so a sort key that contains another one is still recognized (`DynamicFilterPhysicalExpr::remap_children` in `physical-expr/src/expressions/dynamic_filters/mod.rs`; `2f5c379dba`, backport of apache/datafusion#27118) | For sort keys such as `CASE WHEN b … END, b`, or `g, n + g`, the scan compares other columns: it drops rows of the answer, or the query fails with `Invalid comparison operation` | silent (wrong data / query failure) | **GAP** — no guard here yet; in the fork, `dynamic_filter_pushdown_config.slt` |
+| An `=` between the inputs of a join on `IS NOT DISTINCT FROM` stays a filter of that join and does not become one of its keys (`extract_equijoin_predicate.rs` in `optimizer`; `81505874ac`, backport of apache/datafusion#27222) | A join has one NULL rule for all its keys, so the `=` matches NULL with NULL and the join returns extra rows | silent (wrong data) | **GAP** — no guard here yet; `crates/runtime-datafusion/src/fork_backport_guards.rs::join_reordering_keeps_every_predicate_and_its_null_rule` passes without the patch; in the fork, `join_is_not_distinct_from.slt` and `is_not_distinct_join_ignores_eq_filter` |
 
 ## arrow-rs
 
 Upstream [apache/arrow-rs](https://github.com/apache/arrow-rs), branch
-`sgrebnov/spiceai-60-patches` (upstream `60.2.0` merged into the previous `spiceai-59.3.2` line by [spiceai/arrow-rs#42](https://github.com/spiceai/arrow-rs/pull/42)). Every row
+`spiceai-60` (upstream `60.2.0` merged into the previous `spiceai-59.3.2` line by [spiceai/arrow-rs#42](https://github.com/spiceai/arrow-rs/pull/42)). Every row
 below was re-confirmed present at the pinned revision. Upstream deprecates
 `ParquetObjectReader` in 59 (apache/arrow-rs#10354); the Spice patches to it
 merged cleanly and are kept. Since DataFusion 55, Spice's own Parquet scans read
@@ -990,7 +992,7 @@ Upstream [SeaQL/sea-query](https://github.com/SeaQL/sea-query).
 ## snowflake-rs
 
 Upstream [andrusha/snowflake-rs](https://github.com/andrusha/snowflake-rs), branch
-`sgrebnov/spiceai-60-patches`: the previous line (`spiceai-59`, an arrow 59 version bump and a lint fix) plus an
+`spiceai-60`: the previous line (`spiceai-59`, an arrow 59 version bump and a lint fix) plus an
 arrow 60 version bump, which touches only the manifests, so every row below is carried unchanged.
 
 No test here would fail for the rows below marked **GAP**. `snowflake-api` builds its URL as
@@ -1263,7 +1265,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**172 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**174 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1317,6 +1319,11 @@ They are not equal in consequence; this is the order to close them in.
    codec in `crates/runtime/src/cluster/datafusion/codec/`. The fifteenth is the marked NULL an async
    function gets for a skipped parameter (#371): `crates/runtime-decide/tests/decisions.rs` checks it, so
    adding that target to `NEXTEST_FILTER` closes it.
+   Two more fixes taken from upstream ahead of a release are covered by the fork's tests only: an
+   `ORDER BY … LIMIT` where one sort key contains another (apache/datafusion#27118), and an `=` beside
+   `IS NOT DISTINCT FROM` in one join (apache/datafusion#27222). A guard for the first sorts a
+   Parquet table with one row in each row group; one for the second joins on two columns, with NULLs
+   in the column compared with `=`.
 7. `datafusion-federation` returning a row for `WHERE FALSE` (federation PR #98), and
    `datafusion-table-providers` time zones on PostgreSQL (table-providers PRs #139, #145, #147, #148
    and #151), three rows. The first needs a federated query with `WHERE FALSE`; the others need a
