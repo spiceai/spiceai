@@ -309,7 +309,13 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
             }
             // Rows of a partition value no provider lists are read once, by the first
             // provider that filters, so none is lost to a discovery that lags the rows.
-            if self.partition_provider.reads_unlisted_partitions(scan)
+            // A provider that is the only one reads the rows of every listed partition
+            // and of every unlisted one: the whole table, so it reads with no partition
+            // filter rather than one that every row passes.
+            let reads_unlisted = self.partition_provider.reads_unlisted_partitions(scan);
+            if reads_unlisted && let [(_, only)] = legs.as_mut_slice() {
+                only.clear();
+            } else if reads_unlisted
                 && let Some((_, first)) = legs.iter_mut().find(|(_, exprs)| !exprs.is_empty())
             {
                 let listed: Vec<&PartitionValue> =
@@ -1171,6 +1177,100 @@ mod tests {
         |        | 1 |
         +--------+---+
         ");
+    }
+
+    /// A source that holds every row and is the only source reads the whole table with no
+    /// partition filter: every row, including rows of regions it does not list.
+    #[tokio::test]
+    async fn an_only_source_reading_unlisted_partitions_reads_unfiltered() {
+        use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+        use datafusion::datasource::MemTable;
+
+        #[derive(Debug)]
+        struct OnlySource(Arc<dyn TableProvider>);
+
+        impl TablePartitionProvider for OnlySource {
+            fn get_partitions(
+                &self,
+                _scan: &TableScan,
+                _schema: &SchemaRef,
+            ) -> Result<PartitionProviders> {
+                Ok(vec![(
+                    Arc::clone(&self.0),
+                    vec![
+                        HashMap::from([("region".to_string(), Some("'east'".to_string()))]),
+                        HashMap::from([("region".to_string(), None)]),
+                    ],
+                )])
+            }
+
+            fn should_partition(&self, _tbl: &TableScan) -> bool {
+                true
+            }
+
+            fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
+                true
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("east"),
+                    Some("west"),
+                    None,
+                    Some("north"),
+                ])),
+            ],
+        )
+        .expect("batch");
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]]).expect("mem table"));
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::clone(&table))
+            .expect("register");
+        ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
+            Arc::new(OnlySource(table)),
+            &ctx,
+        )));
+
+        let df = ctx
+            .sql("SELECT id, region FROM t ORDER BY id")
+            .await
+            .expect("plan");
+        let plan = df
+            .clone()
+            .into_optimized_plan()
+            .expect("optimize")
+            .display_indent()
+            .to_string();
+        assert!(
+            !plan.contains("Filter"),
+            "the only source should read with no partition filter:\n{plan}"
+        );
+        let rows = df.collect().await.expect("execute");
+        assert_eq!(
+            datafusion::arrow::util::pretty::pretty_format_batches(&rows)
+                .expect("format")
+                .to_string(),
+            [
+                "+----+--------+",
+                "| id | region |",
+                "+----+--------+",
+                "| 1  | east   |",
+                "| 2  | west   |",
+                "| 3  |        |",
+                "| 4  | north  |",
+                "+----+--------+",
+            ]
+            .join("\n")
+        );
     }
 
     /// One partition expression: the rows of no listed value, a NULL included unless a
