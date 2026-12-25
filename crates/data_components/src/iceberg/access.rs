@@ -34,7 +34,7 @@ const MAX_REASON_CHARS: usize = 200;
 /// A service that refused the credentials Spice sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessRefusal {
-    /// The REST catalog, or the OAuth2 token endpoint in front of it.
+    /// The REST catalog, or the `OAuth2` token endpoint in front of it.
     Catalog {
         status: u16,
         /// What the service said, when its answer held a readable message.
@@ -69,8 +69,7 @@ impl fmt::Display for AccessRefusal {
             Self::Catalog { status, reason } => {
                 let reason = reason
                     .as_deref()
-                    .map(|reason| format!(": {}", reason.trim_end_matches('.')))
-                    .unwrap_or_default();
+                    .map_or_default(|reason| format!(": {}", reason.trim_end_matches('.')));
                 if *status == 403 {
                     write!(
                         f,
@@ -88,10 +87,7 @@ impl fmt::Display for AccessRefusal {
                 )
             }
             Self::ObjectStore { service, code } => {
-                let code = code
-                    .as_deref()
-                    .map(|code| format!(" ({code})"))
-                    .unwrap_or_default();
+                let code = code.as_deref().map_or_default(|code| format!(" ({code})"));
                 let parameters = match service {
                     StorageService::S3 => {
                         "`iceberg_s3_access_key_id` and `iceberg_s3_secret_access_key`, or the IAM role,"
