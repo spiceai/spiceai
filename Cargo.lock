@@ -493,6 +493,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "percent-encoding",
  "serde",
+ "serde_json",
  "snafu",
  "spicepod",
  "tempfile",
@@ -26432,6 +26433,7 @@ dependencies = [
  "llms",
  "model-capabilities",
  "rand 0.10.4",
+ "serde_json",
  "spicepod",
  "tokio",
  "tracing",
