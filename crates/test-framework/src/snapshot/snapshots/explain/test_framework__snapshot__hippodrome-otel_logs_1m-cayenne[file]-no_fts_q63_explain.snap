@@ -15,12 +15,12 @@ description: "Query: q63"
 |               |   ProjectionExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as minute, count(Int64(1))@1 as cnt]                                                                |
 |               |     SortExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 ASC NULLS LAST], preserve_partitioning=[true]                                                           |
 |               |       AggregateExec: mode=FinalPartitioned, gby=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as date_trunc(Utf8("minute"),otel_logs.Timestamp)], aggr=[count(Int64(1))] |
-|               |         RepartitionExec: partitioning=Hash([date_trunc(Utf8("minute"),otel_logs.Timestamp)@0], 10), input_partitions=10                                                      |
+|               |         RepartitionExec: partitioning=Hash([date_trunc(Utf8("minute"),otel_logs.Timestamp)@0], 32), input_partitions=32                                                      |
 |               |           AggregateExec: mode=Partial, gby=[date_trunc(minute, Timestamp@0) as date_trunc(Utf8("minute"),otel_logs.Timestamp)], aggr=[count(Int64(1))]                       |
 |               |             FilterExec: text_match(Body@1, "failed to place order"), projection=[Timestamp@0]                                                                                |
 |               |               SchemaCastScanExec                                                                                                                                             |
 |               |                 CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>                                                                                            |
 |               |                   BytesProcessedExec                                                                                                                                         |
-|               |                     DataSourceExec: file_groups={10 groups: [<redacted>]}, projection=[Timestamp, Body], file_type=vortex                                                    |
+|               |                     DataSourceExec: file_groups={32 groups: [<redacted>]}, projection=[Timestamp, Body], file_type=vortex                                                    |
 |               |                                                                                                                                                                              |
 +---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

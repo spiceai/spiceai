@@ -51,6 +51,8 @@ pub struct RequestDefaults {
     public_name: String,
     defaults: Vec<(String, serde_json::Value)>,
     tool_offer: ToolOffer,
+    /// Under `runtime.zero_data_retention: enabled`, every request asks the provider not to store it.
+    store_off: bool,
 }
 
 /// Sets a field of a [`CreateChatCompletionRequest`] to the model's default for it when
@@ -63,6 +65,19 @@ macro_rules! set_default_w_warning {
     };
 }
 
+/// The warning for a model default that is not a valid value for its `field`, which `requests`
+/// then go without.
+pub(super) fn invalid_default(
+    field: &str,
+    value: &serde_json::Value,
+    model: &str,
+    requests: &str,
+) -> String {
+    format!(
+        "Model '{model}' has an invalid default for `{field}`, so its {requests} are sent without it. Cause: {value} is not a valid value. Correct or remove the default. See: https://spiceai.org/docs/features/large-language-models/parameter_overrides"
+    )
+}
+
 /// `value` as the model's default for `field`, or `None`, with a warning, when it is not
 /// a valid value for that field.
 fn parse_default<T: serde::de::DeserializeOwned>(
@@ -73,9 +88,7 @@ fn parse_default<T: serde::de::DeserializeOwned>(
     if let Ok(parsed) = T::deserialize(value) {
         Some(parsed)
     } else {
-        tracing::warn!(
-            "Failed to parse `{field}` model parameter override for model='{model}'. Ensure {value:?} is of the correct format."
-        );
+        tracing::warn!("{}", invalid_default(field, value, model, "requests"));
         None
     }
 }
@@ -93,6 +106,7 @@ impl RequestDefaults {
             public_name: public_name.to_string(),
             defaults,
             tool_offer,
+            store_off: false,
         };
 
         // Check the defaults at startup: `with_model_defaults` warns about each malformed one.
@@ -109,7 +123,15 @@ impl RequestDefaults {
             public_name: self.public_name.clone(),
             defaults: self.defaults.clone(),
             tool_offer,
+            store_off: self.store_off,
         }
+    }
+
+    /// Every request sends `store: false`, whatever the request or the defaults say.
+    #[must_use]
+    pub fn with_store_off(mut self) -> Self {
+        self.store_off = true;
+        self
     }
 
     /// Whether the provider gets tools with `req`, and so can take a tool choice for it.
@@ -216,6 +238,9 @@ impl RequestDefaults {
                 }
             }
         }
+        if self.store_off {
+            req.store = Some(false);
+        }
         req
     }
 }
@@ -312,6 +337,37 @@ mod call_dependent_defaults {
             "type": "function",
             "function": {"name": "sql", "parameters": {"type": "object"}}
         }])
+    }
+
+    /// Under zero retention every request asks the provider not to store it: one that asks for
+    /// storage, one that says nothing, and one through the tool loop (`over`).
+    #[test]
+    fn store_off_sends_store_false_on_every_request() {
+        let store_off = wrapper().with_store_off();
+        for asked in [Some(true), None, Some(false)] {
+            let mut req = request(&serde_json::Value::Null);
+            req.store = asked;
+            assert_eq!(
+                store_off.with_model_defaults(req.clone()).store,
+                Some(false),
+                "{asked:?}"
+            );
+            assert_eq!(
+                store_off
+                    .over(Arc::new(NoModel), ToolOffer::WithRuntimeTools)
+                    .with_model_defaults(req)
+                    .store,
+                Some(false),
+                "{asked:?} through the tool loop"
+            );
+        }
+        assert_eq!(
+            wrapper()
+                .with_model_defaults(request(&serde_json::Value::Null))
+                .store,
+            None,
+            "standard retention leaves store to the request"
+        );
     }
 
     /// A `stream` default would turn a non-streaming call into one `chat_request`
@@ -456,5 +512,18 @@ mod call_dependent_defaults {
 
         let prepared = wrapper.with_model_defaults(request(&serde_json::Value::Null));
         assert_eq!(prepared.max_completion_tokens, Some(4096));
+    }
+
+    #[test]
+    fn an_invalid_default_names_the_model_the_parameter_and_the_fix() {
+        assert_eq!(
+            super::invalid_default(
+                "reasoning_effort",
+                &serde_json::json!("extreme"),
+                "m",
+                "requests"
+            ),
+            "Model 'm' has an invalid default for `reasoning_effort`, so its requests are sent without it. Cause: \"extreme\" is not a valid value. Correct or remove the default. See: https://spiceai.org/docs/features/large-language-models/parameter_overrides"
+        );
     }
 }

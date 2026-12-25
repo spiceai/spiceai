@@ -110,13 +110,15 @@ impl Runtime {
 
             if let Err(err) = Arc::clone(&self).register_catalog(catalog, connector).await {
                 tracing::error!("{err}");
+                // Reported on every attempt, retried or not: a source that is down is the
+                // failure an operator most needs `catalog_load_state` to show, and the
+                // `Ready` below clears it once a retry succeeds.
+                self.status.update_catalog(
+                    &catalog.name,
+                    status::ComponentStatus::error_with_message(err.to_string()),
+                );
+                metrics::catalogs::LOAD_ERROR.add(1, &[]);
                 if is_permanent_catalog_failure(&err) {
-                    let catalog_name = &catalog.name;
-                    self.status.update_catalog(
-                        catalog_name,
-                        status::ComponentStatus::error_with_message(err.to_string()),
-                    );
-                    metrics::catalogs::LOAD_ERROR.add(1, &[]);
                     return Err(RetryError::permanent(err));
                 }
                 return Err(RetryError::transient(err));

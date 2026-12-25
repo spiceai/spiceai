@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::Int64Array;
+use cayenne::lookup_index::IndexPersistence;
 use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
 use cayenne::metastore::object_native::{
     Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog,
@@ -1315,7 +1316,7 @@ async fn file_removing_delete_fenced_by_a_takeover(
     let mut reopens = a.native.reopen_watch(TABLE).expect("reopen requests");
     let head = a.native.dataset_log(TABLE).expect("a log").join("head");
     a.requests
-        .arm(Op::Cas, move |path: &Path| path == &head, Fault::Hold);
+        .arm(Op::Cas, move |path: &Path| path == &head, Fault::Stall);
     let ctx = a.ctx.clone();
     let delete = tokio::spawn(async move {
         ctx.sql(&format!("DELETE FROM {TABLE} WHERE id <= 15"))
@@ -4640,7 +4641,7 @@ async fn a_replica_skips_a_merged_run_whose_files_it_already_indexes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_writer_reopen_rejects_a_merged_run_overlapping_its_inputs() {
     use key_index::tiered::RunBuilder;
-    let (a, objects, table, table_id) = indexed_instance().await;
+    let (a, objects, _table, table_id) = indexed_instance().await;
     a.insert(1, 100).await.expect("write the first file");
     let (_, stored) = wait_for_runs(&a, &objects, &table_id, "persist first run", |r, _| {
         r.len() == 1
@@ -4708,34 +4709,42 @@ async fn a_writer_reopen_rejects_a_merged_run_overlapping_its_inputs() {
     let second = make_run(&[(&second_file, 101)], b'8'..b'g');
     assert_ne!(first.file_name(), run_file_name(&first_run));
     let expected_runs = vec![first.file_name(), second.file_name()];
-    {
-        let _hold = table.persist_lookup_index_for_snapshot().await;
-        for record in &registered {
-            let (key, name) = record.split_once('/').expect("registered run key");
-            a.catalog
-                .remove_index_run(&table_id, key, name)
-                .await
-                .expect("replace the fixture registry");
-        }
-        for run in [first, merged, second] {
-            let name = run.file_name();
-            let bytes = run.to_bytes();
-            let size = bytes.len() as u64;
-            objects
-                .put(&Path::from(format!("{directory}/{name}")), bytes.into())
-                .await
-                .expect("write the run fixture");
-            a.catalog
-                .register_index_run(&cayenne::metadata::IndexRunRecord {
-                    table_id: table_id.clone(),
-                    index_key: key.to_string(),
-                    run_name: name,
-                    row_count: run.len() as u64,
-                    size_bytes: size,
-                })
-                .await
-                .expect("register the run fixture");
-        }
+    // An index sync of the first table unregisters every run that table does not hold,
+    // so also the runs registered below. An open without index persistence ends them.
+    // Its orphan sweep retires a run file that it lists before the run is registered.
+    let unpersisted = a
+        .builder(&a.data_url)
+        .with_secondary_indexes(vec![vec!["v".to_string()]])
+        .with_index_persistence(IndexPersistence::Disabled)
+        .open(TABLE)
+        .await
+        .expect("end the first table's index syncs");
+    unpersisted.wait_for_orphan_sweep().await;
+    for record in &registered {
+        let (key, name) = record.split_once('/').expect("registered run key");
+        a.catalog
+            .remove_index_run(&table_id, key, name)
+            .await
+            .expect("replace the fixture registry");
+    }
+    for run in [first, merged, second] {
+        let name = run.file_name();
+        let bytes = run.to_bytes();
+        let size = bytes.len() as u64;
+        objects
+            .put(&Path::from(format!("{directory}/{name}")), bytes.into())
+            .await
+            .expect("write the run fixture");
+        a.catalog
+            .register_index_run(&cayenne::metadata::IndexRunRecord {
+                table_id: table_id.clone(),
+                index_key: key.to_string(),
+                run_name: name,
+                row_count: run.len() as u64,
+                size_bytes: size,
+            })
+            .await
+            .expect("register the run fixture");
     }
     let reopened = a
         .builder(&a.data_url)
@@ -5053,6 +5062,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 min_sequence: 1,
                 max_sequence: 1,
                 digest: None,
+                e_tag: None,
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,

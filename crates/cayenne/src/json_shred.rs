@@ -52,6 +52,7 @@ limitations under the License.
 
 mod adapter;
 mod dictionary;
+mod in_memory;
 mod rewrite;
 mod stored;
 mod value;
@@ -61,8 +62,7 @@ use std::sync::{Arc, LazyLock};
 
 use arrow::array::builder::{NullBufferBuilder, make_view};
 use arrow::array::{
-    Array, ArrayRef, AsArray, ByteView, RecordBatch, RecordBatchOptions, StringViewArray,
-    StringViewBuilder,
+    Array, ArrayRef, AsArray, ByteView, RecordBatch, StringViewArray, StringViewBuilder,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -84,6 +84,7 @@ use jiter::{Jiter, Peek};
 
 pub(crate) use adapter::{JsonKeyExprAdapterFactory, StoredReads};
 pub(crate) use dictionary::{dictionary_columns, returned_as_dictionary, stores_dictionary};
+pub(crate) use in_memory::{JsonKeyRows, JsonKeyRowsSource, KeptJsonKeys, reads_memory};
 pub use rewrite::{CayenneJsonKeyRewrite, JsonKeyScanResolver, JsonKeyScanTable};
 #[doc(hidden)]
 pub use stored::StoredJsonKeys;
@@ -691,17 +692,58 @@ impl JsonKeyColumn {
         Ok(answer)
     }
 
+    /// Whether `other` holds the same values as this column, perhaps in another
+    /// type (a dictionary of them).
+    fn same_values(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.source_name == other.source_name
+            && self.key == other.key
+            && self.answer == other.answer
+            && self.table_column == other.table_column
+    }
+
+    /// The column of `rows`, which hold every table column, this column's
+    /// values are read from.
+    fn source_in<'r>(&self, rows: &'r RecordBatch) -> Result<&'r ArrayRef> {
+        let matches = rows
+            .schema_ref()
+            .fields()
+            .get(self.source)
+            .is_some_and(|field| field.name() == &self.source_name);
+        let Some(column) = rows.columns().get(self.source).filter(|_| matches) else {
+            return exec_err!(
+                "Cannot read key '{}' of JSON column '{}': the in-memory rows have no such column at index {}",
+                self.key,
+                self.source_name,
+                self.source
+            );
+        };
+        Ok(column)
+    }
+
     /// This column for the rows of `json`, a JSON column's documents (for a table
     /// column's dictionary, the table column's values).
     fn values(&self, json: &dyn Array) -> Result<ArrayRef> {
         if self.table_column {
             return Ok(arrow::compute::cast(json, self.field.data_type())?);
         }
-        let text = top_level_values(json, &self.key)?;
+        self.values_from_text(&top_level_values(json, &self.key)?)
+    }
+
+    /// The column of the text this answer column's function reads, its key's;
+    /// `None` for a column that is not an answer.
+    fn key_text(&self) -> Option<Self> {
+        self.answer?;
+        Self::new(self.source, &self.source_name, &self.key)
+    }
+
+    /// This column for rows whose key has the values `text`: `text` itself, or
+    /// the answers of the function over it.
+    fn values_from_text(&self, text: &ArrayRef) -> Result<ArrayRef> {
         let Some(answer) = self.answer else {
-            return Ok(text);
+            return Ok(Arc::clone(text));
         };
-        let answers = answer.evaluate(&text)?;
+        let answers = answer.evaluate(text)?;
         if answers.data_type() == self.field.data_type() {
             return Ok(answers);
         }
@@ -854,39 +896,6 @@ pub(crate) fn file_projection_with_json_keys(
             .cloned(),
     );
     Ok(ProjectionExprs::new(exprs))
-}
-
-/// `projected` (the columns a scan selected from `source`) followed by `keys`,
-/// computed from `source`, the same rows with every table column.
-pub(crate) fn with_json_key_columns(
-    source: &RecordBatch,
-    projected: &RecordBatch,
-    keys: &[JsonKeyColumn],
-    schema: &SchemaRef,
-) -> Result<RecordBatch> {
-    let rows = projected.num_rows();
-    let mut columns = projected.columns().to_vec();
-    for key in keys {
-        let source_matches = source
-            .schema_ref()
-            .fields()
-            .get(key.source)
-            .is_some_and(|field| field.name() == &key.source_name);
-        let Some(json) = source.columns().get(key.source).filter(|_| source_matches) else {
-            return exec_err!(
-                "Cannot read key '{}' of JSON column '{}': the in-memory rows have no such column at index {}",
-                key.key,
-                key.source_name,
-                key.source
-            );
-        };
-        columns.push(key.values(json.as_ref())?);
-    }
-    Ok(RecordBatch::try_new_with_options(
-        Arc::clone(schema),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(rows)),
-    )?)
 }
 
 /// Whether `key` can be extracted with [`top_level_value`]: a key that parses as

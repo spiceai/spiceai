@@ -14,16 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use datafusion::{
-    catalog::TableProvider, error::DataFusionError, logical_expr::dml::InsertOp,
-    physical_plan::RecordBatchStream,
-};
-use multi::MultiSink;
+use datafusion::{error::DataFusionError, logical_expr::dml::InsertOp};
+pub(crate) use multi::MultiSink as AccelerationSink;
 use runtime_table_partition::provider::PartitionTableProvider;
 use spice_table::{Index, WriteWindow};
-use std::{pin::Pin, sync::Arc};
+use std::sync::Arc;
 use table::TableSink;
-use util::RetryError;
 
 use super::synchronized_table::SynchronizedTable;
 
@@ -49,111 +45,43 @@ impl RefreshWrite {
         &self,
         state: &datafusion::execution::SessionState,
     ) -> datafusion::execution::SessionState {
-        let state = self.shared_state(state);
-        let state = match &self.superseded {
-            Some(rows) => util::session_state::with_superseded_rows(&state, Arc::clone(rows)),
-            None => state,
+        let mut state = match &self.superseded {
+            Some(rows) => util::session_state::with_superseded_rows(state, Arc::clone(rows)),
+            None => state.clone(),
         };
-        match &self.row_versions {
-            Some(versions) => util::session_state::with_row_versions(&state, Arc::clone(versions)),
-            None => state,
-        }
-    }
-
-    /// `state` carrying what this write asks of every table it runs against,
-    /// synchronized ones included: the row counts and versions are the
-    /// dataset's own table's.
-    pub(crate) fn shared_state(
-        &self,
-        state: &datafusion::execution::SessionState,
-    ) -> datafusion::execution::SessionState {
-        let mut state = state.clone();
         if self.as_one_write {
             state
                 .config_mut()
                 .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
         }
-        state
+        match &self.row_versions {
+            Some(versions) => util::session_state::with_row_versions(&state, Arc::clone(versions)),
+            None => state,
+        }
     }
 }
 
-#[derive(Debug)]
-pub enum AccelerationSink {
-    Table(TableSink),
-    Multi(MultiSink),
-}
-
-impl AccelerationSink {
-    pub fn new(table_provider: Arc<dyn TableProvider>, dataset_name: String) -> Self {
-        Self::Table(TableSink::new(table_provider, dataset_name))
-    }
-
-    pub fn with_sink_indexes(self, indexes: Vec<Arc<dyn Index + Send + Sync>>) -> Self {
-        match self {
-            AccelerationSink::Table(sink) => {
-                AccelerationSink::Table(sink.with_sink_indexes(indexes))
-            }
-            AccelerationSink::Multi(sink) => {
-                AccelerationSink::Multi(sink.with_sink_indexes(indexes))
+/// Marks `error` as raised after the write became visible. Retrying an overwrite
+/// replaces the same rows; retrying an append could store them twice, so it is refused.
+fn after_commit(
+    error: util::RetryError<super::Error>,
+    op: InsertOp,
+) -> util::RetryError<super::Error> {
+    let wrap = |source| match source {
+        committed @ super::Error::RefreshFailedAfterCommit { .. } => committed,
+        source => super::Error::RefreshFailedAfterCommit {
+            source: Box::new(source),
+        },
+    };
+    match error {
+        util::RetryError::Transient { err, retry_after } if op == InsertOp::Overwrite => {
+            util::RetryError::Transient {
+                err: wrap(err),
+                retry_after,
             }
         }
-    }
-
-    /// Declares the acceleration engine's own type rewrites, so a type the engine
-    /// imposes at table creation is not reported as a stale acceleration schema.
-    ///
-    /// Only [`TableSink`] runs that check; [`MultiSink`] does not, so the rules have
-    /// nowhere to apply there.
-    pub fn with_engine_type_rewrites(
-        self,
-        rules: arrow_tools::type_rewrite::TypeRewriteRules,
-    ) -> Self {
-        match self {
-            AccelerationSink::Table(sink) => {
-                AccelerationSink::Table(sink.with_engine_type_rewrites(rules))
-            }
-            other @ AccelerationSink::Multi(_) => other,
-        }
-    }
-
-    // Adds a table provider to the AccelerationSink, converting a TableSink to a MultiSink if necessary
-    pub fn add_synchronized_table(&mut self, synchronized_table: SynchronizedTable) {
-        match self {
-            AccelerationSink::Table(table_sink) => {
-                let table_provider = Arc::clone(&table_sink.table_provider);
-                let sink_indexes = std::mem::take(&mut table_sink.sink_indexes);
-                let multi_sink = MultiSink::new(table_provider, vec![synchronized_table])
-                    .with_sink_indexes(sink_indexes);
-                *self = AccelerationSink::Multi(multi_sink);
-            }
-            AccelerationSink::Multi(sink) => sink.add_synchronized_table(synchronized_table),
-        }
-    }
-
-    pub fn synchronized_tables(&self) -> Vec<&SynchronizedTable> {
-        match self {
-            AccelerationSink::Table(_) => vec![],
-            AccelerationSink::Multi(sink) => sink.synchronized_tables().iter().collect(),
-        }
-    }
-
-    /// Write `record_batch_stream` to the acceleration, carrying `write` to the
-    /// dataset's own table.
-    pub async fn insert_into(
-        &self,
-        record_batch_stream: Pin<Box<dyn RecordBatchStream + Send>>,
-        overwrite: InsertOp,
-        write: &RefreshWrite,
-    ) -> Result<(), RetryError<crate::accelerated::Error>> {
-        match self {
-            AccelerationSink::Table(sink) => {
-                sink.insert_into(record_batch_stream, overwrite, write)
-                    .await
-            }
-            AccelerationSink::Multi(sink) => {
-                sink.insert_into(record_batch_stream, overwrite, write)
-                    .await
-            }
+        util::RetryError::Permanent(err) | util::RetryError::Transient { err, .. } => {
+            util::RetryError::permanent(wrap(err))
         }
     }
 }
@@ -332,7 +260,7 @@ mod tests {
     /// An [`Index`] whose finalize outcome and fatality are configurable, recording how
     /// many times it was finalized.
     #[derive(Debug)]
-    struct FinalizeIndex {
+    pub(super) struct FinalizeIndex {
         name: &'static str,
         fails: bool,
         fatal: bool,
@@ -340,7 +268,7 @@ mod tests {
     }
 
     impl FinalizeIndex {
-        fn new(name: &'static str, fails: bool, fatal: bool) -> Arc<Self> {
+        pub(super) fn new(name: &'static str, fails: bool, fatal: bool) -> Arc<Self> {
             Arc::new(Self {
                 name,
                 fails,

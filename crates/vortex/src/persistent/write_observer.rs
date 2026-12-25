@@ -52,6 +52,7 @@ pub trait VortexWriteObserver: Debug + Send + Sync + 'static {
     /// `digest` is the XXH3-128 digest of the file's `size` bytes
     /// (`hash_index::hash_key_128` of them), hashed as the writer handed them
     /// to the store, or `None` when the writer cannot vouch for it.
+    /// The store's `ETag` identifies the published bytes without a separate lookup.
     fn file_written(
         &self,
         file_path: &Path,
@@ -59,6 +60,7 @@ pub trait VortexWriteObserver: Debug + Send + Sync + 'static {
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
         digest: Option<u128>,
+        e_tag: Option<&str>,
     );
 
     /// `file_path` is encoded and staged with `footer`, before the write publishes its

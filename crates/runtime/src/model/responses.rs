@@ -40,8 +40,6 @@ use tokio::sync::RwLock;
 
 pub type LLMResponsesModelStore = HashMap<String, Arc<dyn Responses>>;
 
-const DEFAULT_SPICE_TOOL_RECURSION_LIMIT: usize = 10;
-
 static OPENAI_RESPONSES_DEFAULT_PARAM_KEYS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["prompt_cache_key", "prompt_cache_retention"]));
 
@@ -75,18 +73,7 @@ pub async fn try_to_responses_model(
             )
         });
 
-    let spice_recursion_limit: Option<usize> = extract_secret!(params, "tool_recursion_limit")
-        .map(|x| {
-            x.parse().map_err(|e| LlmError::FailedToLoadModel {
-                source: format!(
-                    "Invalid value specified for `params.recursion_depth`: {x}. Error: {e}"
-                )
-                .into(),
-            })
-        })
-        .transpose()?
-        // Prevent infinite recursion in case of circular tool calls.
-        .or(Some(DEFAULT_SPICE_TOOL_RECURSION_LIMIT));
+    let recursion_limit = super::chat::tool_recursion_limit(params)?;
 
     let spice_tool_opt: Option<SpiceToolsOptions> = extract_secret!(params, "tools")
         .or(extract_secret!(params, "spice_tools"))
@@ -113,7 +100,7 @@ pub async fn try_to_responses_model(
                     model,
                     openai_responses_tools.unwrap_or_default(),
                     tools,
-                    spice_recursion_limit,
+                    Some(recursion_limit),
                 )
                 .with_context_window(context_window),
             )

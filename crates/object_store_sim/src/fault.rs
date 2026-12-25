@@ -26,6 +26,13 @@
 //! precondition; a put the store refused keeps its own answer. Every other
 //! operation treats it as `DropResponse`.
 //!
+//! `Stall` is `Hold`, and until the held put is delivered every other put of the
+//! same bytes to the same path that no rule matches is held too: a writer that
+//! resends a write the store has not answered gets no answer to its copies
+//! either. Answering a held put whose caller stopped waiting fails the copies
+//! still held, as the client's timeout would. For any other operation it is
+//! `Hold`.
+//!
 //! Two more controls serve protocol replays: a read gate that holds plain GETs
 //! of chosen paths, so a reader can read a head and fetch what it lists later,
 //! and a store clock that runs ahead of or behind the process's, stamping each
@@ -37,6 +44,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -59,6 +67,8 @@ type SharedUpload = Arc<AsyncMutex<Box<dyn MultipartUpload>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     Hold,
+    /// [`Self::Hold`], for a put and its copies.
+    Stall,
     DropResponse,
     Fail,
     /// Applied, then answered as the client's retry of it would be: a conflict.
@@ -86,6 +96,10 @@ enum Request {
 
 struct Held {
     path: Path,
+    /// Whether the copies of this put are held until it is delivered.
+    stalls_copies: bool,
+    /// The stalled put this one was held as a copy of.
+    copy_of: Option<u64>,
     request: Request,
     response: Option<oneshot::Sender<object_store::Result<PutResult>>>,
     first: Option<Result<PutResult, String>>,
@@ -156,7 +170,68 @@ struct State {
     written_offset_ms: HashMap<Path, i64>,
 }
 
+/// Counts a GET as waiting at the gate until it passes or its caller drops it.
+struct Gated<'a>(&'a Mutex<State>);
+
+impl Drop for Gated<'_> {
+    fn drop(&mut self) {
+        self.0.lock().gated -= 1;
+    }
+}
+
 impl State {
+    /// Hold `request`, which is a copy of the stalled put `copy_of` if given.
+    fn capture(
+        &mut self,
+        path: &Path,
+        request: Request,
+        stalls_copies: bool,
+        copy_of: Option<u64>,
+    ) -> oneshot::Receiver<object_store::Result<PutResult>> {
+        let (sender, receiver) = oneshot::channel();
+        let id = self.next;
+        self.next += 1;
+        self.held.insert(
+            id,
+            Held {
+                path: path.clone(),
+                stalls_copies,
+                copy_of,
+                request,
+                response: Some(sender),
+                first: None,
+                first_refusal: None,
+                hook: None,
+            },
+        );
+        receiver
+    }
+
+    /// The stalled put, not delivered yet, that a put of `payload` to `path`
+    /// is a copy of.
+    fn stalled(&self, path: &Path, payload: &PutPayload) -> Option<u64> {
+        let bytes = Bytes::from(payload.clone());
+        self.held.iter().find_map(|(id, held)| {
+            (held.stalls_copies
+                && held.first.is_none()
+                && held.path == *path
+                && matches!(&held.request, Request::Put { payload: sent, .. }
+                    if Bytes::from(sent.clone()) == bytes))
+            .then_some(*id)
+        })
+    }
+
+    /// Fail every held copy of the stalled put `id`.
+    fn lose_copies(&mut self, id: u64) {
+        for held in self.held.values_mut() {
+            if held.copy_of == Some(id)
+                && let Some(sender) = held.response.take()
+            {
+                let _ = sender.send(Err(injected("response lost")));
+            }
+        }
+    }
+
     /// The clock offset `path` was last written at.
     fn offset_of(&self, path: &Path) -> chrono::TimeDelta {
         chrono::TimeDelta::milliseconds(self.written_offset_ms.get(path).copied().unwrap_or(0))
@@ -209,26 +284,26 @@ impl Shared {
     }
 
     /// Capture `request` and wait for `respond` or `drop_response`.
-    async fn hold(&self, path: &Path, request: Request) -> object_store::Result<PutResult> {
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut state = self.state.lock();
-            let id = state.next;
-            state.next += 1;
-            state.held.insert(
-                id,
-                Held {
-                    path: path.clone(),
-                    request,
-                    response: Some(sender),
-                    first: None,
-                    first_refusal: None,
-                    hook: None,
-                },
-            );
-        }
+    async fn hold(
+        &self,
+        path: &Path,
+        request: Request,
+        stalls_copies: bool,
+    ) -> object_store::Result<PutResult> {
+        let response = self
+            .state
+            .lock()
+            .capture(path, request, stalls_copies, None);
+        self.response(response).await
+    }
+
+    /// Wait for the response to a request just captured.
+    async fn response(
+        &self,
+        response: oneshot::Receiver<object_store::Result<PutResult>>,
+    ) -> object_store::Result<PutResult> {
         self.captured.notify_waiters();
-        receiver
+        response
             .await
             .map_err(|_| injected("response channel closed"))?
     }
@@ -314,7 +389,7 @@ async fn delete_one(
 
 /// Whether `fault` stops a request that cannot be held before it reaches storage.
 fn stops(fault: Option<Fault>) -> bool {
-    matches!(fault, Some(Fault::Fail | Fault::Hold))
+    matches!(fault, Some(Fault::Fail | Fault::Hold | Fault::Stall))
 }
 
 impl FaultStore {
@@ -495,21 +570,18 @@ impl FaultStore {
 
     /// Wait at the read gate while it holds `path`.
     async fn wait_at_gate(&self, path: &Path) {
-        let mut counted = false;
+        let mut counted = None;
         loop {
             let notified = self.shared.reads_opened.notified();
             {
                 let mut state = self.shared.state.lock();
                 let held = state.read_gate.as_ref().is_some_and(|gate| gate(path));
                 if !held {
-                    if counted {
-                        state.gated -= 1;
-                    }
                     return;
                 }
-                if !counted {
+                if counted.is_none() {
                     state.gated += 1;
-                    counted = true;
+                    counted = Some(Gated(&self.shared.state));
                 }
             }
             self.shared.captured.notify_waiters();
@@ -581,7 +653,9 @@ impl FaultStore {
             Some(refusal) => refusal.error(&path, message),
             None => injected(message),
         });
-        let _ = sender.send(answer);
+        if sender.send(answer).is_err() {
+            state.lose_copies(id);
+        }
         Ok(())
     }
 
@@ -602,7 +676,9 @@ impl FaultStore {
             .response
             .take()
             .ok_or_else(|| injected("response already released"))?;
-        let _ = sender.send(result.map_err(injected));
+        if sender.send(result.map_err(injected)).is_err() {
+            state.lose_copies(id);
+        }
         Ok(())
     }
 
@@ -610,15 +686,15 @@ impl FaultStore {
     /// # Errors
     /// Unknown id or already released response.
     pub fn drop_response(&self, id: u64) -> object_store::Result<()> {
-        let sender = self
-            .shared
-            .state
-            .lock()
+        let mut state = self.shared.state.lock();
+        let sender = state
             .held
             .get_mut(&id)
             .and_then(|h| h.response.take())
             .ok_or_else(|| injected("no pending response"))?;
-        let _ = sender.send(Err(injected("response lost")));
+        if sender.send(Err(injected("response lost"))).is_err() {
+            state.lose_copies(id);
+        }
         Ok(())
     }
 
@@ -687,10 +763,27 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        match self
+        let fault = self
             .shared
-            .fault_for(put_op(&options.mode), path, Some(&payload))
-        {
+            .fault_for(put_op(&options.mode), path, Some(&payload));
+        if fault.is_none() {
+            // Found and held under one lock, so answering the stalled put in
+            // between cannot miss this copy.
+            let copy = {
+                let mut state = self.shared.state.lock();
+                state.stalled(path, &payload).map(|stalled| {
+                    let request = Request::Put {
+                        payload: payload.clone(),
+                        options: options.clone(),
+                    };
+                    state.capture(path, request, false, Some(stalled))
+                })
+            };
+            if let Some(response) = copy {
+                return self.shared.response(response).await;
+            }
+        }
+        match fault {
             Some(Fault::Fail) => {
                 self.shared
                     .state
@@ -699,9 +792,13 @@ impl ObjectStore for FaultStore {
                     .push((path.clone(), payload, options));
                 Err(injected("put failed before I/O"))
             }
-            Some(Fault::Hold) => {
+            Some(fault @ (Fault::Hold | Fault::Stall)) => {
                 self.shared
-                    .hold(path, Request::Put { payload, options })
+                    .hold(
+                        path,
+                        Request::Put { payload, options },
+                        fault == Fault::Stall,
+                    )
                     .await
             }
             fault => {
@@ -783,10 +880,13 @@ impl ObjectStore for FaultStore {
                 async move {
                     let path = path?;
                     let fault = shared.fault(Op::Delete, &path);
-                    if fault == Some(Fault::Hold) {
+                    if matches!(fault, Some(Fault::Hold | Fault::Stall)) {
                         // In flight until delivered, and answered only when
                         // its response is released.
-                        return shared.hold(&path, Request::Delete).await.map(|_| path);
+                        return shared
+                            .hold(&path, Request::Delete, false)
+                            .await
+                            .map(|_| path);
                     }
                     if stops(fault) {
                         return Err(refused(Op::Delete));
@@ -924,9 +1024,13 @@ impl MultipartUpload for FaultUpload {
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         match self.shared.fault(Op::MultipartComplete, &self.path) {
             Some(Fault::Fail) => Err(refused(Op::MultipartComplete)),
-            Some(Fault::Hold) => {
+            Some(Fault::Hold | Fault::Stall) => {
                 self.shared
-                    .hold(&self.path, Request::Complete(Arc::clone(&self.inner)))
+                    .hold(
+                        &self.path,
+                        Request::Complete(Arc::clone(&self.inner)),
+                        false,
+                    )
                     .await
             }
             fault => {

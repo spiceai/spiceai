@@ -168,7 +168,7 @@ fn make_memory_dataset_with_predicate(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(RefreshMode::Full),
         retention_sql: Some(format!("DELETE FROM {table} WHERE {predicate}")),
         retention_check_enabled: false,
@@ -183,7 +183,7 @@ fn make_dataset(source: &std::path::Path, data_path: &std::path::Path) -> Datase
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         retention_sql: Some(format!("DELETE FROM {TABLE} WHERE score < {SCORE_FLOOR}")),
         // Cayenne arms retention from its own post-write maintenance, so the periodic
@@ -570,7 +570,7 @@ async fn cayenne_partitioned_file_mode_applies_retention_sql_in_every_partition(
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 retention_sql: Some(format!(
                     "DELETE FROM {PART_TABLE} WHERE score < {SCORE_FLOOR}"
@@ -697,7 +697,7 @@ fn make_time_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(RefreshMode::Full),
         refresh_data_window: Some("24h".to_string()),
         retention_period: retention.map(|(period, _)| period.to_string()),

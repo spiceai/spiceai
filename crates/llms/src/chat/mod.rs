@@ -46,6 +46,8 @@ pub mod gguf_files;
 #[cfg(feature = "local_llm")]
 mod gguf_header;
 #[cfg(feature = "local_llm")]
+pub use gguf_header::local_kv_bytes_per_token;
+#[cfg(feature = "local_llm")]
 pub mod hf_files;
 #[cfg(feature = "local_llm")]
 pub mod mistral;
@@ -53,7 +55,9 @@ pub mod nsql;
 #[cfg(feature = "local_llm")]
 mod template_content;
 #[cfg(feature = "local_llm")]
-pub use crate::chat::distributed::{DistributedBackend, DistributedConfig};
+pub use crate::chat::distributed::{
+    DistributedBackend, DistributedConfig, OnLostRank, ensure_insecure_allowed,
+};
 #[cfg(feature = "local_llm")]
 use crate::chat::distributed::{configure_ring_distributed, ensure_distributed_build};
 #[cfg(feature = "local_llm")]
@@ -539,7 +543,7 @@ pub async fn create_hf_model(
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
     let ring_config = if let Some(cfg) = distributed {
-        Some(configure_ring_distributed(&cfg)?)
+        Some(configure_ring_distributed(&cfg, reasoning.model_name)?)
     } else {
         // Defensive: clear any `RING_CONFIG` left set by a prior distributed
         // load in this process, so this single-node load can't accidentally
@@ -565,6 +569,10 @@ pub async fn create_hf_model(
 /// and so a caller cannot transpose two of the several optional arguments and still
 /// type-check. Multi-node topology is deliberately not here: it is a side effect applied
 /// before the loader runs, not something the loader reads.
+/// The tokens of context llama.cpp gives a model whose `context_length` is not set, and that a
+/// cluster's scheduler sizes the model's KV cache for when it places the model.
+pub const DEFAULT_CONTEXT_LENGTH: u32 = 8192;
+
 #[cfg(feature = "local_llm")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalModelOptions<'a> {
@@ -636,7 +644,10 @@ pub async fn create_local_model(
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
     let ring_config = if let Some(cfg) = distributed {
-        Some(configure_ring_distributed(&cfg)?)
+        Some(configure_ring_distributed(
+            &cfg,
+            options.reasoning.model_name,
+        )?)
     } else {
         // Defensive: clear any `RING_CONFIG` left set by a prior distributed
         // load in this process, so this single-node load can't accidentally

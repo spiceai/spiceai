@@ -141,11 +141,25 @@ pub(super) fn assert_files(
     Ok(format!("{} files", files.len()))
 }
 
-/// Checks `spiced.log` against `step`, retrying as its timing asks.
+/// Checks `spiced.log`, or the log of the executor `step` names, against `step`, retrying as
+/// its timing asks.
 pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<String> {
+    let log = match step.executor {
+        None => instance.spiced.log_path(),
+        Some(index) => instance
+            .executors
+            .get(index)
+            .with_context(|| {
+                format!(
+                    "`assert-log` names executor {index}, and the instance has {} executors",
+                    instance.executors.len()
+                )
+            })?
+            .log_path(),
+    };
     let started = Instant::now();
     loop {
-        let result = check_log(&instance.spiced.log_path(), step);
+        let result = check_log(&log, step);
         if let Some(outcome) = settled(step.timing, started, result) {
             return outcome;
         }
@@ -708,6 +722,7 @@ mod tests {
         std::fs::write(&path, log).expect("write the log");
         let regex = |p: &str| regex::Regex::new(p).expect("regex");
         let step = |lacks: Vec<regex::Regex>, count: Vec<(regex::Regex, LineCount)>| LogStep {
+            executor: None,
             clean: false,
             allow: Vec::new(),
             contains: Vec::new(),

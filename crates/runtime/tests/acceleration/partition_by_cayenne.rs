@@ -225,7 +225,7 @@ async fn test_cayenne_partition_by_bucket() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 partition_by: vec![PartitionedBy {
@@ -374,7 +374,7 @@ async fn test_cayenne_partition_by_multiple_expressions() -> Result<(), anyhow::
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(acceleration_params),
                 partition_by: vec![
@@ -515,7 +515,7 @@ async fn test_cayenne_partition_by_bucket_with_nulls() -> Result<(), anyhow::Err
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(acceleration_params),
                 partition_by: vec![PartitionedBy {
@@ -670,7 +670,7 @@ async fn test_cayenne_partition_by_bucket_numeric_nulls() -> Result<(), anyhow::
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(acceleration_params),
                 partition_by: vec![PartitionedBy {
@@ -825,7 +825,7 @@ async fn test_cayenne_partition_by_date_part() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(acceleration_params),
                 partition_by: vec![PartitionedBy {
@@ -970,7 +970,7 @@ async fn test_refresh_sql_with_bucket_function() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 refresh_sql: Some(
                     "SELECT * FROM bucket_refresh_test WHERE bucket(5, id) = 0".to_string(),
@@ -1055,7 +1055,7 @@ async fn test_cayenne_partition_by_full_refresh_removes_rows_missing_from_source
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(params)),
                 partition_by: vec![PartitionedBy {

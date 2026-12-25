@@ -53,6 +53,12 @@ pub fn session_context() -> SessionContext {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CurrentScanView;
 
+/// Marks a scheduled delete whose only predicate is the retention period.
+/// A storage engine that filters expired rows on every scan can defer their
+/// removal until the whole partition expires. SQL deletes cannot do that.
+#[derive(Debug, Clone, Copy)]
+pub struct TimeRetentionDelete;
+
 /// Why a write did not keep a row it received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersededReason {

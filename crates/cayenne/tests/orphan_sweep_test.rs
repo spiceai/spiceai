@@ -627,7 +627,7 @@ async fn a_write_in_flight_keeps_its_uploaded_files_whatever_their_age() {
     rig.faults.arm(
         Op::Cas,
         move |path: &Path| path == &dataset_head,
-        Fault::Hold,
+        Fault::Stall,
     );
     let writer = {
         let placed = Arc::clone(&placed);

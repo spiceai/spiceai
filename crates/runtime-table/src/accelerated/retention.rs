@@ -93,6 +93,7 @@ pub(crate) async fn apply_retention_filters_once(
     accelerator: &Arc<dyn TableProvider>,
     federated: &FederatedTable,
     expr: Expr,
+    time_only: bool,
     io_runtime: &Handle,
 ) -> datafusion::error::Result<u64> {
     tracing::trace!("[retention] Expr before simplification: {expr:?}");
@@ -110,10 +111,11 @@ pub(crate) async fn apply_retention_filters_once(
 
     tracing::debug!("[retention] Expr: {expr:?}");
 
-    let ctx = SessionContext::new_with_config_rt(
-        get_df_default_config(),
-        default_runtime_env(io_runtime.clone()),
-    );
+    let mut config = get_df_default_config();
+    if time_only {
+        config = config.with_extension(Arc::new(util::session_state::TimeRetentionDelete));
+    }
+    let ctx = SessionContext::new_with_config_rt(config, default_runtime_env(io_runtime.clone()));
 
     // Resolve each attached index's matching rows (projected to the warm-delete target's own
     // required columns) *before* the delete below runs — the predicate is evaluated by scanning
@@ -217,6 +219,13 @@ impl super::AcceleratedTable {
         let mut interval_timer = tokio::time::interval(retention.check_interval);
         interval_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut nullable_time_column_warning_emitted = false;
+        // An SQL or computed predicate can simplify to the same comparison.
+        // Only the period alone is also enforced on every read.
+        let time_only = retention.computed.is_none()
+            && matches!(
+                retention.filters.as_slice(),
+                [DataRetentionFilter::Time { .. }]
+            );
 
         loop {
             interval_timer.tick().await;
@@ -332,6 +341,7 @@ impl super::AcceleratedTable {
                 &accelerator,
                 &federated,
                 expr,
+                time_only,
                 &io_runtime,
             )
             .await
@@ -637,6 +647,7 @@ mod tests {
             &accelerator,
             &federated,
             delete_expr,
+            false,
             &Handle::current(),
         )
         .await
@@ -737,6 +748,7 @@ mod tests {
                 &accelerator,
                 &federated,
                 converter.convert(cutoff, Operator::Lt),
+                true,
                 &Handle::current(),
             )
             .await
@@ -1074,7 +1086,10 @@ mod tests {
         let format = data_type_to_timestamp_format(&DataType::Utf8, None).expect("ISO8601");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None);
         let cutoff = u128::try_from(cutoff_secs).expect("after 1970") * 1_000_000_000;
-        let conjoined = converter.convert(cutoff, Operator::Lt);
+        let conjoined = converter.convert(
+            i128::try_from(cutoff).expect("within the signed range"),
+            Operator::Lt,
+        );
         let Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr {
             op: Operator::And,
             right: instant,
@@ -1094,6 +1109,7 @@ mod tests {
                 &accelerator,
                 &federated,
                 filter.clone(),
+                false,
                 &Handle::current(),
             )
             .await

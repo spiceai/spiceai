@@ -57,7 +57,6 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::OpenOptionsSessionExt;
 
 use super::CayenneTableProvider;
 use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
@@ -291,8 +290,8 @@ impl NativeTextQuery {
         let mut live = BTreeMap::new();
         for (files, rule, _) in captured {
             for file in files.files.iter() {
-                let location = file.object_meta.location.clone();
-                let name = relative_name(&root, &location)?;
+                let location = &file.object_meta.location;
+                let name = relative_name(&root, location)?;
                 let row_count = row_counts.get(&name).ok_or_else(|| {
                     invalid("Native text search found a data file its manifest does not name")
                 })?;
@@ -302,7 +301,14 @@ impl NativeTextQuery {
                     .get(&location.to_string())
                     .map_or_default(|vector| vector.to_bitmap().iter().map(u64::from).collect());
                 deleted.extend(
-                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
+                    key_deleted_rows(
+                        table,
+                        store,
+                        &file.object_meta,
+                        &view.merged_deletions,
+                        rule,
+                    )
+                    .await?,
                 );
                 deleted.sort_unstable();
                 deleted.dedup();
@@ -313,7 +319,7 @@ impl NativeTextQuery {
                     statistics: file
                         .statistics
                         .clone()
-                        .or_else(|| statistics.get(&location).cloned()),
+                        .or_else(|| statistics.get(location).cloned()),
                 };
                 if live.insert(name, file).is_some() {
                     return Err(invalid(
@@ -409,7 +415,9 @@ impl NativeTextQuery {
             url: ObjectStoreUrl::parse(config.url.as_str())?,
         };
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
-        let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
+        let view = table
+            .scan_view_for_query(state, reuse, confirm_head)
+            .await?;
         let (live, runs) = self.live_files(state, &view, catalog, store).await?;
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
@@ -824,13 +832,13 @@ fn relative_name(root: &Path, location: &Path) -> Result<String> {
         .join("/"))
 }
 
-/// The physical rows of the file at `location` that the key tombstones in
+/// The physical rows of the file that the key tombstones in
 /// `deletions` hide under `rule`. Reads only the key columns, and only when
 /// the table has tombstones.
 async fn key_deleted_rows(
     table: &CayenneTableProvider,
     store: &Arc<dyn ObjectStore>,
-    location: &Path,
+    meta: &ObjectMeta,
     deletions: &PkDeletionSnapshot,
     (handling, min_sequence): KeyRule,
 ) -> Result<Vec<u64>> {
@@ -853,7 +861,7 @@ async fn key_deleted_rows(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-    let batches = read_file(table, store, location, &Fields::from(key_fields)).await?;
+    let batches = read_file(table, store, meta, &Fields::from(key_fields)).await?;
     let mut deleted = Vec::new();
     let mut row = 0_u64;
     for batch in &batches {
@@ -1025,7 +1033,7 @@ async fn live_field_bytes(
     Ok(sum)
 }
 
-/// The rows `rows` (physical, ascending, unique) of `fields` of the Vortex file at `path`,
+/// The rows `rows` (physical, ascending, unique) of `fields` of the Vortex file,
 /// in row order. Vortex reads only the segments that hold those rows.
 async fn read_file_rows(
     data: &DataFiles,
@@ -1073,19 +1081,17 @@ async fn read_file_rows(
     Ok(batches)
 }
 
-/// The `fields` (table columns, by name) of every row of the Vortex file at
-/// `path`. Files may carry trailing columns the table schema does not name,
+/// The `fields` (table columns, by name) of every row of the Vortex file.
+/// Files may carry trailing columns the table schema does not name,
 /// such as each row's arrival, which this does not read.
 async fn read_file(
     table: &CayenneTableProvider,
     store: &Arc<dyn ObjectStore>,
-    path: &Path,
+    meta: &ObjectMeta,
     fields: &Fields,
 ) -> Result<Vec<RecordBatch>> {
     let session = table.context.file_format().session().clone();
-    let file = session
-        .open_options()
-        .open_object_store(store, path.clone())
+    let file = vortex_datafusion::open_object_meta(&session, store, meta)
         .await
         .map_err(external)?;
     let projection = vortex::expr::pack(

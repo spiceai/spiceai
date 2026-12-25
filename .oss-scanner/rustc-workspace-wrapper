@@ -1,0 +1,64 @@
+#!/bin/sh
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Compiles this workspace's crates with rustc's multi-threaded front end, in the
+# OSS Scanner image only. .oss-scanner/Dockerfile installs this script and
+# .oss-scanner/cargo-config.toml names it as cargo's
+# `build.rustc-workspace-wrapper`, so cargo runs it as
+# `<this script> <rustc> <rustc arguments>` for workspace crates, and not for
+# dependencies.
+#
+# The scanner gives the whole image build 45 minutes. A few workspace crates are
+# large enough that one rustc type-checks and borrow-checks each for minutes on
+# a single thread while the other CPUs sit idle, and they depend on each other,
+# so those minutes add up end to end. The multi-threaded front end is not yet a
+# stable compiler option: RUSTC_BOOTSTRAP lets the pinned stable toolchain
+# accept `-Zthreads`, here for the compile of a workspace crate alone. No other
+# build of Spice uses it.
+#
+# Everything else goes to rustc untouched:
+# - the questions cargo asks the compiler (`-vV`, `--print`), so that cargo sees
+#   the stable compiler's answers;
+# - every compile, when this toolchain does not accept the option, or when
+#   OSS_SCANNER_RUSTC_THREADS=1.
+#
+# A compile error (rustc exits 1) is reported once, as it is. After any other
+# failure the crate is compiled again without the option, because rustc may
+# have crashed or been killed with it.
+
+rustc="$1"
+shift
+
+compiles_a_crate=no
+for argument in "$@"; do
+    case "$argument" in
+        -vV | -V | --version | --print | --print=*) exec "$rustc" "$@" ;;
+        --crate-name) compiles_a_crate=yes ;;
+    esac
+done
+[ "$compiles_a_crate" = yes ] || exec "$rustc" "$@"
+
+threads="${OSS_SCANNER_RUSTC_THREADS:-$(nproc)}"
+[ "$threads" -gt 16 ] && threads=16
+[ "$threads" -gt 1 ] || exec "$rustc" "$@"
+
+RUSTC_BOOTSTRAP=1 "$rustc" -Zthreads="$threads" --print=sysroot >/dev/null 2>&1 || exec "$rustc" "$@"
+
+RUSTC_BOOTSTRAP=1 "$rustc" "$@" -Zthreads="$threads"
+status=$?
+[ "$status" -le 1 ] && exit "$status"
+
+echo "rustc-workspace-wrapper: rustc exited with status $status with -Zthreads=$threads; compiling again without it" >&2
+exec "$rustc" "$@"

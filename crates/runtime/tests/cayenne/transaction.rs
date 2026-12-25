@@ -85,7 +85,7 @@ fn make_txn_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(Params::from_string_map(params)),
         primary_key: Some("id".to_string()),

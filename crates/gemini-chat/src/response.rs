@@ -207,6 +207,7 @@ pub fn gemini_error(error: OpenAIError) -> GeminiError {
                 Some(ApiErrorKind::RateLimited | ApiErrorKind::InsufficientQuota) => {
                     GeminiStatus::ResourceExhausted
                 }
+                Some(ApiErrorKind::Unavailable) => GeminiStatus::Unavailable,
                 None => GeminiStatus::Internal,
             };
             GeminiError::new(status, api_error.message)

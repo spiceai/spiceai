@@ -39,12 +39,13 @@ limitations under the License.
 //!   dataset's own lease held elsewhere stands by for the whole unit.
 //! - **An incomplete unit waits.** A unit whose members have not all opened
 //!   keeps its data writes closed, but neither takes its members over again on
-//!   each renewal nor ignores a handoff request.
+//!   each renewal nor stops checking for handoff requests.
 //! - **Handoff.** An instance that writes fewer units than its share asks the
 //!   instance writing the most for one, by writing a request object beside
-//!   that unit's lease that names that instance. The holder reads it at its
-//!   next renewal. When the request names it, the holder stops the unit's
-//!   data writes, commits what it accepted, and hands the lease to the
+//!   that unit's lease that names that instance. On its first successful check
+//!   in each generation the holder ignores any request already there. For a
+//!   new request naming it, the holder stops the unit's data writes, commits
+//!   what it accepted, and hands the lease to the
 //!   requester, which takes it over at once. Any other holder ignores it, so
 //!   a unit that moved after the requester last read its holder stays where
 //!   it is. Each instance asks at most once per lease duration, and a holder
@@ -309,6 +310,7 @@ impl Units {
             members: Mutex::new(Vec::new()),
             held: tokio::sync::Mutex::new(Held::default()),
             holder: Mutex::new(None),
+            last_checked_generation: Mutex::new(None),
             handled_request: Mutex::new(None),
             own_requests: Mutex::new(BTreeSet::new()),
             last_handoff: Mutex::new(None),
@@ -612,9 +614,7 @@ impl Units {
                     unit.subject(),
                     held.len(),
                 );
-                // This instance keeps one request open: one for another unit
-                // that its holder ignored would otherwise move that unit if it
-                // returned to the instance the request names.
+                // Keep only one request open so two holders do not both answer.
                 let previous = self.requested.lock().replace(unit.request.clone());
                 if let Some(previous) = previous.filter(|previous| *previous != unit.request)
                     && let Err(error) = self.store.delete(&previous).await
@@ -673,8 +673,7 @@ fn request_path(lease: &Path) -> Path {
 
 /// The handoff requests one wait writes ([`UnitLease::request_handoff`]):
 /// dropping it withdraws every one of them that may still be stored, also when
-/// the wait is cancelled, even mid-write, so no later holder hands the lease to
-/// an instance that no longer asks for it. A graceful shutdown withdraws them
+/// the wait is cancelled, even mid-write. A graceful shutdown withdraws them
 /// too, and retries a withdrawal that failed ([`Units::release_all`]).
 pub(super) struct HandoffRequested {
     unit: Arc<UnitLease>,
@@ -783,6 +782,8 @@ pub(super) struct UnitLease {
     held: tokio::sync::Mutex<Held>,
     /// The instance that held the lease when it was last read.
     holder: Mutex<Option<String>>,
+    /// The last lease generation in which a check for a handoff request succeeded.
+    last_checked_generation: Mutex<Option<u64>>,
     /// The version of the last handoff request this process read, whether it
     /// answered it or ignored it.
     handled_request: Mutex<Option<UpdateVersion>>,
@@ -1852,6 +1853,7 @@ impl UnitLease {
                         .step_down(holder.as_deref().filter(|_| observed))
                         .await;
                 }
+                let generation = held.generation;
                 drop(held);
                 if !self.member_held_elsewhere.swap(true, Ordering::AcqRel) {
                     tracing::warn!(
@@ -1859,7 +1861,7 @@ impl UnitLease {
                         self.subject()
                     );
                 }
-                self.answer_handoff_request().await;
+                self.answer_handoff_request(generation).await;
                 next
             }
             Renewal::Holder {
@@ -1914,7 +1916,7 @@ impl UnitLease {
                         }
                     }
                     drop(held);
-                    self.answer_handoff_request().await;
+                    self.answer_handoff_request(generation).await;
                     return next;
                 }
                 // Some member is not written at this generation (a failed
@@ -2002,13 +2004,15 @@ impl UnitLease {
         self.renewal_due(held)
     }
 
-    /// Hand the unit to the instance whose request is waiting beside the
-    /// lease, when the request asks this instance, at most once per lease
-    /// duration.
-    async fn answer_handoff_request(&self) {
+    /// Answer new requests at most once per lease duration. A request present
+    /// at the first check may predate this generation. A live requester asks again.
+    async fn answer_handoff_request(&self, generation: u64) {
         let request = match self.store.get(&self.request).await {
             Ok(request) => request,
-            Err(object_store::Error::NotFound { .. }) => return,
+            Err(object_store::Error::NotFound { .. }) => {
+                *self.last_checked_generation.lock() = Some(generation);
+                return;
+            }
             Err(error) => {
                 tracing::debug!("Failed to read handoff request {}: {error}", self.request);
                 return;
@@ -2018,6 +2022,10 @@ impl UnitLease {
             e_tag: request.meta.e_tag.clone(),
             version: request.meta.version.clone(),
         };
+        if self.last_checked_generation.lock().replace(generation) != Some(generation) {
+            *self.handled_request.lock() = Some(version);
+            return;
+        }
         if self.handled_request.lock().as_ref() == Some(&version) {
             return;
         }
@@ -2058,9 +2066,8 @@ impl UnitLease {
         self.other_holder()
     }
 
-    /// Ask the instance that holds the lease to hand it to this instance, which
-    /// it does at its next renewal, at a commit boundary ([`Self::keep`]), as
-    /// request `id`. The id is recorded before the request is written, and
+    /// Request `id` asks the holder to hand over the lease at a commit boundary
+    /// on renewal ([`Self::keep`]). The id is recorded before the write, and
     /// kept until a withdrawal finds the request gone or deletes it
     /// ([`Self::withdraw_requests`]), so a request whose write failed, was
     /// cancelled, or has an unknown outcome is still withdrawn.
@@ -2093,15 +2100,15 @@ impl UnitLease {
 
     /// Withdraw whichever of the requests `ids` is stored, and leave any other
     /// request, another instance's or a later one of this instance's: a request
-    /// left behind would hand the lease to this instance whenever its next
-    /// holder renews. The ids stay recorded until the read finds none of them
+    /// left behind can still move the lease on the holder's next renewal.
+    /// The ids stay recorded until the read finds none of them
     /// stored or the delete lands, so a graceful shutdown retries a withdrawal
     /// that failed ([`Units::release_all`]).
     ///
     /// The read and the delete are two requests, so another request written
     /// between them is deleted too, and its requester asks again a lease
     /// duration later. A request of `ids` whose write lands after the read is
-    /// left; the holder then hands the lease to this instance once, and if
+    /// left. The holder can then hand the lease to this instance once, and if
     /// this instance does not take it, the lease lapses a lease duration
     /// later, as when an instance stops without withdrawing its request.
     pub(super) async fn withdraw_requests(&self, ids: &[String]) {
@@ -2504,6 +2511,7 @@ mod tests {
             let held = open(&store, &holder_units, "w", "a", true).await;
             let asker = open(&store, &asker_units, "r", "a", false).await;
             assert_eq!(asker.writer_generation().await, None);
+            keep(&held).await;
             let unit = held.unit.as_ref().expect("a leased log has a unit");
             store
                 .put(
@@ -2855,6 +2863,7 @@ mod tests {
             for standby in [&b_x, &b_y, &c_x, &c_y] {
                 keep(standby).await;
             }
+            keep(&a_x).await;
             b_units.balance().await;
             keep(&a_x).await;
             keep(&b_x).await;
@@ -2862,6 +2871,7 @@ mod tests {
                 b_x.writer_generation().await.is_some(),
                 "b, which wrote no unit, did not take x over from a"
             );
+            keep(&b_x).await;
             // c last read a writing both units, so it asks a for x too.
             c_units.balance().await;
             assert_eq!(
@@ -2895,10 +2905,83 @@ mod tests {
             Some((request.requester, request.holder))
         }
 
+        #[tokio::test]
+        async fn a_restarted_holder_ignores_a_request_left_from_before() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let a = units_of_process(&store, "a", "stale-request-first");
+            let c = units(&store, "c", WriteUnits::default());
+            let a_x = open(&store, &a, "a", "x", true).await;
+            let a_y = open(&store, &a, "a", "y", true).await;
+            let c_x = open(&store, &c, "c", "x", false).await;
+            let c_y = open(&store, &c, "c", "y", false).await;
+            assert_eq!(a_x.writer_generation().await, Some(1));
+            c.balance().await;
+            let pending = Some(("c".to_string(), "a".to_string()));
+            assert_eq!(request(&store, "x").await, pending);
+            drop((c_x, c_y, c, a_x, a_y, a));
+
+            let restarted = units_of_process(&store, "a", "stale-request-restarted");
+            let x = open(&store, &restarted, "a", "x", false).await;
+            assert_eq!(x.writer_generation().await, Some(2));
+            keep(&x).await;
+            keep(&x).await;
+            assert_eq!(x.writer_generation().await, Some(2), "a handed x to dead c");
+            assert_eq!(request(&store, "x").await, pending);
+
+            let b = units(&store, "b", WriteUnits::default());
+            let b_x = open(&store, &b, "b", "x", false).await;
+            let unit = b_x.unit.as_ref().expect("a leased log has a unit");
+            unit.request_handoff("fresh").await;
+            keep(&x).await;
+            keep(&b_x).await;
+            assert_eq!(
+                (x.writer_generation().await, b_x.writer_generation().await),
+                (None, Some(3))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_get_does_not_count_as_the_first_look_for_a_handoff_request() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let a = units(&store, "a", WriteUnits::default());
+            let b = units(&store, "b", WriteUnits::default());
+            // Reopen x at a new generation while keeping the same unit.
+            let first = open(&store, &a, "a", "x", true).await;
+            keep(&first).await;
+            let lease = Arc::clone(first.unit.as_ref().expect("a leased log has a unit"));
+            drop(first);
+            let held = open(&store, &a, "a", "x", false).await;
+            assert!(Arc::ptr_eq(&lease, held.unit.as_ref().expect("same unit")));
+            let reader = open(&store, &b, "b", "x", false).await;
+            let unit = reader.unit.as_ref().expect("a leased log has a unit");
+            let mut requested = super::super::HandoffRequested::new(Arc::clone(unit));
+            faults.arm(Op::Get, move |path| path == &lease.request, Fault::Fail);
+            keep(&held).await;
+            faults.clear_rules();
+            requested.request().await;
+            keep(&held).await;
+            keep(&held).await;
+            assert_eq!(held.writer_generation().await, Some(2));
+            assert_eq!(request(&objects, "x").await, Some(("b".into(), "a".into())));
+
+            requested.request().await;
+            keep(&held).await;
+            keep(&reader).await;
+            assert_eq!(
+                (
+                    held.writer_generation().await,
+                    reader.writer_generation().await
+                ),
+                (None, Some(3))
+            );
+        }
+
         /// An instance that asks for another unit withdraws the request it
-        /// made before: a request its holder ignored would otherwise wait
-        /// beside that lease and move the unit if it returned to the instance
-        /// the request names.
+        /// made before so it asks for only one unit at a time.
         #[tokio::test]
         async fn a_request_for_another_unit_withdraws_the_one_before() {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2919,8 +3002,10 @@ mod tests {
                 keep(standby).await;
             }
             let (b_x, c_x) = (&standbys[0], &standbys[3]);
+            keep(&held[0]).await;
             b_units.balance().await;
             keep(&held[0]).await;
+            keep(b_x).await;
             keep(b_x).await;
             c_units.balance().await;
             keep(b_x).await;

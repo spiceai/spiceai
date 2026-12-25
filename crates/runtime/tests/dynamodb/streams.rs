@@ -482,7 +482,7 @@ pub fn make_dynamodb_dataset_with_file_accel(
     dataset.params = Some(DatasetParams::from_string_map(params));
     dataset.acceleration = Some(Acceleration {
         enabled: true,
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Changes),
         engine: Some("cayenne".to_string()),
         params: Some(DatasetParams::from_string_map(HashMap::from([(
@@ -1242,7 +1242,7 @@ pub fn make_dynamodb_dataset_with_cayenne_acceleration(
     dataset.params = Some(DatasetParams::from_string_map(params));
     dataset.acceleration = Some(Acceleration {
         enabled: true,
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Changes),
         engine: Some("cayenne".to_string()),
         params: Some(DatasetParams::from_string_map(HashMap::from([

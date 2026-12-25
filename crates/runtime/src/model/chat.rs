@@ -125,6 +125,25 @@ macro_rules! extract_secret {
     };
 }
 
+/// The model's `tool_recursion_limit`, or the default, which stops circular tool calls.
+///
+/// # Errors
+///
+/// When the value is not a whole number.
+pub(super) fn tool_recursion_limit(
+    params: &HashMap<String, SecretString>,
+) -> Result<usize, LlmError> {
+    let Some(limit) = extract_secret!(params, "tool_recursion_limit") else {
+        return Ok(DEFAULT_SPICE_TOOL_RECURSION_LIMIT);
+    };
+    limit.parse().map_err(|_| LlmError::InvalidParamValueError {
+        param: "tool_recursion_limit".to_string(),
+        message: format!(
+            "Set it to a whole number, such as {DEFAULT_SPICE_TOOL_RECURSION_LIMIT} (the default)."
+        ),
+    })
+}
+
 /// Attempt to derive a runnable Chat model from a given component from the Spicepod definition.
 pub async fn try_to_chat_model(
     component: &Model,
@@ -132,14 +151,20 @@ pub async fn try_to_chat_model(
     rt: Arc<Runtime>,
 ) -> Result<LoadedChatModel, LlmError> {
     let secrets = rt.secrets();
-    let model = construct_model(
-        component,
-        params,
-        &secrets,
-        rt.token_provider_registry(),
-        rt.df.cluster_config.allow_insecure_connections(),
-    )
-    .await?;
+    let topology = local_topology(&rt, &component.name);
+    let model = if let Some(forwarded) = forwarded_chat(&rt, &component.name)? {
+        forwarded
+    } else {
+        let model = construct_model(
+            component,
+            params,
+            &secrets,
+            rt.token_provider_registry(),
+            &topology,
+        )
+        .await?;
+        sent_to_rank_zero(&rt, &component.name, model)?
+    };
 
     // Handle tool usage
     let spice_tool_opt: Option<SpiceToolsOptions> = extract_secret!(params, "tools")
@@ -148,21 +173,11 @@ pub async fn try_to_chat_model(
         .transpose()
         .map_err(|_| unreachable!("SpiceToolsOptions::from_str has no error condition"))?;
 
-    let spice_recursion_limit: Option<usize> = extract_secret!(params, "tool_recursion_limit")
-        .map(|x| {
-            x.parse().map_err(|e| LlmError::FailedToLoadModel {
-                source: format!(
-                    "Invalid value specified for `params.recursion_depth`: {x}. Error: {e}"
-                )
-                .into(),
-            })
-        })
-        .transpose()?
-        // Prevent infinite recursion in case of circular tool calls.
-        .or(Some(DEFAULT_SPICE_TOOL_RECURSION_LIMIT));
+    let recursion_limit = tool_recursion_limit(params)?;
 
     let tool_embedding_model = extract_secret!(params, TOOL_EMBEDDING_MODEL_PARAM);
 
+    let zero_data_retention = rt.zero_data_retention().is_enabled();
     let (tool_model, tool_offer, tools) = match spice_tool_opt {
         Some(opts) if opts.can_use_tools() => {
             let table_allowlist = create_table_allowlist(&component.datasets).map_err(|e| {
@@ -175,28 +190,124 @@ pub async fn try_to_chat_model(
             let tools = prepare_model_tools(Arc::clone(&rt), &opts, tools, tool_embedding_model)
                 .await
                 .map_err(|e| LlmError::FailedToLoadModel { source: e })?;
-            let tool_model =
-                ToolUsingChat::new(Arc::clone(&model), tools.clone(), spice_recursion_limit);
+            let mut tool_model =
+                ToolUsingChat::new(Arc::clone(&model), tools.clone(), Some(recursion_limit));
+            if zero_data_retention {
+                tool_model = tool_model.keeping_no_tool_steps();
+            }
             let tool_offer = tool_model.tool_offer();
             (Arc::new(tool_model) as Arc<dyn Chat>, tool_offer, tools)
         }
         Some(_) | None => (Arc::clone(&model), ToolOffer::RequestOnly, Vec::new()),
     };
 
+    let defaults = request_defaults(component)?;
+    if zero_data_retention && sets_store(&defaults) {
+        return Err(LlmError::FailedToLoadModel {
+            source: format!(
+                "Model '{}' sets store: true, and runtime.zero_data_retention is enabled. Remove the store param, or set it to false.",
+                component.name
+            )
+            .into(),
+        });
+    }
     // The Spicepod's request defaults go above the tool loop, so they apply once to each client
     // request rather than again to each round of the loop.
-    let without_tools = RequestDefaults::new(
-        model,
-        &component.name,
-        request_defaults(component)?,
-        ToolOffer::RequestOnly,
-    );
+    let mut without_tools =
+        RequestDefaults::new(model, &component.name, defaults, ToolOffer::RequestOnly);
+    if zero_data_retention {
+        without_tools = without_tools.with_store_off();
+    }
     Ok(LoadedChatModel {
         chat: Arc::new(without_tools.over(tool_model, tool_offer)),
         without_tools: Arc::new(without_tools),
         tools,
-        tool_recursion_limit: spice_recursion_limit.unwrap_or(DEFAULT_SPICE_TOOL_RECURSION_LIMIT),
+        tool_recursion_limit: recursion_limit,
     })
+}
+
+/// The model that forwards each request for `name`, on a cluster node that forwards it in place
+/// of loading its weights: a scheduler sends each request to the executor that holds the model
+/// as rank 0, and an executor the scheduler did not place it on sends each to the scheduler.
+#[cfg(feature = "models")]
+fn forwarded_chat(rt: &Runtime, name: &str) -> Result<Option<Arc<dyn Chat>>, LlmError> {
+    if !rt.forwards_model(name) {
+        return Ok(None);
+    }
+    if let Some(registry) = rt.scheduler_executor_registry() {
+        return Ok(Some(Arc::new(
+            crate::cluster::model_forward::ForwardedChat::new(name, registry),
+        )));
+    }
+    Ok(Some(Arc::new(
+        crate::cluster::model_forward::SchedulerChat::new(name, scheduler_link(rt, name)?),
+    )))
+}
+
+#[cfg(not(feature = "models"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as with models"
+)]
+fn forwarded_chat(_rt: &Runtime, _name: &str) -> Result<Option<Arc<dyn Chat>>, LlmError> {
+    Ok(None)
+}
+
+/// `model` as a cluster executor serves it. One that holds it as a rank other than 0 sends each
+/// request to the scheduler, which forwards it to rank 0, and keeps `model`, through which it
+/// serves its GPU to rank 0. Every other node serves `model` itself.
+#[cfg(feature = "models")]
+fn sent_to_rank_zero(
+    rt: &Runtime,
+    name: &str,
+    model: Arc<dyn Chat>,
+) -> Result<Arc<dyn Chat>, LlmError> {
+    if !rt
+        .model_placement(name)
+        .is_some_and(|placement| placement.is_placed() && placement.rank > 0)
+    {
+        return Ok(model);
+    }
+    Ok(Arc::new(
+        crate::cluster::model_forward::SchedulerChat::new(name, scheduler_link(rt, name)?)
+            .holding(model),
+    ))
+}
+
+#[cfg(not(feature = "models"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as with models"
+)]
+fn sent_to_rank_zero(
+    _rt: &Runtime,
+    _name: &str,
+    model: Arc<dyn Chat>,
+) -> Result<Arc<dyn Chat>, LlmError> {
+    Ok(model)
+}
+
+/// The link this cluster executor sends its requests for model `name` to the scheduler over.
+#[cfg(feature = "models")]
+fn scheduler_link(
+    rt: &Runtime,
+    name: &str,
+) -> Result<crate::cluster::model_placement::SchedulerLink, LlmError> {
+    rt.model_placements()
+        .and_then(crate::cluster::model_placement::ModelPlacements::scheduler_link)
+        .ok_or_else(|| LlmError::FailedToLoadModel {
+            source: format!(
+                "Model '{name}' sends its requests to the scheduler, and this executor has no connection to the scheduler yet."
+            )
+            .into(),
+        })
+}
+
+/// Whether the request defaults ask the provider to store each request.
+fn sets_store(defaults: &[(String, Value)]) -> bool {
+    defaults
+        .iter()
+        .any(|(key, value)| key == "store" && value.as_bool() == Some(true))
 }
 
 /// The request defaults that `component`'s params set, such as `temperature` or `tool_choice`.
@@ -224,8 +335,29 @@ pub(crate) async fn typed_params<P: TypedParams>(
         })
 }
 
-/// `allow_insecure_connections` is spiced's `--allow-insecure-connections`, which a local model
-/// split across nodes over unauthenticated connections needs.
+/// How this process runs a local model that can be split across nodes.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(
+    not(feature = "models"),
+    expect(
+        dead_code,
+        reason = "only a local model, which needs the `models` feature, is split across nodes"
+    )
+)]
+pub struct LocalTopology {
+    /// spiced's `--allow-insecure-connections`, which a local model split across nodes over
+    /// unauthenticated connections needs.
+    pub allow_insecure_connections: bool,
+    /// Whether spiced runs in cluster mode, where the scheduler places local models and assigns
+    /// their ranks in place of the `node_rank` and `nodes` params.
+    pub cluster: bool,
+    /// Where the scheduler placed the model on this executor.
+    pub placement: Option<crate::cluster::model_placement::ModelPlacement>,
+    /// What the model, as rank 0 of the split the scheduler placed, calls when it loses a rank.
+    #[cfg(feature = "models")]
+    pub on_lost_rank: Option<llms::chat::OnLostRank>,
+}
+
 #[cfg_attr(
     not(feature = "models"),
     expect(
@@ -238,7 +370,7 @@ pub async fn construct_model(
     params: &HashMap<String, SecretString>,
     secrets: &Arc<RwLock<Secrets>>,
     token_registry: Arc<TokenProviderRegistry>,
-    allow_insecure_connections: bool,
+    topology: &LocalTopology,
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let model_id = component.get_model_id();
     let source = component.get_source().ok_or(LlmError::UnknownModelSource {
@@ -254,7 +386,7 @@ pub async fn construct_model(
             let p =
                 typed_params::<HuggingFaceModelParams>(component, params, source.clone(), secrets)
                     .await?;
-            huggingface(model_id, component, &p, allow_insecure_connections).await
+            huggingface(model_id, component, &p, topology).await
         }
         #[cfg(not(feature = "models"))]
         ModelSource::HuggingFace => Err(LlmError::UnknownModelSource {
@@ -264,7 +396,7 @@ pub async fn construct_model(
         ModelSource::File => {
             let p =
                 typed_params::<FileModelParams>(component, params, source.clone(), secrets).await?;
-            file(component, &p, allow_insecure_connections).await
+            file(component, &p, topology).await
         }
         #[cfg(not(feature = "models"))]
         ModelSource::File => Err(LlmError::UnknownModelSource {
@@ -502,12 +634,268 @@ async fn google(
     Ok(Arc::new(Google::from_client(client, model_id)) as Arc<dyn Chat>)
 }
 
+/// The GGUF weight files of a `file:` model, as its Spicepod names them.
+#[cfg(feature = "models")]
+fn gguf_weight_paths(component: &Model) -> Vec<String> {
+    component
+        .find_all_file_path(ModelFileType::Weights)
+        .into_iter()
+        .filter(|path| {
+            std::path::Path::new(path)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+        })
+        .collect()
+}
+
+/// Whether the cluster scheduler places `component` on the executors: a model that loads GGUF
+/// weights locally, the models [`local_gguf_bytes`] sizes. A `file:` model is told by its file
+/// names, without reading the files; a Hugging Face model by the Hub's listing. A local model
+/// that sets the multi-node params is refused first, as its load would refuse it.
+///
+/// # Errors
+///
+/// Returns an error if the params do not parse, set the multi-node params, or the Hub cannot be
+/// read.
+#[cfg(feature = "models")]
+pub(crate) async fn placed_on_executors(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    secrets: &Arc<RwLock<Secrets>>,
+) -> Result<bool, LlmError> {
+    match component.get_source() {
+        Some(ModelSource::File) => {
+            let p = typed_params::<FileModelParams>(component, params, ModelSource::File, secrets)
+                .await?;
+            refuse_static_ranks(
+                &component.name,
+                p.distributed_backend,
+                DistributedParams {
+                    node_rank: p.node_rank.as_deref(),
+                    nodes: p.nodes.as_deref(),
+                    head_url: p.head_url.as_deref(),
+                },
+            )?;
+            Ok(!gguf_weight_paths(component).is_empty())
+        }
+        Some(ModelSource::HuggingFace) => {
+            let p = typed_params::<HuggingFaceModelParams>(
+                component,
+                params,
+                ModelSource::HuggingFace,
+                secrets,
+            )
+            .await?;
+            refuse_static_ranks(
+                &component.name,
+                p.distributed_backend,
+                DistributedParams {
+                    node_rank: p.node_rank.as_deref(),
+                    nodes: p.nodes.as_deref(),
+                    head_url: p.head_url.as_deref(),
+                },
+            )?;
+            local_gguf_bytes(component, params, secrets)
+                .await
+                .map(|bytes| bytes.is_some())
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The bytes the GGUF weights of `component` take, for the cluster scheduler to place it on the
+/// executors' GPUs: `None` for a model that loads no GGUF weights on the executors, such as a
+/// hosted model or one mistral.rs loads from safetensors. A Hugging Face model is sized from
+/// the Hub's listing of the files every rank of a split loads (`Budget::Split`), without the
+/// weights. A file model is sized from its GGUF files on this host, every shard of a series.
+///
+/// # Errors
+///
+/// Returns an error if the params do not parse, the Hub cannot be read, or a file cannot be
+/// read.
+#[cfg(feature = "models")]
+pub(crate) async fn local_gguf_bytes(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    secrets: &Arc<RwLock<Secrets>>,
+) -> Result<Option<u64>, LlmError> {
+    let failed =
+        |source: Box<dyn std::error::Error + Send + Sync>| LlmError::FailedToLoadModel { source };
+    match component.get_source() {
+        Some(ModelSource::HuggingFace) => {
+            let Some(id) = component.get_model_id() else {
+                return Ok(None);
+            };
+            let p = typed_params::<HuggingFaceModelParams>(
+                component,
+                params,
+                ModelSource::HuggingFace,
+                secrets,
+            )
+            .await?;
+            let hub = llms::hf::HubParams {
+                token: p.hf_token.as_ref(),
+                token_in_spicepod: true,
+                endpoint: p.hf_endpoint.as_deref(),
+            };
+            let files = component.gguf_selectors();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let resolved = llms::chat::hf_files::model_architecture(
+                &id,
+                &files,
+                llms::chat::hf_files::Budget::Split,
+                hub,
+                &component.name,
+            )
+            .await
+            .map_err(|e| failed(Box::new(e)))?;
+            Ok((!resolved.gguf.is_empty()).then_some(resolved.bytes))
+        }
+        Some(ModelSource::File) => {
+            let gguf = gguf_weight_paths(component);
+            if gguf.is_empty() {
+                return Ok(None);
+            }
+            // Two shards of one series each name the whole series.
+            let mut series: Vec<String> = gguf
+                .iter()
+                .flat_map(|path| llms::chat::gguf_files::shard_series(path))
+                .collect();
+            series.sort_unstable();
+            series.dedup();
+            let mut bytes: u64 = 0;
+            for path in series {
+                let size = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|e| failed(format!("Could not read '{path}': {e}").into()))?
+                    .len();
+                bytes = bytes.saturating_add(size);
+            }
+            Ok(Some(bytes))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What the GGUF weights of a model take in GPU memory, for the cluster scheduler to place it on
+/// the executors' GPUs.
+#[cfg(feature = "models")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GgufFootprint {
+    /// The bytes of the weights every rank of a split loads.
+    pub weights: u64,
+    /// The bytes of the KV cache for `context` tokens; `None` when the model's header does not
+    /// size it.
+    pub kv_cache: Option<u64>,
+    /// The tokens of context the model loads with: its `context_length`, else
+    /// [`llms::chat::DEFAULT_CONTEXT_LENGTH`].
+    pub context: u64,
+    /// The next smaller quantization in the model's repository, and the bytes it takes with the
+    /// same KV cache.
+    pub smaller: Option<(String, u64)>,
+}
+
+#[cfg(feature = "models")]
+impl GgufFootprint {
+    /// The GPU memory the model needs: its weights and its KV cache.
+    pub fn bytes(&self) -> u64 {
+        self.weights.saturating_add(self.kv_cache.unwrap_or(0))
+    }
+}
+
+/// What the GGUF weights of `component` take in GPU memory, with the KV cache of its context, for
+/// the cluster scheduler to place it on the executors' GPUs: `None` for a model that loads no
+/// GGUF weights on the executors ([`local_gguf_bytes`]). A Hugging Face model is read from the
+/// Hub's listing and the first shard's header, without the weights, and loads with the default
+/// context. A file model is read from its files on this host, and loads with its
+/// `context_length`, else the default.
+///
+/// # Errors
+///
+/// Returns an error if the params do not parse, the Hub cannot be read, or a file cannot be
+/// read.
+#[cfg(feature = "models")]
+pub(crate) async fn local_gguf_footprint(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    secrets: &Arc<RwLock<Secrets>>,
+) -> Result<Option<GgufFootprint>, LlmError> {
+    let default_context = u64::from(llms::chat::DEFAULT_CONTEXT_LENGTH);
+    let kv_cache = |per_token: Option<u64>, context: u64| {
+        per_token.map(|per_token| per_token.saturating_mul(context))
+    };
+    match component.get_source() {
+        Some(ModelSource::HuggingFace) => {
+            let Some(id) = component.get_model_id() else {
+                return Ok(None);
+            };
+            let p = typed_params::<HuggingFaceModelParams>(
+                component,
+                params,
+                ModelSource::HuggingFace,
+                secrets,
+            )
+            .await?;
+            let hub = llms::hf::HubParams {
+                token: p.hf_token.as_ref(),
+                token_in_spicepod: true,
+                endpoint: p.hf_endpoint.as_deref(),
+            };
+            let files = component.gguf_selectors();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let footprint =
+                llms::chat::hf_files::model_footprint(&id, &files, hub, &component.name)
+                    .await
+                    .map_err(|e| LlmError::FailedToLoadModel {
+                        source: Box::new(e),
+                    })?;
+            if footprint.gguf.is_empty() {
+                return Ok(None);
+            }
+            let kv_cache = kv_cache(footprint.kv_bytes_per_token, default_context);
+            Ok(Some(GgufFootprint {
+                weights: footprint.bytes,
+                kv_cache,
+                context: default_context,
+                smaller: footprint.smaller.map(|q| {
+                    (
+                        llms::chat::gguf_files::printable(&q.name),
+                        q.bytes.saturating_add(kv_cache.unwrap_or(0)),
+                    )
+                }),
+            }))
+        }
+        Some(ModelSource::File) => {
+            let Some(weights) = local_gguf_bytes(component, params, secrets).await? else {
+                return Ok(None);
+            };
+            let p = typed_params::<FileModelParams>(component, params, ModelSource::File, secrets)
+                .await?;
+            let context = parse_context_length(&p)?
+                .and_then(|length| u64::try_from(length).ok())
+                .unwrap_or(default_context);
+            let paths: Vec<std::path::PathBuf> = gguf_weight_paths(component)
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            let per_token = llms::chat::local_kv_bytes_per_token(&paths).await;
+            Ok(Some(GgufFootprint {
+                weights,
+                kv_cache: kv_cache(per_token, context),
+                context,
+                smaller: None,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(feature = "models")]
 async fn huggingface(
     model_id: Option<String>,
     component: &spicepod::component::model::Model,
     params: &HuggingFaceModelParams,
-    allow_insecure_connections: bool,
+    topology: &LocalTopology,
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let Some(id) = model_id else {
         return Err(LlmError::FailedToLoadModel {
@@ -530,14 +918,15 @@ async fn huggingface(
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
 
     let chat_template_literal = params.chat_template.as_deref();
-    let distributed = parse_distributed_config(
+    let distributed = distributed_config(
+        &component.name,
         params.distributed_backend,
         DistributedParams {
             node_rank: params.node_rank.as_deref(),
             nodes: params.nodes.as_deref(),
             head_url: params.head_url.as_deref(),
         },
-        allow_insecure_connections,
+        topology,
     )?;
 
     let default_reasoning_effort =
@@ -572,6 +961,40 @@ fn default_reasoning_effort(
         .and_then(|(_, value)| serde_json::from_value(value).ok())
 }
 
+/// Where model `name` runs on this node: in cluster mode, where the scheduler placed it. As rank
+/// 0 of a split, the model is told of a rank it loses ([`lost_rank_notice`]).
+fn local_topology(rt: &Arc<Runtime>, name: &str) -> LocalTopology {
+    let placement = rt.model_placement(name);
+    LocalTopology {
+        allow_insecure_connections: rt.df.cluster_config.allow_insecure_connections(),
+        cluster: rt.df.cluster_config.effective_role().is_some(),
+        #[cfg(feature = "models")]
+        on_lost_rank: placement
+            .as_ref()
+            .filter(|placement| placement.rank == 0 && placement.world_size() > 1)
+            .and_then(|_| lost_rank_notice(rt, name)),
+        placement,
+    }
+}
+
+/// What model `name` calls as rank 0 of a split on this executor when it loses a rank: it fails
+/// the model and reports the loss to the schedulers ([`Runtime::lost_rank`]), under a new load
+/// of the model. `None` on a process that is no cluster executor.
+#[cfg(feature = "models")]
+fn lost_rank_notice(rt: &Arc<Runtime>, name: &str) -> Option<llms::chat::OnLostRank> {
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let generation = rt.model_placements()?.split_loading(name);
+    let rt = Arc::downgrade(rt);
+    let name = name.to_string();
+    Some(llms::chat::OnLostRank::new(move |message| {
+        let Some(rt) = rt.upgrade() else {
+            return;
+        };
+        let name = name.clone();
+        handle.spawn(async move { rt.lost_rank(&name, generation, message).await });
+    }))
+}
+
 /// The multi-node topology params of a local model, as the Spicepod gives them.
 #[cfg(feature = "models")]
 #[derive(Clone, Copy, Default)]
@@ -579,6 +1002,73 @@ struct DistributedParams<'a> {
     node_rank: Option<&'a str>,
     nodes: Option<&'a str>,
     head_url: Option<&'a str>,
+}
+
+/// How `model` is split across nodes: by the scheduler's placement in cluster mode, which refuses
+/// the topology params, and by those params otherwise.
+#[cfg(feature = "models")]
+fn distributed_config(
+    model: &str,
+    distributed_backend: DistributedBackendSetting,
+    params: DistributedParams<'_>,
+    topology: &LocalTopology,
+) -> Result<Option<llms::chat::DistributedConfig>, LlmError> {
+    if !topology.cluster {
+        return parse_distributed_config(
+            distributed_backend,
+            params,
+            topology.allow_insecure_connections,
+        );
+    }
+    refuse_static_ranks(model, distributed_backend, params)?;
+    let Some(placement) = topology
+        .placement
+        .as_ref()
+        .filter(|placement| placement.world_size() > 1)
+    else {
+        return Ok(None);
+    };
+    let config = llms::chat::DistributedConfig {
+        backend: llms::chat::DistributedBackend::Ring,
+        node_rank: placement.rank,
+        nodes: placement.ranks.clone(),
+        allow_insecure_connections: topology.allow_insecure_connections,
+        head_url: None,
+        on_lost_rank: topology.on_lost_rank.clone(),
+    };
+    config
+        .validate()
+        .map_err(|(param, message)| LlmError::InvalidParamValueError {
+            param: param.to_string(),
+            message,
+        })?;
+    Ok(Some(config))
+}
+
+/// Refuses, in cluster mode, a local model that sets the multi-node params that the scheduler's
+/// placement takes the place of.
+#[cfg(feature = "models")]
+fn refuse_static_ranks(
+    model: &str,
+    distributed_backend: DistributedBackendSetting,
+    params: DistributedParams<'_>,
+) -> Result<(), LlmError> {
+    let set = [
+        ("node_rank", params.node_rank.is_some()),
+        ("nodes", params.nodes.is_some()),
+        ("head_url", params.head_url.is_some()),
+        (
+            "distributed_backend",
+            distributed_backend != DistributedBackendSetting::None,
+        ),
+    ];
+    match set.into_iter().find(|(_, set)| *set) {
+        Some((param, _)) => Err(LlmError::ClusterAssignsRanks {
+            model: model.to_string(),
+            param,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Parse the optional multi-node distributed-inference params (`distributed_backend`,
@@ -650,6 +1140,7 @@ fn parse_distributed_config(
         nodes,
         allow_insecure_connections,
         head_url,
+        on_lost_rank: None,
     };
     config
         .validate()
@@ -1036,7 +1527,7 @@ async fn azure(
 async fn file(
     component: &spicepod::component::model::Model,
     params: &FileModelParams,
-    allow_insecure_connections: bool,
+    topology: &LocalTopology,
 ) -> Result<Arc<dyn Chat>, LlmError> {
     let model_weights = component.find_all_file_path(ModelFileType::Weights);
     if model_weights.is_empty() {
@@ -1057,14 +1548,15 @@ async fn file(
     let tokenizer_config_path = component.find_any_file_path(ModelFileType::TokenizerConfig);
     let config_path = component.find_any_file_path(ModelFileType::Config);
     let generation_config = component.find_any_file_path(ModelFileType::GenerationConfig);
-    let distributed = parse_distributed_config(
+    let distributed = distributed_config(
+        &component.name,
         params.distributed_backend,
         DistributedParams {
             node_rank: params.node_rank.as_deref(),
             nodes: params.nodes.as_deref(),
             head_url: params.head_url.as_deref(),
         },
-        allow_insecure_connections,
+        topology,
     )?;
     let context_length = parse_context_length(params)?;
     let paged_attention = params.paged_attention;
@@ -1138,6 +1630,37 @@ pub fn get_openai_request_overrides(model: &Model, prefix: &str) -> Vec<(String,
     }
 
     request_overrides.into_iter().collect()
+}
+
+#[cfg(all(test, feature = "models"))]
+/// For tests: a GGUF header whose keys size its KV cache: `layers` layers of 8 KV heads, each key and
+/// value 128 wide.
+pub(crate) fn sized_gguf_header(layers: u32) -> Vec<u8> {
+    let string = |bytes: &mut Vec<u8>, text: &str| {
+        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    };
+    let counts = [
+        ("qwen3.block_count", layers),
+        ("qwen3.attention.head_count", 16),
+        ("qwen3.attention.head_count_kv", 8),
+        ("qwen3.attention.key_length", 128),
+        ("qwen3.attention.value_length", 128),
+    ];
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&6u64.to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, "qwen3");
+    for (key, value) in counts {
+        string(&mut bytes, key);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -1411,6 +1934,106 @@ mod test {
 
     #[cfg(feature = "models")]
     #[test]
+    fn cluster_mode_splits_a_model_by_the_schedulers_placement_alone() {
+        let placed = |rank: usize, ranks: &[&str]| LocalTopology {
+            allow_insecure_connections: true,
+            cluster: true,
+            placement: Some(crate::cluster::model_placement::ModelPlacement {
+                rank,
+                ranks: ranks.iter().map(ToString::to_string).collect(),
+                sequence: 1,
+            }),
+            on_lost_rank: None,
+        };
+        let unplaced = LocalTopology {
+            cluster: true,
+            ..placed(0, &[])
+        };
+        let topology_params = DistributedParams {
+            node_rank: Some("1"),
+            nodes: Some("10.0.0.1,10.0.0.2"),
+            head_url: None,
+        };
+
+        let refused = distributed_config(
+            "glm",
+            DistributedBackendSetting::Ring,
+            topology_params,
+            &placed(0, &["10.0.0.1", "10.0.0.2"]),
+        )
+        .expect_err("cluster mode refuses node_rank");
+        assert_eq!(
+            refused.to_string(),
+            "Model 'glm' sets params.node_rank, but spiced is running in cluster mode, where the scheduler assigns ranks. Remove distributed_backend, node_rank, nodes, and head_url from 'glm'."
+        );
+        assert!(refused.is_configuration_error());
+        let backend_alone = distributed_config(
+            "glm",
+            DistributedBackendSetting::Ring,
+            DistributedParams::default(),
+            &unplaced,
+        )
+        .expect_err("cluster mode refuses distributed_backend");
+        assert!(
+            backend_alone
+                .to_string()
+                .starts_with("Model 'glm' sets params.distributed_backend, but"),
+            "{backend_alone}"
+        );
+
+        let none = DistributedBackendSetting::None;
+        let params = DistributedParams::default();
+        assert!(
+            distributed_config("glm", none, params, &unplaced)
+                .expect("an unplaced model runs on one node")
+                .is_none()
+        );
+        assert!(
+            distributed_config("glm", none, params, &placed(0, &["10.0.0.1"]))
+                .expect("a model placed on one executor runs on it")
+                .is_none()
+        );
+        let split = distributed_config("glm", none, params, &placed(1, &["10.0.0.1", "10.0.0.2"]))
+            .expect("a placement across two executors splits the model")
+            .expect("split");
+        assert_eq!(split.node_rank, 1);
+        assert_eq!(split.nodes, vec!["10.0.0.1", "10.0.0.2"]);
+        assert!(split.allow_insecure_connections);
+        assert_eq!(split.head_url, None);
+        assert!(
+            split.on_lost_rank.is_none(),
+            "a later rank is told of no lost rank"
+        );
+        let told = LocalTopology {
+            on_lost_rank: Some(llms::chat::OnLostRank::new(|_| {})),
+            ..placed(0, &["10.0.0.1", "10.0.0.2"])
+        };
+        assert!(
+            distributed_config("glm", none, params, &told)
+                .expect("a placement across two executors splits the model")
+                .expect("split")
+                .on_lost_rank
+                .is_some(),
+            "rank 0 passes on what it calls when it loses a rank"
+        );
+
+        let standalone = LocalTopology {
+            cluster: false,
+            ..placed(0, &[])
+        };
+        let configured = distributed_config(
+            "glm",
+            DistributedBackendSetting::Ring,
+            topology_params,
+            &standalone,
+        )
+        .expect("outside cluster mode the params split the model")
+        .expect("split");
+        assert_eq!(configured.node_rank, 1);
+    }
+
+    #[cfg(feature = "models")]
+    #[test]
     fn distributed_none_is_single_node() {
         assert!(
             parse_dist(DistributedBackendSetting::None, &[])
@@ -1538,6 +2161,100 @@ mod test {
         Arc::new(RwLock::new(Secrets::new()))
     }
 
+    #[tokio::test]
+    #[cfg(feature = "models")]
+    async fn a_file_model_is_sized_by_each_file_of_its_gguf_series_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("m-00001-of-00002.gguf");
+        let second = dir.path().join("m-00002-of-00002.gguf");
+        std::fs::write(&first, [0_u8; 3]).expect("write the first shard");
+        std::fs::write(&second, [0_u8; 5]).expect("write the second shard");
+        let mut model = Model::new(format!("file:{}", first.display()), "m");
+        model
+            .files
+            .push(spicepod::component::model::ModelFile::from_path(&second));
+        assert_eq!(
+            local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
+                .await
+                .expect("sized"),
+            Some(8),
+            "both shards, each counted once, though each names the series"
+        );
+
+        let safetensors = dir.path().join("model.safetensors");
+        std::fs::write(&safetensors, [0_u8; 7]).expect("write the safetensors");
+        let model = Model::new(format!("file:{}", safetensors.display()), "s");
+        assert_eq!(
+            local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
+                .await
+                .expect("sized"),
+            None,
+            "a model without GGUF weights is not placed"
+        );
+
+        let model = Model::new(
+            format!("file:{}", dir.path().join("gone-Q4_K_M.gguf").display()),
+            "gone",
+        );
+        local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
+            .await
+            .expect_err("a GGUF file that cannot be read is an error, not a size of 0");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "models")]
+    async fn a_file_model_needs_its_weights_and_the_kv_cache_of_its_context() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let weights = dir.path().join("m-Q4_K_M.gguf");
+        let header = super::sized_gguf_header(28);
+        let size = u64::try_from(header.len()).expect("a short header");
+        std::fs::write(&weights, &header).expect("write the weights");
+        let model = Model::new(format!("file:{}", weights.display()), "m");
+        let per_token = 28 * 8 * (128 + 128) * 2;
+
+        let footprint = local_gguf_footprint(&model, &HashMap::new(), &empty_secrets())
+            .await
+            .expect("sized")
+            .expect("a GGUF model");
+        assert_eq!(
+            footprint,
+            GgufFootprint {
+                weights: size,
+                kv_cache: Some(per_token * 8192),
+                context: 8192,
+                smaller: None,
+            },
+            "the default context"
+        );
+        assert_eq!(footprint.bytes(), size + per_token * 8192);
+
+        let params = HashMap::from([(
+            "context_length".to_string(),
+            SecretString::from("32768".to_string()),
+        )]);
+        let footprint = local_gguf_footprint(&model, &params, &empty_secrets())
+            .await
+            .expect("sized")
+            .expect("a GGUF model");
+        assert_eq!(
+            (footprint.kv_cache, footprint.context),
+            (Some(per_token * 32_768), 32_768)
+        );
+
+        let opaque = dir.path().join("o-Q4_K_M.gguf");
+        std::fs::write(&opaque, b"GGUF").expect("write the weights");
+        let model = Model::new(format!("file:{}", opaque.display()), "o");
+        let footprint = local_gguf_footprint(&model, &HashMap::new(), &empty_secrets())
+            .await
+            .expect("sized")
+            .expect("a GGUF model");
+        assert_eq!(
+            (footprint.kv_cache, footprint.bytes()),
+            (None, 4),
+            "a header that does not size the cache counts the weights alone"
+        );
+    }
+
     async fn spiceai_params(entries: &[(&str, &str)]) -> SpiceAiModelParams {
         let map: HashMap<String, SecretString> = entries
             .iter()
@@ -1624,5 +2341,233 @@ mod test {
             panic!("the Spice.ai Cloud Platform requires an API key");
         };
         assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+    }
+
+    /// A rank's share of a model, healthy as `healthy` says. It is never asked to answer.
+    #[cfg(feature = "models")]
+    struct Share {
+        healthy: bool,
+    }
+
+    #[cfg(feature = "models")]
+    #[async_trait::async_trait]
+    impl Chat for Share {
+        fn as_sql(&self) -> Option<&dyn llms::chat::nsql::SqlGeneration> {
+            None
+        }
+
+        async fn health(&self) -> llms::chat::Result<()> {
+            if self.healthy {
+                Ok(())
+            } else {
+                Err(LlmError::HealthCheckError {
+                    source: "this executor's GPU server stopped".into(),
+                })
+            }
+        }
+    }
+
+    /// A cluster executor, with `qwen` placed on it as `rank` of two when `rank` is given.
+    #[cfg(feature = "models")]
+    async fn executor(rank: Option<usize>) -> Runtime {
+        use clap::Parser;
+        let config = crate::config::ClusterConfig::try_parse_from([
+            "spiced",
+            "--role",
+            "executor",
+            "--scheduler-address",
+            "http://127.0.0.1:9",
+            "--node-advertise-address",
+            "127.0.0.1",
+            "--allow-insecure-connections",
+        ])
+        .expect("the arguments parse");
+        let rt = Runtime::builder()
+            .with_resolved_cluster_config(
+                crate::cluster::ResolvedClusterConfig::try_new(config)
+                    .expect("the executor starts"),
+            )
+            .build()
+            .await;
+        if let Some(rank) = rank {
+            rt.model_placements()
+                .expect("an executor has placements")
+                .take(
+                    "qwen",
+                    crate::cluster::model_placement::ModelPlacement {
+                        rank,
+                        ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                        sequence: 1,
+                    },
+                );
+        }
+        rt
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn rank_zero_fails_on_a_lost_rank_and_reports_it_until_placed_again() {
+        use runtime_proto::HeldModelState;
+
+        for (rank, why) in [
+            (Some(1), "a later rank serves no requests"),
+            (None, "the model is not split across executors"),
+        ] {
+            let rt = Arc::new(executor(rank).await);
+            assert!(local_topology(&rt, "qwen").on_lost_rank.is_none(), "{why}");
+        }
+        assert!(
+            local_topology(&Arc::new(Runtime::builder().build().await), "qwen")
+                .on_lost_rank
+                .is_none(),
+            "a process that is no cluster executor"
+        );
+
+        let rt = Arc::new(executor(Some(0)).await);
+        let placements = rt.model_placements().expect("an executor has placements");
+        let earlier = local_topology(&rt, "qwen")
+            .on_lost_rank
+            .expect("rank 0 of a split is told of a lost rank");
+        let topology = local_topology(&rt, "qwen");
+        let lost = "Model 'qwen' lost rank 1 at 10.0.0.2:50053, a node it is split across.";
+        earlier.notify(format!("{lost} (told by an earlier load)"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !placements.is_lost("qwen"),
+            "a loss told by an earlier load of the model is ignored"
+        );
+
+        topology
+            .on_lost_rank
+            .expect("rank 0 of a split is told of a lost rank")
+            .notify(lost.to_string());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !placements.is_lost("qwen") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the executor records the lost rank");
+        let held = rt.held_models(placements).await;
+        assert_eq!(
+            held.iter()
+                .map(|held| (held.state(), held.lost_rank, held.error.as_str()))
+                .collect::<Vec<_>>(),
+            [(HeldModelState::Error, true, lost)],
+            "the model fails with the error its requests get, and its report names the loss"
+        );
+
+        rt.place_model(runtime_proto::PlaceModel {
+            model: "qwen".to_string(),
+            rank: 0,
+            ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+            sequence: 2,
+        })
+        .await;
+        assert!(
+            !placements.is_lost("qwen"),
+            "a placement on the same ranks loads the model again"
+        );
+        assert_eq!(
+            rt.held_models(placements)
+                .await
+                .iter()
+                .map(|held| (held.sequence, held.lost_rank))
+                .collect::<Vec<_>>(),
+            [(2, false)]
+        );
+    }
+
+    /// Links `rt` to a scheduler that nothing listens at, so a request sent there fails.
+    #[cfg(feature = "models")]
+    fn link_unreachable_scheduler(rt: &Runtime) {
+        let channel = tonic::transport::Channel::from_static("http://127.0.0.1:9").connect_lazy();
+        rt.model_placements()
+            .expect("an executor has placements")
+            .link_scheduler(crate::cluster::model_placement::SchedulerLink {
+                executor_id: "executor-1".to_string(),
+                client: runtime_proto::cluster_service_client::ClusterServiceClient::new(channel),
+            });
+    }
+
+    /// The message of the error `chat` answers a request with.
+    #[cfg(feature = "models")]
+    async fn refusal(chat: &Arc<dyn Chat>) -> String {
+        let request = serde_json::from_value(serde_json::json!({
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "What is 12 times 12?"}],
+        }))
+        .expect("a chat request");
+        match chat.chat_request(request).await {
+            Err(async_openai::error::OpenAIError::ApiError(error)) => error.message,
+            other => panic!("expected an API error, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn an_executor_that_holds_a_later_rank_sends_its_requests_to_the_scheduler() {
+        let rt = executor(Some(1)).await;
+        let share: Arc<dyn Chat> = Arc::new(Share { healthy: false });
+        let Err(unlinked) = sent_to_rank_zero(&rt, "qwen", Arc::clone(&share)) else {
+            panic!("an executor with no link to the scheduler cannot send its requests there");
+        };
+        assert!(
+            unlinked
+                .to_string()
+                .contains("this executor has no connection to the scheduler yet"),
+            "{unlinked}"
+        );
+
+        link_unreachable_scheduler(&rt);
+        let chat = sent_to_rank_zero(&rt, "qwen", share).expect("a linked executor sends");
+        assert!(
+            chat.health().await.is_err(),
+            "the share of the model decides its health on this executor"
+        );
+        let message = refusal(&chat).await;
+        assert!(
+            message.starts_with("The scheduler did not run model 'qwen': "),
+            "{message}"
+        );
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn rank_zero_serves_its_own_model() {
+        let rt = executor(Some(0)).await;
+        link_unreachable_scheduler(&rt);
+        let share: Arc<dyn Chat> = Arc::new(Share { healthy: true });
+        let chat = sent_to_rank_zero(&rt, "qwen", Arc::clone(&share)).expect("rank 0 serves");
+        assert!(std::ptr::addr_eq(Arc::as_ptr(&chat), Arc::as_ptr(&share)));
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn an_executor_without_the_model_sends_its_requests_to_the_scheduler() {
+        let rt = executor(None).await;
+        assert!(
+            forwarded_chat(&rt, "qwen")
+                .expect("a model this executor does not forward loads")
+                .is_none()
+        );
+
+        rt.llm_runtime_stores
+            .forwarded()
+            .write()
+            .insert("qwen".to_string());
+        link_unreachable_scheduler(&rt);
+        let chat = forwarded_chat(&rt, "qwen")
+            .expect("a linked executor sends")
+            .expect("the executor forwards the model");
+        assert!(
+            chat.health().await.is_ok(),
+            "healthy without a request: the scheduler answers why rank 0 cannot serve"
+        );
+        let message = refusal(&chat).await;
+        assert!(
+            message.starts_with("The scheduler did not run model 'qwen': "),
+            "{message}"
+        );
     }
 }

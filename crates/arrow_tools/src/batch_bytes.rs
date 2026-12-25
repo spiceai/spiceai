@@ -85,6 +85,12 @@ impl RetainedBytes {
         }
     }
 
+    /// Count every allocation `array` reaches that a previous add has not
+    /// already counted.
+    pub fn add_array(&mut self, array: &dyn Array) {
+        self.add_distinct_allocations(&array.to_data());
+    }
+
     /// Buffer capacity of every distinct allocation added so far, and nothing
     /// else.
     #[must_use]

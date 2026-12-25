@@ -49,6 +49,7 @@ updates:
     # newer tags. Dependabot only reads a literal FROM, not `FROM ${ARG}`.
     directories:
       - '/'
+      - '/.oss-scanner'
       - '/crates/data_components/tests/hadoop_data'
       - '/test/tpc-bench/*'
       - '/tools/spidapter'

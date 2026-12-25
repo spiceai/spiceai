@@ -77,7 +77,7 @@ fn make_dataset(data_dir: &str, metadata_dir: &str) -> Dataset {
     ds.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         params: Some(Params::from_string_map(HashMap::from([
             ("cayenne_file_path".to_string(), data_dir.to_string()),
             ("cayenne_metadata_dir".to_string(), metadata_dir.to_string()),

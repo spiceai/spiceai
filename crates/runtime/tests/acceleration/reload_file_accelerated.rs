@@ -84,7 +84,7 @@ fn file_accelerated_dataset(
         )]))),
         enabled: true,
         engine: Some(engine.to_string()),
-        mode: mode.clone(),
+        mode: Some(mode.clone()),
         refresh_mode: Some(RefreshMode::Full),
         ..Acceleration::default()
     });

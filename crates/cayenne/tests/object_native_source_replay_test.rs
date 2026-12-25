@@ -251,7 +251,7 @@ impl Replay {
                 };
                 let table_id = self.table_id.clone();
                 let after = self.faults.held_ids().into_iter().max();
-                self.faults.arm(Op::Cas, is_head, Fault::Hold);
+                self.faults.arm(Op::Cas, is_head, Fault::Stall);
                 let task = tokio::spawn(async move {
                     cayenne::catalog::with_deferred_commits(async {
                         if !rows.is_empty() {
@@ -295,7 +295,7 @@ impl Replay {
                     && self.attempts[index].task.is_some()
                 {
                     let wire = *self.attempts[index].wires.last().ok_or("no wire")?;
-                    self.faults.arm(Op::Cas, is_head, Fault::Hold);
+                    self.faults.arm(Op::Cas, is_head, Fault::Stall);
                     if self.faults.drop_response(wire).is_ok() {
                         tokio::time::timeout(STEP, self.follow(index))
                             .await
@@ -311,7 +311,7 @@ impl Replay {
                 {
                     let wire = *self.attempts[index].wires.last().ok_or("no wire")?;
                     self.faults.arm(Op::Get, is_head, Fault::Fail);
-                    self.faults.arm(Op::Cas, is_head, Fault::Hold);
+                    self.faults.arm(Op::Cas, is_head, Fault::Stall);
                     if self.faults.drop_response(wire).is_ok() {
                         tokio::time::timeout(STEP, self.follow(index))
                             .await

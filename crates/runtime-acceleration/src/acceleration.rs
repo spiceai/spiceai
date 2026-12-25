@@ -131,7 +131,7 @@ impl From<spicepod_acceleration::RefreshMode> for RefreshMode {
 pub const SINK_CONNECTOR: &str = "sink";
 
 /// The connector of `from: otlp:<signal>`, whose rows arrive by OpenTelemetry exports.
-pub const OTLP_CONNECTOR: &str = "otlp";
+pub const OTLP_CONNECTOR: &str = spicepod_acceleration::OTLP_CONNECTOR;
 
 /// Whether datasets of the connector named `connector` have no source: their rows arrive
 /// only by writes to the acceleration, which therefore holds the whole dataset. Such a
@@ -218,7 +218,7 @@ pub async fn shared_change_consumer(
                 Engine::try_from(acceleration.engine_name()),
                 Ok(Engine::Cayenne)
             )
-            && !matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
+            && !matches!(acceleration.mode(), spicepod_acceleration::Mode::Memory)
     });
     if !in_object_native_metastore
         || dataset.from.split_once(':').map(|(connector, _)| connector) != Some("postgres")
@@ -1205,7 +1205,7 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
 
         Ok(Acceleration {
             enabled: acceleration.enabled,
-            mode: Mode::from(acceleration.mode),
+            mode: Mode::from(acceleration.mode.unwrap_or_default()),
             engine,
             refresh_mode: acceleration.refresh_mode.map(RefreshMode::from),
             refresh_on_startup: RefreshOnStartup::from(acceleration.refresh_on_startup),

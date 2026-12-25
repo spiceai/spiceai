@@ -18,6 +18,6 @@ description: "Query: q14"
 |               |           SchemaCastScanExec                                                                               |
 |               |             CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>                              |
 |               |               BytesProcessedExec                                                                           |
-|               |                 DataSourceExec: file_groups={10 groups: [<redacted>]}, projection=[Body], file_type=vortex |
+|               |                 DataSourceExec: file_groups={32 groups: [<redacted>]}, projection=[Body], file_type=vortex |
 |               |                                                                                                            |
 +---------------+------------------------------------------------------------------------------------------------------------+

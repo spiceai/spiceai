@@ -26,8 +26,12 @@ on:
 permissions:
   contents: read
 
+# Only spiceai/spiceai runs these jobs: test-helm-install runs on this
+# repository's self-hosted runner and deploys the image published from
+# spiceai/spiceai.
 jobs:
   setup-matrix:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Setup matrix
     runs-on: ubuntu-24.04
@@ -59,6 +63,7 @@ jobs:
             return filtered;
 
   test-helm-install:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: ${{ matrix.target.name }}
     runs-on: ${{ matrix.target.runner }}

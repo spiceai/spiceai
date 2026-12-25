@@ -13,22 +13,23 @@
 
 mod collect;
 mod format;
+mod pack;
 mod reader;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use object_store::{ObjectStore, ObjectStoreExt, UpdateVersion, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, PutResult, UpdateVersion, path::Path};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
-use crate::{Expected, conditional_put, probe_conditional_writes};
+use crate::{Expected, conditional_put, probe_conditional_writes_with_error};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
-use format::{Batch, Checkpoint, decode_record};
-pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
-use futures::{StreamExt, TryStreamExt};
+use format::{Batch, Checkpoint, PackRef, decode_record, verified_payload};
+pub use format::{Group, Head, HeadLogConfig, Record, Spilled, WindowRecord};
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
 
 /// A protocol, transport, or encoding error. An error never implies rejection.
@@ -36,10 +37,18 @@ pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommi
 pub enum Error {
     #[snafu(display("Invalid head log: {reason}"))]
     Invalid { reason: String },
-    /// The store was not shown to enforce conditional writes, so no log is kept in it.
-    /// `reason` says what the probe found, or why it could not tell.
+    /// The store does not enforce conditional writes, so no log is kept in it.
+    /// `reason` says what the probe found.
     #[snafu(display("{reason}"))]
     UnsuitableStore { reason: String },
+    /// A request failed before the probe could tell whether the store enforces
+    /// conditional writes. `reason` says so, with the text of `source`, which tells
+    /// a caller whether trying again can help.
+    #[snafu(display("{reason}"))]
+    UnconfirmedStore {
+        reason: String,
+        source: object_store::Error,
+    },
     /// A head on a replicated copy lists an object that has not arrived yet.
     #[snafu(display("Head log object has not arrived: {source}"))]
     NotArrived { source: object_store::Error },
@@ -55,6 +64,8 @@ pub enum Error {
         "Identical CAS retry budget exhausted; retain the prepared attempt and resolve again"
     ))]
     RetryExhausted,
+    #[snafu(display("The store did not return the head within {} s", wait.as_secs()))]
+    HeadUnanswered { wait: std::time::Duration },
 }
 
 impl From<object_store::Error> for Error {
@@ -139,7 +150,7 @@ impl HeadLog {
             ..Head::default()
         };
         let bytes = head.encode_to_vec();
-        check_budget(&bytes, config)?;
+        check_budget(bytes.len(), config)?;
         conditional_put(
             store.as_ref(),
             &prefix.clone().join("head"),
@@ -161,26 +172,46 @@ pub struct Writer {
     state: HeadState,
     pending: Option<Vec<u8>>,
     checkpoint: Option<u64>,
-    /// Whether the recorded checkpoint lists its root as pages: its floor then
-    /// publishes with [`PAGED_CHECKPOINTS`] in the head's features.
-    checkpoint_paged: bool,
     /// The digest of the recorded checkpoint's object, which its floor
     /// publishes with.
     checkpoint_digest: Vec<u8>,
     /// The last checkpoint this writer staged. Only it may be recorded, only
-    /// while the floor it was staged on is still the head's (a paged checkpoint
-    /// reuses the floor's pages, and the collector keeps only what the floor
-    /// lists), and only once its upload has landed.
+    /// while the floor it was staged on is still the head's (a checkpoint
+    /// keeps pages the floor uses, and the collector keeps only the objects
+    /// the floor lists), and only once its upload has landed.
     staged: Option<Staged>,
+    /// The indexes of the packs the last staged checkpoint lists, by commit
+    /// and index digest, so the next one reads only the floor's object.
+    indexes: PackIndexes,
     sealing_error: Option<Error>,
     /// The newest batch this writer has created or confirmed, as its first
     /// commit number. Its records can be dropped without another request.
     sealed: Option<u64>,
     /// At most one batch copy runs beside the writer, off the acknowledgement.
     sealing: Option<(u64, tokio::task::JoinHandle<Result<()>>)>,
+    /// The write of the object of the payload the head this writer last
+    /// prepared holds ([`Head::newest_payload`]).
+    payload_write: Option<PayloadWrite>,
     /// How long checkpoints keep an accepted attempt id, on the store time of
     /// the batch each checkpoint ends at.
     attempt_horizon: std::time::Duration,
+}
+
+/// The write of a spilled payload's object beside the head that holds the
+/// payload, named by the commit and the attempt of the payload's record.
+struct PayloadWrite {
+    commit: u64,
+    attempt_id: Vec<u8>,
+    write: tokio::task::JoinHandle<Result<()>>,
+}
+
+/// Dropping the handle stops a write nothing will wait for: that of an attempt
+/// no head committed, or of a writer that is gone, whose successor writes the
+/// object from the head's copy.
+impl Drop for PayloadWrite {
+    fn drop(&mut self) {
+        self.write.abort();
+    }
 }
 
 /// The attempt-evidence horizon a writer starts with. It must outlast every
@@ -188,12 +219,37 @@ pub struct Writer {
 /// resolves as `Unresolved`.
 pub const DEFAULT_ATTEMPT_HORIZON: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// How many pages of a paged checkpoint upload at once on a store that takes
-/// writes in parallel, as an object store does.
-pub const DEFAULT_PAGE_UPLOADS: usize = 32;
+/// How many times a takeover reads the head again after the writer it replaces
+/// changed it first, before its caller gets the conflict.
+pub const TAKEOVER_REREADS: usize = 4;
+
+/// How long [`Writer::commit`] waits for the store to answer a head write
+/// before it reads the head back and sends the same write again beside it.
+/// [`Writer::resolve`] waits for as long as the store's client does.
+const HEAD_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long [`Writer::commit`] waits for one read of the head.
+const HEAD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times one call sends an attempt.
+const HEAD_WRITES: usize = 3;
+
+/// The first of `writes` to succeed, or `None` once every one has failed.
+async fn first_success<E>(
+    writes: &mut FuturesUnordered<impl Future<Output = std::result::Result<PutResult, E>>>,
+) -> Option<PutResult> {
+    while let Some(answer) = writes.next().await {
+        if let Ok(result) = answer {
+            return Some(result);
+        }
+    }
+    None
+}
 
 impl Writer {
-    /// Acquire the head with a strictly larger generation.
+    /// Acquire the head with a strictly larger generation. A head the writer
+    /// this one replaces changed after it was read is read again, up to
+    /// [`TAKEOVER_REREADS`] times, and taken over from there.
     /// # Errors
     /// Returns an error on a concurrent takeover, invalid generation, or storage failure.
     pub async fn take_over(
@@ -208,19 +264,42 @@ impl Writer {
         if state.head.lease >= new_generation {
             return invalid("takeover generation must exceed head lease");
         }
-        state.head.lease = new_generation;
-        let bytes = state.head.encode_to_vec();
-        check_budget(&bytes, config)?;
-        let result = conditional_put(
-            store.as_ref(),
-            &prefix.clone().join("head"),
-            bytes.into(),
-            &Expected::Version(state.version),
-        )
-        .await;
-        // A lost takeover response is not guessed from the generation: another
-        // candidate might have used it. The caller must arbitrate and resume.
-        let version = UpdateVersion::from(result?);
+        let mut overtaken = 0;
+        let version = loop {
+            // The head this one replaces may be the only place its newest
+            // record's payload is stored: the writer that committed it may have
+            // stopped before the payload's own object was written.
+            store_newest_payload(store.as_ref(), &prefix, &state.head).await?;
+            state.head.newest_payload = None;
+            state.head.lease = new_generation;
+            let bytes = state.head.encode_to_vec();
+            check_budget(bytes.len(), config)?;
+            let refused = match conditional_put(
+                store.as_ref(),
+                &prefix.clone().join("head"),
+                bytes.into(),
+                &Expected::Version(state.version),
+            )
+            .await
+            {
+                Ok(result) => break UpdateVersion::from(result),
+                Err(refused) if refused.is_conflict() && overtaken < TAKEOVER_REREADS => refused,
+                Err(error) => return Err(error.into()),
+            };
+            // The writer this one replaces may have committed after the head
+            // was read: storing a payload's object leaves it the time. Its head
+            // has a smaller lease, which this takeover cannot have written, so
+            // the takeover is made again from that head. A head at or past
+            // this generation is not guessed at: this write may have landed
+            // behind a lost response, or another candidate may have used the
+            // generation. The caller must arbitrate and resume.
+            let newer = read_head(store.as_ref(), &prefix).await?;
+            if newer.head.lease >= new_generation {
+                return Err(refused.into());
+            }
+            state = newer;
+            overtaken += 1;
+        };
         ensure_version(&version)?;
         Ok(Self {
             store,
@@ -233,12 +312,13 @@ impl Writer {
             },
             pending: None,
             checkpoint: None,
-            checkpoint_paged: false,
             checkpoint_digest: Vec::new(),
             staged: None,
+            indexes: PackIndexes::default(),
             sealing_error: None,
             sealed: None,
             sealing: None,
+            payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
         })
     }
@@ -268,12 +348,13 @@ impl Writer {
             state,
             pending: None,
             checkpoint: None,
-            checkpoint_paged: false,
             checkpoint_digest: Vec::new(),
             staged: None,
+            indexes: PackIndexes::default(),
             sealing_error: None,
             sealed: None,
             sealing: None,
+            payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
         })
     }
@@ -392,6 +473,9 @@ impl Writer {
         if self.pending.is_some() {
             return invalid("resolve the pending attempt before preparing another");
         }
+        // The head this attempt replaces drops the payload it holds, so that
+        // payload's own object has to exist first.
+        self.settle_newest_payload().await?;
         let attempt_id = uuid::Uuid::new_v4().as_bytes().to_vec();
         let mut record = Record {
             attempt_id: attempt_id.clone(),
@@ -401,8 +485,11 @@ impl Writer {
         };
         let mut encoded = record.encode_to_vec();
         // A large record would let a few records fill a batch; its payload
-        // goes to an immutable object before the CAS, and the window keeps
-        // only the reference.
+        // goes to an immutable object, and the window keeps only the
+        // reference. A payload within `newest_payload_max_bytes` also rides
+        // in this head, and its object is written beside the CAS; a larger
+        // one is written before the CAS.
+        let mut newest_payload = None;
         if encoded.len() > self.config.spill_above_bytes
             && self.config.spill_above_bytes < self.config.max_record_bytes
         {
@@ -411,13 +498,19 @@ impl Writer {
                 digest: digest.as_bytes().to_vec(),
                 len: record.payload.len() as u64,
             };
-            let commit = self.state.head.commit + 1;
-            immutable(
-                self.store.as_ref(),
-                &spilled_path(&self.prefix, commit, &attempt_id),
-                std::mem::take(&mut record.payload),
-            )
-            .await?;
+            let payload = std::mem::take(&mut record.payload);
+            let bound = self.config.newest_payload_max_bytes;
+            if bound != 0 && payload.len() <= bound {
+                newest_payload = Some(payload);
+            } else {
+                let commit = self.state.head.commit + 1;
+                immutable(
+                    self.store.as_ref(),
+                    &spilled_path(&self.prefix, commit, &attempt_id),
+                    payload,
+                )
+                .await?;
+            }
             record.spilled = Some(spilled);
             encoded = record.encode_to_vec();
         }
@@ -426,13 +519,14 @@ impl Writer {
         }
         let observed_start = self.state.head.window_start();
         let mut head = self.state.head.clone();
+        head.newest_payload = None;
+        if newest_payload.is_some() && !head.features.iter().any(|f| f == NEWEST_PAYLOAD) {
+            head.features.push(NEWEST_PAYLOAD.into());
+        }
         if let Some(floor) = self.checkpoint {
             head.floor = floor;
             head.batches.retain(|end| *end > floor);
             head.floor_checkpoint.clone_from(&self.checkpoint_digest);
-            if self.checkpoint_paged && !head.features.iter().any(|f| f == PAGED_CHECKPOINTS) {
-                head.features.push(PAGED_CHECKPOINTS.into());
-            }
         }
         head.commit = head.commit.checked_add(1).ok_or_else(|| Error::Invalid {
             reason: "commit overflow".into(),
@@ -453,9 +547,12 @@ impl Writer {
                 return invalid("batch index is full; publish a checkpoint before committing");
             }
         }
+        // The budget bounds the head without the payload it holds for this
+        // one commit.
+        check_budget(head.encoded_len(), self.config)?;
+        head.newest_payload.clone_from(&newest_payload);
         head.validate()?;
         let head_bytes = Bytes::from(head.encode_to_vec());
-        check_budget(&head_bytes, self.config)?;
         let observed = &self.state.head;
         let attempt = PreparedAttempt {
             prefix: self.prefix.to_string(),
@@ -467,6 +564,17 @@ impl Writer {
             version: self.state.version.version.clone(),
             head_bytes,
         };
+        // Nothing after this point fails, so the object is written only for
+        // an attempt that is returned.
+        if let Some(payload) = newest_payload {
+            let store = Arc::clone(&self.store);
+            let path = spilled_path(&self.prefix, head.commit, &attempt.attempt_id);
+            self.payload_write = Some(PayloadWrite {
+                commit: head.commit,
+                attempt_id: attempt.attempt_id.clone(),
+                write: tokio::spawn(async move { immutable(store.as_ref(), &path, payload).await }),
+            });
+        }
         self.pending = Some(attempt.attempt_id.clone());
         Ok(attempt)
     }
@@ -496,6 +604,11 @@ impl Writer {
 
     /// Send the original bytes and condition. All failures, including 412, are
     /// resolved before retrying. Success advances memory without re-reading the head.
+    ///
+    /// A write the store does not answer within [`HEAD_WRITE_WAIT`] stays in
+    /// flight while the head is read back and the same write is sent again.
+    /// Every copy carries the same bytes under the same condition, so at most
+    /// one lands, and one that arrives after the head moved is refused.
     /// # Errors
     /// On error retain the receipt: acceptance may be unknown.
     pub async fn commit(&mut self, attempt: &PreparedAttempt) -> Result<Outcome> {
@@ -503,35 +616,80 @@ impl Writer {
         // Recovered receipts are pending before any I/O, including a head read
         // that may fail. An undecided logical write cannot be replaced.
         self.pending = Some(attempt.attempt_id.clone());
-        for _ in 0..3 {
-            if let Ok(result) = conditional_put(
-                self.store.as_ref(),
-                &self.prefix.clone().join("head"),
-                attempt.head_bytes.clone().into(),
-                &attempt.expected(),
-            )
+        self.send(attempt, Some(HEAD_WRITE_WAIT), Some(HEAD_READ_WAIT))
             .await
-            {
-                let head = Head::decode(attempt.head_bytes.clone())?;
-                let version = UpdateVersion::from(result);
-                ensure_version(&version)?;
-                self.state = HeadState { head, version };
-                self.pending = None;
-                self.checkpoint = None;
-                // Acceptance cannot be undone by a maintenance failure. The
-                // copy runs beside the writer; the head drops records only
-                // after their batch exists.
-                self.start_sealing();
-                return Ok(Outcome::Accepted {
-                    commit: attempt.base_commit + 1,
-                });
+    }
+
+    /// Send `attempt` until its outcome is known, up to [`HEAD_WRITES`] times.
+    /// Each write and each read of the head has the given time to be answered,
+    /// or as long as the store's client waits.
+    async fn send(
+        &mut self,
+        attempt: &PreparedAttempt,
+        write_wait: Option<std::time::Duration>,
+        read_wait: Option<std::time::Duration>,
+    ) -> Result<Outcome> {
+        let store = Arc::clone(&self.store);
+        let path = self.prefix.clone().join("head");
+        let expected = attempt.expected();
+        let mut in_flight = FuturesUnordered::new();
+        for _ in 0..HEAD_WRITES {
+            in_flight.push(conditional_put(
+                store.as_ref(),
+                &path,
+                attempt.head_bytes.clone().into(),
+                &expected,
+            ));
+            let landed = first_success(&mut in_flight);
+            let landed = match write_wait {
+                Some(wait) => tokio::time::timeout(wait, landed).await.unwrap_or(None),
+                None => landed.await,
+            };
+            if let Some(result) = landed {
+                return self.accept(attempt, result);
             }
-            let state = read_head(self.store.as_ref(), &self.prefix).await?;
+            // A write still in flight can succeed while the head is read. That
+            // settles the commit even when the read fails at the same time.
+            let state = tokio::select! {
+                biased;
+                Some(result) = first_success(&mut in_flight) => {
+                    return self.accept(attempt, result);
+                }
+                state = self.read_head_back(read_wait) => state?,
+            };
             if let Some(outcome) = self.classify(attempt, state).await? {
                 return Ok(outcome);
             }
         }
         Err(Error::RetryExhausted)
+    }
+
+    /// Advance to the head `attempt` wrote, which the store accepted.
+    fn accept(&mut self, attempt: &PreparedAttempt, result: PutResult) -> Result<Outcome> {
+        let head = Head::decode(attempt.head_bytes.clone())?;
+        let version = UpdateVersion::from(result);
+        ensure_version(&version)?;
+        self.state = HeadState { head, version };
+        self.pending = None;
+        self.checkpoint = None;
+        // Acceptance cannot be undone by a maintenance failure. The copy runs
+        // beside the writer; the head drops records only after their batch
+        // exists.
+        self.start_sealing();
+        Ok(Outcome::Accepted {
+            commit: attempt.base_commit + 1,
+        })
+    }
+
+    /// Read the head to learn an attempt's outcome, for at most `wait`.
+    async fn read_head_back(&self, wait: Option<std::time::Duration>) -> Result<HeadState> {
+        let read = read_head(self.store.as_ref(), &self.prefix);
+        match wait {
+            Some(wait) => tokio::time::timeout(wait, read)
+                .await
+                .unwrap_or(Err(Error::HeadUnanswered { wait })),
+            None => read.await,
+        }
     }
 
     /// Learn `attempt`'s outcome from the head without sending it again: `Some`
@@ -545,12 +703,14 @@ impl Writer {
     pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
         self.validate_attempt(attempt)?;
         self.pending = Some(attempt.attempt_id.clone());
-        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        let state = self.read_head_back(None).await?;
         self.classify(attempt, state).await
     }
 
     /// Resolve from retained history; if the base version still exists, retry
-    /// ONLY the saved bytes with the saved condition.
+    /// ONLY the saved bytes with the saved condition. Each request waits for as
+    /// long as the store's client does, so a caller that counts its retries
+    /// does not use them up while the store answers nothing.
     /// # Errors
     /// An unreadable head or missing referenced object returns an error; no CAS is sent.
     pub async fn resolve(&mut self, attempt: &PreparedAttempt) -> Result<Outcome> {
@@ -558,10 +718,10 @@ impl Writer {
         // Recovered receipts are pending before any I/O, including a head read
         // that may fail. An undecided logical write cannot be replaced.
         self.pending = Some(attempt.attempt_id.clone());
-        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        let state = self.read_head_back(None).await?;
         match self.classify(attempt, state).await? {
             Some(outcome) => Ok(outcome),
-            None => self.commit(attempt).await,
+            None => self.send(attempt, None, None).await,
         }
     }
 
@@ -661,6 +821,32 @@ impl Writer {
             self.checkpoint = None;
         }
         Ok(outcome)
+    }
+
+    /// Make sure the payload the observed head holds for its newest record
+    /// is in that record's own object, where every later head refers to it:
+    /// wait for the write this writer started beside that head, or, when it
+    /// failed or another writer committed that head, write the object from
+    /// the head's copy.
+    async fn settle_newest_payload(&mut self) -> Result<()> {
+        let started = self.payload_write.take();
+        let head = &self.state.head;
+        if head.newest_payload.is_none() {
+            return Ok(());
+        }
+        if let Some(mut started) = started
+            && started.commit == head.commit
+            && head
+                .window
+                .last()
+                .map(|newest| decode_record(&newest.encoded))
+                .transpose()?
+                .is_some_and(|newest| newest.attempt_id == started.attempt_id)
+            && matches!((&mut started.write).await, Ok(Ok(())))
+        {
+            return Ok(());
+        }
+        store_newest_payload(self.store.as_ref(), &self.prefix, &self.state.head).await
     }
 
     /// Make sure the deterministic FINAL prefix of the observed head exists as
@@ -767,7 +953,8 @@ impl Writer {
     /// from this writer once made, so it can run beside later commits. Its bytes
     /// depend only on the log up to `at` and `root`, so it may land after other
     /// commits, or after this writer stops. [`Self::record_checkpoint`] then
-    /// publishes its floor with the next commit.
+    /// publishes its floor with the next commit. The root is one page
+    /// ([`Self::stage_checkpoint_pages`]).
     /// # Errors
     /// Returns an error for a non-boundary commit or a pending attempt.
     pub fn stage_checkpoint(
@@ -775,68 +962,46 @@ impl Writer {
         at: u64,
         root: Bytes,
     ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
-        let landed = self.note_staged(at, false)?;
-        // A whole root has no pages to upload.
-        let staged = self.stage_checkpoint_body(at, landed, DEFAULT_PAGE_UPLOADS, move || {
-            CheckpointBody::Root(root)
-        });
+        let staged = self.stage_checkpoint_pages(at, move || vec![PageOut::new(root)])?;
         Ok(async move { staged.await.map(|_| ()) })
     }
 
-    /// [`Self::stage_checkpoint`] with the root as the pages `encode` returns,
-    /// encoded on the rayon pool inside the upload so a large state's
-    /// encoding never holds up the commits beside it. The root is the pages'
-    /// concatenation. A page the floor's checkpoint lists is listed again by
-    /// reference; any other is written to `pages/<at>-<blake3 hex>`, so no
-    /// checkpoint relies on an object it did not write or find listed by the
-    /// floor: an object merely found present may be one a [`Collector`] is
-    /// deleting. A page without bytes must be listed by the floor, or the
-    /// upload fails. The floor publishes with [`PAGED_CHECKPOINTS`] in the
-    /// head's features, so a reader that cannot assemble pages refuses the log
-    /// rather than read an empty root. Unlike a whole root, its bytes depend on
-    /// the floor it was staged on: staging it again on another floor, after an
-    /// attempt that landed, fails the upload rather than accept the object the
-    /// store holds, whose pages that floor may not list and a collector may
-    /// delete.
+    /// [`Self::stage_checkpoint`] with the root as pages, from `encode`: the
+    /// root is their concatenation. The checkpoint object packs the pages it
+    /// writes, after an index of them ([`pack`]). A page the floor's
+    /// checkpoint uses, by digest and length, is kept where it is; every other
+    /// page is written into the new object, from its bytes. A page the floor
+    /// uses may be given without its bytes ([`PageOut::listed`]).
     ///
-    /// At most `page_uploads` pages upload at once (at least one). The upload
-    /// runs beside the commits on the same store, so on a store that takes its
-    /// durable writes one at a time, many at once form a queue the next commit's
-    /// own writes wait behind.
+    /// A kept page's object stays while the floor lists it, so the checkpoint
+    /// writes again the pages it keeps from an object it would use less than
+    /// half of, or from beyond the newest [`MAX_PACKS`] objects, its own
+    /// included; a reader then makes at most [`MAX_PACKS`] reads.
+    ///
+    /// `encode` runs on the rayon pool, off the caller's task.
     /// # Errors
     /// Returns an error for a non-boundary commit or a pending attempt.
-    pub fn stage_paged_checkpoint(
+    pub fn stage_checkpoint_pages(
         &mut self,
         at: u64,
-        page_uploads: usize,
         encode: impl FnOnce() -> Vec<PageOut> + Send + 'static,
     ) -> Result<impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static> {
-        let landed = self.note_staged(at, true)?;
-        Ok(
-            self.stage_checkpoint_body(at, landed, page_uploads, move || {
-                CheckpointBody::Pages(encode())
-            }),
-        )
+        let landed = self.note_staged(at)?;
+        Ok(self.stage_checkpoint_body(at, landed, encode))
     }
 
     /// Check that a checkpoint at `at` may be staged now, and remember it as
     /// the one [`Self::record_checkpoint`] may record. Returns where its upload
     /// leaves the digest of the object that landed.
-    fn note_staged(&mut self, at: u64, paged: bool) -> Result<Arc<OnceLock<Vec<u8>>>> {
+    fn note_staged(&mut self, at: u64) -> Result<Arc<OnceLock<Vec<u8>>>> {
         if self.pending.is_some() {
             return invalid("cannot checkpoint with a pending attempt");
         }
         self.ensure_checkpoint_boundary(at)?;
-        // Restaging a commit in the other form would record its floor with the
-        // wrong feature for the checkpoint the store may already hold.
-        if matches!(&self.staged, Some(staged) if staged.at == at && staged.paged != paged) {
-            return invalid("a checkpoint at this commit is already staged in the other form");
-        }
         let landed = Arc::new(OnceLock::new());
         self.staged = Some(Staged {
             at,
             floor: self.state.head.floor,
-            paged,
             landed: Arc::clone(&landed),
         });
         Ok(landed)
@@ -846,13 +1011,17 @@ impl Writer {
         &self,
         at: u64,
         landed: Arc<OnceLock<Vec<u8>>>,
-        page_uploads: usize,
-        encode: impl FnOnce() -> CheckpointBody + Send + 'static,
+        encode: impl FnOnce() -> Vec<PageOut> + Send + 'static,
     ) -> impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static {
         let store = Arc::clone(&self.store);
         let prefix = self.prefix.clone();
-        let head = self.state.head.clone();
+        // The upload reads the head's index, never its newest record's payload.
+        let head = Head {
+            newest_payload: None,
+            ..self.state.head.clone()
+        };
         let attempt_horizon = self.attempt_horizon;
+        let indexes = self.indexes.clone();
         async move {
             let head = &head;
             let started = std::time::Instant::now();
@@ -864,7 +1033,7 @@ impl Writer {
                     encode,
                 )));
             });
-            let Ok(Ok(body)) = receive.await else {
+            let Ok(Ok(pages)) = receive.await else {
                 return invalid("checkpoint encoding panicked");
             };
             let mut upload = CheckpointUpload {
@@ -897,18 +1066,29 @@ impl Writer {
             .unwrap_or_default();
             let horizon = u64::try_from(attempt_horizon.as_millis()).unwrap_or(u64::MAX);
             let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
-            // Each page the floor's checkpoint lists, by digest: its length
-            // and the checkpoint that wrote it.
-            let mut listed: std::collections::HashMap<Vec<u8>, (u64, u64)> =
-                std::collections::HashMap::new();
+            // The packs the floor's checkpoint lists, with their indexes and
+            // the positions it uses, and the floor's own object.
+            let mut floor_packs: Vec<(PackRef, Arc<pack::Parsed>, roaring::RoaringBitmap)> =
+                Vec::new();
+            let mut floor_object = Bytes::new();
+            let index_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             if head.floor > 0 {
-                let previous = load_checkpoint(store.as_ref(), &prefix, head).await?;
-                listed.extend(
-                    previous
-                        .pages
-                        .iter()
-                        .map(|page| (page.digest.clone(), (page.len, page.at))),
-                );
+                let (previous, object) =
+                    load_checkpoint_object(store.as_ref(), &prefix, head).await?;
+                let parsed = indexes
+                    .load(
+                        store.as_ref(),
+                        &prefix,
+                        (head.floor, &object),
+                        &previous.packs,
+                        &index_reads,
+                    )
+                    .await?;
+                for (pack, parsed) in previous.packs.into_iter().zip(parsed) {
+                    let live = pack::live(&pack, parsed.count())?;
+                    floor_packs.push((pack, parsed, live));
+                }
+                floor_object = object;
                 // A checkpoint without times keeps all of its evidence, as if seen now.
                 let times = previous
                     .seen_ms
@@ -936,69 +1116,103 @@ impl Writer {
                 attempts.push(entry.record.attempt_id);
                 seen_ms.push(now);
             }
+            upload.index_reads = index_reads.load(std::sync::atomic::Ordering::Relaxed);
             upload.floor_us = started.elapsed().as_micros();
             let started = std::time::Instant::now();
-            let (root, pages) = match body {
-                CheckpointBody::Root(root) => (root, Vec::new()),
-                CheckpointBody::Pages(pages) => {
-                    let mut refs = Vec::with_capacity(pages.len());
-                    let mut fresh: Vec<(Vec<u8>, Bytes)> = Vec::new();
-                    let mut written_fresh: HashSet<Vec<u8>> = HashSet::new();
-                    for page in pages {
-                        upload.pages += 1;
-                        upload.bytes += page.len;
-                        let written = match (listed.get(&page.digest), page.bytes) {
-                            (Some(&(len, written)), _) if len == page.len => written,
-                            (_, Some(bytes)) => {
-                                if written_fresh.insert(page.digest.clone()) {
-                                    fresh.push((page.digest.clone(), bytes));
-                                }
-                                at
-                            }
-                            (_, None) => {
-                                return invalid(
-                                    "a checkpoint page without bytes is not listed by the floor",
-                                );
-                            }
-                        };
-                        refs.push(Page {
-                            digest: page.digest,
-                            len: page.len,
-                            at: written,
-                        });
+            let floor_view: Vec<pack::FloorPack<'_>> = floor_packs
+                .iter()
+                .map(|(pack, parsed, live)| pack::FloorPack {
+                    pack,
+                    parsed,
+                    live: live.clone(),
+                })
+                .collect();
+            let wanted: Vec<pack::Wanted<'_>> = pages
+                .iter()
+                .map(|page| pack::Wanted {
+                    digest: &page.digest,
+                    len: page.len,
+                    has_bytes: page.bytes.is_some(),
+                })
+                .collect();
+            let sources = pack::plan(&floor_view, &wanted)?;
+            let reread = read_repacked(
+                store.as_ref(),
+                &prefix,
+                (head.floor, &floor_object),
+                &floor_view,
+                &pages,
+                &sources,
+            )
+            .await?;
+            let mut own = Vec::new();
+            let mut own_entries = Vec::new();
+            for (page, source) in pages.iter().zip(&sources) {
+                upload.pages += 1;
+                upload.bytes += page.len;
+                let bytes = match *source {
+                    pack::Source::Keep { .. } => continue,
+                    pack::Source::Fresh => page.bytes.clone(),
+                    pack::Source::Repack {
+                        slot,
+                        position,
+                        reason,
+                    } => {
+                        upload.repacked_pages += 1;
+                        upload.repacked_bytes += page.len;
+                        match reason {
+                            pack::Repack::Sparse => upload.repacked_sparse += 1,
+                            pack::Repack::BeyondMaxPacks => upload.repacked_beyond_max_packs += 1,
+                            pack::Repack::OrderBreak => upload.repacked_order_break += 1,
+                        }
+                        // A page the root lists twice is read once.
+                        page.bytes
+                            .clone()
+                            .or_else(|| reread.get(&(slot, position)).cloned())
                     }
-                    upload.uploaded_pages = fresh.len();
-                    upload.uploaded_bytes = fresh.iter().map(|(_, p)| p.len() as u64).sum();
-                    futures::stream::iter(fresh.into_iter().map(|(digest, page)| {
-                        let store = Arc::clone(&store);
-                        let path = page_path(&prefix, at, &digest);
-                        async move { immutable(store.as_ref(), &path, page).await }
-                    }))
-                    .buffer_unordered(page_uploads.max(1))
-                    .try_collect::<Vec<()>>()
-                    .await?;
-                    (Bytes::new(), refs)
+                };
+                let Some(bytes) = bytes else {
+                    return invalid("a checkpoint page to write has no bytes");
+                };
+                if bytes.len() as u64 != page.len {
+                    return invalid("a checkpoint page's bytes differ from its length");
                 }
-            };
+                upload.uploaded_pages += 1;
+                upload.uploaded_bytes += page.len;
+                // Each page's digest is its bytes': `PageOut::new` hashed
+                // them, and a page read again was checked against it.
+                own_entries.push((page.digest.clone(), page.len));
+                own.push(bytes);
+            }
+            let own_index = pack::encode_index_of(own_entries.into_iter());
+            let (packs, runs) = pack::reference(at, &floor_view, &sources, &own, &own_index)?;
+            upload.packs = packs.len();
+            upload.runs = runs.len();
+            drop(floor_view);
+            drop(floor_packs);
+            // Only the pages kept from the floor's own object needed it.
+            drop(floor_object);
             upload.pages_us = started.elapsed().as_micros();
             let started = std::time::Instant::now();
             let checkpoint = Checkpoint {
-                root,
                 attempts,
                 incarnation: head.incarnation.clone(),
                 commit: at,
                 seen_ms,
-                pages,
+                packs,
+                runs,
             };
-            let encoded = checkpoint.encode_to_vec();
-            upload.checkpoint_bytes = encoded.len() as u64;
-            let digest = blake3::hash(&encoded).as_bytes().to_vec();
+            let object = Bytes::from(pack::encode_object(&own_index, &own, &checkpoint));
+            drop(own);
+            upload.checkpoint_bytes = object.len() as u64 - upload.uploaded_bytes;
+            let digest = blake3::hash(&object).as_bytes().to_vec();
             immutable(
                 store.as_ref(),
                 &numbered(&prefix, CHECKPOINTS, at),
-                encoded.into(),
+                object.clone(),
             )
             .await?;
+            upload.cached_index_pages = indexes.keep(&checkpoint.packs, at, &object)?;
             // `immutable` succeeds only when the object holds these bytes.
             let _ = landed.set(digest);
             upload.root_us = started.elapsed().as_micros();
@@ -1030,7 +1244,6 @@ impl Writer {
         };
         self.checkpoint_digest.clone_from(digest);
         self.checkpoint = Some(at);
-        self.checkpoint_paged = staged.paged;
         Ok(())
     }
 
@@ -1058,11 +1271,36 @@ fn invalid<T>(reason: &str) -> Result<T> {
         reason: reason.into(),
     })
 }
-fn check_budget(bytes: &[u8], config: HeadLogConfig) -> Result<()> {
-    if bytes.len() > config.head_budget_bytes {
+/// `encoded_len` is the encoded length of a head without the payload of its
+/// newest record ([`Head::newest_payload`]).
+fn check_budget(encoded_len: usize, config: HeadLogConfig) -> Result<()> {
+    if encoded_len > config.head_budget_bytes {
         return invalid("encoded head exceeds head_budget_bytes; checkpoint required");
     }
     Ok(())
+}
+/// Write the payload `head` holds for its newest record to that record's own
+/// object, once the payload is shown to be the one the record refers to. The
+/// object is created only if absent, and one already there must hold the same
+/// bytes.
+async fn store_newest_payload(store: &dyn ObjectStore, prefix: &Path, head: &Head) -> Result<()> {
+    let Some(payload) = &head.newest_payload else {
+        return Ok(());
+    };
+    let newest = head.window.last().ok_or_else(|| Error::Invalid {
+        reason: "head holds a payload without a record".into(),
+    })?;
+    let newest = decode_record(&newest.encoded)?;
+    let spilled = newest.spilled.as_ref().ok_or_else(|| Error::Invalid {
+        reason: "head holds a payload its newest record does not refer to".into(),
+    })?;
+    let payload = verified_payload(spilled, payload.clone())?;
+    immutable(
+        store,
+        &spilled_path(prefix, head.commit, &newest.attempt_id),
+        payload,
+    )
+    .await
 }
 fn ensure_version(version: &UpdateVersion) -> Result<()> {
     if version.e_tag.is_none() {
@@ -1090,23 +1328,15 @@ fn spilled_path(prefix: &Path, commit: u64, attempt_id: &[u8]) -> Path {
 /// The directories of a log's immutable objects, below its head.
 const BATCHES: &str = "wal";
 const CHECKPOINTS: &str = "checkpoints";
-const PAGES: &str = "pages";
 
-/// The head feature of a log whose floor checkpoint may list its root as
-/// pages rather than carry it.
-pub const PAGED_CHECKPOINTS: &str = "paged-checkpoints";
+/// The most packed objects a checkpoint lists pages in, its own included. A
+/// reader reads each with one ranged request; pages beyond the newest are
+/// written again.
+pub const MAX_PACKS: usize = 16;
 
-/// The object of a checkpoint page the checkpoint at `at` wrote.
-fn page_path(prefix: &Path, at: u64, digest: &[u8]) -> Path {
-    let hex = digest
-        .iter()
-        .fold(String::with_capacity(2 * digest.len()), |mut hex, b| {
-            use std::fmt::Write;
-            let _ = write!(hex, "{b:02x}");
-            hex
-        });
-    prefix.clone().join(PAGES).join(format!("{at:020}-{hex}"))
-}
+/// The head feature of a log whose heads may hold the payload of their
+/// newest record ([`Head::newest_payload`]).
+pub const NEWEST_PAYLOAD: &str = "newest-payload";
 
 /// What a checkpoint upload wrote, and how long each of its steps took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1114,11 +1344,32 @@ pub struct CheckpointUpload {
     /// Pages the root has, and their bytes.
     pub pages: usize,
     pub bytes: u64,
-    /// Pages uploaded because the floor's checkpoint did not list them.
+    /// Pages written into the checkpoint's object: those the floor's
+    /// checkpoint does not use, and those it wrote again from an older one.
     pub uploaded_pages: usize,
     pub uploaded_bytes: u64,
-    /// The checkpoint object itself.
+    /// The rest of the checkpoint's object: its header, index, checkpoint
+    /// and trailer.
     pub checkpoint_bytes: u64,
+    /// Of the uploaded pages, those the floor's checkpoint uses, written
+    /// again from an older object, and their bytes.
+    pub repacked_pages: usize,
+    pub repacked_bytes: u64,
+    /// Of the repacked pages, those written again because their object would
+    /// keep fewer than half its pages, because it is older than the newest
+    /// [`MAX_PACKS`]` - 1` kept, or because the root takes them in another
+    /// order than their object holds them.
+    pub repacked_sparse: usize,
+    pub repacked_beyond_max_packs: usize,
+    pub repacked_order_break: usize,
+    /// Checkpoint objects the checkpoint lists, its own included, and the
+    /// runs that order its pages.
+    pub packs: usize,
+    pub runs: usize,
+    /// Older objects' indexes read from the store, rather than the writer's
+    /// cache, and the pages the cache indexes once the checkpoint lands.
+    pub index_reads: usize,
+    pub cached_index_pages: usize,
     /// Microseconds spent encoding the root, reading the floor's checkpoint
     /// and the records since it, writing pages, and writing the checkpoint.
     pub encode_us: u128,
@@ -1160,17 +1411,11 @@ impl PageOut {
 }
 
 /// A checkpoint a writer staged: its commit, the floor it was staged on,
-/// whether it is paged, and, once its upload lands, its object's digest.
+/// and, once its upload lands, its object's digest.
 struct Staged {
     at: u64,
     floor: u64,
-    paged: bool,
     landed: Arc<OnceLock<Vec<u8>>>,
-}
-
-enum CheckpointBody {
-    Root(Bytes),
-    Pages(Vec<PageOut>),
 }
 const SPILLED: &str = "records";
 fn numbered(prefix: &Path, directory: &str, number: u64) -> Path {
@@ -1224,74 +1469,317 @@ async fn load_checkpoint(
     prefix: &Path,
     head: &Head,
 ) -> Result<Checkpoint> {
+    Ok(load_checkpoint_object(store, prefix, head).await?.0)
+}
+
+/// The checkpoint the head names, and the object that holds it.
+async fn load_checkpoint_object(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    head: &Head,
+) -> Result<(Checkpoint, Bytes)> {
     let bytes = store
         .get(&numbered(prefix, CHECKPOINTS, head.floor))
         .await?
         .bytes()
         .await?;
-    // A checkpoint that a collection deleted and a fenced writer created
-    // again has other bytes than the one the head published with its floor.
+    // A head that names the floor's checkpoint by digest is trusted only
+    // with that object: a fenced writer may have created it again.
     if !head.floor_checkpoint.is_empty()
         && blake3::hash(&bytes).as_bytes()[..] != head.floor_checkpoint[..]
     {
         return invalid("checkpoint does not match head");
     }
-    let checkpoint = Checkpoint::decode(bytes)?;
+    let checkpoint = pack::decode_checkpoint(&bytes)?;
     if checkpoint.incarnation != head.incarnation || checkpoint.commit != head.floor {
         return invalid("checkpoint does not match head");
     }
-    Ok(checkpoint)
+    Ok((checkpoint, bytes))
 }
 
-/// The checkpoint the head names with its root assembled: a paged root is
-/// fetched page by page, each checked against its digest and length.
+/// The checkpoint the head names, and its root: the pages its runs take from
+/// the packs it lists, each pack read with one request (the floor's own from
+/// its object), each page checked against the length and digest its pack's
+/// index lists. At most `concurrency` requests run at once (at least one).
 async fn load_checkpoint_root(
     store: &dyn ObjectStore,
     prefix: &Path,
     head: &Head,
     concurrency: usize,
-) -> Result<Checkpoint> {
-    let mut checkpoint = load_checkpoint(store, prefix, head).await?;
-    if checkpoint.pages.is_empty() {
-        return Ok(checkpoint);
+) -> Result<(Checkpoint, Bytes)> {
+    let (checkpoint, object) = load_checkpoint_object(store, prefix, head).await?;
+    let mut reads = Vec::with_capacity(checkpoint.packs.len());
+    for pack in &checkpoint.packs {
+        reads.push(read_pack(store, prefix, (head.floor, &object), pack));
     }
-    let requests: Vec<(Path, u64, Vec<u8>)> = checkpoint
-        .pages
-        .iter()
-        .map(|page| {
-            (
-                page_path(prefix, page.at, &page.digest),
-                page.len,
-                page.digest.clone(),
-            )
-        })
-        .collect();
-    let pages: Vec<Bytes> = futures::stream::iter(requests)
-        .map(move |(path, len, digest)| async move {
-            let bytes = store.get(&path).await?.bytes().await?;
-            if bytes.len() as u64 != len || blake3::hash(&bytes).as_bytes()[..] != digest[..] {
-                return invalid("checkpoint page does not match its digest");
-            }
-            Ok(bytes)
-        })
-        .buffered(concurrency)
+    let objects: Vec<Bytes> = futures::stream::iter(reads)
+        .buffered(concurrency.max(1))
         .try_collect()
         .await?;
-    let mut root = Vec::with_capacity(pages.iter().map(Bytes::len).sum());
-    for page in &pages {
-        root.extend_from_slice(page);
+    let mut parsed = Vec::with_capacity(objects.len());
+    let mut live = Vec::with_capacity(objects.len());
+    for (pack, object) in checkpoint.packs.iter().zip(&objects) {
+        let index = pack::parse_index(object, pack)?;
+        if (object.len() as u64) < index.end() {
+            return invalid("checkpoint pack is shorter than its checkpoint lists");
+        }
+        live.push(pack::live(pack, index.count())?);
+        parsed.push(index);
     }
-    checkpoint.root = root.into();
-    Ok(checkpoint)
+    let order = pack::order(&live, &checkpoint.runs)?;
+    let mut root = Vec::with_capacity(
+        order
+            .iter()
+            .map(|&(slot, position)| page_len(&parsed[slot], position))
+            .sum(),
+    );
+    for (slot, position) in order {
+        root.extend_from_slice(&page_bytes(&objects[slot], &parsed[slot], position)?);
+    }
+    Ok((checkpoint, root.into()))
+}
+
+/// The pack `pack` names, from its object's start: the floor's from `object`,
+/// any other with one ranged read.
+async fn read_pack(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    (floor, object): (u64, &Bytes),
+    pack: &PackRef,
+) -> Result<Bytes> {
+    if pack.at == floor {
+        return Ok(object.clone());
+    }
+    let end = pack::pack_end(pack)?;
+    let bytes = store
+        .get_range(&numbered(prefix, CHECKPOINTS, pack.at), 0..end)
+        .await?;
+    if bytes.len() as u64 != end {
+        return invalid("checkpoint pack is shorter than its checkpoint lists");
+    }
+    Ok(bytes)
+}
+
+fn page_len(parsed: &pack::Parsed, position: u32) -> usize {
+    parsed
+        .page(position)
+        .and_then(|(_, range)| usize::try_from(range.end - range.start).ok())
+        .unwrap_or_default()
+}
+
+/// The page at `position` of the pack `parsed` indexes, from `object`, which
+/// holds the pack from its start, checked against its length and digest.
+fn page_bytes(object: &Bytes, parsed: &pack::Parsed, position: u32) -> Result<Bytes> {
+    let Some((digest, range)) = parsed.page(position) else {
+        return invalid("checkpoint page lies outside its pack");
+    };
+    let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end)) else {
+        return invalid("checkpoint page lies outside its pack");
+    };
+    if end > object.len() {
+        return invalid("checkpoint page lies outside its pack");
+    }
+    let bytes = object.slice(start..end);
+    if blake3::hash(&bytes).as_bytes() != digest {
+        return invalid("checkpoint page does not match its digest");
+    }
+    Ok(bytes)
+}
+
+/// The pages `plan` repacks that the caller gave no bytes for, by slot and
+/// position in the floor's packs: from the floor's own object, `object`, or
+/// with ranged reads of the others, each checked against its index.
+///
+/// Each read is one run of adjacent wanted pages, so no byte between them is
+/// read, and at most `MAX_PACKS` reads run at once across all packs: on a
+/// local directory that is at most as many blocking tasks, and reads need no
+/// flush, so they never queue behind a commit's writes.
+async fn read_repacked(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    (floor, object): (u64, &Bytes),
+    packs: &[pack::FloorPack<'_>],
+    pages: &[PageOut],
+    sources: &[pack::Source],
+) -> Result<HashMap<(usize, u32), Bytes>> {
+    let mut wanted: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    for (page, source) in pages.iter().zip(sources) {
+        if let pack::Source::Repack { slot, position, .. } = *source
+            && page.bytes.is_none()
+        {
+            wanted.entry(slot).or_default().insert(position);
+        }
+    }
+    let mut read = HashMap::new();
+    // (slot, the run's first position, how many pages, its byte range)
+    let mut requests: Vec<(usize, u32, u32, std::ops::Range<u64>)> = Vec::new();
+    for (slot, positions) in wanted {
+        let parsed = packs[slot].parsed;
+        if packs[slot].pack.at == floor {
+            for position in positions {
+                read.insert((slot, position), page_bytes(object, parsed, position)?);
+            }
+            continue;
+        }
+        for position in positions {
+            let Some((digest, range)) = parsed.page(position) else {
+                return invalid("checkpoint page lies outside its pack");
+            };
+            // A page of no bytes needs no read, and a store refuses an
+            // empty range.
+            if range.is_empty() {
+                if blake3::hash(b"").as_bytes() != digest {
+                    return invalid("checkpoint page does not match its digest");
+                }
+                read.insert((slot, position), Bytes::new());
+                continue;
+            }
+            match requests.last_mut() {
+                Some((last_slot, first, count, bytes))
+                    if *last_slot == slot
+                        && u64::from(*first) + u64::from(*count) == u64::from(position)
+                        && bytes.end == range.start =>
+                {
+                    *count += 1;
+                    bytes.end = range.end;
+                }
+                _ => requests.push((slot, position, 1, range.clone())),
+            }
+        }
+    }
+    let fetched: Vec<_> = futures::stream::iter(requests)
+        .map(|(slot, first, count, range)| async move {
+            let path = numbered(prefix, CHECKPOINTS, packs[slot].pack.at);
+            let bytes = store.get_range(&path, range).await?;
+            Ok::<_, Error>((slot, first, count, bytes))
+        })
+        .buffer_unordered(MAX_PACKS)
+        .try_collect()
+        .await?;
+    for (slot, first, count, bytes) in fetched {
+        let parsed = packs[slot].parsed;
+        let mut offset = 0_usize;
+        for position in first..first + count {
+            let Some((digest, range)) = parsed.page(position) else {
+                return invalid("checkpoint page lies outside its pack");
+            };
+            let Ok(len) = usize::try_from(range.end - range.start) else {
+                return invalid("checkpoint page lies outside its pack");
+            };
+            let Some(end) = offset.checked_add(len).filter(|end| *end <= bytes.len()) else {
+                return invalid("checkpoint page read returned too few bytes");
+            };
+            let page = bytes.slice(offset..end);
+            if blake3::hash(&page).as_bytes() != digest {
+                return invalid("checkpoint page does not match its digest");
+            }
+            read.insert((slot, position), page);
+            offset = end;
+        }
+        if offset != bytes.len() {
+            return invalid("checkpoint page read returned too many bytes");
+        }
+    }
+    Ok(read)
+}
+
+/// The indexes of packs a writer's checkpoints list, by commit and index
+/// digest. Each was checked against its digest when read, so a hit is the
+/// index the next checkpoint would read.
+#[derive(Clone, Default)]
+struct PackIndexes(Arc<parking_lot::Mutex<HashMap<PackKey, Arc<pack::Parsed>>>>);
+
+/// A pack by the commit of its object and the digest of its index.
+type PackKey = (u64, Vec<u8>);
+
+impl PackIndexes {
+    /// The index of each of `packs`, which the checkpoint in the object
+    /// `object` at `floor` lists: the floor's own from `object`, the others
+    /// from this cache or, on a miss, one ranged read each.
+    async fn load(
+        &self,
+        store: &dyn ObjectStore,
+        prefix: &Path,
+        (floor, object): (u64, &Bytes),
+        packs: &[PackRef],
+        reads: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Vec<Arc<pack::Parsed>>> {
+        // Built in a loop: a closure over borrowed packs makes the staging
+        // future's `Send` bound fail to resolve.
+        let mut loads = Vec::with_capacity(packs.len());
+        for pack in packs {
+            loads.push(self.load_one(store, prefix, (floor, object), pack, reads));
+        }
+        futures::stream::iter(loads)
+            .buffered(MAX_PACKS)
+            .try_collect()
+            .await
+    }
+
+    async fn load_one(
+        &self,
+        store: &dyn ObjectStore,
+        prefix: &Path,
+        (floor, object): (u64, &Bytes),
+        pack: &PackRef,
+        reads: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Arc<pack::Parsed>> {
+        if pack.at == floor {
+            return pack::parse_index(object, pack).map(Arc::new);
+        }
+        let key = (pack.at, pack.index_digest.clone());
+        let cached = self.0.lock().get(&key).cloned();
+        if let Some(parsed) = cached {
+            return Ok(parsed);
+        }
+        let end = pack::index_end(pack)?;
+        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = store
+            .get_range(&numbered(prefix, CHECKPOINTS, pack.at), 0..end)
+            .await?;
+        let parsed = Arc::new(pack::parse_index(&bytes, pack)?);
+        self.0.lock().insert(key, Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    /// Keep the indexes of `packs`, which the checkpoint at `at` in `object`
+    /// lists, and drop the rest. So the cache holds at most [`MAX_PACKS`]
+    /// indexes, of at most twice the root's pages (each older object kept
+    /// has at least half its pages used), at 48 bytes a page. Returns the
+    /// pages it indexes.
+    fn keep(&self, packs: &[PackRef], at: u64, object: &Bytes) -> Result<usize> {
+        let own = match packs.last() {
+            Some(pack) if pack.at == at => Some((
+                (pack.at, pack.index_digest.clone()),
+                Arc::new(pack::parse_index(object, pack)?),
+            )),
+            _ => None,
+        };
+        let mut cache = self.0.lock();
+        cache.retain(|(at, digest), _| {
+            packs
+                .iter()
+                .any(|pack| pack.at == *at && pack.index_digest == *digest)
+        });
+        if let Some((key, parsed)) = own {
+            cache.insert(key, parsed);
+        }
+        Ok(cache.values().map(|parsed| parsed.count()).sum())
+    }
 }
 
 async fn ensure_store(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {
-    let support = probe_conditional_writes(store, prefix).await;
+    let (support, error) = probe_conditional_writes_with_error(store, prefix).await;
     if support.is_enforced() {
         return Ok(());
     }
-    Err(Error::UnsuitableStore {
-        reason: unsuitable_store_reason(&support),
+    let reason = unsuitable_store_reason(&support);
+    Err(match error {
+        Some(source) if support.refusal_reason().is_none() => {
+            Error::UnconfirmedStore { reason, source }
+        }
+        _ => Error::UnsuitableStore { reason },
     })
 }
 

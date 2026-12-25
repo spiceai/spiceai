@@ -139,7 +139,7 @@ fn make_caching_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Caching),
         params: get_params(&Mode::File, Some(duckdb_file.to_string()), "cayenne"),
         on_zero_results: zero_results_action,

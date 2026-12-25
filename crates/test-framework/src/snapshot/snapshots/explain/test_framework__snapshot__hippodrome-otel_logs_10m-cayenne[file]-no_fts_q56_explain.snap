@@ -1,0 +1,24 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q56"
+---
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                                                        |
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: CAST(otel_logs.SeverityText AS LargeUtf8) AS SeverityText, count(Int64(1)) AS cnt                                                                                                               |
+|               |   Aggregate: groupBy=[[otel_logs.SeverityText]], aggr=[[count(Int64(1))]]                                                                                                                                   |
+|               |     Projection: otel_logs.__cayenne_dictionary:12:SeverityText AS SeverityText                                                                                                                              |
+|               |       Filter: text_match(otel_logs.Body, Utf8("+failed +order"))                                                                                                                                            |
+|               |         TableScan: otel_logs projection=[Body, __cayenne_dictionary:12:SeverityText]                                                                                                                        |
+| physical_plan | ProjectionExec: expr=[CAST(SeverityText@0 AS LargeUtf8) as SeverityText, count(Int64(1))@1 as cnt]                                                                                                          |
+|               |   AggregateExec: mode=FinalPartitioned, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))]                                                                                                        |
+|               |     RepartitionExec: partitioning=Hash([SeverityText@0], 16), input_partitions=16                                                                                                                           |
+|               |       AggregateExec: mode=Partial, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))]                                                                                                             |
+|               |         ProjectionExec: expr=[__cayenne_dictionary:12:SeverityText@0 as SeverityText]                                                                                                                       |
+|               |           FilterExec: text_match(Body@0, +failed +order), projection=[__cayenne_dictionary:12:SeverityText@1]                                                                                               |
+|               |             SchemaCastScanExec                                                                                                                                                                              |
+|               |               CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>                                                                                                                             |
+|               |                 BytesProcessedExec                                                                                                                                                                          |
+|               |                   DataSourceExec: file_groups={16 groups: [<redacted>]}, projection=[Body, CAST(SeverityText@6 AS Dictionary(UInt32, LargeUtf8)) as __cayenne_dictionary:12:SeverityText], file_type=vortex |
+|               |                                                                                                                                                                                                             |
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

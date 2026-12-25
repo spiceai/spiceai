@@ -1176,6 +1176,27 @@ async fn native_text_match_returns_every_match_and_evaluates_regexes() {
         .local_text_search("body:/bl.*/", None, false)
         .expect("native text search");
     assert_eq!(ids(search).await, Vec::<i64>::new());
+
+    // Every file has a red hit. Replacing any one inode changes its ETag.
+    let files = vortex_files(directory.path());
+    assert_eq!(files.len(), 3);
+    let path = directory.path().join(&files[0]);
+    let copy = path.with_extension("copy");
+    tokio::fs::copy(&path, &copy).await.expect("copy data file");
+    tokio::fs::rename(copy, path)
+        .await
+        .expect("replace in place");
+    let red = table.local_text_match("red").expect("native text match");
+    let error = ctx
+        .read_table(red)
+        .expect("read table")
+        .collect()
+        .await
+        .expect_err("refuse to hydrate hits from a replaced file");
+    assert!(
+        error.to_string().contains("changed after Spice wrote it"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -540,7 +540,8 @@ impl RuntimeBuilder {
             query_footer_cache_mb,
         );
 
-        let caching = Runtime::init_caching(Some(&spicepod_rt.caching));
+        let caching =
+            Runtime::init_caching(Some(&spicepod_rt.caching), spicepod_rt.zero_data_retention);
         // Invalid `warmup` + `cache_key_type: sql` is rejected when the spicepod
         // deserializes (`validate_sql_results_warmup_config`), so `spiced` never
         // reaches build with that combination. Programmatic `AppBuilder::with_sql_cache`
@@ -725,6 +726,7 @@ impl RuntimeBuilder {
                 partition_assignments: Arc::new(RwLock::new(HashMap::new())),
                 assignment_updates: Arc::default(),
                 outbound_broadcaster: crate::cluster::ExecutorOutboundBroadcaster::default(),
+                model_placements: Arc::default(),
             }),
             None => None, // No cluster config means we're running in standalone mode
         };
@@ -866,6 +868,7 @@ impl RuntimeBuilder {
                 .params
                 .get(CAYENNE_VNEXT_PARAM)
                 .is_some_and(|value| value == "enabled"),
+            zero_data_retention: spicepod_rt.zero_data_retention,
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {
@@ -1315,9 +1318,10 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
     })
 }
 
-/// Whether any dataset in `app` ingests OpenTelemetry logs or traces (`from: otlp:logs` or
-/// `from: otlp:traces`): many small concurrent appends, whose writes must keep running
-/// promptly while analytical queries take the CPU they leave.
+/// Whether any dataset in `app` ingests OpenTelemetry logs, traces or profiles
+/// (`from: otlp:logs`, `from: otlp:traces` or `from: otlp:profiles`): many small concurrent
+/// appends, whose writes must keep running promptly while analytical queries take the CPU
+/// they leave.
 #[must_use]
 pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
     use crate::otlp_datasets::{OtlpSignal, dataset_signal};
@@ -1325,7 +1329,7 @@ pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
         app.datasets.iter().any(|dataset| {
             matches!(
                 dataset_signal(dataset),
-                Some(OtlpSignal::Logs | OtlpSignal::Traces)
+                Some(OtlpSignal::Logs | OtlpSignal::Traces | OtlpSignal::Profiles)
             )
         })
     })
@@ -1386,8 +1390,10 @@ fn compacts_into_carved_pool(
 ) -> bool {
     use spicepod::acceleration::Mode;
 
-    matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-        && profile.needs_compaction
+    matches!(
+        accel.mode(),
+        Mode::File | Mode::FileCreate | Mode::FileUpdate
+    ) && profile.needs_compaction
 }
 
 /// How many enabled Cayenne accelerations can compact into the carved pool, for the
@@ -2314,7 +2320,7 @@ mod test {
         spicepod::acceleration::Acceleration {
             enabled,
             engine: Some(engine.to_string()),
-            mode: spicepod::acceleration::Mode::File,
+            mode: Some(spicepod::acceleration::Mode::File),
             ..spicepod::acceleration::Acceleration::default()
         }
     }
@@ -2486,7 +2492,7 @@ mod test {
         // yet it holds its whole dataset in the in-memory tier, which is precisely the
         // case that most needs the host RAM left for it.
         let memory_cdc = workload(vec![spicepod::acceleration::Acceleration {
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             ..accel_with(RefreshMode::Changes, None)
         }]);
         assert!(
@@ -2551,6 +2557,44 @@ mod test {
             !w.uses_cdc_tier() && !w.needs_compaction(),
             "an explicit refresh_mode: full overrides the connector's changes default"
         );
+    }
+
+    /// An unset `mode` is filled in by the dataset's connector before the app's
+    /// accelerations are classified. A `from: otlp:<signal>` dataset is stored in files
+    /// when its block names no mode, so it is among the accelerations that compact; read
+    /// as the Spicepod default, `memory`, it would be budgeted no compaction pool.
+    #[test]
+    fn cayenne_workload_honors_connector_unset_mode_defaults() {
+        use spicepod::acceleration::Mode;
+
+        let workload_for = |from: &str, mode: Option<Mode>| {
+            let accel = spicepod::acceleration::Acceleration {
+                mode,
+                ..cayenne_test_accel("cayenne", true)
+            };
+            let ds = cayenne_test_dataset_from(from, "ds", accel);
+            cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
+        };
+
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
+            let unset = workload_for(from, None);
+            assert!(
+                !unset.uses_cdc_tier() && unset.needs_compaction(),
+                "{from} with no mode is stored in files, which compact"
+            );
+            assert!(
+                !workload_for(from, Some(Mode::Memory)).needs_compaction(),
+                "{from} keeps an explicit mode: memory, which writes no files"
+            );
+        }
+
+        // Every other connector keeps an unset mode in memory, `sink` included.
+        for from in ["sink", "sink:t", "postgres:public.t"] {
+            assert!(
+                !workload_for(from, None).needs_compaction(),
+                "{from} with no mode is in memory"
+            );
+        }
     }
 
     /// The dedicated CDC-apply pool is `cores - 1` threads for a loop only
@@ -2639,7 +2683,7 @@ mod test {
     }
 
     #[test]
-    fn ingests_otlp_records_detects_logs_and_traces_datasets() {
+    fn ingests_otlp_records_detects_logs_traces_and_profiles_datasets() {
         use spicepod::param::Params;
 
         assert!(!ingests_otlp_records(None));
@@ -2666,7 +2710,7 @@ mod test {
             vec![retired],
             vec![]
         ))));
-        for from in ["otlp:logs", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:traces", "otlp:profiles"] {
             assert!(
                 ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
                 "{from}"
@@ -2698,7 +2742,7 @@ mod test {
             dataset.acceleration = Some(Acceleration {
                 enabled,
                 engine: Some(engine.to_string()),
-                mode,
+                mode: Some(mode),
                 refresh_mode,
                 refresh_check_interval: refresh_check_interval.map(ToString::to_string),
                 ..Acceleration::default()
@@ -2711,7 +2755,7 @@ mod test {
             view.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
                 ..Acceleration::default()
             });
@@ -3000,7 +3044,7 @@ mod test {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
                 refresh_mode: Some(RefreshMode::Changes),
-                mode,
+                mode: Some(mode),
                 params: (!params.is_empty()).then(|| {
                     spicepod::param::Params::from_string_map(
                         params

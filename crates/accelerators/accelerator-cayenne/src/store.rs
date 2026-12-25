@@ -27,8 +27,8 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StagedAppend,
-    TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
+    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -98,30 +98,66 @@ impl AcceleratedStore for CayenneStore {
         self.0.stages_files()
     }
 
+    fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
+        self.0.staged_rows_bound().map(|bound| StagedRowsBound {
+            max_rows: bound.max_rows,
+            max_bytes: bound.max_bytes,
+        })
+    }
+
     async fn stage_batch(
         &self,
         data: SendableRecordBatchStream,
         slice: &str,
         number: u64,
-    ) -> Result<Vec<u8>, BoxError> {
+        stage_as: StageBatchAs,
+        max_rows_bytes: usize,
+    ) -> Result<StagedBatch, BoxError> {
         let batch = self
             .0
-            .stage_append_files(
+            .stage_append(
                 data,
                 cayenne::provider::StagedBatchId {
                     slice: slice.to_string(),
                     number,
                 },
+                match stage_as {
+                    StageBatchAs::EngineChoice => cayenne::provider::StageAs::RowsWhenSmall,
+                    StageBatchAs::Rows => cayenne::provider::StageAs::Rows,
+                    StageBatchAs::Files => cayenne::provider::StageAs::Files,
+                },
+                max_rows_bytes,
             )
             .await?;
-        Ok(batch.encode())
+        let form = if batch.inline.is_some() {
+            StagedBatchForm::Rows
+        } else {
+            StagedBatchForm::Files
+        };
+        Ok(StagedBatch {
+            bytes: batch.encode(),
+            form,
+        })
     }
 
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError> {
-        staged_batch_outcome(match cayenne::provider::StagedBatch::decode(batch) {
+        let committed = match cayenne::provider::StagedBatch::decode(batch) {
             Ok(batch) => self.0.commit_staged_files(batch).await,
             Err(error) => Err(error),
-        })
+        };
+        // A table that handed the dataset over to its replacement refuses
+        // the batch before anything changed, and for nothing about the
+        // batch: sent again as it is, it commits through the replacement
+        // once that is the table the dataset's batches reach. So its sender
+        // is told to send it again, not to stage its rows again.
+        if matches!(
+            committed,
+            Err(cayenne::provider::Error::WriteConflict { .. })
+        ) && self.0.is_handed_over()
+        {
+            return Ok(PublishOutcome::NotPublisher);
+        }
+        staged_batch_outcome(committed)
     }
 
     fn is_durable_write_back(&self) -> bool {

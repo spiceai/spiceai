@@ -357,6 +357,9 @@ pub enum Error {
     ))]
     InvalidCayenneConfiguration { datasets: String },
 
+    #[snafu(display("{message}"))]
+    ZeroDataRetentionConflict { message: String },
+
     #[snafu(display(
         "{owner} declares {component}, but {first_owner} already declares {first_component}, and the runtime keeps one component per name: rename one of them."
     ))]
@@ -377,7 +380,9 @@ impl Error {
     pub fn is_spicepod_missing(&self) -> bool {
         match self {
             Self::UnableToLoadSpicepod { source, .. } => source.is_spicepod_missing(),
-            Self::InvalidCayenneConfiguration { .. } | Self::ComponentNameTaken { .. } => false,
+            Self::InvalidCayenneConfiguration { .. }
+            | Self::ComponentNameTaken { .. }
+            | Self::ZeroDataRetentionConflict { .. } => false,
         }
     }
 }
@@ -587,6 +592,87 @@ fn expand_partition_by_shorthands(
 /// compared through [`comparable_metastore_dir`], so a dataset that spells the
 /// default directory out does not read as a conflict with one that leaves it
 /// unset; the message shows each directory as it resolves.
+/// Whether a model `from` runs in this process: its weights are loaded here, and no request leaves it.
+fn runs_in_process(from: &str, extra_local_prefixes: &[&str]) -> bool {
+    ["huggingface", "hf", "file"]
+        .iter()
+        .chain(extra_local_prefixes)
+        .any(|prefix| from.starts_with(prefix))
+}
+
+/// Whether a component states that its provider keeps no request content:
+/// `params.zero_data_retention: true`.
+fn declares_provider_zero_retention(params: &HashMap<String, serde_json::Value>) -> bool {
+    match params.get("zero_data_retention") {
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(serde_json::Value::String(value)) => value == "true",
+        _ => false,
+    }
+}
+
+/// Under `runtime.zero_data_retention: enabled`, the components that would keep or send request content:
+/// a model, embedding model or reranker served outside this process, and a tool that calls a
+/// remote MCP server with the model's arguments, each without `params.zero_data_retention: true`;
+/// and a memory store, which keeps model output in a table. One message per component, each
+/// naming the fix.
+#[must_use]
+pub fn zero_data_retention_conflicts(
+    models: &[Model],
+    embeddings: &[Embeddings],
+    rerankers: &[Reranker],
+    datasets: &[Dataset],
+    tools: &[Tool],
+) -> Vec<String> {
+    let hosted = |kind: &str, name: &str, from: &str| {
+        let provider = from.split([':', '/']).next().unwrap_or(from);
+        format!(
+            "{kind} '{name}' sends requests to {provider}, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on '{name}' if your account with {provider} has a zero data retention agreement, or remove the {}.",
+            kind.to_lowercase()
+        )
+    };
+    let models = models
+        .iter()
+        .filter(|m| !runs_in_process(&m.from, &[]) && !declares_provider_zero_retention(&m.params))
+        .map(|m| hosted("Model", &m.name, &m.from));
+    let embeddings = embeddings
+        .iter()
+        .filter(|e| {
+            !runs_in_process(&e.from, &["model2vec"])
+                && !declares_provider_zero_retention(&e.params)
+        })
+        .map(|e| hosted("Embedding model", &e.name, &e.from));
+    let rerankers = rerankers
+        .iter()
+        .filter(|r| !runs_in_process(&r.from, &[]) && !declares_provider_zero_retention(&r.params))
+        .map(|r| hosted("Reranker", &r.name, &r.from));
+    let remote_mcp = tools
+        .iter()
+        .filter(|t| {
+            t.from
+                .strip_prefix("mcp:")
+                .is_some_and(|server| server.starts_with("http://") || server.starts_with("https://"))
+                && t.params.get("zero_data_retention").map(String::as_str) != Some("true")
+        })
+        .map(|t| {
+            format!(
+                "Tool '{}' sends the model's tool arguments to a remote MCP server, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on '{}' if the server keeps no request content, or remove the tool.",
+                t.name, t.name
+            )
+        });
+    let memory = datasets.iter().filter(|d| d.from.starts_with("memory:")).map(|d| {
+        format!(
+            "Dataset '{}' is a memory store, and runtime.zero_data_retention is enabled. The memory tool keeps model output in this dataset. Remove the dataset.",
+            d.name
+        )
+    });
+    models
+        .chain(embeddings)
+        .chain(rerankers)
+        .chain(remote_mcp)
+        .chain(memory)
+        .collect()
+}
+
 fn cayenne_metastore_dir_conflict(datasets: &[Dataset]) -> Option<String> {
     let cayenne_datasets: Vec<(String, String)> = datasets
         .iter()
@@ -596,7 +682,7 @@ fn cayenne_metastore_dir_conflict(datasets: &[Dataset]) -> Option<String> {
             let declared_cayenne_file = (engine.eq_ignore_ascii_case("cayenne")
                 || engine.eq_ignore_ascii_case("vortex"))
                 && matches!(
-                    acceleration.mode,
+                    acceleration.mode(),
                     AccelerationMode::File
                         | AccelerationMode::FileCreate
                         | AccelerationMode::FileUpdate
@@ -959,6 +1045,10 @@ impl AppBuilder {
 
     #[must_use]
     pub fn build(mut self) -> App {
+        // Before the first reader of an acceleration's mode, as for an app read from files.
+        for dataset in &mut self.datasets {
+            dataset.fill_unset_acceleration_mode();
+        }
         expand_partition_by_shorthands(
             &mut self.datasets,
             &mut self.views,
@@ -1167,8 +1257,23 @@ impl AppBuilder {
         }
 
         spicepods.push(spicepod);
+        // Before the first reader of an acceleration's mode: the directory check below, and
+        // the runtime, which sizes its memory pools from these datasets before it loads them.
+        for dataset in &mut datasets {
+            dataset.fill_unset_acceleration_mode();
+        }
         if let Some(datasets) = cayenne_metastore_dir_conflict(&datasets) {
             return InvalidCayenneConfigurationSnafu { datasets }.fail();
+        }
+        if runtime.zero_data_retention.is_enabled() {
+            let conflicts =
+                zero_data_retention_conflicts(&models, &embeddings, &rerankers, &datasets, &tools);
+            if !conflicts.is_empty() {
+                return ZeroDataRetentionConflictSnafu {
+                    message: conflicts.join("\n"),
+                }
+                .fail();
+            }
         }
         expand_partition_by_shorthands(
             &mut datasets,
@@ -1200,10 +1305,115 @@ impl AppBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccelerationMode, ComponentOwners, Error, cayenne_metastore_dir_conflict};
-    use spicepod::{acceleration::Acceleration, component::dataset::Dataset, param::Params};
+    use super::{
+        AccelerationMode, ComponentOwners, Error, cayenne_metastore_dir_conflict,
+        zero_data_retention_conflicts,
+    };
+    use spicepod::{
+        acceleration::Acceleration,
+        component::{
+            dataset::Dataset, embeddings::Embeddings, model::Model, rerankers::Reranker, tool::Tool,
+        },
+        param::Params,
+    };
     use std::collections::HashMap;
     use util::spice_paths::spice_data_base_path;
+
+    fn with_zero_retention_param<T>(
+        mut component: T,
+        params: impl FnOnce(&mut T) -> &mut HashMap<String, serde_json::Value>,
+        value: serde_json::Value,
+    ) -> T {
+        params(&mut component).insert("zero_data_retention".to_string(), value);
+        component
+    }
+
+    #[test]
+    fn zero_retention_refuses_a_hosted_model_that_does_not_declare_zero_retention() {
+        let conflicts = zero_data_retention_conflicts(
+            &[Model::new("openai:gpt-5-mini", "gpt")],
+            &[Embeddings::new("bedrock:titan", "titan")],
+            &[Reranker::new("cohere:rerank-v3", "rerank")],
+            &[Dataset::new("memory:store", "notes")],
+            &[mcp_tool(
+                "tickets",
+                "mcp:https://tickets.example.com/mcp",
+                None,
+            )],
+        );
+        assert_eq!(
+            conflicts,
+            vec![
+                "Model 'gpt' sends requests to openai, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'gpt' if your account with openai has a zero data retention agreement, or remove the model.",
+                "Embedding model 'titan' sends requests to bedrock, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'titan' if your account with bedrock has a zero data retention agreement, or remove the embedding model.",
+                "Reranker 'rerank' sends requests to cohere, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'rerank' if your account with cohere has a zero data retention agreement, or remove the reranker.",
+                "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime.zero_data_retention is enabled. Set params.zero_data_retention: true on 'tickets' if the server keeps no request content, or remove the tool.",
+                "Dataset 'notes' is a memory store, and runtime.zero_data_retention is enabled. The memory tool keeps model output in this dataset. Remove the dataset.",
+            ]
+        );
+    }
+
+    fn mcp_tool(name: &str, from: &str, zero_data_retention: Option<&str>) -> Tool {
+        let params = zero_data_retention.map_or_else(
+            || serde_json::json!({}),
+            |value| serde_json::json!({ "zero_data_retention": value }),
+        );
+        serde_json::from_value(serde_json::json!({ "from": from, "name": name, "params": params }))
+            .expect("a valid tool")
+    }
+
+    #[test]
+    fn zero_retention_loads_in_process_models_and_declared_providers() {
+        let declared = |value| {
+            with_zero_retention_param(
+                Model::new("openai:gpt-5-mini", "gpt"),
+                |m| &mut m.params,
+                value,
+            )
+        };
+        let conflicts = zero_data_retention_conflicts(
+            &[
+                Model::new("huggingface:huggingface.co/Qwen/Qwen3-8B", "qwen"),
+                Model::new("hf:Qwen/Qwen3-8B", "qwen-hf"),
+                Model::new("file:/models/qwen.gguf", "qwen-file"),
+                declared(serde_json::Value::Bool(true)),
+                declared(serde_json::Value::String("true".to_string())),
+            ],
+            &[Embeddings::new(
+                "model2vec:minishlab/potion-base-8M",
+                "potion",
+            )],
+            &[Reranker::new("huggingface:BAAI/bge-reranker-base", "bge")],
+            &[Dataset::new("file:data.parquet", "orders")],
+            &[
+                mcp_tool(
+                    "local",
+                    "mcp:npx -y @modelcontextprotocol/server-everything",
+                    None,
+                ),
+                mcp_tool(
+                    "tickets",
+                    "mcp:https://tickets.example.com/mcp",
+                    Some("true"),
+                ),
+                mcp_tool("sql", "builtin:sql", None),
+            ],
+        );
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+    }
+
+    #[test]
+    fn zero_retention_refuses_a_provider_declared_false() {
+        let model = with_zero_retention_param(
+            Model::new("typesafe", "judge"),
+            |m| &mut m.params,
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(
+            zero_data_retention_conflicts(&[model], &[], &[], &[], &[]).len(),
+            1
+        );
+    }
 
     fn cayenne_dataset(name: &str, file_path: Option<&str>, metadata_dir: Option<&str>) -> Dataset {
         let mut params = HashMap::new();
@@ -1217,7 +1427,7 @@ mod tests {
         let mut dataset = Dataset::new("file:data.parquet", name);
         dataset.acceleration = Some(Acceleration {
             engine: Some("cayenne".to_string()),
-            mode: AccelerationMode::File,
+            mode: Some(AccelerationMode::File),
             params: (!params.is_empty()).then(|| Params::from_string_map(params)),
             ..Default::default()
         });
@@ -1615,7 +1825,7 @@ mod tests {
             )])));
             let acceleration = dataset.acceleration.as_mut().expect("acceleration");
             acceleration.engine = None;
-            acceleration.mode = AccelerationMode::default();
+            acceleration.mode = None;
             dataset
         };
 

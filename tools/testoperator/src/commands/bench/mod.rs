@@ -21,6 +21,11 @@ use crate::{
     spiced_metrics::MetricsScraper,
 };
 use chbench_driver::ChBenchDriver as _;
+use futures::StreamExt as _;
+use runtime_secrets::Secrets;
+use runtime_state_location::{StateFeature, build_unmetered_replica_store};
+use spicepod::component::runtime::{RuntimeState, StateLocation, StateSource};
+use std::sync::Arc;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -35,24 +40,36 @@ use test_framework::{
     opentelemetry_sdk::Resource,
     snapshot::SnapshotMode,
     spiced::SpicedInstance,
-    spicepod::acceleration::Mode,
+    spicepod::acceleration::{Acceleration, Mode},
     spicetest::{SpiceTest, datasets::NotStarted},
     tokio_util::sync::CancellationToken,
     utils::{observe_memory, recursively_get_dir_size},
 };
+use tokio::{runtime::Handle, sync::RwLock};
 
 pub(crate) fn emit_acceleration_size_if_applicable(
     app: &App,
     app_path: &Path,
 ) -> anyhow::Result<()> {
-    // determine if any dataset has acceleration enabled with a file mode engine
-    if !app.datasets.iter().any(|ds| {
-        ds.acceleration.as_ref().is_some_and(|accel| {
-            matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
-                && accel.enabled
-                && accel.engine_name() == "cayenne"
-        })
-    }) {
+    // Only for a Cayenne file acceleration, on a dataset or a view.
+    let is_cayenne_file = |accel: &Acceleration| {
+        matches!(
+            accel.mode(),
+            Mode::File | Mode::FileCreate | Mode::FileUpdate
+        ) && accel.enabled
+            && accel.engine_name() == "cayenne"
+    };
+    let has_cayenne_file = app
+        .datasets
+        .iter()
+        .filter_map(|ds| ds.acceleration.as_ref())
+        .chain(
+            app.views
+                .iter()
+                .filter_map(|view| view.acceleration.as_ref()),
+        )
+        .any(is_cayenne_file);
+    if !has_cayenne_file {
         return Ok(());
     }
 
@@ -65,6 +82,70 @@ pub(crate) fn emit_acceleration_size_if_applicable(
     crate::metrics::ACCELERATION_SIZE_BYTES.record(total_size.try_into().unwrap_or_default(), &[]);
 
     Ok(())
+}
+
+/// The objects under a state location.
+struct LocationSize {
+    bytes: u64,
+    objects: u64,
+}
+
+/// Records `state_location_size_bytes`: the total size of the objects under the spicepod's
+/// `runtime.state.location`. It reads the location through the store `spiced` builds for it,
+/// so it works for every scheme `spiced` accepts (`file://`, `s3://`, `abfs://`, `gs://`).
+///
+/// A location that cannot be read is reported and left out: it never fails the benchmark.
+pub(crate) async fn emit_state_location_size_if_applicable(app: &App) {
+    let Some(state) = app.runtime.state.as_ref() else {
+        return;
+    };
+    match state_location_size(app, state).await {
+        Ok(size) => {
+            println!(
+                "runtime.state.location size: {} bytes in {} objects",
+                size.bytes, size.objects
+            );
+            crate::metrics::STATE_LOCATION_SIZE_BYTES.record(size.bytes, &[]);
+        }
+        Err(e) => println!("Could not measure the size of runtime.state.location: {e}"),
+    }
+}
+
+async fn state_location_size(app: &App, state: &RuntimeState) -> anyhow::Result<LocationSize> {
+    // Resolved as testoperator resolves it before it starts `spiced`.
+    let location = super::resolve_env_references(&state.location, |name| std::env::var(name).ok())?;
+    // The app's secret stores, and always `env`, resolve `${ secrets:KEY }` in the params.
+    let mut secrets = Secrets::new();
+    secrets
+        .load_from(&app.secrets)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to load the spicepod secrets: {e}"))?;
+    // A feature's own setting with a Cayenne feature gives the location's root as the
+    // prefix, not one feature's folder in it.
+    let target = StateLocation {
+        location,
+        params: state.params.clone(),
+        source: StateSource::FeatureSetting,
+    };
+    // The replica store does not create the location or write to it.
+    let built = build_unmetered_replica_store(
+        Arc::new(RwLock::new(secrets)),
+        Handle::current(),
+        &target,
+        StateFeature::CayenneData,
+    )
+    .await?;
+    let prefix = object_store::path::Path::from(built.prefix.as_str());
+    let mut listing = built.store.list(Some(&prefix));
+    let mut size = LocationSize {
+        bytes: 0,
+        objects: 0,
+    };
+    while let Some(meta) = listing.next().await {
+        size.bytes += meta?.size;
+        size.objects += 1;
+    }
+    Ok(size)
 }
 
 pub(crate) async fn run(args: &DatasetTestArgs, runs: Runs) -> anyhow::Result<RowCounts> {
@@ -275,6 +356,7 @@ async fn run_inner(
     if let Ok(tempdir_path) = spiced_instance.get_tempdir_path() {
         emit_acceleration_size_if_applicable(&app, &tempdir_path)?;
     }
+    emit_state_location_size_if_applicable(&app).await;
 
     let metrics = match memory_usage {
         Some((max_memory, _)) => metrics.with_memory_usage(max_memory),

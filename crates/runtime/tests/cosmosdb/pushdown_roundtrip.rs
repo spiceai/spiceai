@@ -173,7 +173,7 @@ fn dataset(port: u16, container: &str, name: &str, accelerated: bool) -> Dataset
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             ..Acceleration::default()
         });
     }

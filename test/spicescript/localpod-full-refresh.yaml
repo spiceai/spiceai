@@ -1,0 +1,58 @@
+name: localpod-full-refresh
+duration: 60s
+description: >
+  A full refresh of a dataset with a synchronized localpod copy completes, on
+  a runtime sized for four cores.
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-full-refresh
+  runtime:
+    caching: { sql_results: { enabled: false } }
+    cpu:
+      cores: 4
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h }
+    - from: localpod:events
+      name: events_copy
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, v text NOT NULL);
+        INSERT INTO events SELECT i, repeat(md5(i::text), 4) FROM generate_series(1, 400000) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM events_copy
+    expect: { rows: [['400000']] }
+    eventually: 60s
+
+  - source-exec: { src: "INSERT INTO events VALUES (400001, 'new')" }
+  - refresh: events
+  - &check_parent
+    query: SELECT id, v FROM events
+  - &check_copy
+    query: SELECT id, v FROM events_copy
+    oracle-sql: SELECT id, v FROM events
+
+  - source-exec: { src: "UPDATE events SET v = 'changed' WHERE id = 1" }
+  - refresh: events
+  - *check_parent
+  - *check_copy
+
+  - source-exec: { src: "DELETE FROM events WHERE id = 400001" }
+  - refresh: events
+  - *check_parent
+  - *check_copy
+
+  - source-exec: { src: "INSERT INTO events VALUES (400002, 'last')" }
+  - refresh: events
+  - *check_parent
+  - *check_copy

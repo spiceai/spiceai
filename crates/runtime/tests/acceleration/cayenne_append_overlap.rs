@@ -179,7 +179,7 @@ async fn cayenne_append_refresh_honours_refresh_append_overlap() -> Result<(), a
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Append),
                 refresh_append_overlap: Some(OVERLAP.to_string()),
                 params: Some(Params::from_string_map(

@@ -52,7 +52,7 @@ fn make_databricks_odbc(path: &str, name: &str, acceleration: bool, engine: &str
     dataset.params = Some(DatasetParams::from_string_map(params));
     dataset.acceleration = Some(Acceleration {
         enabled: acceleration,
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         engine: Some(engine.to_string()),
         refresh_mode: Some(RefreshMode::Full),
         refresh_sql: Some(format!("SELECT * FROM {name} LIMIT 10")),

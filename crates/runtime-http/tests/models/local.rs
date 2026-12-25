@@ -28,7 +28,8 @@ mod embeddings {
     use spicepod::component::{embeddings::Embeddings, model::ModelFile};
 
     use crate::{
-        init_tracing, models::embedding::run_beta_functionality_criteria_test,
+        init_tracing,
+        models::embedding::{bert_uncased_token_ids, run_beta_functionality_criteria_test},
         utils::test_request_context,
     };
 
@@ -101,6 +102,7 @@ mod embeddings {
                 run_beta_functionality_criteria_test(
                     create_local_embedding_from_hf("intfloat/e5-small-v2", "hf_e5").await?,
                     Duration::from_mins(3),
+                    Some(bert_uncased_token_ids()),
                 )
                 .await
             })

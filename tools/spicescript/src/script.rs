@@ -1098,6 +1098,8 @@ pub struct HttpStep {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// The body as bytes, for one that is not text (`body-hex`), such as protobuf.
+    pub body_bytes: Option<Vec<u8>>,
     pub status: Option<u16>,
     /// Response headers that must be present, each holding the value given
     /// (as a substring, so a list-valued header such as `vary` matches one
@@ -1109,6 +1111,9 @@ pub struct HttpStep {
     /// Response headers that must be absent.
     pub lacks_headers: Vec<String>,
     pub body_contains: Option<String>,
+    /// The bytes the body must be, each of them (`expect: { body-hex }`), for a body that
+    /// is not text.
+    pub expect_body_bytes: Option<Vec<u8>>,
     /// Patterns the body must match, and must not match.
     pub body_matches: Vec<regex::Regex>,
     pub body_lacks: Vec<regex::Regex>,
@@ -1127,9 +1132,12 @@ pub struct HttpStep {
     pub background: Option<String>,
 }
 
-/// Checks the instance's `spiced.log`, across every start.
+/// Checks the instance's `spiced.log`, or one cluster executor's, across every start.
 #[derive(Debug, Clone)]
 pub struct LogStep {
+    /// The cluster executor whose log is checked, by its index from 0
+    /// (`executor: 1`); `None` checks the scheduler's or single process's.
+    pub executor: Option<usize>,
     /// No line reports an error or a failure (`error` or `failed`, in any
     /// case) unless an `allow` pattern matches it.
     pub clean: bool,
@@ -2906,9 +2914,21 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let mut inner = Opts::of_mapping(arg, "`http` takes a mapping with a `path`")?;
             let path = inner.string("path")?.context("`http` needs a `path`")?;
             let body = inner.string("body")?;
+            let body_bytes = hex_bytes(inner.string("body-hex")?)?;
+            ensure!(
+                body.is_none() || body_bytes.is_none(),
+                "an `http` step takes `body` or `body-hex`, not both"
+            );
             let method = inner
                 .string("method")?
-                .unwrap_or_else(|| if body.is_some() { "POST" } else { "GET" }.to_string())
+                .unwrap_or_else(|| {
+                    if body.is_some() || body_bytes.is_some() {
+                        "POST"
+                    } else {
+                        "GET"
+                    }
+                    .to_string()
+                })
                 .to_ascii_uppercase();
             let pairs = |v: Option<Value>, key: &str| -> Result<Vec<(String, String)>> {
                 let map: std::collections::BTreeMap<String, String> = v
@@ -2941,6 +2961,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let mut headers_match = Vec::new();
             let mut json = Vec::new();
             let mut refused = false;
+            let mut expect_body_bytes = None;
             let (status, expect_headers, lacks_headers, body_contains) = match opts.take("expect") {
                 None => (None, Vec::new(), Vec::new(), None),
                 Some(Value::Object(e)) => {
@@ -2968,6 +2989,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                         )?
                         .unwrap_or_default();
                     let body_contains = e.string("body-contains")?;
+                    expect_body_bytes = hex_bytes(e.string("body-hex")?)?;
                     for (key, into) in [
                         ("body-matches", &mut body_matches),
                         ("body-lacks", &mut body_lacks),
@@ -3023,11 +3045,13 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 query,
                 headers,
                 body,
+                body_bytes,
                 status,
                 expect_headers,
                 headers_match,
                 lacks_headers,
                 body_contains,
+                expect_body_bytes,
                 body_matches,
                 body_lacks,
                 json,
@@ -3040,6 +3064,13 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         }
         "assert-log" => {
             let mut inner = Opts::of_mapping(arg, "`assert-log` takes a mapping")?;
+            let executor = inner
+                .take("executor")
+                .map(|v| {
+                    serde_json::from_value::<usize>(v)
+                        .context("`executor` is an executor's index, a whole number from 0")
+                })
+                .transpose()?;
             let clean = inner.bool("clean")?;
             let allow = inner.patterns("allow")?;
             let contains = inner.patterns("contains")?;
@@ -3065,6 +3096,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             );
             let timing = opts.timing("a check")?;
             Action::AssertLog(LogStep {
+                executor,
                 clean,
                 allow,
                 contains,
@@ -3608,6 +3640,19 @@ fn one_or_many(value: Option<Value>, key: &str, expected: &str) -> Result<Vec<St
         Some(Value::String(s)) => Ok(vec![s]),
         Some(v) => serde_json::from_value(v).with_context(|| format!("`{key}` must be {expected}")),
     }
+}
+
+/// The bytes `digits` gives as hexadecimal digits, two per byte, as a `body-hex` holds a
+/// body that is not text. White space between digits lets a long body wrap across lines.
+fn hex_bytes(digits: Option<String>) -> Result<Option<Vec<u8>>> {
+    digits
+        .map(|digits| {
+            let digits: String = digits.split_whitespace().collect();
+            hex::decode(&digits).with_context(
+                || "`body-hex` holds the body's bytes as hexadecimal digits, two per byte",
+            )
+        })
+        .transpose()
 }
 
 fn compile_patterns(key: &str, patterns: &[String]) -> Result<Vec<regex::Regex>> {
@@ -4155,6 +4200,33 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Duplicate tag `long`; list each tag only once"
+        );
+    }
+
+    #[test]
+    fn assert_log_checks_the_log_of_the_executor_it_names() {
+        let script = |step: &str| {
+            Script::parse(&format!(
+                "name: s\nspicepod: {{}}\nsteps:\n  - assert-log: {step}"
+            ))
+        };
+        let executor_of = |step: &str| {
+            let parsed = script(step).expect("an assert-log step");
+            let Action::AssertLog(log) = &parsed.steps[0].action else {
+                panic!("expected assert-log");
+            };
+            log.executor
+        };
+        assert_eq!(executor_of("{ contains: loaded }"), None);
+        assert_eq!(executor_of("{ contains: loaded, executor: 1 }"), Some(1));
+        let refused = format!(
+            "{:#}",
+            script("{ contains: loaded, executor: first }")
+                .expect_err("an executor is named by its index")
+        );
+        assert!(
+            refused.contains("`executor` is an executor's index"),
+            "{refused}"
         );
     }
 
@@ -5147,5 +5219,72 @@ steps:
             format!("{err:#}").contains("exactly one action key"),
             "{err:#}"
         );
+    }
+
+    /// `body-hex` is the body's bytes, two digits each, with white space between them
+    /// ignored; it replaces `body`, and makes the request a POST as `body` does.
+    #[test]
+    fn an_http_step_takes_a_body_as_hexadecimal_bytes() {
+        let base = "name: t\nspicepod: {}\nsteps:\n";
+        let script = Script::parse(&format!(
+            "{base}  - http:\n      path: /v1development/profiles\n      body-hex: >-\n        0a00 FF\n        7f\n"
+        ))
+        .expect("script parses");
+        let Action::Http(step) = &script.steps[0].action else {
+            panic!("an http step, got {:?}", script.steps[0].action);
+        };
+        assert_eq!(step.body_bytes, Some(vec![0x0a, 0x00, 0xff, 0x7f]));
+        assert_eq!(step.body, None);
+        assert_eq!(step.method, "POST");
+
+        let text = Script::parse(&format!("{base}  - http: {{ path: /p, body: abc }}\n"))
+            .expect("script parses");
+        let Action::Http(step) = &text.steps[0].action else {
+            panic!("an http step, got {:?}", text.steps[0].action);
+        };
+        assert_eq!(
+            (step.body.as_deref(), &step.body_bytes),
+            (Some("abc"), &None)
+        );
+
+        // The same under `expect`: the bytes the response's body must be.
+        let expected = Script::parse(&format!(
+            "{base}  - http:\n      path: /p\n    expect:\n      body-hex: >-\n        0a83 01\n        7F\n"
+        ))
+        .expect("script parses");
+        let Action::Http(step) = &expected.steps[0].action else {
+            panic!("an http step, got {:?}", expected.steps[0].action);
+        };
+        assert_eq!(step.expect_body_bytes, Some(vec![0x0a, 0x83, 0x01, 0x7f]));
+        assert_eq!((&step.body, &step.body_bytes), (&None, &None));
+        assert_eq!(step.method, "GET");
+        let err = Script::parse(&format!(
+            "{base}  - http: {{ path: /p }}\n    expect: {{ body-hex: '0a0' }}\n"
+        ))
+        .expect_err("the step must be rejected");
+        assert!(
+            format!("{err:#}")
+                .contains("`body-hex` holds the body's bytes as hexadecimal digits, two per byte"),
+            "{err:#}"
+        );
+
+        for (step, expected) in [
+            (
+                "{ path: /p, body-hex: '0a0' }",
+                "`body-hex` holds the body's bytes as hexadecimal digits, two per byte",
+            ),
+            (
+                "{ path: /p, body-hex: 'zz' }",
+                "`body-hex` holds the body's bytes as hexadecimal digits, two per byte",
+            ),
+            (
+                "{ path: /p, body: a, body-hex: '0a' }",
+                "an `http` step takes `body` or `body-hex`, not both",
+            ),
+        ] {
+            let err = Script::parse(&format!("{base}  - http: {step}\n"))
+                .expect_err("the step must be rejected");
+            assert!(format!("{err:#}").contains(expected), "{step}: {err:#}");
+        }
     }
 }

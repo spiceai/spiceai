@@ -190,6 +190,10 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
         None
     }
 
+    fn unix_timestamp_scale(&self) -> Option<u128> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -1260,7 +1264,7 @@ fn build_forwarded_create_sql(
             .unwrap_or("cayenne")
             .to_string(),
     ));
-    options.push(option("acceleration.mode", acceleration.mode.to_string()));
+    options.push(option("acceleration.mode", acceleration.mode().to_string()));
     if let Some(refresh_mode) = &acceleration.refresh_mode {
         options.push(option(
             "acceleration.refresh_mode",

@@ -281,6 +281,10 @@ pub enum DistributedNode {
         /// broadcast unsolicited messages (e.g. `PartitionsLoaded`) without
         /// owning the [`ControlStreamManager`] directly.
         outbound_broadcaster: ExecutorOutboundBroadcaster,
+
+        /// The models the scheduler placed on this executor, which load with the placement's
+        /// rank and peers.
+        model_placements: Arc<model_placement::ModelPlacements>,
     },
 }
 
@@ -651,6 +655,11 @@ pub(crate) use runtime_cluster::cluster_state;
 mod composite_flight_service;
 pub mod datafusion;
 mod heartbeat;
+#[cfg(feature = "models")]
+pub(crate) mod model_forward;
+pub mod model_placement;
+#[cfg(feature = "models")]
+mod model_placer;
 pub mod partition;
 pub(crate) mod peer;
 mod reaper;
@@ -1326,6 +1335,26 @@ pub(crate) async fn initialize_cluster_scheduler_future(
                 .await,
         )];
 
+    #[cfg(feature = "models")]
+    {
+        let placer_shutdown = CancellationToken::new();
+        let placer = model_placer::ModelPlacer::new(
+            Arc::clone(rt),
+            Arc::clone(&scheduler_executor_registry),
+            Arc::clone(&scheduler_peers),
+        );
+        let placer_cancel = placer_shutdown.clone();
+        futures.push(Box::pin(
+            self_for_task
+                .start_runtime_task(
+                    crate::CLUSTER_MODEL_PLACER,
+                    Some(placer_shutdown),
+                    placer.run(placer_cancel),
+                )
+                .await,
+        ));
+    }
+
     let Some(app) = rt.read_app().await else {
         tracing::warn!(
             "No app found in runtime during cluster scheduler initialization; skipping scheduler registry and partition manager setup"
@@ -1863,6 +1892,19 @@ pub async fn initialize_cluster_executor(
         })
     }));
 
+    let place_model_rt = Arc::clone(&rt);
+    let place_model_handler: runtime_cluster::control_stream_client::PlaceModelHandler =
+        Arc::new(move |placement| {
+            let rt = Arc::clone(&place_model_rt);
+            Box::pin(async move { rt.place_model(placement).await })
+        });
+    let list_gpus_rt = Arc::clone(&rt);
+    let list_gpus_handler: runtime_cluster::control_stream_client::ListGpusHandler =
+        Arc::new(move |request| {
+            list_gpus_rt.list_gpus(request);
+            Box::pin(std::future::ready(()))
+        });
+
     // Thread to handle:
     //  - periodic refresh of scheduler membership
     //  - spawning/stopping scheduler poll loops as membership changes
@@ -1879,9 +1921,13 @@ pub async fn initialize_cluster_executor(
             control_stream_ballista_id,
             control_stream_tls_config,
             control_stream_metrics_reader,
-            partition_update_handler,
             Some(Arc::clone(&executor_for_manager)),
-            refresh_dataset_handler,
+            runtime_cluster::control_stream_client::SchedulerCommandHandlers {
+                partition_update: partition_update_handler,
+                refresh_dataset: refresh_dataset_handler,
+                place_model: Some(place_model_handler),
+                list_gpus: Some(list_gpus_handler),
+            },
             outbound_broadcaster,
         );
 
@@ -2067,6 +2113,7 @@ pub async fn initialize_cluster_executor(
             broadcaster
                 .announce_flight_endpoint(flight_url.clone())
                 .await;
+            rt.report_gpus().await;
         }
         rt.set_partition_assignments(initial_partitions).await;
 
@@ -2631,6 +2678,21 @@ impl runtime_secrets::ClusterSecretExpander for ClusterSecretExpanderImpl {
     }
 }
 
+/// Why an executor must not join a scheduler, if it must not: the two must run with the same
+/// retention. A standard executor keeps request content its zero-retention scheduler keeps out.
+/// A zero executor loads the scheduler's components, which were not checked against zero, and
+/// reports zero for a cluster that runs standard.
+fn executor_data_retention_conflict(
+    scheduler: spicepod::component::runtime::ZeroDataRetention,
+    executor: spicepod::component::runtime::ZeroDataRetention,
+) -> Option<String> {
+    (scheduler != executor).then(|| {
+        format!(
+            "The scheduler runs with runtime.zero_data_retention: {scheduler}, and this executor has runtime.zero_data_retention: {executor}. Start the executor with a Spicepod that sets runtime.zero_data_retention: {scheduler}."
+        )
+    })
+}
+
 /// - Binds the pre-fetched `App` to the runtime
 /// - Initializes and binds `SchedulerRPCSecretStore`
 /// - Ensures `runtime.task_history` exists when task history is enabled
@@ -2649,6 +2711,15 @@ async fn executor_bind_app(
                 .into(),
         });
     };
+
+    if let Some(message) = executor_data_retention_conflict(
+        app_def.runtime.zero_data_retention,
+        rt.zero_data_retention(),
+    ) {
+        return Err(FailedToStartClusterExecutor {
+            source: message.into(),
+        });
+    }
 
     let grpc_client = ClusterGrpcClientConfig::from_params(&app_def.runtime.params);
     let telemetry = app_def.runtime.telemetry.clone();
@@ -2677,6 +2748,13 @@ async fn executor_bind_app(
     // settings the app's `cluster_grpc_*` params carry.
     let secrets_cluster_client =
         create_cluster_service_client(scheduler_url, client_tls_config, &grpc_client).await?;
+    // The models load below, and one this executor does not serve sends its requests here.
+    if let Some(placements) = rt.model_placements() {
+        placements.link_scheduler(model_placement::SchedulerLink {
+            executor_id: executor_id.clone(),
+            client: secrets_cluster_client.clone(),
+        });
+    }
 
     let expander = Box::new(ClusterSecretExpanderImpl::new(secrets_cluster_client));
     *rt.secrets.write().await =
@@ -2731,6 +2809,35 @@ async fn executor_bind_app(
     Ok(())
 }
 
+/// This executor's GPUs, for the schedulers to place models on, with `listed_for`: the highest
+/// `ListGpus` request it got before this listing. No GPUs in a build without local
+/// models. Listing them starts the inference engine's backend, which can block.
+#[cfg_attr(
+    not(feature = "models"),
+    expect(clippy::unused_async, reason = "the same signature as with models")
+)]
+pub(crate) async fn local_gpu_inventory(listed_for: u64) -> runtime_proto::GpuInventory {
+    #[cfg(feature = "models")]
+    let gpus = tokio::task::spawn_blocking(llms::chat::engine::gpus)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "Could not list this executor's GPUs, so the scheduler places no model on them: {e}"
+            );
+            Vec::new()
+        })
+        .into_iter()
+        .map(|gpu| runtime_proto::Gpu {
+            description: gpu.description,
+            total_bytes: gpu.total_bytes,
+            free_bytes: gpu.free_bytes,
+        })
+        .collect();
+    #[cfg(not(feature = "models"))]
+    let gpus = Vec::new();
+    runtime_proto::GpuInventory { gpus, listed_for }
+}
+
 /// Replays DDL SQL statements on the executor's local `DataFusion` context.
 ///
 /// Statements are replayed in order. If any statement fails, remaining
@@ -2758,12 +2865,21 @@ async fn replay_ddl_statements(rt: &Runtime, statements: &[String]) -> usize {
                 .map(|e| e.to_string()),
         };
         if let Some(e) = error {
-            tracing::warn!(
-                sql,
-                "Failed to replay DDL statement ({}/{}) — skipping remaining: {e}",
-                i + 1,
-                statements.len()
-            );
+            if rt.zero_data_retention().is_enabled() {
+                // The statement and its error can quote request data.
+                tracing::warn!(
+                    "Failed to replay DDL statement ({}/{}), so the remaining statements are skipped. runtime.zero_data_retention is enabled, so the statement and its error are not logged.",
+                    i + 1,
+                    statements.len()
+                );
+            } else {
+                tracing::warn!(
+                    sql,
+                    "Failed to replay DDL statement ({}/{}) — skipping remaining: {e}",
+                    i + 1,
+                    statements.len()
+                );
+            }
             return i;
         }
     }
@@ -2871,6 +2987,33 @@ mod eager_merge_tests;
 #[cfg(test)]
 mod tests {
     use super::ClusterTlsConfig;
+
+    #[test]
+    fn an_executor_joins_only_a_scheduler_with_its_retention() {
+        use spicepod::component::runtime::ZeroDataRetention::{Disabled, Enabled};
+        assert_eq!(
+            super::executor_data_retention_conflict(Enabled, Disabled).as_deref(),
+            Some(
+                "The scheduler runs with runtime.zero_data_retention: enabled, and this executor has runtime.zero_data_retention: disabled. Start the executor with a Spicepod that sets runtime.zero_data_retention: enabled."
+            )
+        );
+        assert_eq!(
+            super::executor_data_retention_conflict(Enabled, Enabled),
+            None
+        );
+        assert_eq!(
+            super::executor_data_retention_conflict(Disabled, Disabled),
+            None
+        );
+        assert_eq!(
+            super::executor_data_retention_conflict(Disabled, Enabled).as_deref(),
+            Some(
+                "The scheduler runs with runtime.zero_data_retention: disabled, and this executor has runtime.zero_data_retention: enabled. Start the executor with a Spicepod that sets runtime.zero_data_retention: disabled."
+            ),
+            "the scheduler's components were not checked against zero"
+        );
+    }
+
     use bcder::{Mode, encode::Values, string::BitString};
     use bytes::Bytes;
     use chrono::{Duration, Utc};

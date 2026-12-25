@@ -16,7 +16,9 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use parking_lot::Mutex as ParkingMutex;
 
 /// Per-table accounting of Cayenne's long-lived resident state (outside query-
@@ -48,6 +50,8 @@ pub(crate) struct CayenneMemoryAccount {
     /// mutation already had to take this lock to resize, so holding the
     /// components here costs no extra acquisition.
     state: ParkingMutex<AccountState>,
+    /// The pool's limit, when it has one.
+    pool_limit: Option<usize>,
 }
 
 struct AccountState {
@@ -100,7 +104,18 @@ impl CayenneMemoryAccount {
                 cold_existence_bytes: 0,
                 lookup_index_bytes: 0,
             }),
+            pool_limit: match pool.memory_limit() {
+                MemoryLimit::Finite(limit) => Some(limit),
+                MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+            },
         }
+    }
+
+    /// The limit of the pool this account reserves from, when it has one: what
+    /// background work sizes its share of the pool by.
+    #[must_use]
+    pub(crate) fn pool_limit(&self) -> Option<usize> {
+        self.pool_limit
     }
 
     /// Account the resident bytes of the PK keyset (exact keyset or bloom).

@@ -1,0 +1,72 @@
+name: gemma
+duration: 13s
+description: >
+  Serve Gemma 4 12B IT Q4_0 and EmbeddingGemma 2 in one runtime from pinned
+  public Hub revisions. Exercise both OpenAI endpoints and rank documents in
+  SQL. The two checkpoints need about 8.5 GB on a cold cache.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: gemma
+  models:
+    - from: huggingface:huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf:29d097773436b69ff9feafd636ab4cf873786537
+      name: gemma4
+  embeddings:
+    - from: huggingface:huggingface.co/google/embeddinggemma-2:f9972ac22e696a105c482202646979e33e4b5a1e
+      name: embeddinggemma2
+
+steps:
+  - start: { ready-timeout: 10m }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: |
+        {"model":"gemma4","messages":[{"role":"user","content":"What is 37 times 19? Reply with just the integer."}],"temperature":0,"max_tokens":32}
+    expect:
+      status: 200
+      json:
+        - { pointer: /model, equals: gemma4 }
+        - { pointer: /choices, length: 1 }
+        - { pointer: /choices/0/finish_reason, equals: stop }
+        - { pointer: /choices/0/message/content, matches: '^\s*703\s*$' }
+
+  # The first components come from SentenceTransformer.encode on the pinned
+  # checkpoint, in float32, one text at a time, with its own pooling.
+  # Allow 2e-6 absolute error for differences in floating-point reductions.
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: |
+        {"model":"embeddinggemma2","input":["title: none | text: The capital of Japan is Tokyo.","title: none | text: A honeybee carries pollen between flowers."]}
+    expect:
+      status: 200
+      json:
+        - { pointer: /model, equals: embeddinggemma2 }
+        - { pointer: /data, length: 2 }
+        - { pointer: /data/0/index, equals: 0 }
+        - { pointer: /data/0/embedding, length: 768 }
+        - { pointer: /data/0/embedding/0, above: 0.02902486, below: 0.02902886 }
+        - { pointer: /data/1/index, equals: 1 }
+        - { pointer: /data/1/embedding, length: 768 }
+        - { pointer: /data/1/embedding/0, above: -0.01971545, below: -0.01971145 }
+
+  # Check both cosine distances against the same independent vectors.
+  # Spice scales distance to [0,1]. Compare twice that value to 1 - cosine.
+  # Ordering alone could hide a NULL sorted after the closest result.
+  - query: |
+      WITH scores AS (
+        SELECT id, cosine_distance(
+          embed(body, 'embeddinggemma2'),
+          embed('task: search result | query: Which insect pollinates plants?', 'embeddinggemma2')
+        ) AS distance
+        FROM (VALUES
+          (1, 'title: none | text: The capital of Japan is Tokyo.'),
+          (2, 'title: none | text: A honeybee carries pollen between flowers.')
+        ) AS docs(id, body)
+      )
+      SELECT id, abs(2 * distance - CASE id WHEN 1 THEN 0.40153436 ELSE 0.20761304 END) < 0.00001 AS matches
+      FROM scores ORDER BY distance, id
+    expect: { rows: [['2', 'true'], ['1', 'true']] }

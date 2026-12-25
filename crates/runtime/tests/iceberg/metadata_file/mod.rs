@@ -202,7 +202,7 @@ async fn a_pinned_table_accelerates_into_cayenne() -> anyhow::Result<()> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Full),
                 ..Acceleration::default()
             });
@@ -296,7 +296,7 @@ async fn a_pinned_table_takes_writes_kept_in_its_acceleration() -> anyhow::Resul
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Full),
                 write_mode: spicepod::acceleration::WriteMode::Acceleration,
                 ..Acceleration::default()
@@ -446,7 +446,7 @@ async fn an_unpinned_table_root_on_s3_reads_each_new_commit() -> anyhow::Result<
             accelerated.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Full),
                 refresh_check_interval: Some("1s".to_string()),
                 ..Acceleration::default()

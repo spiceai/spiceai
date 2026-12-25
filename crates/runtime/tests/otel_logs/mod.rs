@@ -63,7 +63,7 @@ fn logs_dataset(data_dir: &str, metadata_dir: &str) -> Dataset {
     ds.time_format = Some(spicepod::component::dataset::TimeFormat::Timestamptz);
     ds.acceleration = Some(Acceleration {
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::File,
+        mode: Some(spicepod::acceleration::Mode::File),
         refresh_mode: Some(spicepod::acceleration::RefreshMode::Append),
         params: Some(Params::from_string_map(HashMap::from([
             ("cayenne_file_path".to_string(), data_dir.to_string()),

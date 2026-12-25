@@ -1,0 +1,24 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q60"
+---
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                                                  |
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: CAST(otel_logs.ScopeName AS LargeUtf8) AS ScopeName, count(Int64(1)) AS cnt                                                                                                               |
+|               |   Aggregate: groupBy=[[otel_logs.ScopeName]], aggr=[[count(Int64(1))]]                                                                                                                                |
+|               |     Projection: otel_logs.__cayenne_dictionary:9:ScopeName AS ScopeName                                                                                                                               |
+|               |       Filter: text_match(otel_logs.Body, Utf8("+(error failed)"))                                                                                                                                     |
+|               |         TableScan: otel_logs projection=[Body, __cayenne_dictionary:9:ScopeName]                                                                                                                      |
+| physical_plan | ProjectionExec: expr=[CAST(ScopeName@0 AS LargeUtf8) as ScopeName, count(Int64(1))@1 as cnt]                                                                                                          |
+|               |   AggregateExec: mode=FinalPartitioned, gby=[ScopeName@0 as ScopeName], aggr=[count(Int64(1))]                                                                                                        |
+|               |     RepartitionExec: partitioning=Hash([ScopeName@0], 16), input_partitions=16                                                                                                                        |
+|               |       AggregateExec: mode=Partial, gby=[ScopeName@0 as ScopeName], aggr=[count(Int64(1))]                                                                                                             |
+|               |         ProjectionExec: expr=[__cayenne_dictionary:9:ScopeName@0 as ScopeName]                                                                                                                        |
+|               |           FilterExec: text_match(Body@0, +(error failed)), projection=[__cayenne_dictionary:9:ScopeName@1]                                                                                            |
+|               |             SchemaCastScanExec                                                                                                                                                                        |
+|               |               CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>                                                                                                                       |
+|               |                 BytesProcessedExec                                                                                                                                                                    |
+|               |                   DataSourceExec: file_groups={16 groups: [<redacted>]}, projection=[Body, CAST(ScopeName@13 AS Dictionary(UInt32, LargeUtf8)) as __cayenne_dictionary:9:ScopeName], file_type=vortex |
+|               |                                                                                                                                                                                                       |
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

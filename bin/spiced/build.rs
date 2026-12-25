@@ -120,6 +120,7 @@ fn build_features() -> String {
         "models",
         "metal",
         "cuda",
+        "distributed",
         "odbc",
         "nfs",
         "smb",

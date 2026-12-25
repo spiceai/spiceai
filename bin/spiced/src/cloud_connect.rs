@@ -1545,9 +1545,13 @@ impl SpicedRuntimeHandle {
         // 1 MiB delivery behind an Arc once so that handoff is constant-time and
         // this async driver never clones the secret names or values.
         let delivered_secrets = Arc::new(delivered_secrets);
-        let staged =
-            stage_cloud_managed_spicepod(config_dir, spicepod_yaml, &self.runtime_overrides)
-                .await?;
+        let staged = stage_cloud_managed_spicepod(
+            config_dir,
+            spicepod_yaml,
+            &self.runtime_overrides,
+            self.runtime.zero_data_retention(),
+        )
+        .await?;
 
         let (cache_promotion, cache_error) =
             self.stage_delivered_secrets_cache(config_dir, &delivered_secrets);
@@ -2628,6 +2632,10 @@ async fn recover_deployment_transaction(config_dir: &Path) -> std::io::Result<()
 /// applies them, so a deployment applied to this process lands the app a restart
 /// onto the same file would have produced.
 ///
+/// The deployed components load into this process, which keeps the
+/// `runtime.zero_data_retention` it started with. So they are checked against zero
+/// retention when this process or the deployment sets it.
+///
 /// Factored out of [`SpicedRuntimeHandle::apply_spicepod`] so the
 /// file-staging + validation can be unit-tested without a running runtime.
 /// A malformed push is the operator's mistake, not the runtime's, so it is
@@ -2637,6 +2645,7 @@ async fn stage_cloud_managed_spicepod(
     config_dir: &Path,
     spicepod_yaml: &str,
     runtime_overrides: &[(String, String)],
+    process_data_retention: app::spicepod::component::runtime::ZeroDataRetention,
 ) -> Result<StagedSpicepod, CommandError> {
     let canonical = config_dir.join(CLOUD_MANAGED_SPICEPOD_FILE);
     tokio::fs::create_dir_all(config_dir)
@@ -2663,6 +2672,10 @@ async fn stage_cloud_managed_spicepod(
                     )));
                 }
             }
+            if let Some(refusal) = zero_data_retention_refusal(&app, process_data_retention) {
+                let _ = tokio::fs::remove_file(&incoming).await;
+                return Err(CommandError::invalid_argument(refusal));
+            }
             Ok(StagedSpicepod {
                 app,
                 incoming,
@@ -2678,6 +2691,31 @@ async fn stage_cloud_managed_spicepod(
             )))
         }
     }
+}
+
+/// Why a deployment must not load into a process with `process` retention, if it must not: under
+/// zero retention, in the process or the deployment, no component may keep or send request
+/// content.
+fn zero_data_retention_refusal(
+    app: &App,
+    process: app::spicepod::component::runtime::ZeroDataRetention,
+) -> Option<String> {
+    if !process.is_enabled() && !app.runtime.zero_data_retention.is_enabled() {
+        return None;
+    }
+    let conflicts = app::zero_data_retention_conflicts(
+        &app.models,
+        &app.embeddings,
+        &app.rerankers,
+        &app.datasets,
+        &app.tools,
+    );
+    (!conflicts.is_empty()).then(|| {
+        format!(
+            "invalid spicepod: this instance runs with runtime.zero_data_retention: enabled, which the spicepod's components must meet.\n{}",
+            conflicts.join("\n")
+        )
+    })
 }
 
 /// Create `incoming` afresh and write `spicepod_yaml` to it durably.
@@ -2778,6 +2816,7 @@ async fn replace_canonical_spicepod(incoming: &Path, path: &Path) -> Result<(), 
 mod tests {
     use super::*;
 
+    use app::spicepod::component::runtime::ZeroDataRetention;
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use arrow::ipc::reader::StreamReader;
@@ -3057,12 +3096,13 @@ mod tests {
     #[tokio::test]
     async fn stage_valid_spicepod_writes_canonical_and_returns_app() {
         let dir = scratch_dir("valid");
-        let (app, path) = stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[])
-            .await
-            .expect("valid spicepod stages")
-            .promote()
-            .await
-            .expect("a validated spicepod is promoted");
+        let (app, path) =
+            stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
+                .await
+                .expect("valid spicepod stages")
+                .promote()
+                .await
+                .expect("a validated spicepod is promoted");
 
         assert_eq!(app.name, "cloud-managed-test");
         assert_eq!(path, dir.join(CLOUD_MANAGED_SPICEPOD_FILE));
@@ -3162,12 +3202,13 @@ mod tests {
         let incoming_cache = dir.join(INCOMING_SECRET_CACHE_FILE);
         std::fs::write(&incoming_cache, "new cache").expect("stage cache");
 
-        let (_, spicepod) = stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[])
-            .await
-            .expect("stage spicepod")
-            .promote_with_secret_cache(&dir, SecretCachePromotion::Replace(incoming_cache))
-            .await
-            .expect("commit deployment transaction");
+        let (_, spicepod) =
+            stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
+                .await
+                .expect("stage spicepod")
+                .promote_with_secret_cache(&dir, SecretCachePromotion::Replace(incoming_cache))
+                .await
+                .expect("commit deployment transaction");
 
         assert_eq!(
             std::fs::read_to_string(spicepod).expect("committed spicepod"),
@@ -3201,12 +3242,13 @@ mod tests {
         std::os::unix::fs::symlink(&victim, dir.join("spicepod-cloud-managed.incoming.yml"))
             .expect("plant a link at the staging name");
 
-        let (_, canonical) = stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[])
-            .await
-            .expect("stage the deployment")
-            .promote_with_secret_cache(&dir, SecretCachePromotion::Remove)
-            .await
-            .expect("commit the deployment");
+        let (_, canonical) =
+            stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
+                .await
+                .expect("stage the deployment")
+                .promote_with_secret_cache(&dir, SecretCachePromotion::Remove)
+                .await
+                .expect("commit the deployment");
 
         assert_eq!(
             std::fs::read_to_string(&victim).expect("read the link target"),
@@ -3241,9 +3283,10 @@ mod tests {
         let canonical = dir.join(CLOUD_MANAGED_SPICEPOD_FILE);
         std::fs::write(&canonical, PREVIOUS).expect("write the previous deployment");
 
-        let staged = stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[])
-            .await
-            .expect("stage the deployment");
+        let staged =
+            stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
+                .await
+                .expect("stage the deployment");
         let incoming = dir.join("spicepod-cloud-managed.incoming.yml");
         std::fs::remove_file(&incoming).expect("remove the staged file");
         std::fs::write(&incoming, SUBSTITUTED).expect("put another file in its place");
@@ -3270,7 +3313,7 @@ mod tests {
     async fn stage_invalid_spicepod_preserves_previous_good_file() {
         let dir = scratch_dir("invalid-preserves");
         // Land a known-good canonical file first.
-        stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[])
+        stage_cloud_managed_spicepod(&dir, VALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
             .await
             .expect("first valid stage")
             .promote()
@@ -3279,9 +3322,10 @@ mod tests {
         let canonical = dir.join(CLOUD_MANAGED_SPICEPOD_FILE);
 
         // A subsequent invalid push must be rejected and must NOT clobber it.
-        let err = stage_cloud_managed_spicepod(&dir, INVALID_SPICEPOD, &[])
-            .await
-            .expect_err("invalid spicepod rejected");
+        let err =
+            stage_cloud_managed_spicepod(&dir, INVALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
+                .await
+                .expect_err("invalid spicepod rejected");
         assert!(
             matches!(err, CommandError::InvalidArgument { .. }),
             "a malformed push is the caller's mistake, not a runtime failure: {err}"
@@ -3298,12 +3342,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const HOSTED_MODEL_SPICEPOD: &str = "version: v2\nkind: Spicepod\nname: cloud-managed-test\nmodels:\n  - from: openai:gpt-4o-mini\n    name: hosted\n";
+
+    /// A deployment is checked against the stricter of the process's mode and its own, before
+    /// anything is promoted: a zero process keeps zero, and the deployed components load into it.
+    #[tokio::test]
+    async fn a_zero_retention_instance_refuses_a_hosted_model_without_the_zero_param() {
+        for (tag, overrides, process) in [
+            ("zdr-process", vec![], ZeroDataRetention::Enabled),
+            (
+                "zdr-override",
+                vec![("zero_data_retention".to_string(), "enabled".to_string())],
+                ZeroDataRetention::Disabled,
+            ),
+        ] {
+            let dir = scratch_dir(tag);
+            let Err(err) =
+                stage_cloud_managed_spicepod(&dir, HOSTED_MODEL_SPICEPOD, &overrides, process)
+                    .await
+            else {
+                panic!("{tag}: a hosted model without the zero param must be refused");
+            };
+            assert!(
+                matches!(err, CommandError::InvalidArgument { .. }),
+                "{tag}: {err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("Set params.zero_data_retention: true on 'hosted'"),
+                "{tag}: {err}"
+            );
+            assert!(!dir.join(CLOUD_MANAGED_SPICEPOD_FILE).exists(), "{tag}");
+            assert!(
+                !dir.join("spicepod-cloud-managed.incoming.yml").exists(),
+                "{tag}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standard_instance_takes_a_hosted_model() {
+        let dir = scratch_dir("zdr-standard");
+        let staged = stage_cloud_managed_spicepod(
+            &dir,
+            HOSTED_MODEL_SPICEPOD,
+            &[],
+            ZeroDataRetention::Disabled,
+        )
+        .await
+        .expect("a standard instance takes the model");
+        assert_eq!(staged.app.models.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn stage_invalid_spicepod_when_none_exists_leaves_no_canonical() {
         let dir = scratch_dir("invalid-fresh");
-        let err = stage_cloud_managed_spicepod(&dir, INVALID_SPICEPOD, &[])
-            .await
-            .expect_err("invalid spicepod rejected");
+        let err =
+            stage_cloud_managed_spicepod(&dir, INVALID_SPICEPOD, &[], ZeroDataRetention::Disabled)
+                .await
+                .expect_err("invalid spicepod rejected");
         assert!(
             matches!(err, CommandError::InvalidArgument { .. }),
             "a malformed push is the caller's mistake, not a runtime failure: {err}"

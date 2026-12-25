@@ -1,0 +1,45 @@
+# Cargo settings for the OSS Scanner image only. .oss-scanner/Dockerfile installs
+# this file as $CARGO_HOME/config.toml, where cargo merges it with the
+# repository's own .cargo/config.toml (arrays are joined, so the flags below add
+# to the ones there).
+
+[build]
+# Type-checks and borrow-checks workspace crates on several threads; the script
+# says why. Run cargo from the repository root: from another directory it finds
+# other configuration files, passes rustc other flags, and builds from scratch.
+rustc-workspace-wrapper = "/usr/local/bin/rustc-workspace-wrapper"
+
+# The image builds `spiced` and `spice` in `dev`, cargo's default profile, so
+# that a plain `cargo build` or `cargo test` during an audit reuses what the
+# image built. The scanner allows the image build 45 minutes, and a release
+# build of this workspace takes most of that on a fast 16-core machine, which
+# leaves no margin on a slower one. `dev` keeps its meaning here (workspace
+# crates are not optimized; debug assertions and overflow checks are on) and
+# changes only what the scanner's limits call for:
+#
+# - Dependencies (Arrow, DataFusion, the SQL parser, the async runtime) get
+#   `opt-level = 1`, so the code that does the work per row and per token runs
+#   at a usable speed, with stack frames nearer a release build's.
+# - Debug info is line tables only, and for workspace crates only. Backtraces
+#   and debuggers stay readable, and the binaries and the image stay small.
+# - No incremental compilation, whose caches would add to the image.
+#
+# If the scanner's build runs out of time, the settings to give up next are, in
+# order: `opt-level = 0` for dependencies, then optional `spiced` features in
+# the Dockerfile's `cargo build`.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# Frame pointers for debuggers and profilers, on top of the target features the
+# release build of `spiced` uses (bin/spiced/.cargo/config.toml; keep the x86_64
+# list the same as that file's).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "force-frame-pointers=yes", "-C", "target-feature=+avx2,+fma,+bmi1,+bmi2,+lzcnt,+popcnt"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "force-frame-pointers=yes"]

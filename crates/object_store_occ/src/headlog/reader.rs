@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::{
     Batch, Error, Head, HeadState, PreparedAttempt, Result, decode_head, decode_record, invalid,
-    load_checkpoint_root, numbered, read_head_at, spilled_path,
+    load_checkpoint_root, numbered, read_head_at, spilled_path, verified_payload,
 };
 
 /// Default bound on a reader's concurrent GETs (batches and spilled payloads).
@@ -280,7 +280,14 @@ impl Reader {
             self.concurrency,
         )
         .await?;
-        resolve_spilled(self.store.as_ref(), &self.prefix, records, self.concurrency).await
+        resolve_spilled(
+            self.store.as_ref(),
+            &self.prefix,
+            head,
+            records,
+            self.concurrency,
+        )
+        .await
     }
 }
 
@@ -311,12 +318,12 @@ async fn load(
         } else {
             load_checkpoint_root(store, prefix, head, concurrency)
                 .await
-                .map(|c| Some((c.root, c.attempts)))
+                .map(|(checkpoint, root)| Some((root, checkpoint.attempts)))
         }
     };
     let records = async {
         let records = records_since(store, prefix, head, head.floor, concurrency).await?;
-        resolve_spilled(store, prefix, records, concurrency).await
+        resolve_spilled(store, prefix, head, records, concurrency).await
     };
     let (checkpoint, records) = futures::try_join!(checkpoint, records)?;
     let (checkpoint_root, checkpoint_attempts) = checkpoint
@@ -398,23 +405,26 @@ pub(super) async fn records_since(
 }
 
 /// Replace each spilled reference with its payload, verified by length and
-/// BLAKE3 digest. Order is preserved.
+/// BLAKE3 digest. Order is preserved. The payload of `head`'s newest record
+/// is taken from `head` when it holds it: that payload's own object may not
+/// exist yet.
 async fn resolve_spilled(
     store: &dyn ObjectStore,
     prefix: &Path,
+    head: &Head,
     records: Vec<RecordWithCommit>,
     concurrency: usize,
 ) -> Result<Vec<RecordWithCommit>> {
     futures::stream::iter(records.into_iter().map(|mut entry| async move {
         if let Some(spilled) = entry.record.spilled.take() {
-            let path = spilled_path(prefix, entry.commit, &entry.record.attempt_id);
-            let bytes = store.get(&path).await?.bytes().await?;
-            if bytes.len() as u64 != spilled.len
-                || blake3::hash(&bytes).as_bytes()[..] != spilled.digest[..]
-            {
-                return invalid("spilled payload does not match its reference");
-            }
-            entry.record.payload = bytes;
+            let bytes = match &head.newest_payload {
+                Some(payload) if entry.commit == head.commit => payload.clone(),
+                _ => {
+                    let path = spilled_path(prefix, entry.commit, &entry.record.attempt_id);
+                    store.get(&path).await?.bytes().await?
+                }
+            };
+            entry.record.payload = verified_payload(&spilled, bytes)?;
         }
         Ok(entry)
     }))

@@ -97,7 +97,7 @@ fn dataset(dir: &Path, mode: &Mode, refresh_sql: &str) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: mode.clone(),
+        mode: Some(mode.clone()),
         on_zero_results: ZeroResultsAction::UseSource,
         refresh_sql: Some(refresh_sql.to_string()),
         params: Some(Params::from_string_map(

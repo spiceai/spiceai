@@ -335,7 +335,7 @@ fn csv_backed_dataset(dir: &std::path::Path, name: &str) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::Memory,
+        mode: Some(Mode::Memory),
         refresh_mode: Some(RefreshMode::Full),
         ..Acceleration::default()
     });
@@ -356,7 +356,7 @@ fn cayenne_backed_dataset(dir: &std::path::Path, name: &str) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(Params::from_string_map(
             [
@@ -1666,7 +1666,7 @@ async fn a_cayenne_refresh_reports_the_rows_it_supersedes_by_reason() {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             refresh_mode: Some(RefreshMode::Full),
             params: Some(Params::from_string_map(
                 [(
@@ -1754,7 +1754,7 @@ async fn a_cayenne_statement_reports_the_rows_it_supersedes() {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(Params::from_string_map(
             [(

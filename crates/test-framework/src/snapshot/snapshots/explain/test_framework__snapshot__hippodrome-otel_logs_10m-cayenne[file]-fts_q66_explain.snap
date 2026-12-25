@@ -1,0 +1,26 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q66"
+---
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                                                      |
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: cnt DESC NULLS FIRST                                                                                                                                                                                |
+|               |   Projection: otel_logs.SeverityText, count(Int64(1)) AS cnt                                                                                                                                              |
+|               |     Aggregate: groupBy=[[otel_logs.SeverityText]], aggr=[[count(Int64(1))]]                                                                                                                               |
+|               |       TableScan: otel_logs projection=[SeverityText], full_filters=[otel_logs.ServiceName = LargeUtf8("frontend")]                                                                                        |
+| physical_plan | SortPreservingMergeExec: [cnt@1 DESC]                                                                                                                                                                     |
+|               |   ProjectionExec: expr=[SeverityText@0 as SeverityText, count(Int64(1))@1 as cnt]                                                                                                                         |
+|               |     SortExec: expr=[count(Int64(1))@1 DESC], preserve_partitioning=[true]                                                                                                                                 |
+|               |       AggregateExec: mode=FinalPartitioned, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))]                                                                                                  |
+|               |         RepartitionExec: partitioning=Hash([SeverityText@0], 32), input_partitions=32                                                                                                                     |
+|               |           AggregateExec: mode=Partial, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))]                                                                                                       |
+|               |             HashJoinExec: mode=CollectLeft, join_type=RightSemi, accumulator=MinMaxLeftAccumulator, on=[(_id@0, _id@2)], projection=[SeverityText@1]                                                      |
+|               |               BytesProcessedExec                                                                                                                                                                          |
+|               |                 TextMatchExec q=failed, unscored                                                                                                                                                          |
+|               |               SchemaCastScanExec                                                                                                                                                                          |
+|               |                 CayenneAccelerationExec: snapshots_scanned=<N>, files_scanned=<N>                                                                                                                         |
+|               |                   BytesProcessedExec                                                                                                                                                                      |
+|               |                     DataSourceExec: file_groups={32 groups: [<redacted>]}, projection=[ServiceName, SeverityText, _id], file_type=vortex, predicate: ServiceName@8 = frontend AND DynamicFilter [ empty ] |
+|               |                                                                                                                                                                                                           |
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

@@ -17,9 +17,11 @@ limitations under the License.
 use std::{collections::HashMap, sync::Arc};
 
 use arrow::array::RecordBatch;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use datafusion_common::DFSchema;
 use snafu::prelude::*;
+
+use crate::type_rewrite::{TypeRewriteRules, rewrite_data_type};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -294,8 +296,85 @@ pub fn schema_meta_get_computed_columns(
 }
 
 /// Returns a string describing the difference between two schemas, if any.
+///
+/// Types are compared as [`DFSchema::datatype_is_semantically_equal`] does, which
+/// ignores nullability and the parameters of a type: the length of a fixed-size list,
+/// the precision and scale of a decimal, and the unit and time zone of a timestamp.
+/// To decide whether a stored table can hold a schema's values, use
+/// [`stored_schema_difference`].
 #[must_use]
 pub fn schema_difference(expected: &Schema, actual: &Schema) -> Option<String> {
+    schema_difference_by(expected, actual, DFSchema::datatype_is_semantically_equal)
+}
+
+/// [`schema_difference`] between the schema a table was stored with and the schema now
+/// loaded into it, which also reports a changed type parameter: a table that stores
+/// 2-element vectors cannot hold 3-element ones, and one that stores `Decimal(10, 2)`
+/// rounds a `Decimal(18, 6)`.
+///
+/// `engine_rewrites` are the types the engine stores in place of the ones it is given
+/// (`DataAccelerator::type_rewrite_rules`). A stored type that is the engine's rewrite of
+/// the incoming one is not a difference.
+#[must_use]
+pub fn stored_schema_difference(
+    stored: &Schema,
+    incoming: &Schema,
+    engine_rewrites: TypeRewriteRules,
+) -> Option<String> {
+    schema_difference_by(stored, incoming, |stored, incoming| {
+        DFSchema::datatype_is_semantically_equal(stored, incoming)
+            && (type_parameters_equal(stored, incoming)
+                || type_parameters_equal(stored, &rewrite_data_type(incoming, engine_rewrites)))
+    })
+}
+
+/// Whether two semantically equal types have the same parameters at every level: list
+/// length, decimal precision and scale, timestamp unit and time zone.
+fn type_parameters_equal(a: &DataType, b: &DataType) -> bool {
+    let fields_equal = |a: &Fields, b: &Fields| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(a, b)| type_parameters_equal(a.data_type(), b.data_type()))
+    };
+    match (a, b) {
+        (DataType::FixedSizeList(a, a_len), DataType::FixedSizeList(b, b_len)) => {
+            a_len == b_len && type_parameters_equal(a.data_type(), b.data_type())
+        }
+        (DataType::List(a), DataType::List(b))
+        | (DataType::LargeList(a), DataType::LargeList(b))
+        | (DataType::ListView(a), DataType::ListView(b))
+        | (DataType::LargeListView(a), DataType::LargeListView(b))
+        | (DataType::Map(a, _), DataType::Map(b, _))
+        | (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) => {
+            type_parameters_equal(a.data_type(), b.data_type())
+        }
+        (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) => type_parameters_equal(a, b),
+        (DataType::Struct(a), DataType::Struct(b)) => fields_equal(a, b),
+        (DataType::Union(a, _), DataType::Union(b, _)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((_, a), (_, b))| type_parameters_equal(a.data_type(), b.data_type()))
+        }
+        (
+            DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..)
+            | DataType::Timestamp(..),
+            _,
+        ) => a == b,
+        // Every other type has no parameter that semantic equality ignores.
+        _ => true,
+    }
+}
+
+fn schema_difference_by(
+    expected: &Schema,
+    actual: &Schema,
+    types_equal: impl Fn(&DataType, &DataType) -> bool,
+) -> Option<String> {
     let mut differences = Vec::new();
 
     // Check for missing columns in actual schema
@@ -318,10 +397,7 @@ pub fn schema_difference(expected: &Schema, actual: &Schema) -> Option<String> {
             .fields()
             .iter()
             .find(|f| f.name() == expected_field.name())
-            && !DFSchema::datatype_is_semantically_equal(
-                expected_field.data_type(),
-                actual_field.data_type(),
-            )
+            && !types_equal(expected_field.data_type(), actual_field.data_type())
         {
             differences.push(format!(
                 "The type of `{column_name}` changed from `{expected_type}` to `{actual_type}`",
@@ -393,7 +469,8 @@ pub fn to_source_native_type_name(data_type: &DataType) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use crate::type_rewrite::TimestampToMicrosecond;
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
     /// The schema JSON encoding is a persisted format: CDC connectors record the schema
     /// they last read into an accelerator sidecar row, and a later run has to parse what
@@ -524,6 +601,90 @@ mod tests {
 
         let diff = schema_difference(&expected, &actual);
         assert!(diff.is_none());
+    }
+
+    /// `(stored, incoming)` types whose values differ although `DataFusion` calls them
+    /// semantically equal, at the top level and nested.
+    fn changed_type_parameters() -> Vec<(DataType, DataType)> {
+        let vector = |len| {
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), len)
+        };
+        let list = |item| DataType::List(Arc::new(Field::new("item", item, true)));
+        let row = |field| DataType::Struct(vec![Field::new("a", field, true)].into());
+        let seconds = DataType::Timestamp(TimeUnit::Second, None);
+        let millis = DataType::Timestamp(TimeUnit::Millisecond, None);
+        vec![
+            (vector(2), vector(3)),
+            (list(vector(2)), list(vector(3))),
+            (DataType::Decimal128(10, 4), DataType::Decimal128(10, 2)),
+            (DataType::Decimal128(10, 2), DataType::Decimal128(18, 6)),
+            (
+                row(DataType::Decimal256(40, 2)),
+                row(DataType::Decimal256(40, 3)),
+            ),
+            (seconds.clone(), millis.clone()),
+            (list(seconds), list(millis.clone())),
+            (
+                millis,
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            ),
+        ]
+    }
+
+    #[test]
+    fn stored_schema_difference_reports_changed_type_parameters() {
+        for (stored, incoming) in changed_type_parameters() {
+            let schema =
+                |data_type: &DataType| Schema::new(vec![Field::new("v", data_type.clone(), true)]);
+            assert_eq!(
+                stored_schema_difference(&schema(&stored), &schema(&incoming), &[]),
+                Some(format!(
+                    "The type of `v` changed from `{stored}` to `{incoming}`"
+                )),
+            );
+            assert_eq!(
+                stored_schema_difference(&schema(&stored), &schema(&stored), &[]),
+                None
+            );
+            assert_eq!(
+                schema_difference(&schema(&stored), &schema(&incoming)),
+                None
+            );
+        }
+    }
+
+    /// Dropping a table for one of these would discard rows a source no longer has: the
+    /// engine's own rewrite of the source type (a Cayenne table created by a release that
+    /// stored every timestamp in microseconds), nullability, and nested field names.
+    #[test]
+    fn stored_schema_difference_ignores_what_the_table_holds_unchanged() {
+        let nanos = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let vector = |name: &str, nullable| {
+            DataType::FixedSizeList(Arc::new(Field::new(name, DataType::Float32, nullable)), 2)
+        };
+        let stored = Schema::new(vec![
+            Field::new("ts", micros, false),
+            Field::new("v", vector("item", false), false),
+        ]);
+        let incoming = Schema::new(vec![
+            Field::new("ts", nanos, true),
+            Field::new("v", vector("element", true), true),
+        ]);
+        assert_eq!(
+            stored_schema_difference(&stored, &incoming, &[&TimestampToMicrosecond]),
+            None
+        );
+        assert_eq!(
+            stored_schema_difference(&stored, &incoming, &[]),
+            Some(
+                "The type of `ts` changed from `Timestamp(µs, \"UTC\")` to `Timestamp(ns, \"UTC\")`"
+                    .to_string()
+            )
+        );
+        // The rewrite is one way: a table that stores nanoseconds is not the engine's
+        // rewrite of a microsecond source.
+        assert!(stored_schema_difference(&incoming, &stored, &[&TimestampToMicrosecond]).is_some());
     }
 
     #[test]

@@ -1,0 +1,38 @@
+[package]
+name = "otlp-profiles"
+description = "Reads OTLP profiles exports: the JSON encoding, the development version, dictionary references checked against the tables the export holds, and the rows an export is stored as"
+edition.workspace = true
+exclude.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+arrow.workspace = true
+base64.workspace = true
+opentelemetry-proto = { version = "0.32", default-features = false, features = [
+    "gen-tonic-messages",
+    "profiles",
+] }
+serde.workspace = true
+# `raw_value`: an integer is read from the JSON token that writes it, which a number parsed
+# to a double no longer is.
+serde_json = { workspace = true, features = ["raw_value"] }
+snafu.workspace = true
+twox-hash.workspace = true
+
+[dev-dependencies]
+# The JSON form `opentelemetry-proto` generates from the `.proto` files: the reference for
+# the field names the decoder's tests write.
+opentelemetry-proto-json = { package = "opentelemetry-proto", version = "0.33.1", default-features = false, features = [
+    "gen-tonic-messages",
+    "profiles",
+    "with-serde",
+] }
+prost.workspace = true
+rand.workspace = true
+
+[lints]
+workspace = true
