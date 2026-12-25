@@ -96,11 +96,16 @@ fn file_id(path: &Path) -> Option<FileId> {
     }
 }
 
-/// Every identity `path` may have for `DuckDB`. The system follows a link
-/// before a `..` after it, and needs each directory to exist. `DuckDB` may
-/// resolve `..` in the text alone. Both readings count, so that neither opens
-/// a file this process already has open.
-fn file_ids(path: &Path) -> Vec<FileId> {
+/// The identity of the lake file at `path`, or `None` when there is none.
+///
+/// `DuckDB` resolves `..` in the text of the path. The system instead follows a
+/// link before a `..` after it, and needs each directory to exist.
+///
+/// # Errors
+///
+/// When the two find different files, so that the file `DuckDB` opens is not
+/// certain.
+fn lake_file_id(path: &Path) -> Result<Option<FileId>, Error> {
     let mut by_text = PathBuf::new();
     for component in path.components() {
         match component {
@@ -114,9 +119,13 @@ fn file_ids(path: &Path) -> Vec<FileId> {
             component => by_text.push(component),
         }
     }
-    let mut ids: Vec<_> = [path, &by_text].into_iter().filter_map(file_id).collect();
-    ids.dedup();
-    ids
+    let id = file_id(&by_text);
+    match file_id(path) {
+        Some(other) if id.as_ref() != Some(&other) => Err(Error::AmbiguousPath {
+            path: path.to_path_buf(),
+        }),
+        _ => Ok(id),
+    }
 }
 
 /// The local `DuckDB` file that `metadata_path`, a metadata connection string,
@@ -178,6 +187,11 @@ pub enum Error {
     },
     #[snafu(display("The DuckLake metadata file '{}' was not found after it was attached", path.display()))]
     MissingMetadataFile { path: PathBuf },
+    #[snafu(display(
+        "The DuckLake metadata path '{}' has a `..` after a link, so it can name two files. Write the path without `..`. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
+        path.display()
+    ))]
+    AmbiguousPath { path: PathBuf },
     #[snafu(display(
         "The DuckLake metadata file '{}' is already open read-only, through a catalog that sets `ducklake_open` and `access: read`. Remove `ducklake_open` from that catalog, or give it write access, and restart Spice. For details, visit: https://spiceai.org/docs/components/catalogs/ducklake",
         path.display()
@@ -288,7 +302,7 @@ pub fn create_ducklake_pool(
     // Held until the lake is attached and recorded, so that connectors loading
     // at the same time cannot each open the file.
     let mut lakes = LOCAL_LAKES.lock();
-    let attached = file_ids(&file).iter().find_map(|id| lakes.get(id).cloned());
+    let attached = lake_file_id(&file)?.and_then(|id| lakes.get(&id).cloned());
     let lake = if let Some(lake) = attached {
         if lake.read_only && !read_only {
             return Err(Error::OpenedReadOnly { path: file }.into());
@@ -305,11 +319,10 @@ pub fn create_ducklake_pool(
         lake
     } else {
         let lake = attach()?;
-        let ids = file_ids(&file);
-        if ids.is_empty() {
+        let Some(id) = lake_file_id(&file)? else {
             return Err(Error::MissingMetadataFile { path: file }.into());
-        }
-        lakes.extend(ids.into_iter().map(|id| (id, lake.clone())));
+        };
+        lakes.insert(id, lake.clone());
         lake
     };
     drop(lakes);
@@ -699,8 +712,8 @@ pub fn build_ducklake_attach_sql(
 #[cfg(test)]
 mod tests {
     use super::{
-        DuckLakeS3Params, MetadataDatabase, build_ducklake_attach_sql,
-        build_ducklake_s3_secret_sql, build_metadata_secret_sql, file_ids, local_metadata_file,
+        DuckLakeS3Params, Error, MetadataDatabase, build_ducklake_attach_sql,
+        build_ducklake_s3_secret_sql, build_metadata_secret_sql, lake_file_id, local_metadata_file,
         session_token_is_ignored,
     };
     use std::path::{Path, PathBuf};
@@ -753,28 +766,34 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::write(&other, "").expect("write the other file");
 
-        let ids = file_ids(&file);
-        assert_eq!(ids.len(), 1);
-        assert_eq!(file_ids(&symlink), ids);
-        assert_eq!(file_ids(&hard_link), ids);
-        assert_eq!(file_ids(&dir.path().join("./m.ducklake")), ids);
+        let id = |path: &Path| lake_file_id(path).expect("one file");
+        let lake = id(&file);
+        assert!(lake.is_some());
+        assert_eq!(id(&symlink), lake);
+        assert_eq!(id(&hard_link), lake);
+        assert_eq!(id(&dir.path().join("./m.ducklake")), lake);
         // `DuckDB` opens this path, which the system does not find.
-        assert_eq!(file_ids(&dir.path().join("missing/../m.ducklake")), ids);
-        assert_ne!(file_ids(&other), ids);
-        assert_eq!(file_ids(Path::new("/nonexistent/m.ducklake")), []);
+        assert_eq!(id(&dir.path().join("missing/../m.ducklake")), lake);
+        assert_ne!(id(&other), lake);
+        assert_eq!(id(Path::new("/nonexistent/m.ducklake")), None);
 
         // Through a linked directory, `..` names one file to the system and
-        // another in the text.
+        // another, or none, in the text.
         let elsewhere = tempfile::tempdir().expect("create a temporary directory");
         let below = elsewhere.path().join("below");
         std::fs::create_dir(&below).expect("create the directory");
-        let system = elsewhere.path().join("m.ducklake");
-        std::fs::write(&system, "").expect("write the file");
+        std::fs::write(elsewhere.path().join("m.ducklake"), "").expect("write the file");
+        std::fs::write(elsewhere.path().join("n.ducklake"), "").expect("write the file");
         std::os::unix::fs::symlink(&below, dir.path().join("linked")).expect("link to it");
-        assert_eq!(
-            file_ids(&dir.path().join("linked/../m.ducklake")),
-            [file_ids(&system), ids].concat()
-        );
+        for ambiguous in ["linked/../m.ducklake", "linked/../n.ducklake"] {
+            assert!(
+                matches!(
+                    lake_file_id(&dir.path().join(ambiguous)),
+                    Err(Error::AmbiguousPath { .. })
+                ),
+                "{ambiguous}"
+            );
+        }
     }
 
     #[test]
