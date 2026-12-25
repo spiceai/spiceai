@@ -3702,10 +3702,10 @@ async fn a_hash_join_reserves_the_values_of_a_sliced_list_once() {
         ("l", Arc::new(lists) as ArrayRef),
     ])
     .expect("build the lists");
-    let sliced = (0..slices)
+    let pieces = (0..slices)
         .map(|slice| batch.slice(slice * rows_per_slice, rows_per_slice))
         .collect();
-    let table = MemTable::try_new(batch.schema(), vec![sliced]).expect("build the table");
+    let table = MemTable::try_new(batch.schema(), vec![pieces]).expect("build the table");
 
     let mut config = get_df_default_config();
     config.options_mut().execution.target_partitions = 1;
