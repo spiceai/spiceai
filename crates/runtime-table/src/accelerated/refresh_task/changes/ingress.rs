@@ -484,6 +484,12 @@ impl RefreshTask {
             } else if let Some(item) = built.pop_front() {
                 built_share =
                     built_charge.split(ingress.buffer_charge_bytes(cdc_item_budget_bytes(&item)));
+                // An envelope the pool cannot cover (one a snapshot read into
+                // `built` uncharged) reserves on its own, and the pool is released
+                // so it cannot hold room that envelope waits for.
+                if built_share.is_none() {
+                    built_charge = BufferCharge::default();
+                }
                 Event::Built(item)
             } else if let Some(item) = carried.take() {
                 built_charge = BufferCharge::default();
@@ -541,15 +547,21 @@ impl RefreshTask {
                         .iter()
                         .map(|item| ingress.buffer_charge_bytes(cdc_item_budget_bytes(item)))
                         .fold(0_usize, usize::saturating_add);
-                    match ingress.reserve_buffer(group_bytes).await {
-                        Ok(charge) => built_charge.merge(charge),
+                    let charge = match ingress.reserve_buffer(group_bytes).await {
+                        Ok(charge) => charge,
                         Err(error) => {
                             change_not_stored = true;
                             self.source_error(&context, &error).await;
                             break;
                         }
+                    };
+                    // The build owns the charge while it runs, so a stream stopped
+                    // during the build does not release room its rows still hold.
+                    let (group, charge) = cdc::prebuild_offloaded(group, charge).await;
+                    if let Some(charge) = charge {
+                        built_charge.merge(charge);
                     }
-                    built.extend(cdc::prebuild_offloaded(group).await);
+                    built.extend(group);
                     continue;
                 }
                 event => event,

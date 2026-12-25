@@ -1219,32 +1219,42 @@ pub async fn into_parts_offloaded_burst(
 /// whose build fails with the reason, so the consumer stops the dataset as it
 /// would for any failed build. The group's committers are dropped unacked, so
 /// the source re-streams its changes.
-pub async fn prebuild_offloaded(
+///
+/// `hold` travels with the group: the build owns it until the group is built,
+/// even if the caller stops waiting, and it comes back with the group. It is
+/// lost, and dropped, only with a group the blocking task lost. A caller passes
+/// what must live exactly as long as the group's rows, such as the memory
+/// they are charged against.
+pub async fn prebuild_offloaded<H: Send + 'static>(
     mut items: Vec<Result<ChangeEnvelope, StreamError>>,
-) -> Vec<Result<ChangeEnvelope, StreamError>> {
+    hold: H,
+) -> (Vec<Result<ChangeEnvelope, StreamError>>, Option<H>) {
     let needs_build = items.iter().any(|item| {
         item.as_ref()
             .is_ok_and(|envelope| !envelope.is_materialized())
     });
     if !needs_build {
-        return items;
+        return (items, Some(hold));
     }
     match tokio::task::spawn_blocking(move || {
         for envelope in items.iter_mut().flatten() {
             envelope.prebuild();
         }
-        items
+        (items, hold)
     })
     .await
     {
-        Ok(items) => items,
-        Err(join_err) => vec![Ok(ChangeEnvelope::new_from_rows(
-            Box::new(NoOpCommitter),
-            Box::new(FailedBuild {
-                message: format!("deferred CDC batch build task failed: {join_err}"),
-            }),
-            false,
-        ))],
+        Ok((items, hold)) => (items, Some(hold)),
+        Err(join_err) => (
+            vec![Ok(ChangeEnvelope::new_from_rows(
+                Box::new(NoOpCommitter),
+                Box::new(FailedBuild {
+                    message: format!("deferred CDC batch build task failed: {join_err}"),
+                }),
+                false,
+            ))],
+            None,
+        ),
     }
 }
 
@@ -3025,8 +3035,9 @@ mod deferred_tests {
             })
             .collect();
 
-        let envelopes: Vec<ChangeEnvelope> = prebuild_offloaded(group)
+        let envelopes: Vec<ChangeEnvelope> = prebuild_offloaded(group, ())
             .await
+            .0
             .into_iter()
             .map(|item| item.expect("an envelope"))
             .collect();
@@ -3068,8 +3079,9 @@ mod deferred_tests {
             false,
         ))];
 
-        let envelope = prebuild_offloaded(group)
+        let envelope = prebuild_offloaded(group, ())
             .await
+            .0
             .pop()
             .expect("one item back")
             .expect("still an envelope");
@@ -3104,7 +3116,7 @@ mod deferred_tests {
             false,
         ))];
 
-        let mut group = prebuild_offloaded(group).await;
+        let mut group = prebuild_offloaded(group, ()).await.0;
         let envelope = group
             .pop()
             .expect("one item back")
@@ -3181,7 +3193,7 @@ mod deferred_tests {
             Box::new(ArrowFailingRows),
             false,
         ))];
-        let mut group = prebuild_offloaded(group).await;
+        let mut group = prebuild_offloaded(group, ()).await.0;
         let envelope = group
             .pop()
             .expect("one item back")
@@ -3238,7 +3250,7 @@ mod deferred_tests {
             )),
         ];
 
-        let group = prebuild_offloaded(group).await;
+        let group = prebuild_offloaded(group, ()).await.0;
 
         assert_eq!(builds.load(Ordering::SeqCst), 1);
         assert_eq!(group.len(), 3);
@@ -3298,7 +3310,7 @@ mod deferred_tests {
             )),
         ];
 
-        let group = prebuild_offloaded(group).await;
+        let group = prebuild_offloaded(group, ()).await.0;
         assert_eq!(group.len(), 1, "the lost group is replaced by one envelope");
         let envelopes: Vec<ChangeEnvelope> = group
             .into_iter()
