@@ -57,6 +57,21 @@
 //! With `install`, the lease may lapse again in between, so another instance
 //! can take over and commit, and the first can follow that commit before its
 //! own install: it then discards the writer it opened, whose state is older.
+//!
+//! With `recreate`, the log may be dropped and created again once while a
+//! takeover is in progress: a new incarnation, with no commits and no writer
+//! yet. A replica follows the head it reads into the new incarnation. The
+//! code's reader refuses to follow a log created again, so this is more than
+//! the code does, and the install rule must hold either way. The code knows an
+//! incarnation only by an id it compares for equality; the model numbers them
+//! in creation order to state what going back means. At the install the code
+//! compares the head the replica followed with the head the writer opened
+//! (`ensure_not_overtaken` in the domain): the writer's generation must be no
+//! lower, and in the same incarnation its commit no lower; in another
+//! incarnation, the replica must still be on the one it followed when the
+//! attempt began. The attempt's start and its open are one step here: with one
+//! recreate, a follow between the two leaves the replica on the incarnation the
+//! writer opens, where the incarnation it began on is not consulted.
 use stateright::{Model, Property};
 
 /// Lease duration.
@@ -90,11 +105,22 @@ enum Role {
     Standby,
     /// Holds the lease at this generation and has not yet raised the head's.
     Acquired(u8),
-    /// Raised the head's generation to the first, and opened a writer whose
-    /// state reaches the second; it serves as a replica until it installs it.
-    Raised(u8, u8),
+    /// Raised the head's generation and opened a writer; it serves as a
+    /// replica until it installs it.
+    Raised(Opened),
     /// Writes the head at this generation.
     Writer(u8),
+}
+/// A writer opened by a takeover that has yet to install it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Opened {
+    /// The head generation it raised, its lease's.
+    generation: u8,
+    /// The incarnation and change of the head it opened at.
+    incarnation: u8,
+    pos: u8,
+    /// The incarnation its instance followed when the attempt began.
+    from: u8,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[expect(
@@ -109,8 +135,10 @@ struct Instance {
     version: u8,
     /// When its data-write gate closes, on its own clock.
     gate: u8,
-    /// The change its local committed state reaches.
+    /// The change its local committed state reaches, and that change's
+    /// incarnation of the log.
     local: u8,
+    local_incarnation: u8,
     /// The newest head generation it followed as a replica, with `install`.
     seen: u8,
     /// A renewal: when it was sent on its own clock, and its outcome once
@@ -118,9 +146,10 @@ struct Instance {
     renewal: Option<(u8, Option<bool>)>,
     /// The lease version it watches and when its lapse count starts.
     watched: Option<(u8, u8)>,
-    /// A query waiting for its head read: the acknowledged change when it
-    /// started, and whether it started after this instance resumed.
-    query: Option<(u8, bool)>,
+    /// A query waiting for its head read: the incarnation and acknowledged
+    /// change when it started, and whether it started after this instance
+    /// resumed.
+    query: Option<(u8, u8, bool)>,
     /// How far its clock reads ahead of the shared clock.
     offset: u8,
     drifted: bool,
@@ -129,8 +158,8 @@ struct Instance {
     /// The data files its local state names.
     local_files: [bool; FILES],
     /// A query that decided to answer from local state and has not yet read
-    /// its files: the acknowledged change when it started.
-    local_query: Option<u8>,
+    /// its files: the incarnation and acknowledged change when it started.
+    local_query: Option<(u8, u8)>,
     /// Suspended with its host: no step, and its process clock stops.
     suspended: bool,
     /// How many ticks its process clock has lost to suspends.
@@ -147,6 +176,8 @@ struct Lease {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Head {
+    /// Which creation of the log this is, counted from 0.
+    incarnation: u8,
     generation: u8,
     pos: u8,
 }
@@ -159,8 +190,11 @@ pub(crate) struct State {
     now: u8,
     lease: Lease,
     head: Head,
+    /// The newest change acknowledged in the head's incarnation.
     acknowledged: u8,
     instances: [Instance; INSTANCES],
+    /// Times the log was dropped and created again.
+    recreates: u8,
     takeovers: u8,
     pauses: u8,
     /// A query missed a commit acknowledged before it started.
@@ -193,6 +227,15 @@ pub(crate) struct State {
     /// A takeover came to its install after its instance followed a later
     /// writer's commit.
     overtaken: bool,
+    /// A takeover discarded its writer although its instance had followed
+    /// neither a later writer nor a later state of the log.
+    needless_discard: bool,
+    /// A takeover installed a writer on a log created again since the state
+    /// its instance followed.
+    recreated_install: bool,
+    /// A takeover discarded a writer on a dropped log after its instance
+    /// followed the log created again.
+    recreated_discard: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Action {
@@ -209,6 +252,8 @@ pub(crate) enum Action {
     TakeHead(usize),
     /// Installs the writer it opened, or discards it.
     Install(usize),
+    /// The log is dropped and created again.
+    Recreate,
     Commit(usize),
     Query(usize),
     Respond(usize),
@@ -306,6 +351,12 @@ impl Protocol {
         n.role = Role::Standby;
         n.watched = None;
     }
+    /// Whether local state misses a change acknowledged in `incarnation`. A
+    /// writer whose log was dropped since answers from the dropped log; that
+    /// is outside these graphs, which recreate the log only during a takeover.
+    fn misses(m: &Instance, incarnation: u8, acknowledged: u8) -> bool {
+        m.local_incarnation == incarnation && m.local < acknowledged
+    }
 }
 impl Model for Protocol {
     type State = State;
@@ -332,11 +383,13 @@ impl Model for Protocol {
                         generation: 1,
                     },
                     head: Head {
+                        incarnation: 0,
                         generation: 1,
                         pos: 0,
                     },
                     acknowledged: 0,
                     instances,
+                    recreates: 0,
                     takeovers: 0,
                     pauses: 0,
                     stale_read: false,
@@ -357,6 +410,9 @@ impl Model for Protocol {
                     woken_confirms: false,
                     went_back: false,
                     overtaken: false,
+                    needless_discard: false,
+                    recreated_install: false,
+                    recreated_discard: false,
                 });
             }
         }
@@ -397,6 +453,9 @@ impl Model for Protocol {
         }
         if self.has("reclaim") {
             a.extend((0..FILES).map(Action::Delete));
+        }
+        if self.has("recreate") {
+            a.push(Action::Recreate);
         }
         crate::prune_for_simulation(self, s, a);
     }
@@ -527,28 +586,76 @@ impl Model for Protocol {
                 }
                 n.sweeper = i;
                 let m = &mut n.instances[i];
-                m.role = Role::Raised(generation, s.head.pos);
+                m.role = Role::Raised(Opened {
+                    generation,
+                    incarnation: s.head.incarnation,
+                    pos: s.head.pos,
+                    from: m.local_incarnation,
+                });
                 // Read only once it is the writer. Without a second takeover
                 // no other instance changes them before the install.
                 m.local_files = s.files_live;
             }
             Action::Install(i) => {
-                let Role::Raised(generation, pos) = s.instances[i].role else {
+                let Role::Raised(opened) = s.instances[i].role else {
                     return None;
                 };
                 if !running(i) {
                     return None;
                 }
                 let m = &mut n.instances[i];
-                n.overtaken |= pos < m.local;
-                let moved_on = pos < m.local || m.seen > generation;
-                if moved_on && !self.has("install-unchecked") {
-                    Self::step_down(m);
+                let same_log = m.local_incarnation == opened.incarnation;
+                // What the instance followed, against what the writer opened,
+                // in the order the log's states were made.
+                let behind_followed =
+                    (opened.incarnation, opened.pos) < (m.local_incarnation, m.local);
+                n.overtaken |= same_log && opened.pos < m.local;
+                // The code's rule (`ensure_not_overtaken`).
+                let behind = if same_log {
+                    m.local <= opened.pos
+                } else if self.has("any-incarnation") {
+                    true
+                } else if self.has("refuse-incarnation") {
+                    false
                 } else {
-                    n.went_back |= pos < m.local;
-                    m.role = Role::Writer(generation);
-                    m.local = pos;
+                    // A replica that has not read the log created again is
+                    // behind the writer, not past it.
+                    m.local_incarnation == opened.from
+                };
+                let current = m.seen <= opened.generation && behind;
+                if current || self.has("install-unchecked") {
+                    n.went_back |= behind_followed;
+                    n.recreated_install |= !same_log;
+                    m.role = Role::Writer(opened.generation);
+                    m.local = opened.pos;
+                    m.local_incarnation = opened.incarnation;
+                } else {
+                    // Discarding is needed only if the instance followed a
+                    // later writer, or a later state of the log.
+                    n.needless_discard |= m.seen <= opened.generation && !behind_followed;
+                    n.recreated_discard |= !same_log;
+                    Self::step_down(m);
                 }
+            }
+            Action::Recreate => {
+                // Once, while a takeover is in progress: before it opens the
+                // log, or between its open and its install.
+                if s.recreates >= 1
+                    || !s
+                        .instances
+                        .iter()
+                        .any(|m| matches!(m.role, Role::Acquired(_) | Role::Raised(_)))
+                {
+                    return None;
+                }
+                n.recreates += 1;
+                n.head = Head {
+                    incarnation: s.head.incarnation + 1,
+                    generation: 0,
+                    pos: 0,
+                };
+                // The dropped log's commits are no longer owed to a query.
+                n.acknowledged = 0;
             }
             Action::Commit(i) => {
                 let Role::Writer(generation) = s.instances[i].role else {
@@ -564,6 +671,7 @@ impl Model for Protocol {
                 n.head.pos += 1;
                 n.acknowledged = n.head.pos;
                 n.instances[i].local = n.head.pos;
+                n.instances[i].local_incarnation = n.head.incarnation;
                 if self.has("reclaim") {
                     let file = usize::from(s.head.pos);
                     n.files_live[file] = true;
@@ -582,32 +690,36 @@ impl Model for Protocol {
                 let local = writer && (self.has("no-gate") || self.gate_open(s, i));
                 if local && self.has("reclaim") {
                     // Decided now; the files are read later.
-                    n.instances[i].local_query = Some(s.acknowledged);
+                    n.instances[i].local_query = Some((s.head.incarnation, s.acknowledged));
                 } else if local {
                     // Answered from local state, as of the query's start.
-                    n.stale_read |= m.local < s.acknowledged;
+                    n.stale_read |= Self::misses(m, s.head.incarnation, s.acknowledged);
                     n.local_answer |= s.acknowledged > 0;
                 } else {
-                    n.instances[i].query = Some((s.acknowledged, m.resumed));
+                    n.instances[i].query = Some((s.head.incarnation, s.acknowledged, m.resumed));
                     n.resumed_confirms |=
                         writer && m.paused_as_writer && m.resumed && s.takeovers > 0;
                     n.woken_confirms |= writer && m.suspended_as_writer && s.takeovers > 0;
                 }
             }
             Action::Respond(i) => {
-                let (required, after_resume) = s.instances[i].query?;
+                let (incarnation, required, after_resume) = s.instances[i].query?;
                 if !running(i) {
                     return None;
                 }
                 n.instances[i].query = None;
-                n.stale_read |= s.head.pos < required;
+                n.stale_read |= s.head.incarnation == incarnation && s.head.pos < required;
                 n.resumed_sees_new_commit |= after_resume
                     && s.instances[i].paused_as_writer
                     && s.head.pos > s.instances[i].local;
                 // A replica follows the head it read.
                 if self.has("install") && !matches!(s.instances[i].role, Role::Writer(_)) {
-                    n.instances[i].local = s.head.pos;
-                    n.instances[i].seen = s.head.generation;
+                    let m = &mut n.instances[i];
+                    n.went_back |=
+                        (s.head.incarnation, s.head.pos) < (m.local_incarnation, m.local);
+                    m.local = s.head.pos;
+                    m.local_incarnation = s.head.incarnation;
+                    m.seen = s.head.generation;
                 }
             }
             Action::Pause(i) => {
@@ -678,14 +790,14 @@ impl Model for Protocol {
                 n.files_present[f] = false;
             }
             Action::ReadLocal(i) => {
-                let required = s.instances[i].local_query?;
+                let (incarnation, required) = s.instances[i].local_query?;
                 if !running(i) {
                     return None;
                 }
                 let m = &s.instances[i];
                 n.instances[i].local_query = None;
                 // The view is built from local state now and its files read.
-                n.stale_read |= m.local < required;
+                n.stale_read |= Self::misses(m, incarnation, required);
                 let missing = (0..FILES).any(|f| m.local_files[f] && !s.files_present[f]);
                 if !missing {
                     n.local_answer |= required > 0;
@@ -716,6 +828,7 @@ impl Model for Protocol {
             Action::Install(i) => {
                 format!("instance {i} installs the writer it opened, or discards it")
             }
+            Action::Recreate => "the log is dropped and created again".into(),
             Action::Commit(i) => format!("instance {i} commits and acknowledges a change"),
             Action::Query(i) => format!("a query starts on instance {i}"),
             Action::Respond(i) => format!("instance {i}'s head read responds"),
@@ -735,8 +848,13 @@ impl Model for Protocol {
         Some(crate::explorer::summary(&[
             format!("lease duration D = {D}; clock {}", s.now),
             format!(
-                "lease version {} (generation {}), head generation {} at change {}, acknowledged {}",
-                s.lease.version, s.lease.generation, s.head.generation, s.head.pos, s.acknowledged
+                "lease version {} (generation {}), head incarnation {} generation {} at change {}, acknowledged {}",
+                s.lease.version,
+                s.lease.generation,
+                s.head.incarnation,
+                s.head.generation,
+                s.head.pos,
+                s.acknowledged
             ),
             crate::explorer::flags(&[
                 ("writer answered locally", s.local_answer),
@@ -760,6 +878,18 @@ impl Model for Protocol {
                 ("BAD rows with a file missing", s.bad_rows),
                 ("BAD local state went back", s.went_back),
                 ("a takeover was overtaken before its install", s.overtaken),
+                (
+                    "BAD a takeover discarded its writer needlessly",
+                    s.needless_discard,
+                ),
+                (
+                    "a takeover installed a writer on the log created again",
+                    s.recreated_install,
+                ),
+                (
+                    "a takeover discarded a writer on the dropped log",
+                    s.recreated_discard,
+                ),
             ]),
         ]))
     }
@@ -817,6 +947,7 @@ impl Model for Protocol {
                 Action::Resume(i) => Event::on(i, "resume"),
                 Action::Delete(_) => Event::on(after.sweeper, label).tone(Tone::Gone),
                 Action::Install(i) | Action::ReadLocal(i) => Event::on(i, label).tone(Tone::Actor),
+                Action::Recreate => Event::on(head, label).tone(Tone::Gone),
                 Action::Suspend(i) => Event::on(i, "SUSPEND").tone(Tone::Bad),
                 Action::Wake(i) => Event::on(i, "wake"),
             };
@@ -830,9 +961,10 @@ impl Model for Protocol {
                 let role = match m.role {
                     Role::Standby => "replica: confirms the head".to_string(),
                     Role::Acquired(g) => format!("took the lease at generation {g}"),
-                    Role::Raised(g, pos) => {
-                        format!("replica; opened a writer at generation {g}, change {pos}")
-                    }
+                    Role::Raised(o) => format!(
+                        "replica; opened a writer at generation {}, incarnation {} change {}",
+                        o.generation, o.incarnation, o.pos
+                    ),
                     Role::Writer(g) => format!("writer at generation {g}"),
                 };
                 let facts = vec![
@@ -843,7 +975,10 @@ impl Model for Protocol {
                         m.gate,
                         self.gate_clock(&last, i)
                     ),
-                    format!("local state at change {}", m.local),
+                    format!(
+                        "local state at incarnation {} change {}",
+                        m.local_incarnation, m.local
+                    ),
                 ];
                 (
                     format!("INSTANCE {i}"),
@@ -863,6 +998,7 @@ impl Model for Protocol {
         boxes.push((
             "HEAD".into(),
             vec![
+                format!("incarnation {}", last.head.incarnation),
                 format!("generation {}", last.head.generation),
                 format!("changes committed: {}", last.head.pos),
             ],
@@ -883,6 +1019,10 @@ impl Model for Protocol {
             Property::always(
                 "an instance's local state never goes back",
                 |_, s: &State| !s.went_back,
+            ),
+            Property::always(
+                "a takeover discards its writer only after its instance followed a later writer or a later state of the log",
+                |_, s: &State| !s.needless_discard,
             ),
             Property::sometimes(
                 "a writer answers a query locally while its gate is open",
@@ -910,6 +1050,18 @@ impl Model for Protocol {
                 "a takeover is overtaken by a later writer before its install",
                 |_, s: &State| s.overtaken,
             ));
+        }
+        if self.has("recreate") {
+            properties.extend([
+                Property::sometimes(
+                    "a takeover installs a writer on the log created again while its instance still follows the dropped one",
+                    |_, s: &State| s.recreated_install,
+                ),
+                Property::sometimes(
+                    "a takeover discards a writer on the dropped log after its instance followed the log created again",
+                    |_, s: &State| s.recreated_discard,
+                ),
+            ]);
         }
         if self.has("boot-clock") {
             properties.push(Property::sometimes(

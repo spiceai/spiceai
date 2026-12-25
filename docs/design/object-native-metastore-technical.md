@@ -522,11 +522,25 @@ its writer beside the state it serves, and installs that writer in a second
 step. An attempt that waits for the store to open the log, or fails to, therefore
 holds up no query that the store can answer. Only once the writer is installed
 may queries wait, while it applies transactions across datasets that were decided
-before it took over. If the replica has meanwhile followed a later
-writer, the writer it opened is older than what it has served, so it discards
-that writer and stays a replica. Model: `standby-reads-install`, and its control
-`standby-reads-install-unchecked` (installing it anyway, so the instance's
-state goes back).
+before it took over. At the install it compares the head the replica has
+followed with the head the writer opened. In the same incarnation of the log,
+it installs the writer only if the writer's generation and commit are no lower:
+a replica that has meanwhile followed a later writer has served commits the
+writer it opened lacks, so it discards that writer, reports the takeover as
+fenced, and stays a replica. If the log was dropped and created again during
+the attempt, the two heads are in different incarnations and their commits
+cannot be compared. A replica still on the incarnation it followed when the
+attempt began has not read the new log, so it is behind the writer, not past
+it, and the writer is installed if its generation is no lower. A replica that
+has moved to another incarnation since may have served the new log, so the
+writer is discarded. Refusing on any change of incarnation instead would
+refuse every attempt of a replica that never reads the new log. Model:
+`standby-reads-install` and `standby-reads-install-recreate`, and their
+controls `standby-reads-install-unchecked` (installing without the comparison,
+so the instance's state goes back), `standby-reads-install-recreate-any-incarnation`
+(installing whenever the incarnations differ: the same) and
+`standby-reads-install-recreate-refuse-incarnation` (refusing whenever they
+differ: a needless refusal).
 
 The name registry is a unit of its own, never balanced, and only its holder
 registers a dataset. Instances started together with one Spicepod all load
