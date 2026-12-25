@@ -33898,11 +33898,13 @@ impl CayenneTableProvider {
     /// and wait for its deletions.
     ///
     /// Waits first for a scheduled orphan sweep, such as the one an open of an
-    /// existing table runs: this sweep skips its pass while that one holds the
+    /// existing table runs, and for a retired-file sweep under way, such as the
+    /// one a commit starts: this sweep skips its pass while either holds the
     /// deletion claim.
     #[doc(hidden)]
     pub async fn sweep_retired_snapshot_dirs_now(&self) {
         self.wait_for_orphan_sweep().await;
+        drop(Arc::clone(&self.file_deletion_fence).read_owned().await);
         self.elapse_snapshot_cleanup_grace();
         self.sweep_retired_snapshot_dirs();
         drop(Arc::clone(&self.file_deletion_fence).read_owned().await);
