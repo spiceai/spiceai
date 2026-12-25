@@ -22,7 +22,7 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::{
     catalog::CatalogProvider,
     common::TableReference,
-    common::{Statistics, stats::Precision},
+    common::{Constraints, Statistics, stats::Precision},
     datasource::TableProvider,
 };
 use datafusion_federation::FederatedTableProviderAdaptor;
@@ -381,9 +381,15 @@ pub trait RefreshableCatalogProvider: CatalogProvider {
 /// cached against the previous table keep reading it until they are discarded.
 pub type CatalogChangeListener = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// The columns of every table a catalog lists, by schema and table name. `None` when the
-/// table could not be read.
-type ListedTables = HashMap<(String, String), Option<SchemaRef>>;
+/// What a cached plan takes from a table: its columns, and the keys its rows are unique by.
+struct ListedTable {
+    schema: SchemaRef,
+    constraints: Option<Constraints>,
+}
+
+/// Every table a catalog lists, by schema and table name. `None` when the table could not
+/// be read.
+type ListedTables = HashMap<(String, String), Option<ListedTable>>;
 
 async fn listed_tables(catalog: &dyn RefreshableCatalogProvider) -> ListedTables {
     let mut listed = HashMap::new();
@@ -392,12 +398,15 @@ async fn listed_tables(catalog: &dyn RefreshableCatalogProvider) -> ListedTables
             continue;
         };
         for table_name in schema.table_names() {
-            let columns = match schema.table(&table_name).await {
-                Ok(Some(table)) => Some(table.schema()),
+            let table = match schema.table(&table_name).await {
+                Ok(Some(table)) => Some(ListedTable {
+                    schema: table.schema(),
+                    constraints: table.constraints().cloned(),
+                }),
                 Ok(None) => continue,
                 Err(_) => None,
             };
-            listed.insert((schema_name.clone(), table_name), columns);
+            listed.insert((schema_name.clone(), table_name), table);
         }
     }
     listed
@@ -415,13 +424,15 @@ fn same_columns(before: &SchemaRef, after: &SchemaRef) -> bool {
             }))
 }
 
-/// Whether a table listed before is gone or has other columns now. A table that is only new
+/// Whether a table listed before is gone or has other columns or keys now. A table that is only new
 /// does not count: nothing cached can read it.
 fn replaced_or_removed_a_table(before: &ListedTables, after: &ListedTables) -> bool {
-    before.iter().any(|(name, columns)| match after.get(name) {
+    before.iter().any(|(name, table)| match after.get(name) {
         None => true,
-        Some(now) => match (columns, now) {
-            (Some(columns), Some(now)) => !same_columns(columns, now),
+        Some(now) => match (table, now) {
+            (Some(table), Some(now)) => {
+                table.constraints != now.constraints || !same_columns(&table.schema, &now.schema)
+            }
             _ => false,
         },
     })
@@ -576,7 +587,8 @@ mod tests {
     use datafusion::catalog::{
         MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider, Session,
     };
-    use datafusion::datasource::{TableType, empty::EmptyTable};
+    use datafusion::common::Constraint;
+    use datafusion::datasource::{MemTable, TableType, empty::EmptyTable};
     use datafusion::error::DataFusionError;
     use datafusion::error::Result as DataFusionResult;
     use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -647,13 +659,25 @@ mod tests {
     }
 
     fn catalog_of(tables: &[(&str, SchemaRef)]) -> Arc<MemoryCatalogProvider> {
+        catalog_of_providers(
+            tables
+                .iter()
+                .map(|(name, columns)| {
+                    let table: Arc<dyn TableProvider> =
+                        Arc::new(EmptyTable::new(Arc::clone(columns)));
+                    (*name, table)
+                })
+                .collect(),
+        )
+    }
+
+    fn catalog_of_providers(
+        tables: Vec<(&str, Arc<dyn TableProvider>)>,
+    ) -> Arc<MemoryCatalogProvider> {
         let schema = MemorySchemaProvider::new();
-        for (name, columns) in tables {
+        for (name, table) in tables {
             schema
-                .register_table(
-                    (*name).to_string(),
-                    Arc::new(EmptyTable::new(Arc::clone(columns))),
-                )
+                .register_table(name.to_string(), table)
                 .expect("register table");
         }
         let catalog = MemoryCatalogProvider::new();
@@ -760,6 +784,28 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_catalog_refresh_reports_a_dropped_key() {
+        let keyed = |constraints: Constraints| {
+            let schema: SchemaRef =
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let table = MemTable::try_new(schema, vec![vec![]])
+                .expect("table")
+                .with_constraints(constraints);
+            catalog_of_providers(vec![("t", Arc::new(table) as Arc<dyn TableProvider>)])
+        };
+        let by_id = || Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+
+        assert_eq!(
+            refresh_once(keyed(by_id()), keyed(Constraints::default()), false).await,
+            (1, true)
+        );
+        assert_eq!(
+            refresh_once(keyed(by_id()), keyed(by_id()), false).await,
+            (0, true)
+        );
     }
 
     #[derive(Debug)]
