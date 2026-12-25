@@ -9,6 +9,7 @@
     "docker.io/envoyproxy/envoy:v1.31.5": "sha256:2ef22f7a72d3008d68bd4912f52b9a3d466d00db31a567dffa1b103e42eb9198",
     "docker.io/gvenzl/oracle-free:23.26.4": "sha256:188ff1612d2abe1f33a8999aa9a5495a372031fc71b68fca8f375315f28e065d",
     "docker.io/hashicorp/vault:1.18": "sha256:750bb37c1638fa194ab37053a81618c61bb0491ddec6fccac87c07a8e6cd8166",
+    "docker.io/library/buildpack-deps:trixie-scm": "sha256:89616a31658cb4824ce7265ae639c9240d91662ac28a88538e644b5ae277e02f",
     "docker.io/library/busybox:1.36": "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
     "docker.io/library/mongo:7.0": "sha256:41e8195b2791692695e1dc9bd21cd51d0a3af05fff8ace9304a5c1acf94f1ae1",
     "docker.io/library/mongo:8.0.4": "sha256:aaad67f2dca93148e5343c03210bcfc89a0107516a4756bfa018acd6579e5b18",
