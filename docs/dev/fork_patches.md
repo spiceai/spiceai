@@ -1028,16 +1028,15 @@ No test here would fail for the rows below marked **GAP**. `snowflake-api` build
 `https://{account}.snowflakecomputing.com` with no host override, and `responses`
 is a private module, so the response types cannot be deserialized directly
 either. `SnowflakeApiBuilder::with_client` does take a `reqwest` client with
-middleware, and a middleware can return prepared responses: the guards for chunked JSON
-and for batch order in `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs` do
-that, and the first two rows could be covered the same way without a Snowflake account.
+middleware, and a middleware can return prepared responses, so one test built on it
+could cover the first four without a Snowflake account.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
 | Streaming Arrow batches instead of collecting the whole result (`exec_streamed`) | Large Snowflake queries materialise fully in memory — OOM risk. Spice calls `exec_streamed`, so losing the method fails the build; the silent case is a version that keeps the method and collects the result first | build (the method) + silent (memory) | the method is compile-guarded by `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs`; **GAP** for the streaming |
 | Async query response support, and query errors that carry no `queryId` or `sqlState` (commit `6a2088c`) | Long-running Snowflake queries fail: Snowflake answers them with a URL to poll, which the client cannot decode. A query error without those fields cannot be decoded either, so its message is lost | silent (query failure) | **GAP** |
-| Chunked JSON responses | Large JSON-format results are truncated | silent (wrong data) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::tests::a_chunked_json_result_keeps_the_rows_of_every_chunk` |
-| Record-batch ordering fix for a streamed result: the batch sent inline with the response comes before the downloaded chunks | A streamed result's batches come back in the wrong order | silent (wrong order) | `crates/db_connection_pool/src/dbconnection/snowflakeconn.rs::tests::a_streamed_result_returns_the_inline_batch_before_the_chunks` |
+| Chunked JSON responses | Large JSON-format results are truncated | silent (wrong data) | **GAP** |
+| Record-batch ordering fix for a streamed result: the batch sent inline with the response comes before the downloaded chunks | A streamed result's batches come back in the wrong order | silent (wrong order) | **GAP** |
 | Invalid warehouse/account errors surfaced correctly. Upstreamed (andrusha/snowflake-rs#43, in this line's history too), so there is no patch left to lose | A misconfigured warehouse produces an opaque error instead of an actionable one | none (upstream code) | not applicable: a re-cut takes it from upstream |
 | `reqwest` 0.13, with `object_store` 0.14 (commits `8f3dc44`, `33869b4`) | The client goes back to `reqwest` 0.12, whose `rustls-tls` feature trusts a bundled list of certificate authorities instead of the operating system's, so a connection through a proxy with a private authority can fail | silent (connection failure) | **GAP** |
 | Key-pair authentication signs with `jsonwebtoken` 10 (10.3 or later), from this fork's own `snowflake-jwt` crate (commit `31d458d`) | `spiced` links `jsonwebtoken` 9 again, which has the advisory GHSA-h395-gr6q-cpjc. Sign-in still works | silent (security) | **GAP** — `test/spicescript/connector-errors.yaml` signs a key-pair token, but passes with either version |
@@ -1305,7 +1304,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**153 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**155 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1340,6 +1339,11 @@ They are not equal in consequence; this is the order to close them in.
 6. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
    #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
    refuses and checks that the filter stays out of the SQL and is applied above the scan.
+8. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
+   a large JSON-format result comes back truncated, or a result comes back in the wrong order.
+   Neither needs a Snowflake account: `SnowflakeApiBuilder::with_client` takes a client with
+   middleware, and a guard needs a middleware that returns prepared responses, one with several
+   JSON chunks and one with an inline batch followed by downloaded chunks.
 9. `datafusion-table-providers` writes to a PostgreSQL source, three rows. Text, column
     names and the table name escaped in `UPDATE` and `DELETE` (PRs #40 and #44): an apostrophe in a
     value fails the statement, or a value shaped like SQL changes which rows it touches, so this is
@@ -1529,7 +1533,7 @@ They are not equal in consequence; this is the order to close them in.
 23. `snowflake-rs` async query responses and its `reqwest` 0.13, and `spark-connect-rs` trusting the
     operating system's root certificates, three rows. Losing the first fails every long-running
     Snowflake query, and hides the message of an error that carries no `queryId` or `sqlState`; a
-    guard can use the prepared responses in `snowflakeconn.rs`. Losing either of the others
+    guard needs the middleware of the `snowflake-rs` item above. Losing either of the others
     can fail a TLS connection whose certificate authority only the operating system trusts, as behind
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store. For
