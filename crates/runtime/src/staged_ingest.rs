@@ -138,6 +138,32 @@ pub enum Sent {
     Conflict { reason: String },
 }
 
+/// A publisher's answer to a batch sent to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// What the publisher did with the batch.
+    pub sent: Sent,
+    /// Whether the publisher, on another instance, said that its table takes
+    /// no batch that carries its rows for now
+    /// ([`AcceleratedStore::staged_rows_bound`] is `None` there): its write
+    /// buffer is behind its flushes, or it keeps no rows inline. A stager on
+    /// another instance cannot see that table, so it goes by this: it stages
+    /// its batches as data files until an answer says otherwise. `false`
+    /// from a publisher that does not report it, and for a batch committed
+    /// on this instance, whose stager reads the table itself.
+    pub publisher_takes_no_rows: bool,
+}
+
+impl Answer {
+    /// `sent`, from a publisher that said nothing of the rows it takes.
+    fn of(sent: Sent) -> Self {
+        Self {
+            sent,
+            publisher_takes_no_rows: false,
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     /// Nothing reached a publisher: the batch did not commit, and may be sent
@@ -409,7 +435,9 @@ pub(crate) async fn handle_commit(
             let batch = match change {
                 Change::StagedFiles(batch) => batch,
                 Change::InlineRows(rows) => {
-                    return append_inline_rows(&df, &dataset, &rows, signal).await;
+                    return append_inline_rows(&df, &dataset, &rows, signal)
+                        .await
+                        .map(|outcome| (outcome, false));
                 }
             };
             match staging_store(&df, &dataset, signal).await {
@@ -425,11 +453,14 @@ pub(crate) async fn handle_commit(
                     ) {
                         forget_cached_reads(&df, &dataset).await;
                     }
-                    outcome
+                    // Read once the batch is answered, so it counts what the
+                    // batch added: the sender, which cannot see this table,
+                    // stages its next batches by it.
+                    outcome.map(|outcome| (outcome, store.staged_rows_bound().is_none()))
                 }
                 Err(StoreLookup::NotLoaded(cause)) => Err(Status::unavailable(cause)),
                 Err(StoreLookup::Unsupported(reason) | StoreLookup::Replaced(reason)) => {
-                    Ok(PublishOutcome::Refused { reason })
+                    Ok((PublishOutcome::Refused { reason }, false))
                 }
             }
         }
@@ -438,7 +469,7 @@ pub(crate) async fn handle_commit(
     // disabled`), queries run on the runtime spiced started on, and so does
     // the commit.
     let ingest_runtime = df.ingest_runtime();
-    let outcome = ingest_runtime.spawn(commit).await.map_err(|error| {
+    let (outcome, takes_no_rows) = ingest_runtime.spawn(commit).await.map_err(|error| {
         Status::internal(format!(
             "the commit of a staged batch of dataset '{}' stopped: {error}",
             request.dataset
@@ -466,6 +497,7 @@ pub(crate) async fn handle_commit(
     Ok(PublishReply {
         format: FORMAT,
         outcome: Some(outcome),
+        takes_no_rows,
     })
 }
 
@@ -659,7 +691,8 @@ pub(crate) async fn append_at(
             Change::InlineRows(rows),
             signal,
         )
-        .await;
+        .await
+        .map(|answer| answer.sent);
         match sent {
             Ok(Sent::Committed { rows }) => committed += rows,
             Ok(Sent::Refused { reason }) => {
@@ -894,9 +927,13 @@ pub async fn send(
     dataset: &str,
     batch: &[u8],
     signal: Option<OtlpSignal>,
-) -> Result<Sent> {
+) -> Result<Answer> {
     match find_publisher(df, dataset)? {
-        Destination::Here => commit_here(df, dataset, batch, signal).await,
+        // This instance writes the dataset, so its stager reads the table
+        // itself for each batch ([`staged_rows_bound`]): nothing is reported.
+        Destination::Here => commit_here(df, dataset, batch, signal)
+            .await
+            .map(Answer::of),
         Destination::At { id, endpoint, tls } => {
             send_change_to(
                 dataset,
@@ -1006,6 +1043,7 @@ async fn send_to(
         signal,
     )
     .await
+    .map(|answer| answer.sent)
 }
 
 async fn send_change_to(
@@ -1015,7 +1053,7 @@ async fn send_change_to(
     tls: Option<tonic::transport::ClientTlsConfig>,
     change: Change,
     signal: Option<OtlpSignal>,
-) -> Result<Sent> {
+) -> Result<Answer> {
     let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
@@ -1064,14 +1102,18 @@ async fn send_change_to(
     // From here on the batch may reach the publisher.
     let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
         Ok(Ok(reply)) => reply.into_inner(),
-        Ok(Err(status)) => return classify_status(&status, dataset, id),
+        Ok(Err(status)) => return classify_status(&status, dataset, id).map(Answer::of),
         Err(_) => {
             return Err(unknown(format!(
                 "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
             )));
         }
     };
-    classify_reply(reply, dataset, id)
+    let publisher_takes_no_rows = reply.takes_no_rows;
+    classify_reply(reply, dataset, id).map(|sent| Answer {
+        sent,
+        publisher_takes_no_rows,
+    })
 }
 
 /// The request that sends `change` of `dataset`, holding `signal`'s records if any, in the
@@ -1538,7 +1580,10 @@ async fn test_hook_load(
 
 /// One send of the test hook's batch, as the hook answers it.
 async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_json::Value {
-    match send(df, dataset, batch, None).await {
+    match send(df, dataset, batch, None)
+        .await
+        .map(|answer| answer.sent)
+    {
         Ok(Sent::Committed { rows }) => {
             serde_json::json!({ "outcome": "committed", "rows": rows })
         }
@@ -1596,6 +1641,7 @@ pub(crate) mod tests {
         PublishReply {
             format: FORMAT,
             outcome,
+            takes_no_rows: false,
         }
     }
 
@@ -1935,6 +1981,7 @@ pub(crate) mod tests {
                 PublishReply {
                     format: FORMAT + 1,
                     outcome: Some(ReplyOutcome::Committed(PublishCommitted { rows: 1 })),
+                    takes_no_rows: false,
                 },
                 "t",
                 "a"

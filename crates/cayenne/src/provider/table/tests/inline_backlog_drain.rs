@@ -246,8 +246,97 @@ async fn an_object_native_inline_backlog_over_the_memory_pool_drains_in_counted_
     drains_in_counted_slices_at_open(Location::object_native().await).await;
 }
 
+/// An overwrite replaces what the write buffer holds, and the table's count
+/// of its entries and stored bytes follows it: one entry while the
+/// replacement rows are kept inline, none once an overwrite leaves no row.
+/// No flush is due in between (every flush cap is at its maximum), so each
+/// count is what the overwrite itself left, not what a later pass read back
+/// from the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_counts_what_it_leaves_in_the_write_buffer() {
+    overwrite_counts_what_it_leaves(Location::sqlite().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_native_overwrite_counts_what_it_leaves_in_the_write_buffer() {
+    overwrite_counts_what_it_leaves(Location::object_native().await).await;
+}
+
+async fn overwrite_with(provider: &CayenneTableProvider, batch: RecordBatch) {
+    let ctx = SessionContext::new();
+    let source = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None)
+        .expect("memory exec created");
+    let plan = provider
+        .insert_into(&ctx.state(), source, InsertOp::Overwrite)
+        .await
+        .expect("overwrite plan created");
+    collect(plan, ctx.task_ctx()).await.expect("overwrite done");
+}
+
+async fn overwrite_counts_what_it_leaves(location: Location) {
+    let provider = create_table(&location, SessionContext::new().runtime_env(), i64::MAX).await;
+    for entry in 0..3 {
+        insert_batch(&provider, entry_batch(entry)).await;
+    }
+    let appended = counts_what_the_catalog_holds(&location, &provider, "after three appends").await;
+    assert_eq!(
+        (appended.entry_count, appended.record_count),
+        (3, 3 * ROWS_PER_ENTRY),
+        "precondition: three entries wait in the write buffer"
+    );
+
+    for round in 1..=2 {
+        overwrite_with(&provider, entry_batch(7 + round)).await;
+        let kept = counts_what_the_catalog_holds(
+            &location,
+            &provider,
+            &format!("after overwrite {round} of rows kept inline"),
+        )
+        .await;
+        assert_eq!(
+            (kept.entry_count, kept.record_count),
+            (1, ROWS_PER_ENTRY),
+            "overwrite {round} leaves its rows as the one entry of the write buffer"
+        );
+        assert!(
+            kept.ipc_bytes > 0,
+            "that entry has a stored payload: {kept:?}"
+        );
+    }
+
+    overwrite_with(&provider, RecordBatch::new_empty(schema())).await;
+    let emptied =
+        counts_what_the_catalog_holds(&location, &provider, "after an overwrite of no rows").await;
+    assert_eq!(
+        (emptied.entry_count, emptied.record_count, emptied.ipc_bytes),
+        (0, 0, 0),
+        "an overwrite of no rows leaves the write buffer empty"
+    );
+}
+
 /// Writes the backlog through a table with an unbounded pool and inline caps,
 /// and returns that table, its id and its inline stats.
+/// `provider` counts in its write buffer the entries and stored bytes its
+/// catalog holds, `when`. No flush may be running: one between the two reads
+/// would move one and not the other.
+async fn counts_what_the_catalog_holds(
+    location: &Location,
+    provider: &CayenneTableProvider,
+    when: &str,
+) -> InlinedDataStats {
+    let stats = location
+        .catalog
+        .get_inlined_data_stats(provider.table_id())
+        .await
+        .expect("inline stats");
+    assert_eq!(
+        provider.counted_inline_entries_and_stored_bytes(),
+        (stats.entry_count, stats.ipc_bytes),
+        "the table counts the entries and stored bytes its catalog holds, {when}: {stats:?}"
+    );
+    stats
+}
+
 async fn write_backlog(location: &Location) -> (CayenneTableProvider, String, InlinedDataStats) {
     let provider = create_table(location, SessionContext::new().runtime_env(), i64::MAX).await;
     for entry in 0..ENTRIES {
@@ -357,6 +446,13 @@ async fn drains_in_counted_slices_at_open(location: Location) {
         left.ipc_bytes,
         backlog.ipc_bytes
     );
+    assert!(
+        left.entry_count < backlog.entry_count,
+        "premise: the open flushed some of the {} entries and left {}",
+        backlog.entry_count,
+        left.entry_count
+    );
+    counts_what_the_catalog_holds(&location, &reopened, "after the flushes of its open").await;
     assert_eq!(
         reopened.inline_cache_refills(),
         0,
@@ -397,10 +493,21 @@ async fn checkpoint_flushes_the_whole_backlog(location: Location) {
         .await
         .expect("the table opens over its inline backlog");
 
+    let opened = counts_what_the_catalog_holds(&location, &reopened, "as it opens").await;
+    assert_eq!(
+        (opened.entry_count, opened.ipc_bytes),
+        (backlog.entry_count, backlog.ipc_bytes),
+        "premise: the table opened over the whole backlog"
+    );
     let flushed = reopened
         .checkpoint_inlined_data()
         .await
         .expect("the checkpoint flushes the inline corpus");
+    assert_eq!(
+        reopened.counted_inline_entries_and_stored_bytes(),
+        (0, 0),
+        "the table counts no entry and no stored byte once the checkpoint flushed them all a slice at a time"
+    );
     let left = location
         .catalog
         .get_inlined_data_stats(&table_id)
@@ -1055,6 +1162,13 @@ async fn a_log_over_one_capture_flushes_in_parts(location: Location, cached_view
         "the oldest rows were flushed and the newest are left, in order"
     );
     assert_eq!(scan_sorted_ids(&provider).await, every, "after one flush");
+    let after_first =
+        counts_what_the_catalog_holds(&location, &provider, "after a flush of part of the log")
+            .await;
+    assert_eq!(
+        after_first.record_count, left,
+        "the catalog holds the rows the first flush left"
+    );
 
     provider.quiesce().await;
     let context = CayenneContext::new(&wide_config(), Arc::clone(&runtime_env), NAME);
@@ -1065,10 +1179,12 @@ async fn a_log_over_one_capture_flushes_in_parts(location: Location, cached_view
         .await
         .expect("the table reopens between two flushes");
     assert_eq!(scan_sorted_ids(&reopened).await, every, "after a restart");
+    counts_what_the_catalog_holds(&location, &reopened, "reopened between two flushes").await;
 
     let second = flush_once(&reopened).await;
     assert!(second.rows > 0, "the next flush takes rows the first left");
     assert_eq!(scan_sorted_ids(&reopened).await, every, "after two flushes");
+    counts_what_the_catalog_holds(&location, &reopened, "after a second flush").await;
 
     let ctx = SessionContext::new();
     let delete = {
@@ -1092,6 +1208,12 @@ async fn a_log_over_one_capture_flushes_in_parts(location: Location, cached_view
         reopened.cached_inlined_row_count(),
         0,
         "nothing is left inline"
+    );
+    let emptied = counts_what_the_catalog_holds(&location, &reopened, "after the last flush").await;
+    assert_eq!(
+        (emptied.entry_count, emptied.ipc_bytes),
+        (0, 0),
+        "the catalog holds no entry of the log"
     );
     assert_eq!(
         scan_sorted_ids(&reopened).await,

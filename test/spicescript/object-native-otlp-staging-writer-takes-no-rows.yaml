@@ -1,0 +1,202 @@
+name: object-native-otlp-staging-writer-takes-no-rows
+duration: 12s
+tags: []
+description: >
+  Three instances share one state location in a RustFS bucket and one OTLP
+  logs dataset that A writes (publishes), each storing the OTLP/HTTP log
+  exports it takes through staged batches
+  (`runtime.params.cayenne_vnext: enabled`). A's table takes no staged batch
+  that carries its rows: it keeps no rows inline
+  (`cayenne_inline_max_rows: '0'`), which is also what a writer answers while
+  its write buffer is behind its flushes. B's and C's tables would carry the
+  rows of a small batch, and neither can see A's table, so each goes by what
+  A says. A answers every batch it commits with whether its table takes
+  rows, and turns away a batch that carries rows it does not take, whose
+  exports the instance then stages again as data files. Whichever of the two
+  an instance meets first (its first batch is data files or rows by how
+  lately it read the store's clock), it stages data files from then on and
+  sends A no later batch of rows to turn away. A separate script from `object-native-otlp-staging`, whose writer takes
+  rows. All three take exports at once, and each answers an export only once
+  the batch carrying it is committed, so once every export is answered each
+  instance reads exactly the records acknowledged: no record lost, none
+  twice. A then restarts keeping small batches inline, with a flush due as
+  soon as one entry waits (`cayenne_inline_flush_max_bytes: '1'`), so its
+  write buffer is behind its flushes whenever it holds an entry. C alone
+  sends exports, one at a time: A's answers return C to batches that carry
+  their rows once the buffer is empty, and put it back on data files when a
+  batch of rows is waiting for its flush.
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  # A keeps no rows inline, so its table takes no batch that carries its rows.
+  a:
+    env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' }
+    datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: '0' } } } }
+  # B's and C's lanes pick each batch's form: rows for a small batch, until
+  # A's answers say it takes none.
+  b: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+  c: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-staging-writer-takes-no-rows
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first export opens the dataset, so A writes it.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - start: {}
+    only: [b, c]
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['10']] }
+    eventually: 60s
+    only: [b, c]
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: [b, c]
+
+  # Each instance sends 40 exports of 50 records, 4 at a time, all three at
+  # once; every export must be acknowledged.
+  - background: { id: load, otlp-logs: { exports: 40, records: 50 }, concurrency: 4 }
+  - stop-background: load
+
+  # Exactly the acknowledged records, each once, on every instance.
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['6010', '6010']] }
+    eventually: 30s
+  - query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '1']
+        - ['a', 'load', '2000', '40']
+        - ['b', 'load', '2000', '40']
+        - ['c', 'load', '2000', '40']
+
+  # A, whose table keeps no rows inline, staged every batch as data files.
+  - assert-log:
+      contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files"
+      lacks: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
+    only: a
+  # B and C each learned once that A takes no rows, from A's answer to a first
+  # batch of data files or from A turning away a first batch of rows, and
+  # never heard otherwise.
+  - assert-log:
+      count: { "The writer of dataset 'otel_logs' takes no batch that carries its rows for now, so this instance stages its OpenTelemetry log exports of it as data files until it does": 1 }
+      lacks: "The writer of dataset 'otel_logs' takes batches that carry their rows again"
+    only: [b, c]
+  # From then on every lane stayed on data files. A batch carries rows only
+  # if it started before its instance first heard from A, and A turns each of
+  # those away: at most one for each of the 4 exports the load keeps
+  # unanswered, whatever its slice and number. A lane starts a later batch of
+  # its slice (numbered 2 or more) only once its first is answered, so none of
+  # those carries rows. An instance that went by its own table would carry
+  # rows again after each batch that commits, and A would turn away one batch
+  # in two.
+  - assert-log:
+      contains: "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' as data files"
+      lacks: "Staging the OpenTelemetry log exports of batch ([2-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' again as data files"
+      count:
+        "Staged batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows": '<=4'
+        "Staging the OpenTelemetry log exports of batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' again as data files": '<=4'
+    only: [b, c]
+  - assert-log: { lacks: "Staged batch ([2-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows" }
+    only: [b, c]
+
+  # A restarts keeping small batches inline, with a flush due at one stored
+  # byte: its buffer is behind while an entry waits, and caught up when none
+  # does. Its first export has it write the dataset again.
+  - restart: { patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: null, cayenne_inline_flush_max_bytes: '1' } } } } } }
+    only: a
+  - background: { id: again, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: again
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+  # C alone sends 200 exports of 10 records, one at a time, so only its
+  # batches reach A's buffer.
+  - background: { id: cycle, otlp-logs: { exports: 200, records: 10 }, concurrency: 1 }
+    only: c
+  - stop-background: cycle
+    only: c
+  - query: SELECT count(*) AS n, count(DISTINCT body) AS distinct_bodies FROM otel_logs
+    expect: { rows: [['8020', '8020']] }
+    eventually: 30s
+  - query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT split_part(body, '/', 3)) AS exports
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'again', '10', '1']
+        - ['a', 'first', '10', '1']
+        - ['a', 'load', '2000', '40']
+        - ['b', 'load', '2000', '40']
+        - ['c', 'cycle', '2000', '200']
+        - ['c', 'load', '2000', '40']
+  # A answered a batch of data files saying that its table takes rows again,
+  # so C picked the form of its batches again; A took a batch that carried
+  # its rows and answered that it takes no more for now, so C went back to
+  # data files (a second time: the first was before A restarted) without a
+  # batch turned away. A reads its buffer for the answer as the commit
+  # returns, before the flush that commit made due has written its data file,
+  # and C sends about a hundred such batches: the second count needs one of
+  # them answered so.
+  - assert-log:
+      count:
+        "The writer of dataset 'otel_logs' takes batches that carry their rows again, so this instance picks the form of each batch of its OpenTelemetry log exports again": '>=1'
+        "The writer of dataset 'otel_logs' takes no batch that carries its rows for now, so this instance stages its OpenTelemetry log exports of it as data files until it does": '>=2'
+    only: c
+  # C staged later batches carrying their rows, and A took each one:
+  # only C sends, one export at a time, so A's buffer is as empty at a
+  # batch's commit as it was when A answered that it takes rows. A turned
+  # away no batch of any slice or number since it restarted: no more than the
+  # 4 it could have before.
+  - assert-log:
+      contains: "Staged batch ([2-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' carrying its rows"
+      lacks: "Staging the OpenTelemetry log exports of batch ([2-9]|\\d{2,}) of staged slice 'otlp-[^']+' of dataset 'otel_logs' again as data files"
+      count:
+        "Staging the OpenTelemetry log exports of batch \\d+ of staged slice 'otlp-[^']+' of dataset 'otel_logs' again as data files": '<=4'
+    only: c

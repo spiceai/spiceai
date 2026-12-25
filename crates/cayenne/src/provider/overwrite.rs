@@ -400,6 +400,7 @@ impl PreparedOverwrite {
                     .as_ref()
                     .map(|inlined| InlinedOverwritePublish {
                         row_count: inlined.record_count,
+                        stored_bytes: inlined.data_ipc.len(),
                         sequence_number: inlined.sequence_number,
                     }),
                 &self.position_deletions,
@@ -751,6 +752,7 @@ impl CayenneTableProvider {
                 // empty table. See `prepublish_inlined_overwrite`.
                 self.prepublish_inlined_overwrite(InlinedOverwritePublish {
                     row_count: inlined.data.record_count,
+                    stored_bytes: inlined.data.data_ipc.len(),
                     sequence_number: inlined.data.sequence_number,
                 });
                 return Ok(PreparedOverwrite {
