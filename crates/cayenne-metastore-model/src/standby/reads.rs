@@ -60,18 +60,24 @@
 //!
 //! With `recreate`, the log may be dropped and created again once while a
 //! takeover is in progress: a new incarnation, with no commits and no writer
-//! yet. A replica follows the head it reads into the new incarnation. The
-//! code's reader refuses to follow a log created again, so this is more than
-//! the code does, and the install rule must hold either way. The code knows an
-//! incarnation only by an id it compares for equality; the model numbers them
-//! in creation order to state what going back means. At the install the code
-//! compares the head the replica followed with the head the writer opened
-//! (`ensure_not_overtaken` in the domain): the writer's generation must be no
-//! lower, and in the same incarnation its commit no lower; in another
-//! incarnation, the replica must still be on the one it followed when the
-//! attempt began. The attempt's start and its open are one step here: with one
-//! recreate, a follow between the two leaves the replica on the incarnation the
-//! writer opens, where the incarnation it began on is not consulted.
+//! yet. A replica follows the head it reads into the new incarnation. In the
+//! code that depends on how the replica reads. A poll from its cursor refuses
+//! a head of another incarnation. Reading the log again from the head
+//! (`reread_as_replica` in the domain), as a replica does once a checkpoint
+//! passed its cursor or a batch failed to apply, takes whatever log is there,
+//! so it does move to the new one. The model has one kind of read, which always
+//! moves: every move the code makes, and also those a poll refuses. The code
+//! knows an incarnation only by an id it compares for equality; the model
+//! numbers them in creation order to state what going back means.
+//!
+//! At the install the code compares the head the replica followed with the head
+//! the writer opened (`ensure_not_overtaken` in the domain): the writer's
+//! generation must be no lower, and in the same incarnation its commit no
+//! lower; in another incarnation, the replica must still be on the one it
+//! followed when the attempt began. The attempt's start and its open are one
+//! step here: with one recreate, a follow between the two leaves the replica on
+//! the incarnation the writer opens, where the incarnation it began on is not
+//! consulted.
 use stateright::{Model, Property};
 
 /// Lease duration.
