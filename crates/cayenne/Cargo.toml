@@ -159,6 +159,8 @@ insta = { workspace = true, features = ["json"] }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 paste.workspace = true
+# A `TableLayer` records what a statement hands the table beneath it.
+spice-table = { path = "../spice-table" }
 rstest = "0.26.1"
 # For the `pk_key_hashing` bench (FxHash for native integer PK keys) and the
 # `hll_ndv_hashing` bench (FxHash vs XXH3 for NDV sketch value hashing).

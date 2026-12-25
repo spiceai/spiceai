@@ -694,6 +694,12 @@ mod tests {
             true,
             &threshold
         ));
+        // A count above none that deletes lowered: a row may still lack a time.
+        assert!(!every_row_is_expired(
+            &time_stats(Some(9), Precision::Inexact(1)),
+            true,
+            &threshold
+        ));
         // A column that cannot hold NULL needs no count.
         assert!(every_row_is_expired(
             &time_stats(Some(9), Precision::Absent),

@@ -3701,6 +3701,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "snmalloc-rs",
+ "spice-table",
  "tantivy",
  "telemetry",
  "tempfile",

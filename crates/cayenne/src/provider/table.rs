@@ -103614,46 +103614,21 @@ mod tests {
     }
 
     /// The filters a `DELETE` statement hands the table it deletes from.
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct RecordedDeleteFilters {
-        table: Arc<dyn TableProvider>,
         filters: parking_lot::Mutex<Vec<Expr>>,
     }
 
     #[async_trait]
-    impl TableProvider for RecordedDeleteFilters {
-        fn schema(&self) -> SchemaRef {
-            self.table.schema()
-        }
-
-        fn table_type(&self) -> TableType {
-            self.table.table_type()
-        }
-
-        async fn scan(
-            &self,
-            state: &dyn Session,
-            projection: Option<&Vec<usize>>,
-            filters: &[Expr],
-            limit: Option<usize>,
-        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-            self.table.scan(state, projection, filters, limit).await
-        }
-
-        fn supports_filters_pushdown(
-            &self,
-            filters: &[&Expr],
-        ) -> datafusion_common::Result<Vec<TableProviderFilterPushDown>> {
-            self.table.supports_filters_pushdown(filters)
-        }
-
+    impl spice_table::TableLayer for RecordedDeleteFilters {
         async fn delete_from(
             &self,
+            below: &Arc<dyn TableProvider>,
             state: &dyn Session,
             filters: Vec<Expr>,
         ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
             self.filters.lock().extend(filters.iter().cloned());
-            self.table.delete_from(state, filters).await
+            below.delete_from(state, filters).await
         }
     }
 
@@ -103685,13 +103660,13 @@ mod tests {
         let before: BTreeSet<i64> = scan_ids(&provider).await.into_iter().collect();
         assert!(!before.is_empty() && before.len() < rows.num_rows());
 
-        let recorded = Arc::new(RecordedDeleteFilters {
-            table: Arc::new(provider.clone_for_write()),
-            filters: parking_lot::Mutex::new(Vec::new()),
-        });
+        let recorded = Arc::new(RecordedDeleteFilters::default());
         ctx.register_table(
             "stable_calls_sql",
-            Arc::clone(&recorded) as Arc<dyn TableProvider>,
+            spice_table::SpiceTable::over(
+                Arc::clone(&recorded) as Arc<dyn spice_table::TableLayer>,
+                Arc::new(provider.clone_for_write()),
+            ),
         )
         .expect("registered");
         let deleted = ctx
@@ -103735,7 +103710,7 @@ mod tests {
             .copied()
             .filter(|id| old_and_even.contains(id))
             .collect();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [i64; 0]);
         assert_eq!(removed, expected, "the rows `{filters:?}` removed");
         assert_eq!(
             usize::try_from(update_count(&deleted)).expect("count"),
@@ -103792,8 +103767,6 @@ mod tests {
 
         const CUTOFF_SECONDS: i64 = 1_577_836_800;
         const CUTOFF: f64 = 1_577_836_800.0;
-        let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
-        let seconds = Some(1_000_000_000_u128);
         // A kind of time column: the table's name, the column's type and unix
         // scale, its values in each of two files, and the ids a scan shows.
         type TimeKind = (
@@ -103804,6 +103777,8 @@ mod tests {
             ArrayRef,
             Vec<i64>,
         );
+        let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
+        let seconds = Some(1_000_000_000_u128);
         // Ids 1 to 4, or 5: before the cutoff, at it, after it, no time, NaN.
         // Ids 11 and 12, in a file of their own: before the cutoff.
         let kinds: Vec<TimeKind> = vec![
@@ -105227,14 +105202,14 @@ mod tests {
                 let table = format!("{name}_sql");
                 ctx.register_table(table.as_str(), Arc::new(provider.clone_for_write()))
                     .expect("registered");
-                let deleted = ctx
+                let statement = ctx
                     .sql(&format!("DELETE FROM {table} WHERE w = 13"))
                     .await
                     .expect("planned")
                     .collect()
                     .await
                     .expect("deleted");
-                assert_eq!(update_count(&deleted), 1, "{case}: the count of `w = 13`");
+                assert_eq!(update_count(&statement), 1, "{case}: the count of `w = 13`");
                 stored.remove(&103);
                 assert_eq!(
                     scan_ids(&provider).await,
@@ -105342,6 +105317,103 @@ mod tests {
                     (2, 0),
                     "{case}: the files read and skipped"
                 );
+            }
+        }
+    }
+
+    /// The retention pass removes a data file whole once every time in it is
+    /// before the cutoff and no row lacks a time, also after a delete removed
+    /// one of the file's rows: a count of no NULLs stays exact under deletes.
+    /// A file with a row that has no time keeps that row, deleted rows or
+    /// not: retention removes a row only for a time before the cutoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_retention_pass_removes_an_expired_file_that_has_deleted_rows() {
+        use arrow::array::{Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_time_retention_delete;
+
+        let time = PrunedDeleteTime::TimestampMicrosUtc;
+        let cutoff_micros = PRUNED_DELETE_CUTOFF * 1_000_000;
+        let before_cutoff = lit(datafusion_common::ScalarValue::TimestampMicrosecond(
+            Some(cutoff_micros),
+            Some("UTC".into()),
+        ));
+        // Eight rows a day before the cutoff, of which `no_time` has no time.
+        let file = |no_time: Option<i64>| {
+            let ids = Int64Array::from_iter_values(0..8_i64);
+            RecordBatch::try_new(
+                pruned_delete_schema(time, false),
+                vec![
+                    Arc::new(ids.clone()),
+                    Arc::new(ids),
+                    Arc::new(Float64Array::from_iter_values((0..8).map(f64::from))),
+                    Arc::new(StringArray::from_iter_values(
+                        (0..8).map(|n| format!("s{n}")),
+                    )),
+                    Arc::new(
+                        TimestampMicrosecondArray::from_iter((0..8_i64).map(|id| {
+                            (Some(id) != no_time).then_some(cutoff_micros - 86_400_000_000 - id)
+                        }))
+                        .with_timezone("UTC"),
+                    ),
+                ],
+            )
+            .expect("file")
+        };
+        for store in [PrunedDeleteStore::Listed, PrunedDeleteStore::Committed] {
+            for no_time in [None, Some(5_i64)] {
+                for delete_first in [false, true] {
+                    let case = format!("{store:?} no_time={no_time:?} delete_first={delete_first}");
+                    let ctx = SessionContext::new();
+                    let name = format!(
+                        "expired_file_{}_{}_{delete_first}",
+                        store as u8,
+                        no_time.is_some()
+                    );
+                    let (provider, _catalog, _dir) =
+                        create_pruned_delete_table(&name, time, store, false, true, &ctx).await;
+                    insert_batch(&provider, file(no_time)).await;
+                    let mut stored = 8;
+                    if delete_first {
+                        let plan = provider
+                            .delete_from(&ctx.state(), vec![col("id").eq(lit(3_i64))])
+                            .await
+                            .expect("delete plan");
+                        let deleted =
+                            update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"));
+                        assert_eq!(deleted, 1, "{case}: the delete of id 3");
+                        stored -= 1;
+                    }
+
+                    let pass = SessionContext::new_with_config(with_time_retention_delete(
+                        SessionConfig::new(),
+                    ));
+                    let plan = provider
+                        .delete_from(&pass.state(), vec![col("t").lt(before_cutoff.clone())])
+                        .await
+                        .expect("retention plan");
+                    let removed =
+                        update_count(&collect(plan, pass.task_ctx()).await.expect("retained"));
+                    let shown = scan_ids(&provider).await;
+                    // What is left stored: a delete that is no statement's and
+                    // not the pass's counts every stored row it removes.
+                    let plan = provider
+                        .delete_from(&ctx.state(), vec![col("id").gt_eq(lit(0_i64))])
+                        .await
+                        .expect("delete plan");
+                    let left = update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"));
+
+                    if let Some(no_time) = no_time {
+                        assert_eq!(shown, vec![no_time], "{case}: the rows a scan shows");
+                        assert!(left >= 1, "{case}: the row with no time is stored");
+                        assert_eq!(removed + left, stored, "{case}: removed and left");
+                    } else {
+                        assert_eq!(removed, stored, "{case}: the rows the pass removes");
+                        assert_eq!(shown, Vec::<i64>::new(), "{case}: the rows a scan shows");
+                        assert_eq!(left, 0, "{case}: the rows left stored");
+                    }
+                }
             }
         }
     }
