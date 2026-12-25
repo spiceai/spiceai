@@ -438,6 +438,16 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
         state.release_excess(self.floor);
     }
 
+    /// The bytes only change their owner, and this pool counts them together. The
+    /// default grows `to` before it shrinks `from`, and can charge the parent twice.
+    fn transfer(
+        &self,
+        _from: &datafusion::execution::memory_pool::MemoryReservation,
+        _to: &datafusion::execution::memory_pool::MemoryReservation,
+        _bytes: usize,
+    ) {
+    }
+
     fn try_grow(
         &self,
         reservation: &datafusion::execution::memory_pool::MemoryReservation,
@@ -1668,6 +1678,25 @@ mod tests {
         assert_eq!(parent.reserved(), 72 * MIB, "the live pool keeps its floor");
         drop((pool, reserved));
         assert_eq!(parent.reserved(), 62 * MIB, "dropping returns the floor");
+    }
+
+    /// Memory that a sort hands over to its merge is charged to the parent once.
+    #[test]
+    fn a_reserved_pool_charges_its_parent_once_for_a_transfer() {
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool, PeakRecordingPool,
+        };
+
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(100))));
+        let parent: Arc<dyn MemoryPool> = Arc::clone(&recording) as _;
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(ReservedMemoryPool::try_new(&parent, "WriteSort", 40).expect("floor"));
+        let run = MemoryConsumer::new("run").register(&pool);
+        let merge = MemoryConsumer::new("merge").register(&pool);
+        run.try_grow(40).expect("the floor");
+
+        pool.transfer(&run, &merge, 40);
+        assert_eq!((pool.reserved(), recording.peak_reserved()), (40, 40));
     }
 
     /// A reservation the pool cannot grant fails with `ResourcesExhausted`
