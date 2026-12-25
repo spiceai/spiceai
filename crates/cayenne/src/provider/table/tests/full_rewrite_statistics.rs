@@ -948,6 +948,9 @@ async fn a_full_rewrite_that_commits_nothing_keeps_the_exact_count() {
         true,
     )]));
     let accumulator = ColumnStatsAccumulator::new(&other).expect("accumulator");
+    accumulator.update(
+        &RecordBatch::try_new(other, vec![Arc::new(Int64Array::from(vec![1]))]).expect("batch"),
+    );
     let epoch = table.provider.post_write_maintenance.counted_below_epoch();
     let staged = table
         .provider
@@ -966,6 +969,10 @@ async fn a_full_rewrite_that_commits_nothing_keeps_the_exact_count() {
         .provider
         .begin_rewrite_statistics(guard, epoch, &HashSet::new(), &accumulator)
         .await;
+    assert!(
+        begun.record.is_err(),
+        "precondition: the record cannot be built"
+    );
     drop(begun);
     assert!(table.provider.table_statistics.read().count_exact);
 }
@@ -1002,7 +1009,12 @@ async fn statistics_after_a_cancelled_second_record_extend_the_stored_one() {
         .expect("the second record is sent");
     table.store.deliver(held).await.expect("it lands");
     rewrite.abort();
-    let _ = rewrite.await;
+    assert!(
+        rewrite
+            .await
+            .expect_err("the rewrite was cancelled")
+            .is_cancelled()
+    );
     let _ = table.store.respond(held);
     tokio::time::timeout(Duration::from_secs(30), taken)
         .await
