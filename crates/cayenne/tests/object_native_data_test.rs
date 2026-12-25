@@ -5347,6 +5347,20 @@ async fn a_subset_compaction_copies_nothing() {
         )
         .await;
     }
+    // Statistics of a write are stored in the background, and an update retires
+    // the statistics object it replaces. Let the queued updates finish here, and
+    // leave out below what they retired.
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the queued statistics updates");
+    let retired_before: std::collections::BTreeSet<String> = catalog
+        .retired_files(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("a committed retirement record")
+        .into_iter()
+        .collect();
     let before = catalog
         .get_table("events")
         .await
@@ -5412,6 +5426,7 @@ async fn a_subset_compaction_copies_nothing() {
         .expect("read the retirement record")
         .unwrap_or_default()
         .into_iter()
+        .filter(|key| !retired_before.contains(key))
         .collect();
 
     // Within T, the earlier reader can still open every input file.
@@ -5462,11 +5477,9 @@ async fn a_subset_compaction_copies_nothing() {
         ),
         "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
-    // The pass schedules a follow-up pass, which can commit after the sweep
-    // above observed the retired files and retire more. Let it finish and keep
-    // further passes off, and observe what it retired, so the retention
-    // elapsed below covers every retired file.
-    let settled = table.hold_compaction().await;
+    // Work that runs in the background can still retire a file. Let it finish and
+    // sweep once more: the retention below elapses only for files a sweep has seen.
+    table.drain_in_flight_maintenance().await.expect("drain");
     table.sweep_retired_files_now().await;
     table.elapse_data_file_retention();
     table.sweep_retired_files_now().await;
@@ -5481,7 +5494,6 @@ async fn a_subset_compaction_copies_nothing() {
         count_and_sum(&ctx, "events").await,
         (16_000, expected_sum(1, 16_000))
     );
-    drop(settled);
 }
 
 /// A query that runs while a subset compaction is encoding reads every file of
