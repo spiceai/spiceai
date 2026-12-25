@@ -943,12 +943,9 @@ impl Spiced {
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
-        // A paused process dies of SIGKILL where it stopped, never running
-        // again. `docker kill` refuses a paused container, which is unpaused
-        // first and so may run briefly before it dies.
-        if self.container.is_some() {
-            self.resume_for_teardown().await;
-        }
+        // A paused process or container dies of SIGKILL where it stopped, never
+        // running again: `docker kill` stops a paused container without
+        // unpausing it.
         self.paused = false;
         let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
