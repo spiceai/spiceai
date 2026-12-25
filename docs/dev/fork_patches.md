@@ -86,8 +86,8 @@ statement cancel that ADBC 25 took upstream from `arrow-adbc` fork PR #4), and `
 guarded the `datafusion-functions-json` fork, which is now taken from crates.io.)
 Nothing yet checks this automatically — adding a guard here means checking by hand that `NEXTEST_FILTER` selects the
 target it lives in, or that a workflow of its own runs it. A spicescript tagged `long`
-runs on trunk after merge and not in the merge queue: it counts as a guard, and its row
-says so.
+runs in the merge queue only when the change adds or edits it, and on trunk after every
+merge: it counts as a guard, and its row says so.
 
 The **Loss** column says how a missing patch would surface:
 
