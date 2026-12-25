@@ -27173,11 +27173,10 @@ impl CayenneTableProvider {
         by_delete_seq
     }
 
-    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones that
-    /// still hide a flushed PK, so scans see the flushed rows: otherwise the
-    /// runtime `Int64PkDeletionFilterExec` drops them from the new file. The
-    /// durable side is [`Self::flushed_pk_insert_records`], committed with the
-    /// flush before this runs.
+    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones of
+    /// flushed PKs that record no later re-insert: the flush wrote the key
+    /// again. The durable side is [`Self::flushed_pk_insert_records`], committed
+    /// with the flush before this runs.
     fn upgrade_flushed_pk_tombstones_in_memory(&self, flushed_pks: &[i64], flush_sequence: i64) {
         let PkDeletionStrategyWithCache::Int64Pk {
             deletion_snapshot, ..
@@ -27784,8 +27783,8 @@ impl CayenneTableProvider {
     ///
     /// - REINSERTED keys (a visible row for the key is in the flushed corpus —
     ///   an upsert supersede, or a delete followed by a re-insert): committed
-    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`), so
-    ///   the flushed row stays visible under `tombstone_visible`.
+    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`): the
+    ///   flush wrote the key again after the delete.
     /// - PURE-DELETE keys (no row in the corpus — absorbed CDC deletes, or
     ///   in-tier rows deleted before the flush): committed DELETE-ONLY. A
     ///   phantom reinsert marker here would flip `tombstone_visible` to true
@@ -56319,7 +56318,7 @@ impl CayenneTableProvider {
         // on a keyed strategy — and ALWAYS for `Int64Pk`, where the flushed
         // PKs additionally feed `flushed_pk_insert_records`: a row
         // re-inserted cleanly (no in-tier tombstone) after an EARLIER
-        // checkpoint's delete-only tombstone needs its re-insert recorded too.
+        // checkpoint's delete-only tombstone has its re-insert recorded too.
         let corpus_keys = if !self.pk_deletion_strategy.is_position_based()
             && (Self::mem_tier_has_tombstones(&snapshot)
                 || matches!(
@@ -59476,7 +59475,7 @@ impl CayenneTableProvider {
         capture: &InlineFlushCapture,
     ) -> Result<()> {
         // After the flush these PKs live in the new file at `sequence_number`,
-        // so a pending tombstone of one of them has to record the re-insert.
+        // and a pending tombstone of one of them records that re-insert.
         let flushed_int64_pks = self.flushed_int64_pks(&capture.batches);
         let table_id = self.table_metadata.table_id.clone();
         drop(
@@ -59575,9 +59574,8 @@ impl CayenneTableProvider {
         self.commit_protected_snapshot_with_scan_lock(snapshot_id, sequence_number)
             .await;
         // Pair every PK now in the new file with `sequence_number` on any
-        // pre-existing delete-only tombstone, so listing-time pruning and the
-        // runtime deletion filter stop hiding rows from the just-written file.
-        // Its durable half rode the commit as insert records.
+        // pre-existing delete-only tombstone. Its durable half rode the commit
+        // as insert records.
         self.upgrade_flushed_pk_tombstones_in_memory(&flushed_int64_pks, sequence_number);
         self.clear_flushed_inline_state(capture);
         #[cfg(test)]

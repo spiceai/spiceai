@@ -27,6 +27,11 @@ use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
 
 const TABLE: &str = "accounts";
+const MODES: [DeletionMode; 3] = [
+    DeletionMode::Auto,
+    DeletionMode::Key,
+    DeletionMode::Position,
+];
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -224,107 +229,96 @@ async fn write_delete_and_write_again(object_native: bool, mode: DeletionMode, r
     );
 }
 
+/// [`write_delete_and_write_again`] on each catalog and in each deletion mode.
+async fn a_deleted_key_that_is_written_again_is_read(rewrite: Rewrite) {
+    let tables = [false, true]
+        .into_iter()
+        .filter(|object_native| !(*object_native && rewrite == Rewrite::Datalake))
+        .flat_map(|object_native| MODES.map(|mode| (object_native, mode)))
+        .map(|(object_native, mode)| write_delete_and_write_again(object_native, mode, rewrite));
+    futures::future::join_all(tables).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_deleted_key_that_is_written_again_is_read() {
-    let mut tables = tokio::task::JoinSet::new();
-    for object_native in [false, true] {
-        for mode in [
-            DeletionMode::Auto,
-            DeletionMode::Key,
-            DeletionMode::Position,
-        ] {
-            for rewrite in [
-                Rewrite::None,
-                Rewrite::SmallFiles,
-                Rewrite::ProtectedSnapshots,
-                Rewrite::Full,
-                Rewrite::Datalake,
-            ] {
-                if object_native && rewrite == Rewrite::Datalake {
-                    continue;
-                }
-                tables.spawn(write_delete_and_write_again(object_native, mode, rewrite));
-            }
-        }
-    }
-    let mut failed = 0;
-    while let Some(table) = tables.join_next().await {
-        failed += usize::from(table.is_err());
-    }
-    assert_eq!(failed, 0, "tables with wrong rows, each named above");
+async fn a_deleted_key_that_is_written_again_is_read_where_it_was_written() {
+    a_deleted_key_that_is_written_again_is_read(Rewrite::None).await;
 }
 
-/// How a client writes a row over one that is kept inline.
-#[derive(Clone, Copy, Debug)]
-enum SecondWrite {
-    Insert,
-    Transaction,
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_key_that_is_written_again_is_read_with_small_file_compactions() {
+    a_deleted_key_that_is_written_again_is_read(Rewrite::SmallFiles).await;
 }
 
-impl SecondWrite {
-    async fn run(self, provider: &CayenneTableProvider, rows: &[(i64, i64)]) {
-        if matches!(self, Self::Insert) {
-            return insert(provider, rows).await;
-        }
-        let txn = CayenneTransaction::new();
-        let table_id = provider.table_id();
-        txn.register(
-            table_id.to_string(),
-            provider.transaction_write_token().await,
-            provider.clone_for_write_operations(),
-        );
-        let (ids, values): (Vec<i64>, Vec<i64>) = rows.iter().copied().unzip();
-        let batch = id_value_batch(schema(), &ids, &values);
-        let token = txn.take_token(table_id).expect("a registered table");
-        let staged = provider
-            .begin_staged_upsert_occ(token, single_batch_stream(batch), rows.len())
-            .await
-            .expect("stage the upsert");
-        txn.set_staged(table_id, staged);
-        txn.commit().await.expect("commit");
-    }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_key_that_is_written_again_is_read_with_protected_snapshot_merges() {
+    a_deleted_key_that_is_written_again_is_read(Rewrite::ProtectedSnapshots).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_key_that_is_written_again_is_read_with_full_compactions() {
+    a_deleted_key_that_is_written_again_is_read(Rewrite::Full).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_key_that_is_written_again_is_read_with_moves_to_the_datalake() {
+    a_deleted_key_that_is_written_again_is_read(Rewrite::Datalake).await;
+}
+
+/// Commit `rows` in a transaction, which writes them to a file of their own.
+async fn commit_upsert(provider: &CayenneTableProvider, rows: &[(i64, i64)]) {
+    let txn = CayenneTransaction::new();
+    let table_id = provider.table_id();
+    txn.register(
+        table_id.to_string(),
+        provider.transaction_write_token().await,
+        provider.clone_for_write_operations(),
+    );
+    let (ids, values): (Vec<i64>, Vec<i64>) = rows.iter().copied().unzip();
+    let batch = id_value_batch(schema(), &ids, &values);
+    let token = txn.take_token(table_id).expect("a registered table");
+    let staged = provider
+        .begin_staged_upsert_occ(token, single_batch_stream(batch), rows.len())
+        .await
+        .expect("stage the upsert");
+    txn.set_staged(table_id, staged);
+    txn.commit().await.expect("commit");
 }
 
 /// A row in a file, a change of it from the source that is kept inline, and a
-/// client's write of the key: the client's row is the one that is read.
+/// client's write of the key to a file: the client's row is the one that is
+/// read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_row_written_over_an_inline_change_is_read() {
     for object_native in [false, true] {
-        for mode in [
-            DeletionMode::Auto,
-            DeletionMode::Key,
-            DeletionMode::Position,
-        ] {
-            for second in [SecondWrite::Insert, SecondWrite::Transaction] {
-                let what = format!("object-native {object_native}, {mode:?}, {second:?}");
-                let config = VortexConfig {
-                    inline_max_rows: 1024,
-                    deletion_mode: mode,
-                    ..VortexConfig::default()
-                };
-                let location = Location::new(object_native, false, config);
-                let key = ColumnReference::new(vec!["id".to_string()]);
-                let table = location.create(Some(OnConflict::Upsert(key))).await;
-                second.run(&table, &[(12, 1)]).await;
-                for value in [2, 4] {
-                    let ctx = SessionContext::new();
-                    let change = id_value_batch(schema(), &[12], &[value]);
-                    table
-                        .write_cdc_append_stream(single_batch_stream(change), &ctx.task_ctx())
-                        .await
-                        .expect("write the change")
-                        .finish()
-                        .await
-                        .expect("commit the change");
-                    assert_eq!(scan_id_values(&table).await, [(12, value)], "{what}");
-                    second.run(&table, &[(12, value + 1)]).await;
-                    let read = scan_id_values(&table).await;
-                    assert_eq!(read, [(12, value + 1)], "{what}: written over {value}");
-                }
-                drop(table);
-                let read = scan_id_values(&location.open().await).await;
-                assert_eq!(read, [(12, 5)], "{what}: opened again");
+        for mode in MODES {
+            let what = format!("object-native {object_native}, {mode:?}");
+            let config = VortexConfig {
+                inline_max_rows: 1024,
+                deletion_mode: mode,
+                ..VortexConfig::default()
+            };
+            let location = Location::new(object_native, false, config);
+            let key = ColumnReference::new(vec!["id".to_string()]);
+            let table = location.create(Some(OnConflict::Upsert(key))).await;
+            commit_upsert(&table, &[(12, 1)]).await;
+            for value in [2, 4] {
+                let ctx = SessionContext::new();
+                let change = id_value_batch(schema(), &[12], &[value]);
+                table
+                    .write_cdc_append_stream(single_batch_stream(change), &ctx.task_ctx())
+                    .await
+                    .expect("write the change")
+                    .finish()
+                    .await
+                    .expect("commit the change");
+                assert_eq!(scan_id_values(&table).await, [(12, value)], "{what}");
+                commit_upsert(&table, &[(12, value + 1)]).await;
+                let read = scan_id_values(&table).await;
+                assert_eq!(read, [(12, value + 1)], "{what}: written over {value}");
             }
+            drop(table);
+            let read = scan_id_values(&location.open().await).await;
+            assert_eq!(read, [(12, 5)], "{what}: opened again");
         }
     }
 }

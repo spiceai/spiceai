@@ -1353,8 +1353,10 @@ snapshot only together with every stamp at or below its cutoff. The runs check
 that a late or missing stamp stays safe under that rule; the
 [object-native design](../../docs/design/object-native-metastore-technical.md#commit-numbers-and-sequence-numbers)
 records why a design that read the stamp elsewhere would make it required
-again. `mem-tier-no-one-call` holds because a crash between its two calls
-leaves the applies unacknowledged, and their redelivery repairs what the first call wrote. Bounds
+again. `mem-tier-no-one-call` splits two calls. A crash inside a split seal leaves
+its applies unacknowledged, and their redelivery repairs what the first call wrote. A
+crash inside a split checkpoint loses its insert records, which nothing reads, as in
+`mem-tier-no-insert-records`. Bounds
 are three source applies, two seals, two explicit checkpoints, two bakes,
 one full-rewrite attempt and one crash/recovery, with budgets retained across
 restart. The second seal is what lets a later seal acknowledge an apply that
@@ -1511,9 +1513,9 @@ independent of these physical bookkeeping rules.
 
 Split staging and omitted insert records are checked as catalog-content
 properties in replay even when reinsert vectors or source redelivery preserve the
-logical rows. A trace that preserves rows is not a data-loss reproduction. The
-control runs retain their original required row-failure predicates; missing
-failures must be reported, never relabeled or hidden. Historical control JSONL
+logical rows. A trace that preserves rows is not a data-loss reproduction. A
+control whose required row failure is missing is reported, never relabeled or hidden;
+the `rule-not-required` runs have none. Historical control JSONL
 schedules remain useful for driving partial-publication interleavings, but their
 old FAIL labels are not a verdict of a revised model.
 

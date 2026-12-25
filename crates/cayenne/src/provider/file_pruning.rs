@@ -31,8 +31,8 @@ use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, Result, Statistics};
 use datafusion_datasource::PartitionedFile;
+use datafusion_expr::Expr;
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Expr, ident, lit};
 
 use datafusion_physical_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
