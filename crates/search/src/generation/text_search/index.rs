@@ -252,11 +252,29 @@ impl Index for FullTextDatabaseIndex {
     }
 
     fn required_columns(&self) -> Vec<String> {
-        // Return both the primary key and search fields, deduplicated.
+        // Return primary key, search fields, and any stored metadata columns
+        // present in both the Tantivy schema and the base table, deduplicated.
+        let base_schema = self.base_table.schema();
         let mut required_columns = HashSet::new();
         required_columns.extend(self.primary_key.iter().cloned());
         required_columns.extend(self.search_fields.iter().cloned());
+        let searcher = self.reader.searcher();
+        let tantivy_schema = searcher.schema();
+        for (_, entry) in tantivy_schema.fields() {
+            let name = entry.name();
+            if base_schema.index_of(name).is_ok() {
+                required_columns.insert(name.to_string());
+            }
+        }
         required_columns.into_iter().collect()
+    }
+
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        Some(self.primary_key.clone())
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        true
     }
 
     async fn compute_index(
@@ -272,6 +290,12 @@ impl Index for FullTextDatabaseIndex {
 
     async fn delete_by_keys(&self, keys: RecordBatch) -> Result<(), DataFusionError> {
         self.delete_terms_for(&keys)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.delete_all()
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
@@ -738,6 +762,52 @@ impl FullTextDatabaseIndex {
             for t in terms_to_delete {
                 index_writer.delete_term(t);
             }
+            if defer_commit {
+                // The reader is reloaded once in `on_write_complete`, after the commit.
+                return Ok(());
+            }
+
+            let commit_result = index_writer
+                .commit()
+                .context(FailedToInsertDataIntoIndexSnafu);
+            if let Err(e) = &commit_result {
+                tracing::warn!("Rolling back index writer after failed delete commit: {e}");
+                if let Err(rb_err) = index_writer.rollback() {
+                    tracing::error!("Failed to rollback index writer: {rb_err}");
+                }
+            }
+            drop(index_writer);
+            commit_result?;
+
+            reader.reload().boxed().context(InvalidIndexingSnafu {
+                context: "Deleted from full-text index, but failed to update search path to reference the latest commit. Queries may still return deleted rows until the next update.".to_string(),
+            })
+        })
+        .await
+        .map_err(|e| super::Error::InvalidIndexingError {
+            source: Box::new(e),
+            context: "The full-text index delete task failed to complete".to_string(),
+        })?
+    }
+
+    /// Deletes every document (a `DELETE` with no filter, or a `TRUNCATE`).
+    async fn delete_all(&self) -> Result<(), super::Error> {
+        // delete/commit and the reader reload are synchronous tantivy work
+        // (commit fsyncs), so run them off the async runtime thread. The deferral
+        // flag is read under the writer lock inside the task, exactly as
+        // `delete_terms_for` does.
+        let writer = Arc::clone(&self.writer);
+        let defer_commit_flag = Arc::clone(&self.defer_commit);
+        let reader = self.reader.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
+            let mut index_writer = writer.blocking_lock();
+            // A sink write window shares this one writer, so committing here would publish
+            // whatever that window has staged. Stage the clear and let the window's own
+            // `on_write_complete` commit publish it.
+            let defer_commit = defer_commit_flag.load(Ordering::Acquire);
+            index_writer
+                .delete_all_documents()
+                .context(FailedToInsertDataIntoIndexSnafu)?;
             if defer_commit {
                 // The reader is reloaded once in `on_write_complete`, after the commit.
                 return Ok(());
