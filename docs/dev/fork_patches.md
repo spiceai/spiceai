@@ -438,6 +438,9 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | `DISTINCT ON` is refused when a volatile call is in two of its keys, sort and selected values, and when its `ORDER BY` is volatile; `EXECUTE` is refused when it would copy a volatile argument (spiceai/datafusion#357) | The result has the same key twice, or one row with values of several rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::distinct_on_with_a_volatile_sort_is_refused` for the sort; **GAP** for the rest, in the fork `volatility.rs` |
 | Optimizer: a filter that reads no column stays above an aggregate without `GROUP BY` or with grouping sets, and a volatile filter stays above every aggregate (spiceai/datafusion#357) | The aggregate returns a row over no input that the filter rejects, or groups with some of their rows missing | silent (wrong data) | **GAP** — no guard here yet; in the fork, `subquery.slt` |
 | A named-argument call that skips a parameter is refused unless the function resolves names itself (spiceai/datafusion#357) | The next argument is used at the skipped position | silent (wrong data) | **GAP** — no guard here yet; in the fork, `test_missing_required_parameter` and `named_arguments.slt` |
+| `AsyncScalarUDF` forwards `coerce_types` (spiceai/datafusion#357) | An async function cannot have a user-defined signature, so a decision function called without one of its optional named arguments fails to plan | loud (query error) | `crates/runtime-decide/tests/decisions.rs::named_options_are_never_confused`; `test/spicescript/ai-sql-functions.yaml` |
+| A nested loop join reads its build batches with the declared schema (spiceai/datafusion#357) | A join without an equality fails when a source sends batches whose nullability, metadata or column names differ from its schema, as a sidecar's upstream does | loud (query error) | `test/spicescript/sidecar-search.yaml`; `test/spicescript/surface.yaml` |
+| `ResolveGroupingFunction` keeps the grouping id that the projection of a decoded Substrait plan reads (spiceai/datafusion#357) | `GROUPING()` fails to plan through a sidecar | loud (query error) | `test/spicescript/surface.yaml` |
 | Plans sent between processes carry the object version pin with each file's ETag and version, and every option of a Vortex scan; a scan whose format is not compiled in is an error (`datafusion-proto`, protobuf tags from 1000; spiceai/datafusion#357) | A decoded scan reads the current object instead of the listed one, or ignores its Vortex options; decoding a scan without its feature panics | silent (wrong data), and panic | **GAP** — no guard here yet; in the fork, `roundtrip_parquet_exec_keeps_the_object_version_pin`, `roundtrip_listing_table_keeps_the_object_version_pin` and `roundtrip_vortex_listing_scan_keeps_every_option` |
 | Sort spill compaction subtracts view data buffers, which Arrow 60 counts in `get_slice_memory_size` (spiceai/datafusion#357) | The size of a string-view batch counts shared buffers, so the compaction decision is made on a wrong size | silent (memory) | **GAP** — no guard here yet; in the fork, the spill tests in `physical-plan` |
 | Backports from `branch-56`, rows: a node with a fetch stops sort and filter pushdown (apache/datafusion#27079), a limit above a leaf is kept (#27892), a volatile expression is not equated with another (#27646), join reordering keeps every predicate (#27066), and an exact sort pushdown keeps the limit (#26736) | A `LIMIT` over sorted Parquet or a custom leaf returns wrong or too many rows, `ORDER BY y` sorts by another `random()`, a join returns extra rows, and an `ORDER BY … LIMIT` can fail plan validation | silent (wrong data / query failure) | **GAP** — no guard here yet; in the fork, `test_filter_not_collapsed_into_inner_fetch`, `limit_stays_above_leaf_that_passes_limits_but_takes_no_fetch`, `test_project_volatile_expr_does_not_equate_targets`, `preserve_join_key_null_semantics` and `exact_pushdown_preserves_global_fetch` |
@@ -462,9 +465,10 @@ path (`parquet/src/util/push_buffers.rs` and its callers), in the page decoder
 (`parquet/src/parquet_thrift.rs`,
 `parquet/src/file/metadata/thrift/mod.rs`,
 `parquet/src/file/page_index/offset_index.rs`), in
-`arrow-buffer/src/buffer/immutable.rs`, in the type-string parser
-(`arrow-schema/src/datatype_parse.rs`), in the JSON integer decoder
-(`arrow-json/src/reader/primitive_array.rs`), and in the Flight SQL client
+`arrow-buffer/src/buffer/immutable.rs`, in the JSON reader
+(`arrow-json/src/reader/primitive_array.rs`), in the type-string parser
+(`arrow-schema/src/datatype_parse.rs`), in the cast kernel
+(`arrow-cast/src/cast/mod.rs`), and in the Flight SQL client
 (`arrow-flight/src/sql/client.rs`).
 Upstream `60.2.0` has the row for `PushBuffers::push_range` (apache/arrow-rs#10564) and the one for
 the correctly rounded `Decimal` to floating-point cast (apache/arrow-rs#10509), so both are dropped.
@@ -484,8 +488,8 @@ Their tests stay: `connector.rs::a_short_range_body_is_a_parquet_error_and_not_a
 | Thrift list lengths in Parquet metadata are bounded by the bytes left in the input: `list_capacity` refuses a declared count the remaining bytes cannot encode, and caps the reservation at 1,024 elements ([spiceai/arrow-rs#32](https://github.com/spiceai/arrow-rs/pull/32)). Upstream `60.2.0` refuses a list longer than the remaining input (apache/arrow-rs#10979), but still reserves the full count and does not bound an input of unknown length | Every footer list (`schema`, `row_groups`, `key_value_metadata`, `column_orders`) and the offset index's `page_locations` decodes into a `Vec` sized from the element count in its Thrift list header. A file of a few bytes can declare `i32::MAX` elements, so the reader reserves room for all of them before reading one — during schema inference at dataset initialization, and again on every refresh of that dataset | not silent (memory exhaustion takes the runtime down) | `crates/data-connector-api/src/listing/connector.rs::an_oversized_footer_list_length_is_a_parquet_error_and_not_an_allocation` |
 | `schema_from_array_helper` refuses a footer schema nested more than 100 levels below its root ([spiceai/arrow-rs#33](https://github.com/spiceai/arrow-rs/pull/33)) | The footer's flat schema element list is rebuilt into a tree by recursing once per nesting level, with no bound. A Parquet file of a few KiB that declares a few hundred nested levels overflows the stack during schema inference at dataset initialization, and again on every refresh of that dataset | not silent (stack overflow aborts the runtime) | `crates/data-connector-api/src/listing/connector.rs::a_footer_schema_nested_past_the_depth_limit_is_a_parquet_error` |
 | `check_run_ends` validates against the REE parent's `offset+len` (upstreamed in apache/arrow-rs#11668 / #11740, present since `59.3.2`; was [spiceai/arrow-rs#35](https://github.com/spiceai/arrow-rs/pull/35); RUSTSEC-2026-0442). Carried by the 59.3.2 merge in [spiceai/arrow-rs#36](https://github.com/spiceai/arrow-rs/pull/36) | A RunEndEncoded array whose logical length past the last run end still validated; reading those rows indexed past the values child (OOB read) | silent (memory) | `crates/arrow_tools/src/schema.rs::tests::run_end_encoded_past_last_run_is_rejected` |
+| The JSON reader refuses a number with a fractional part for an integer column, and evaluates `2.0` and `2e3` exactly ([spiceai/arrow-rs#40](https://github.com/spiceai/arrow-rs/pull/40)) | The reader truncates: a column whose sampled values were whole numbers is inferred as `Int64`, and a later `2.5` reads as `2` with no error, for JSON files and the GraphQL, Azure Cosmos DB and Kafka connectors ([#17768](https://github.com/spiceai/spiceai/issues/17768)) | silent (wrong data) | `crates/dataformat-json/src/file_format.rs::tests::a_fractional_number_is_refused_for_an_integer_column` |
 | The type-string parser (`DataType::from_str`) refuses a type nested more than 64 levels deep ([spiceai/arrow-rs#34](https://github.com/spiceai/arrow-rs/pull/34)) | The parser recurses once per nesting level with no bound. `arrow_cast` and `arrow_try_cast` parse their type argument at planning time, and the SQL text check bounds only a type string written as a literal in the query. A type string that reaches the parser any other way, such as a dataset's declared column type, is parsed unbounded, and a deep one overflows the stack | not silent (stack overflow aborts the runtime) | `crates/runtime-query-engine/src/sql_depth_guard.rs::tests::arrow_type_string_past_the_parser_depth_limit_is_a_parse_error` |
-| The JSON reader refuses a fractional number for an integer column ([spiceai/arrow-rs#40](https://github.com/spiceai/arrow-rs/pull/40)) | `1.5` is read into an integer column as `1` | silent (wrong data) | **GAP** — no guard here yet; in the fork, `test_integer_column_rejects_fractional_number` and `exact_integer_accepts_only_integers` |
 
 ## datafusion-ballista
 
@@ -1039,7 +1043,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**111 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**110 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1089,14 +1093,11 @@ They are not equal in consequence; this is the order to close them in.
 6. `iceberg-rust` NaN bounds, and `INSERT` into a partitioned table (fork PR #65), two rows. A guard
    writes and filters a float column that holds NaN, and inserts into a partitioned table, as
    `test/spicescript/iceberg-write.yaml` does for one that is not partitioned.
-7. `arrow-rs` JSON fractions in an integer column (spiceai/arrow-rs#40) — a guard reads a JSON file
-   with `1.5` in a column declared as an integer and expects an error.
-
-8. `mistral.rs` ring all-reduce rotation and uneven tensor-parallel shards — a
+7. `mistral.rs` ring all-reduce rotation and uneven tensor-parallel shards — a
    re-cut that drops the rotation computes every token from two of three shards
    at world size 3, with no error. A guard needs either a 3-rank ring in a test
    or the collective run over a fake transport from this repo.
-9. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
+8. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
    `deepseek41` decode fixes, and the DSML tool-call parser — four rows. Losing the
    first renders every template with thinking on, so DeepSeek-V4.1 returns an empty
    `content`; losing the second lets GLM-5.3-Flash run past the end of its turn;
@@ -1104,7 +1105,7 @@ They are not equal in consequence; this is the order to close them in.
    fourth returns DeepSeek-V4's tool calls as markup in `content`. The fork's own
    tests guard the third and fourth, and only run there. A guard needs a GGUF-loaded model in a test here; today's
    evidence is the three models served on the 3-node DGX Spark cluster.
-10. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
+9. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
    #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
    refuses and checks that the filter stays out of the SQL and is applied above the scan.
 

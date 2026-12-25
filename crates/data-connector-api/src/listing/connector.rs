@@ -2076,10 +2076,12 @@ pub trait ListingTableConnector: DataConnector {
                 },
             })?;
 
-        let resolved_schema = with_declared_types(
+        let resolved_schema = crate::declared_types::with_declared_types(
             resolved_schema,
-            dataset.schema.as_deref(),
-            file_format.as_ref(),
+            dataset
+                .schema
+                .as_deref()
+                .filter(|_| decodes_text(file_format.as_ref())),
         );
         let expanded_schema = Arc::new(expand_views_schema(&resolved_schema));
 
@@ -2583,65 +2585,13 @@ fn listing_suffix(
     }
 }
 
-/// `inferred` with each column that the dataset declares in `columns[].type` and that inference
-/// saw no value of given its declared type, for a format whose reader decodes text values into
-/// the file schema's types (JSON and CSV). Their inference reads only a sample of records, so a
-/// field that is empty in every sampled record is inferred as `Null`: the JSON reader then
-/// rejects the first later value and the CSV reader reads it as NULL. A column that inference
-/// typed from its values keeps that type, so a dataset that loads today reads the same types.
-/// Parquet, ORC and Vortex files store their own types.
-fn with_declared_types(
-    inferred: SchemaRef,
-    declared: Option<&Schema>,
-    format: &dyn FileFormat,
-) -> SchemaRef {
-    let decodes_text = format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
+/// Whether `format` decodes text values into the file schema's types (JSON and CSV), which it
+/// infers from a sample of records. Parquet, ORC and Vortex files store their own types.
+fn decodes_text(format: &dyn FileFormat) -> bool {
+    format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
         || format.downcast_ref::<CsvFormat>().is_some()
         || format.downcast_ref::<JsonFormat>().is_some()
-        || format.downcast_ref::<SpiceJsonFormat>().is_some();
-    let Some(declared) = declared.filter(|_| decodes_text) else {
-        return inferred;
-    };
-    let fields: Vec<Field> = inferred
-        .fields()
-        .iter()
-        .map(|field| match declared.field_with_name(field.name()) {
-            Ok(declared) if inferred_from_no_values(field.data_type(), declared.data_type()) => {
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(declared.data_type().clone())
-            }
-            _ => field.as_ref().clone(),
-        })
-        .collect();
-    Arc::new(Schema::new_with_metadata(
-        fields,
-        inferred.metadata().clone(),
-    ))
-}
-
-/// Whether inference saw no value of a column it typed `inferred`, and `declared` has its shape:
-/// `inferred` is `Null`, or a list or struct made only of `Null` (an array that is empty in every
-/// sampled record infers a list of `Null`) and `declared` is a list or struct of the same names.
-fn inferred_from_no_values(inferred: &DataType, declared: &DataType) -> bool {
-    match (inferred, declared) {
-        (DataType::Null, _) => true,
-        (
-            DataType::List(inferred)
-            | DataType::LargeList(inferred)
-            | DataType::FixedSizeList(inferred, _),
-            DataType::List(declared)
-            | DataType::LargeList(declared)
-            | DataType::FixedSizeList(declared, _),
-        ) => inferred_from_no_values(inferred.data_type(), declared.data_type()),
-        (DataType::Struct(inferred), DataType::Struct(declared)) => inferred.iter().all(|field| {
-            declared.find(field.name()).is_some_and(|(_, declared)| {
-                inferred_from_no_values(field.data_type(), declared.data_type())
-            })
-        }),
-        _ => false,
-    }
+        || format.downcast_ref::<SpiceJsonFormat>().is_some()
 }
 
 fn default_jsonl_extension(
