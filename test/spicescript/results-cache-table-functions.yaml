@@ -1,0 +1,40 @@
+name: results-cache-table-functions
+duration: 2s
+description: >
+  The SQL results cache tells two calls of a table function with different
+  arguments apart: a call after `LATERAL` that uses no column of another table,
+  nested arguments that differ only in their parentheses, and a constant argument
+  of a call that uses such a column. The second call is a MISS with its own rows, and the first call
+  again is a HIT.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-table-functions
+  runtime:
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m, cache_key_type: plan }
+
+steps:
+  - start: {}
+
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM (VALUES (1)) AS a(i) CROSS JOIN LATERAL generate_series(1, 2) AS g' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/n, equals: 2 }] }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM (VALUES (1)) AS a(i) CROSS JOIN LATERAL generate_series(1, 3) AS g' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/n, equals: 3 }] }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM (VALUES (1)) AS a(i) CROSS JOIN LATERAL generate_series(1, 2) AS g' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/n, equals: 2 }] }
+
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM generate_series(1, (5 - 2) - 1)' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/n, equals: 2 }] }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM generate_series(1, 5 - (2 - 1))' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/n, equals: 4 }] }
+  - http: { method: POST, path: /v1/sql, body: 'SELECT count(*) AS n FROM generate_series(1, (5 - 2) - 1)' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/n, equals: 2 }] }
+
+  - http: { method: POST, path: /v1/sql, body: "SELECT min(g.path) AS p FROM (VALUES ('{\"a\":{\"b\":1}}')) AS d(j) CROSS JOIN LATERAL flatten_json(d.j, max_depth => 1) AS g" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/p, equals: a }] }
+  - http: { method: POST, path: /v1/sql, body: "SELECT min(g.path) AS p FROM (VALUES ('{\"a\":{\"b\":1}}')) AS d(j) CROSS JOIN LATERAL flatten_json(d.j, max_depth => 5) AS g" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/p, equals: a.b }] }
+  - http: { method: POST, path: /v1/sql, body: "SELECT min(g.path) AS p FROM (VALUES ('{\"a\":{\"b\":1}}')) AS d(j) CROSS JOIN LATERAL flatten_json(d.j, max_depth => 1) AS g" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, json: [{ pointer: '', type: array, length: 1 }, { pointer: /0/p, equals: a }] }
