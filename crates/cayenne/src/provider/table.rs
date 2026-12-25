@@ -34787,9 +34787,39 @@ impl CayenneTableProvider {
     /// deletions.
     #[doc(hidden)]
     pub async fn reclaim_retired_snapshots_now(&self) {
-        self.adopt_durable_retirements().await;
-        self.elapse_data_file_retention();
-        self.sweep_retired_files_now().await;
+        let retired = match self.catalog.retired_files(self.table_id()).await {
+            Ok(Some(keys)) if self.reclaims_retired_files() => keys,
+            _ => Vec::new(),
+        };
+        // An adoption that read the retirement record before a commit retired a
+        // file, such as the one an open starts, restarts the file's retention
+        // when it ends after that commit. Such a retention is ended again.
+        for _ in 0..5 {
+            self.adopt_durable_retirements().await;
+            self.elapse_data_file_retention();
+            self.sweep_retired_files_now().await;
+            if !self.retention_restarted(&retired).await {
+                break;
+            }
+        }
+    }
+
+    /// Test-only: whether a file of `retired` is still retired and its
+    /// retention, which the caller ended, runs again.
+    async fn retention_restarted(&self, retired: &[String]) -> bool {
+        if retired.is_empty() {
+            return false;
+        }
+        let Ok(Some(left)) = self.catalog.retired_files(self.table_id()).await else {
+            return false;
+        };
+        let reclaim_after = crate::metastore_layout::data_file_reclaim_after();
+        let timers = self.retired_file_timers.lock();
+        left.iter().filter(|key| retired.contains(key)).any(|key| {
+            timers
+                .get(key)
+                .is_none_or(|observed| observed.elapsed() < reclaim_after)
+        })
     }
 
     /// Test-only: [`Self::reclaim_retired_snapshots_now`] with the retention
