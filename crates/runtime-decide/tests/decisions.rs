@@ -698,20 +698,41 @@ async fn named_options_are_never_confused() {
             "instructions",
         ),
         ("ai_decide(questions => '{}')", "ai_decide", "input"),
+        // Neither a list nor a subquery keeps the name it is passed by.
+        (
+            "ai_classify(labels => ['a', 'b'], model => 'jev')",
+            "ai_classify",
+            "input",
+        ),
+        ("ai_classify(labels => ['a', 'b'])", "ai_classify", "input"),
+        ("ai_if(condition => (SELECT 'refund'))", "ai_if", "input"),
+        (
+            "ai_if(condition => (SELECT 'refund'), model => 'jev')",
+            "ai_if",
+            "input",
+        ),
     ] {
         let error = run_err(&ctx, &format!("SELECT {call} FROM tickets")).await;
         let expected =
             format!("Error during planning: {function}: missing required argument `{missing}`. ");
         assert!(error.starts_with(&expected), "{call}: {error}");
     }
-    assert_eq!(
-        run(
-            &ctx,
-            "SELECT ai_if(NULL, 'refund', on_error => 'null') AS refund FROM tickets WHERE id = 1",
-        )
-        .await,
-        "+--------+\n| refund |\n+--------+\n|        |\n+--------+"
-    );
+    // A NULL in the call is an input like any other.
+    for call in [
+        "ai_if(NULL, 'refund', on_error => 'null')",
+        "ai_if(NULL, condition => 'refund')",
+        "ai_if(input => NULL, condition => 'refund')",
+    ] {
+        assert_eq!(
+            run(
+                &ctx,
+                &format!("SELECT {call} AS refund FROM tickets WHERE id = 1"),
+            )
+            .await,
+            "+--------+\n| refund |\n+--------+\n|        |\n+--------+",
+            "{call}"
+        );
+    }
 }
 
 /// A refusal answers one question. Calls that share a request keep their own answers

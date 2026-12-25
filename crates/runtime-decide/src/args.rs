@@ -19,9 +19,9 @@ limitations under the License.
 //!
 //! `DataFusion` resolves `name => value` arguments to their parameter positions and
 //! passes NULL for a parameter skipped before one of them, so `ai_if(x, 'c', on_error =>
-//! 'null')` arrives as `ai_if(x, 'c', NULL, 'null')`. A named literal keeps its parameter
-//! name in `spice.parameter_name` field metadata, which tells a skipped required
-//! parameter from a given one ([`check_required_given`]). The planner rule and the
+//! 'null')` arrives as `ai_if(x, 'c', NULL, 'null')`. Field metadata marks that NULL, which
+//! tells a skipped parameter from a NULL in the call ([`check_required_given`]), and a named
+//! literal keeps its parameter name in `spice.parameter_name`. The planner rule and the
 //! function both read arguments through [`positions`], so neither has to guess.
 //!
 //! A required constant may also be any expression with one value for the whole query,
@@ -52,6 +52,7 @@ use datafusion::common::{
     Column, DataFusionError, Result, ScalarValue, plan_datafusion_err, plan_err,
 };
 use datafusion::functions_aggregate::expr_fn::array_agg;
+use datafusion::logical_expr::arguments::skipped_parameter;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprFunctionExt, LogicalPlanBuilder, ScalarFunctionArgs,
 };
@@ -805,37 +806,23 @@ pub(crate) fn typed_question(kind: Kind, constants: &[Option<String>]) -> Result
     }
 }
 
-/// Refuses a call whose named arguments skip a required parameter, which arrives as an
-/// untyped, unnamed NULL before them. An untyped NULL written there looks the same, so
-/// `ai_if(NULL, condition => 'c')` is refused too; without this, a call with no `input`
-/// would answer NULL.
-fn check_required_given(
-    kind: Kind,
-    names: &[Option<String>],
-    scalar_arguments: &[Option<&ScalarValue>],
-) -> Result<()> {
+/// Refuses a call whose named arguments skip a required parameter. `DataFusion` passes a
+/// marked NULL for it, so without this a call with no `input` would answer NULL.
+fn check_required_given(kind: Kind, arg_fields: &[arrow::datatypes::FieldRef]) -> Result<()> {
     let layout = kind.layout();
-    let Some(first_named) = names.iter().position(Option::is_some) else {
-        return Ok(());
-    };
-    let is_null =
-        |index: &usize| matches!(scalar_arguments.get(*index), Some(Some(ScalarValue::Null)));
-    let written = (0..first_named)
-        .rev()
-        .find(|index| !is_null(index))
-        .map_or(0, |index| index + 1);
-    // A skipped parameter can also sit between two named ones.
-    let skipped = (written..names.len().min(layout.required))
-        .find(|index| names[*index].is_none() && is_null(index));
-    match skipped {
-        Some(index) => plan_err!(
-            "{}: missing required argument `{}`. Usage: {}",
-            kind.name(),
-            layout.params[index],
-            kind.usage()
-        ),
-        None => Ok(()),
+    for param in &layout.params[..layout.required] {
+        let skipped = arg_fields.iter().any(|field| {
+            skipped_parameter(field).is_some_and(|name| name.eq_ignore_ascii_case(param))
+        });
+        if skipped {
+            return plan_err!(
+                "{}: missing required argument `{param}`. Usage: {}",
+                kind.name(),
+                kind.usage()
+            );
+        }
     }
+    Ok(())
 }
 
 /// Checks a call's arguments while its query is planned, so a mistake is reported
@@ -852,7 +839,7 @@ pub(crate) fn check_planning_args(
         .iter()
         .map(|field| field.metadata().get(PARAMETER_NAME_KEY).cloned())
         .collect();
-    check_required_given(kind, &names, scalar_arguments)?;
+    check_required_given(kind, arg_fields)?;
     for (index, position) in positions(kind, &names)?.into_iter().enumerate() {
         if position == 0 {
             continue;
