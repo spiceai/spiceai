@@ -60222,9 +60222,12 @@ impl CayenneTableProvider {
     /// at which it stops staging such batches itself, so the batches it staged
     /// just before still commit, and another instance's stager, which cannot
     /// see this buffer, is told to write data files. A table whose rows wait
-    /// for a whole slice refuses none: its stagers know what waits.
+    /// for a whole slice refuses them one slice after its stagers stop.
     pub(crate) fn inline_backlog_refuses_staged_rows(&self) -> bool {
-        self.inline_tail.is_none() && self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS)
+        if let Some(tail) = &self.inline_tail {
+            return tail.tables_hold_refused_slices();
+        }
+        self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS)
     }
 
     /// Count an inline append of `rows` rows whose Arrow IPC stream is

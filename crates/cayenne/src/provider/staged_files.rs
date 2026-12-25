@@ -1736,6 +1736,17 @@ impl CayenneTableProvider {
             .is_some_and(|tail| tail.tables_hold_all_slices())
     }
 
+    /// Count a batch that becomes data files because the rows that wait for a slice
+    /// leave it no room.
+    fn count_slices_held(&self) {
+        if self.inline_tail.is_some() {
+            telemetry::cayenne::track_inline_fallback(&[
+                telemetry::KeyValue::new("table", self.table_name().to_string()),
+                telemetry::KeyValue::new("reason", "slices_held"),
+            ]);
+        }
+    }
+
     /// Stage `data` as batch `id` carrying its rows, when it can
     /// ([`Self::stage_append`]): the outer error is the stream's; the inner
     /// one hands the stream back, whole, with why the batch is not staged as
@@ -1759,12 +1770,7 @@ impl CayenneTableProvider {
         // their exports were answered; as data files they are encoded here,
         // before the answer, which is the wait that lets the flush catch up.
         if self.inline_backlog_stops_staged_rows() {
-            if self.inline_tail.is_some() {
-                telemetry::cayenne::track_inline_fallback(&[
-                    telemetry::KeyValue::new("table", self.table_name().to_string()),
-                    telemetry::KeyValue::new("reason", "slices_held"),
-                ]);
-            }
+            self.count_slices_held();
             return Ok(Err(NotStagedAsRows {
                 data,
                 reason: ROWS_BUFFER_BEHIND,
@@ -2820,14 +2826,15 @@ impl CayenneTableProvider {
         );
         // The stager of another instance does not see this table's buffer:
         // the conflict makes it stage the batch again as data files.
-        ensure!(
-            !self.inline_backlog_refuses_staged_rows(),
-            StagedBatchConflictSnafu {
+        if self.inline_backlog_refuses_staged_rows() {
+            self.count_slices_held();
+            return StagedBatchConflictSnafu {
                 table,
                 rows,
                 reason: ROWS_BUFFER_BEHIND,
             }
-        );
+            .fail();
+        }
         ensure!(
             crate::stats::schema_identity(&self.table_schema()) == Some(schema),
             StagedBatchConflictSnafu {

@@ -9656,6 +9656,92 @@ async fn batches_are_staged_as_files_while_the_rows_inline_fill_two_slices() {
     );
 }
 
+/// The writer takes the rows another instance staged while it could not see the writer's
+/// until three slices wait, one more than those at which it stops staging rows itself.
+/// Then it refuses them, and the same rows staged again as data files commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
+    const SLICE: u64 = 1 << 20;
+    const ROWS: i64 = 20_000;
+    let (ctx, _tails) = slices_ctx(1 << 20);
+    let config = VortexConfig {
+        inline_flush_max_rows: 4,
+        ..waiting_config()
+    };
+    let fixture = table_of("three_slices", &ctx, config).await;
+    let (writer, name) = (&fixture.provider, fixture.name);
+    let held = || writer.inline_tail.as_ref().expect("a tail").inline_bytes();
+    let mut hold = writer.hold_inline_flush_encode().await;
+
+    let mut ids: Vec<i64> = Vec::new();
+    let (mut number, mut past_two) = (1, 0);
+    let refused = loop {
+        let first = i64::try_from(ids.len()).expect("an id");
+        let rows: Vec<i64> = (first..first + ROWS).collect();
+        let batch = rows_batch(writer, &rows, "other", number, Some(STAGED_AT)).await;
+        let committed = StagedCommit::Committed { rows: batch.rows };
+        let (stops, before) = (writer.staged_rows_bound().is_none(), held());
+        match commit_encoded(writer, &batch.encode()).await {
+            Ok(commit) => {
+                assert_eq!(commit, committed);
+                assert!(before < 3 * SLICE, "taken with {before} bytes inline");
+            }
+            Err(error) => {
+                assert!(
+                    matches!(&error, Error::StagedBatchConflict { reason, .. }
+                        if reason.contains("write buffer holds more rows")),
+                    "a conflict naming the write buffer, got: {error}"
+                );
+                assert!(before >= 3 * SLICE, "refused with {before} bytes inline");
+                break rows;
+            }
+        }
+        if number == 1 {
+            // It measures the rows, which the bytes inline are counted by.
+            hold.wait_until_encoding().await.expect("a flush is held");
+        }
+        ids.extend(rows);
+        past_two += usize::from(stops);
+        number += 1;
+        assert!(number < 100, "the writer refuses rows in the end");
+    };
+    assert!(past_two > 0, "rows staged before the stop still commit");
+    let waiting = writer.cached_inlined_row_count();
+    assert_eq!(waiting, i64::try_from(ids.len()).expect("rows"));
+
+    let again = stage_in_form(writer, &[&refused], "again", 1, StageAs::Files)
+        .await
+        .expect("stage the refused rows as data files");
+    let committed = StagedCommit::Committed { rows: again.rows };
+    assert_eq!(
+        commit_encoded(writer, &again.encode())
+            .await
+            .expect("data files commit whatever waits inline"),
+        committed
+    );
+    ids.extend(refused);
+    assert_eq!(writer.cached_inlined_row_count(), waiting);
+
+    drop(hold);
+    {
+        let _held = writer.write_lock_arc().lock_owned().await;
+        writer.checkpoint_inlined_data().await.expect("flush");
+    }
+    let batch = rows_batch(writer, &[-1], "other", number, Some(STAGED_AT)).await;
+    assert_eq!(
+        commit_encoded(writer, &batch.encode())
+            .await
+            .expect("the flush made room"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    ids.push(-1);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, writer, name).await,
+        rows_of(ids),
+        "every row reads back once, the refused ones as data files"
+    );
+}
+
 /// A flush that fails while the rows inline fill two slices, so that no write is inline,
 /// is tried again by the next write, whether it is staged or appended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

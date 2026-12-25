@@ -49,6 +49,12 @@ const MIN_SLICE_BYTES: usize = 1280 * 1024 * 1024;
 /// ([`InlineTail::tables_hold_all_slices`]).
 const ADMITTED_SLICES: usize = 2;
 
+/// How many slices of inline rows the tables of a pool hold when a writer refuses a
+/// batch that carries more ([`InlineTail::tables_hold_refused_slices`]). The instances
+/// that stage for it stop at [`ADMITTED_SLICES`] once they have read its commits, and
+/// what they staged before that still commits.
+const REFUSED_SLICES: usize = ADMITTED_SLICES + 1;
+
 /// How long rows wait for a slice to fill before the flush caps apply to them.
 const MAX_WAIT: Duration = Duration::from_secs(300);
 
@@ -314,8 +320,18 @@ impl InlineTail {
     /// Whether the inline rows of the tables that share this one's pool, those a flush
     /// is writing included, already hold the [`ADMITTED_SLICES`].
     pub(crate) fn tables_hold_all_slices(&self) -> bool {
-        let admitted = self.tails.slice_bytes.saturating_mul(ADMITTED_SLICES);
-        self.tails.sum(InlineTail::held_bytes) >= admitted as u64
+        self.tables_hold(ADMITTED_SLICES)
+    }
+
+    /// Whether they hold so many ([`REFUSED_SLICES`]) that a batch another instance
+    /// staged as rows is refused.
+    pub(crate) fn tables_hold_refused_slices(&self) -> bool {
+        self.tables_hold(REFUSED_SLICES)
+    }
+
+    fn tables_hold(&self, slices: usize) -> bool {
+        self.tails.sum(InlineTail::held_bytes)
+            >= self.tails.slice_bytes.saturating_mul(slices) as u64
     }
 
     /// Note that a batch is staged here, whatever its form.
