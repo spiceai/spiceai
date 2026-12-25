@@ -1179,6 +1179,14 @@ async fn limits_windows_and_floats_answer_with_the_right_rows() {
              ORDER BY id LIMIT 1",
             &["1,3"],
         ),
+        (
+            "#365, a reversed LAG over a window",
+            "SELECT id, lag(m, 2) OVER (ORDER BY id DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r \
+             FROM (SELECT id, max(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS m \
+               FROM few) \
+             ORDER BY id LIMIT 1",
+            &["1,4"],
+        ),
     ] {
         let rows = answer(&ctx, sql).await;
         if rows != Ok(owned(expected)) {
