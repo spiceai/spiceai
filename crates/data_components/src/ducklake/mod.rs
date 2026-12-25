@@ -181,8 +181,14 @@ fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
         }
         path
     };
-    match path.strip_prefix("~/") {
-        Some(rest) => util::home_dir::home_dir().map(|home| home.join(rest)),
+    match path
+        .strip_prefix(['~'])
+        .filter(|rest| rest.starts_with(['/', '\\']))
+    {
+        // Joining a path that starts with a separator would drop the home directory.
+        Some(rest) => {
+            util::home_dir::home_dir().map(|home| home.join(rest.trim_start_matches(['/', '\\'])))
+        }
         None => Some(PathBuf::from(path)),
     }
 }
@@ -778,6 +784,15 @@ mod tests {
                 Some(PathBuf::from(file)),
                 "{metadata}"
             );
+        }
+        let in_home = util::home_dir::home_dir().map(|home| home.join("lake/m.ducklake"));
+        assert!(in_home.is_some());
+        for metadata in [
+            "~/lake/m.ducklake",
+            "~//lake/m.ducklake",
+            "~\\lake/m.ducklake",
+        ] {
+            assert_eq!(local_metadata_file(metadata), in_home, "{metadata}");
         }
         for metadata in [
             "s3://bucket/m.ducklake",
