@@ -63412,8 +63412,9 @@ impl CayenneTableProvider {
             Ok(Some(rows)) => rows,
             // The current and protected snapshots are the ones memory names,
             // so the state keeps each of them: one it no longer keeps cannot
-            // be read, and is never read as empty.
-            Ok(None) if committed_only => {
+            // be read, and is never read as empty. A snapshot memory does not
+            // name, such as an overwrite's before its commit, has no rows yet.
+            Ok(None) if committed_only && self.names_snapshot(request.snapshot_id) => {
                 return Err(DataFusionError::External(Box::new(
                     crate::dataset_storage::QueryReadError::SnapshotNotKept {
                         dataset: self.table_metadata.table_name.clone(),
@@ -63452,6 +63453,12 @@ impl CayenneTableProvider {
             uncommitted,
             listed_at,
         }))
+    }
+
+    /// Whether `snapshot_id` is the current snapshot or a protected one.
+    fn names_snapshot(&self, snapshot_id: &str) -> bool {
+        snapshot_id == self.get_current_snapshot_id()
+            || self.protected_snapshots.load().contains_key(snapshot_id)
     }
 
     /// Whether `snapshot_id` is a snapshot this process is still building: it

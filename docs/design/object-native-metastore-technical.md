@@ -1319,10 +1319,10 @@ matters only for a production local mode, which is not planned.
   choice of inputs, sizing, and every manifest a write records take their files
   from committed state or from what the writer itself wrote
   (`scans_from_manifest`, `snapshot_files_from_state` in `provider/table.rs`). A
-  manifest that cannot be read fails the scan, as does a snapshot the state no
-  longer keeps (never written, or forgotten after T); an empty manifest is an
-  empty table. None falls back to a listing, and no manifest is rebuilt from
-  one.
+  manifest that cannot be read fails the scan, as does a current or protected
+  snapshot the state no longer keeps (never written, or forgotten after T);
+  an empty manifest is an empty table. None falls back to a listing, and no
+  manifest is rebuilt from one.
 - **The writer's record.** What this process wrote and no commit names yet is
   in the table's uncommitted-files record (`provider/uncommitted_files.rs`):
   each file the Vortex sink closes, under its snapshot or under the write's own
