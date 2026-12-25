@@ -508,10 +508,10 @@ impl UnmatchedFiles {
             let (true, false, Some(statistics)) = (*skipped, on_exact, statistics) else {
                 continue;
             };
-            let deleted_rows = statistics.column_statistics.iter().all(|column| {
-                !matches!(column.min_value, Precision::Exact(_))
-                    && !matches!(column.max_value, Precision::Exact(_))
-            });
+            let deleted_rows = statistics
+                .column_statistics
+                .iter()
+                .any(|column| matches!(column.null_count, Precision::Inexact(_)));
             match (&self.source, deleted_rows) {
                 (FooterStatistics::Recorded, _) => tally.recorded += 1,
                 (FooterStatistics::Listed { .. }, true) => tally.under_deletes += 1,
@@ -1142,7 +1142,7 @@ mod tests {
     /// row counts alone: a file written before the column was added has no
     /// statistics for it and is read, where every row is null for it, and so
     /// is a file whose null count is inexact, as a listed file's is once it has
-    /// deleted rows and its footer counted a NULL.
+    /// deleted rows.
     #[test]
     fn a_delete_reads_a_file_with_no_null_count_for_a_null_test() {
         use datafusion_common::stats::Precision;

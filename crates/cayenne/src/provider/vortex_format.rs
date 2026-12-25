@@ -118,17 +118,13 @@ pub(crate) fn statistics_under_deletes(
 /// boundary value may belong to a deleted row, so the precision must drop from
 /// `Exact` to `Inexact`. Counts (`null_count`, `distinct_count`) can only shrink
 /// after deletes, so the footer value is an upper-bound estimate and is likewise
-/// kept as `Inexact`, except a null count of zero: no delete adds a NULL, so the
-/// survivors hold exactly none. The aggregate `sum_value` cannot be bounded after removing
+/// kept as `Inexact`. The aggregate `sum_value` cannot be bounded after removing
 /// rows of unknown sign, so it is dropped to `Absent` rather than handing an
 /// aggregate a value that no longer matches the live data.
 fn adjust_column_stats_for_deletions(stats: ColumnStatistics) -> ColumnStatistics {
     ColumnStatistics {
-        // Upper-bound estimate after deletes, and exact when there is none to lose.
-        null_count: match stats.null_count {
-            Precision::Exact(0) => Precision::Exact(0),
-            null_count => null_count.to_inexact(),
-        },
+        // Upper-bound estimate after deletes.
+        null_count: stats.null_count.to_inexact(),
         // Still-valid superset bounds; precision drops because the boundary row
         // may have been deleted.
         max_value: stats.max_value.to_inexact(),
@@ -206,21 +202,6 @@ mod tests {
         assert_eq!(adjusted.byte_size, Precision::Inexact(800));
         // Sum cannot be bounded after removing rows of unknown sign.
         assert_eq!(adjusted.sum_value, Precision::Absent);
-
-        // No delete adds a NULL: a count of none stays exact, and an estimate
-        // of none stays an estimate.
-        let none_null = |null_count| ColumnStatistics {
-            null_count,
-            ..ColumnStatistics::new_unknown()
-        };
-        assert_eq!(
-            adjust_column_stats_for_deletions(none_null(Precision::Exact(0))).null_count,
-            Precision::Exact(0)
-        );
-        assert_eq!(
-            adjust_column_stats_for_deletions(none_null(Precision::Inexact(0))).null_count,
-            Precision::Inexact(0)
-        );
     }
 
     #[test]

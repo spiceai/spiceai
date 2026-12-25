@@ -47,6 +47,8 @@ pub(crate) mod vector_io;
 
 // Public API - re-exported in provider/mod.rs
 pub use sink::CayenneDeletionSink;
+#[cfg(test)]
+pub(crate) use sink::file_based::{FooterLookups, take_footer_lookups};
 pub(crate) use sink::{
     CaptureLocks, DeleteScanSource, DeleteScanTable, InlineRemoval, PreparedDeletionPublish,
     file_based::FileBasedDeletionSink,

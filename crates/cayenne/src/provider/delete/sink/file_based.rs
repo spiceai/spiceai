@@ -42,6 +42,7 @@ use crate::provider::Error;
 use crate::provider::retention::extract_retention_column_and_threshold;
 use crate::provider::table::CayenneTableProvider;
 use arc_swap::ArcSwap;
+use arrow::datatypes::Field;
 use async_trait::async_trait;
 use data_components::delete::DeletionSink;
 use datafusion::datasource::listing::ListingTable;
@@ -56,6 +57,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex as TokioMutex;
+use vortex_datafusion::VortexFormat;
 
 /// Result from file-based deletion, including metadata for post-delete cleanup.
 #[derive(Debug)]
@@ -78,25 +80,117 @@ struct DeletionCheckScanResult {
     all_matched: bool,
 }
 
-/// Whether a file's statistics for the retention column prove that retention
-/// removes every row in the file.
+/// What a file's listed statistics for the retention column say of whether
+/// retention removes every row in the file.
 ///
-/// The greatest time in the file is before the threshold, and no row has a NULL
-/// time: `max` leaves NULLs out, and retention keeps a row whose time is NULL
-/// (`col < threshold` is not true for it). A file whose NULL count is unknown or
-/// above zero is kept, and reads hide its expired rows.
-fn every_row_is_expired(
+/// Retention removes a row whose time is before the threshold and keeps a row
+/// whose time is NULL (`col < threshold` is not true for it). `max` leaves NULLs
+/// out, so the greatest time alone does not decide a file.
+#[derive(Debug, PartialEq, Eq)]
+enum WholeFileExpiry {
+    /// The greatest time is before the threshold and no row has a NULL time.
+    Expired,
+    /// The greatest time is before the threshold, and the count of rows with a
+    /// NULL time is an estimate of none. A listed count is an estimate once the
+    /// file has deleted rows, and an estimate proves nothing. The file's own
+    /// footer decides ([`footer_counts_no_null_time`]).
+    ExpiredUnlessNullTime,
+    /// Not proven: the file is kept, and reads hide its expired rows.
+    Kept,
+}
+
+fn whole_file_expiry(
     col_stats: &ColumnStatistics,
     time_is_nullable: bool,
     retention_threshold: &ScalarValue,
-) -> bool {
-    let holds_no_null_time =
-        !time_is_nullable || matches!(col_stats.null_count, Precision::Exact(0));
-    holds_no_null_time
-        && col_stats
-            .max_value
-            .get_value()
-            .is_some_and(|max_val| max_val < retention_threshold)
+) -> WholeFileExpiry {
+    let every_time_is_expired = col_stats
+        .max_value
+        .get_value()
+        .is_some_and(|max_val| max_val < retention_threshold);
+    if !every_time_is_expired {
+        return WholeFileExpiry::Kept;
+    }
+    if !time_is_nullable {
+        return WholeFileExpiry::Expired;
+    }
+    match col_stats.null_count {
+        Precision::Exact(0) => WholeFileExpiry::Expired,
+        Precision::Inexact(0) => WholeFileExpiry::ExpiredUnlessNullTime,
+        _ => WholeFileExpiry::Kept,
+    }
+}
+
+/// Whether the footer of the data file `object` counts no row with a NULL in
+/// the column `time`.
+///
+/// A footer describes the rows its file stores, whatever a delete has removed
+/// since, and a delete only removes rows. So a footer count of none holds for
+/// the rows left too, where the count a listing gives for a file with deleted
+/// rows is an estimate.
+///
+/// The footer is the one the runtime's footer cache holds, where the listing
+/// that named the file put it when it read the file's statistics. It is read
+/// from the file only when the cache no longer holds it.
+async fn footer_counts_no_null_time(
+    listing_table: &ListingTable,
+    runtime_env: &RuntimeEnv,
+    store: &Arc<dyn ObjectStore>,
+    object: &ObjectMeta,
+    time: &Field,
+) -> crate::provider::Result<bool> {
+    let format: &dyn std::any::Any = listing_table.options().format.as_ref();
+    let Some(format) = format.downcast_ref::<VortexFormat>() else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    tally_footer_lookup(runtime_env, object);
+    let footer = format.file_footer(runtime_env, store, object).await?;
+    let null_count = footer
+        .statistics()
+        .and_then(|statistics| vortex_datafusion::column_stats(statistics, time.name()))
+        .map(|(stats, dtype)| {
+            crate::stats::stats_set_to_column_stats(&stats, &dtype, Some(time.data_type()))
+                .null_count
+        });
+    Ok(null_count == Some(Precision::Exact(0)))
+}
+
+/// The footers [`footer_counts_no_null_time`] asked for in this process.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FooterLookups {
+    /// Footers the runtime's footer cache held: no file was read for them.
+    pub(crate) in_cache: u64,
+    /// Footers the cache did not hold: each cost a read of its file.
+    pub(crate) read: u64,
+}
+
+#[cfg(test)]
+static FOOTER_LOOKUPS: parking_lot::Mutex<FooterLookups> = parking_lot::Mutex::new(FooterLookups {
+    in_cache: 0,
+    read: 0,
+});
+
+/// Takes the tally of [`FooterLookups`] of this process.
+#[cfg(test)]
+pub(crate) fn take_footer_lookups() -> FooterLookups {
+    std::mem::take(&mut *FOOTER_LOOKUPS.lock())
+}
+
+#[cfg(test)]
+fn tally_footer_lookup(runtime_env: &RuntimeEnv, object: &ObjectMeta) {
+    let in_cache = runtime_env
+        .cache_manager
+        .get_file_metadata_cache()
+        .get(&object.location)
+        .is_some_and(|entry| entry.is_valid_for(object));
+    let mut tally = FOOTER_LOOKUPS.lock();
+    if in_cache {
+        tally.in_cache += 1;
+    } else {
+        tally.read += 1;
+    }
 }
 
 /// File-based deletion sink for time-based retention.
@@ -212,6 +306,7 @@ impl FileBasedDeletionSink {
         &self,
         ctx: &SessionContext,
         listing_table: &ListingTable,
+        object_store: &Arc<dyn ObjectStore>,
         retention_col: &str,
         retention_threshold: &ScalarValue,
     ) -> crate::provider::Result<DeletionCheckScanResult> {
@@ -225,7 +320,8 @@ impl FileBasedDeletionSink {
         // Find the column index for the retention column
         let schema = listing_table.schema();
         let col_idx = schema.index_of(retention_col)?;
-        let time_is_nullable = schema.field(col_idx).is_nullable();
+        let time = schema.field(col_idx);
+        let time_is_nullable = time.is_nullable();
 
         // Filter: file is eligible when every row in it is past the threshold
         let mut total_files: usize = 0;
@@ -235,12 +331,26 @@ impl FileBasedDeletionSink {
                 total_files += 1;
                 let stats = file.statistics.as_ref();
 
-                let dominated = stats
+                // No stats → don't delete (safe default)
+                let expiry = stats
                     .and_then(|s| s.column_statistics.get(col_idx))
-                    .is_some_and(|col_stats| {
-                        every_row_is_expired(col_stats, time_is_nullable, retention_threshold)
+                    .map_or(WholeFileExpiry::Kept, |col_stats| {
+                        whole_file_expiry(col_stats, time_is_nullable, retention_threshold)
                     });
-                // No stats → don't delete (safe default via is_some_and returning false)
+                let dominated = match expiry {
+                    WholeFileExpiry::Expired => true,
+                    WholeFileExpiry::ExpiredUnlessNullTime => {
+                        footer_counts_no_null_time(
+                            listing_table,
+                            ctx.runtime_env().as_ref(),
+                            object_store,
+                            &file.object_meta,
+                            time,
+                        )
+                        .await?
+                    }
+                    WholeFileExpiry::Kept => false,
+                };
 
                 if dominated {
                     let num_rows = stats.and_then(|s| s.num_rows.get_value().copied());
@@ -443,7 +553,7 @@ impl FileBasedDeletionSink {
 
         // 1. Discover and delete eligible files from the main listing table
         let main_scan = self
-            .retention_eligible_files(&ctx, &listing_table, &col_name, &threshold)
+            .retention_eligible_files(&ctx, &listing_table, &object_store, &col_name, &threshold)
             .await?;
 
         if !main_scan.files.is_empty() {
@@ -477,7 +587,13 @@ impl FileBasedDeletionSink {
             protected_snapshot_tables.iter().flatten().enumerate()
         {
             let scan_result = self
-                .retention_eligible_files(&ctx, snapshot_table, &col_name, &threshold)
+                .retention_eligible_files(
+                    &ctx,
+                    snapshot_table,
+                    &object_store,
+                    &col_name,
+                    &threshold,
+                )
                 .await?;
 
             if scan_result.files.is_empty() {
@@ -671,51 +787,44 @@ mod tests {
     #[test]
     fn a_file_that_may_hold_a_null_time_is_never_removed_whole() {
         let threshold = ScalarValue::Int64(Some(10));
+        let expiry = |max: Option<i64>, null_count: Precision<usize>, nullable: bool| {
+            whole_file_expiry(&time_stats(max, null_count), nullable, &threshold)
+        };
         // Every time in the file is before the threshold, and no row lacks one.
-        assert!(every_row_is_expired(
-            &time_stats(Some(9), Precision::Exact(0)),
-            true,
-            &threshold
-        ));
+        assert_eq!(
+            expiry(Some(9), Precision::Exact(0), true),
+            WholeFileExpiry::Expired
+        );
         // One row has no time. Retention keeps it, so the file stays.
-        assert!(!every_row_is_expired(
-            &time_stats(Some(9), Precision::Exact(1)),
-            true,
-            &threshold
-        ));
-        // An unknown or estimated count proves nothing.
-        assert!(!every_row_is_expired(
-            &time_stats(Some(9), Precision::Absent),
-            true,
-            &threshold
-        ));
-        assert!(!every_row_is_expired(
-            &time_stats(Some(9), Precision::Inexact(0)),
-            true,
-            &threshold
-        ));
+        assert_eq!(
+            expiry(Some(9), Precision::Exact(1), true),
+            WholeFileExpiry::Kept
+        );
+        // An unknown count proves nothing.
+        assert_eq!(
+            expiry(Some(9), Precision::Absent, true),
+            WholeFileExpiry::Kept
+        );
+        // An estimate of none proves nothing either: the file's footer decides.
+        assert_eq!(
+            expiry(Some(9), Precision::Inexact(0), true),
+            WholeFileExpiry::ExpiredUnlessNullTime
+        );
         // A count above none that deletes lowered: a row may still lack a time.
-        assert!(!every_row_is_expired(
-            &time_stats(Some(9), Precision::Inexact(1)),
-            true,
-            &threshold
-        ));
+        assert_eq!(
+            expiry(Some(9), Precision::Inexact(1), true),
+            WholeFileExpiry::Kept
+        );
         // A column that cannot hold NULL needs no count.
-        assert!(every_row_is_expired(
-            &time_stats(Some(9), Precision::Absent),
-            false,
-            &threshold
-        ));
-        // A row at the threshold keeps the file, and so does a file with no maximum.
-        assert!(!every_row_is_expired(
-            &time_stats(Some(10), Precision::Exact(0)),
-            true,
-            &threshold
-        ));
-        assert!(!every_row_is_expired(
-            &time_stats(None, Precision::Exact(0)),
-            true,
-            &threshold
-        ));
+        assert_eq!(
+            expiry(Some(9), Precision::Absent, false),
+            WholeFileExpiry::Expired
+        );
+        // A row at the threshold keeps the file, and so does a file with no
+        // maximum, whatever its count of rows with no time.
+        for null_count in [Precision::Exact(0), Precision::Inexact(0)] {
+            assert_eq!(expiry(Some(10), null_count, true), WholeFileExpiry::Kept);
+            assert_eq!(expiry(None, null_count, true), WholeFileExpiry::Kept);
+        }
     }
 }

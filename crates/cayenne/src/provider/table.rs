@@ -105505,11 +105505,15 @@ mod tests {
 
     /// The retention pass removes a data file whole once every time in it is
     /// before the cutoff and no row lacks a time, also after a delete removed
-    /// one of the file's rows: a count of no NULLs stays exact under deletes.
+    /// one of the file's rows. The listed count of rows with no time is then
+    /// an estimate, and the pass takes the count from the file's own footer,
+    /// which describes the rows the file stores. The listing left that footer
+    /// in the footer cache, so no file is read for it.
     /// A file with a row that has no time keeps that row, deleted rows or
     /// not: retention removes a row only for a time before the cutoff.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_retention_pass_removes_an_expired_file_that_has_deleted_rows() {
+        use crate::provider::delete::{FooterLookups, take_footer_lookups};
         use arrow::array::{Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
         use datafusion::prelude::SessionConfig;
         use datafusion_expr::{col, lit};
@@ -105543,54 +105547,81 @@ mod tests {
             )
             .expect("file")
         };
-        for store in [PrunedDeleteStore::Listed, PrunedDeleteStore::Committed] {
-            for no_time in [None, Some(5_i64)] {
-                for delete_first in [false, true] {
-                    let case = format!("{store:?} no_time={no_time:?} delete_first={delete_first}");
-                    let ctx = SessionContext::new();
-                    let name = format!(
-                        "expired_file_{}_{}_{delete_first}",
-                        store as u8,
-                        no_time.is_some()
-                    );
-                    let (provider, _catalog, _dir) =
-                        create_pruned_delete_table(&name, time, store, false, true, &ctx).await;
-                    insert_batch(&provider, file(no_time)).await;
-                    let mut stored = 8;
-                    if delete_first {
-                        let plan = provider
-                            .delete_from(&ctx.state(), vec![col("id").eq(lit(3_i64))])
-                            .await
-                            .expect("delete plan");
-                        let deleted =
-                            update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"));
-                        assert_eq!(deleted, 1, "{case}: the delete of id 3");
-                        stored -= 1;
-                    }
-
-                    let pass = SessionContext::new_with_config(with_time_retention_delete(
-                        SessionConfig::new(),
-                    ));
-                    let plan = provider
-                        .delete_from(&pass.state(), vec![col("t").lt(before_cutoff.clone())])
-                        .await
-                        .expect("retention plan");
-                    let removed =
-                        update_count(&collect(plan, pass.task_ctx()).await.expect("retained"));
-                    let shown = scan_ids(&provider).await;
-                    let left = remove_stored_rows(&provider).await;
-
-                    if let Some(no_time) = no_time {
-                        assert_eq!(shown, vec![no_time], "{case}: the rows a scan shows");
-                        assert!(left >= 1, "{case}: the row with no time is stored");
-                        assert_eq!(removed + left, stored, "{case}: removed and left");
-                    } else {
-                        assert_eq!(removed, stored, "{case}: the rows the pass removes");
-                        assert_eq!(shown, Vec::<i64>::new(), "{case}: the rows a scan shows");
-                        assert_eq!(left, 0, "{case}: the rows left stored");
-                    }
-                }
+        // Each case: the store, the id of the row with no time, whether a
+        // delete removes a row of the file first, and whether the footer cache
+        // keeps the footer the pass's listing read. Where it keeps none, the
+        // pass reads the footer from the file.
+        let cases = [PrunedDeleteStore::Listed, PrunedDeleteStore::Committed]
+            .into_iter()
+            .flat_map(|store| [None, Some(5_i64)].map(|no_time| (store, no_time)))
+            .flat_map(|(store, no_time)| {
+                [(false, true), (true, true), (true, false)].map(|(delete_first, footer_cached)| {
+                    (store, no_time, delete_first, footer_cached)
+                })
+            });
+        for (store, no_time, delete_first, footer_cached) in cases {
+            let case = format!(
+                "{store:?} no_time={no_time:?} delete_first={delete_first} \
+                 footer_cached={footer_cached}"
+            );
+            let ctx = SessionContext::new();
+            let name = format!(
+                "expired_file_{}_{}_{delete_first}_{footer_cached}",
+                store as u8,
+                no_time.is_some()
+            );
+            let (provider, _catalog, _dir) =
+                create_pruned_delete_table(&name, time, store, false, true, &ctx).await;
+            insert_batch(&provider, file(no_time)).await;
+            let mut stored = 8;
+            if delete_first {
+                let plan = provider
+                    .delete_from(&ctx.state(), vec![col("id").eq(lit(3_i64))])
+                    .await
+                    .expect("delete plan");
+                let deleted = update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"));
+                assert_eq!(deleted, 1, "{case}: the delete of id 3");
+                stored -= 1;
             }
+
+            let pass =
+                SessionContext::new_with_config(with_time_retention_delete(SessionConfig::new()));
+            let plan = provider
+                .delete_from(&pass.state(), vec![col("t").lt(before_cutoff.clone())])
+                .await
+                .expect("retention plan");
+            if !footer_cached {
+                ctx.runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache()
+                    .update_cache_limit(0);
+            }
+            take_footer_lookups();
+            let removed = update_count(&collect(plan, pass.task_ctx()).await.expect("retained"));
+            let footers = take_footer_lookups();
+            let shown = scan_ids(&provider).await;
+            let left = remove_stored_rows(&provider).await;
+
+            if let Some(no_time) = no_time {
+                assert_eq!(shown, vec![no_time], "{case}: the rows a scan shows");
+                assert!(left >= 1, "{case}: the row with no time is stored");
+                assert_eq!(removed + left, stored, "{case}: removed and left");
+            } else {
+                assert_eq!(removed, stored, "{case}: the rows the pass removes");
+                assert_eq!(shown, Vec::<i64>::new(), "{case}: the rows a scan shows");
+                assert_eq!(left, 0, "{case}: the rows left stored");
+            }
+            // Only a listed file with deleted rows and an estimate of no row
+            // without a time has its footer asked.
+            let asked = store == PrunedDeleteStore::Listed && delete_first && no_time.is_none();
+            assert_eq!(
+                footers,
+                FooterLookups {
+                    in_cache: u64::from(asked && footer_cached),
+                    read: u64::from(asked && !footer_cached),
+                },
+                "{case}: the footers the pass asked, in the cache and read"
+            );
         }
     }
 
