@@ -1302,7 +1302,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**123 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**161 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1310,15 +1310,7 @@ They are not equal in consequence; this is the order to close them in.
 
 **Wrong data or wrong text, silently.** These change what a user gets back:
 
-1. `datafusion-ballista` physical uncorrelated scalar subqueries disabled under
-   distributed stage splitting (fork PR #57, porting
-   apache/datafusion-ballista#1909) — its sibling half, the per-task file-scan
-   restriction from the same fork PR, is now guarded
-   (`crates/runtime-http/tests/cluster/ballista_partition_scoped_scan.rs`). This half
-   needs a distributed plan whose stage splitting isolates an uncorrelated
-   scalar subquery from its parent; the fork observed the failure via TPC-H, not
-   a minimal repro built here.
-2. `text-embeddings-inference` pooling and model-loading fixes — embeddings
+1. `text-embeddings-inference` pooling and model-loading fixes — embeddings
    differ from the reference implementation. `llama.cpp`'s CUDA `mul_mat_vec_q`
    tail guard (spiceai/llama.cpp#11) is the same kind of loss: a GGUF model's
    logits differ from a correct kernel's. A guard needs a CUDA runner and a
@@ -1330,7 +1322,7 @@ They are not equal in consequence; this is the order to close them in.
    split by tensor over CUDA ranks whose logits change in the last bits with graph
    reuse, which the fork's `test-llama-archs -a qwen4exp --rpc --graph-slots` over two
    CUDA RPC servers covers and a guard here would need CUDA ranks for.
-3. `datafusion` unparser patches whose loss makes a federated query answer other rows, five
+2. `datafusion` unparser patches whose loss makes a federated query answer other rows, five
    rows. A filter on one input of an outer join, or of a `FULL JOIN`, is written where it applies
    to the joined rows instead, so rows come back that the filter excludes, or unmatched rows
    disappear; the fork PR #231 guard covers only a `FULL JOIN` input that is itself a join.
@@ -1343,7 +1335,7 @@ They are not equal in consequence; this is the order to close them in.
    Each needs a case in `crates/data_components/src/federation.rs`: for the first three, SQL that
    a real engine answers differently without the patch, and for the last two, a plan that must be
    refused.
-4. `datafusion` planning and execution patches whose loss gives wrong data, five rows:
+3. `datafusion` planning and execution patches whose loss gives wrong data, five rows:
    - cached metadata and statistics dropped when a file's version or ETag changes: a file
      overwritten within the same second by one of the same size is read with the old file's
      footer and counts. A guard needs an in-memory store that changes only the ETag or version.
@@ -1358,11 +1350,11 @@ They are not equal in consequence; this is the order to close them in.
    - `Decimal256` in `avg`, Parquet bloom filters and single-column hash join keys: `avg` of
      values near 76 digits wraps or overflows, and the other two get slower. A guard needs the
      `avg` of twelve 76-digit values.
-5. `mistral.rs` ring all-reduce rotation and uneven tensor-parallel shards — a
+4. `mistral.rs` ring all-reduce rotation and uneven tensor-parallel shards — a
    re-cut that drops the rotation computes every token from two of three shards
    at world size 3, with no error. A guard needs either a 3-rank ring in a test
    or the collective run over a fake transport from this repo.
-6. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
+5. `mistral.rs` chat-template defaults, GGUF end-of-turn tokens, the
    `deepseek41` decode fixes, and the DSML tool-call parser — four rows. Losing the
    first renders every template with thinking on, so DeepSeek-V4.1 returns an empty
    `content`; losing the second lets GLM-5.3-Flash run past the end of its turn;
@@ -1370,36 +1362,91 @@ They are not equal in consequence; this is the order to close them in.
    fourth returns DeepSeek-V4's tool calls as markup in `content`. The fork's own
    tests guard the third and fourth, and only run there. A guard needs a GGUF-loaded model in a test here; today's
    evidence is the three models served on the 3-node DGX Spark cluster.
-7. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
+6. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
    #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
    refuses and checks that the filter stays out of the SQL and is applied above the scan.
-8. `arrow-rs` `Decimal` → `Float32` cast rounding from the exact digits (spiceai/arrow-rs#26) — a
+7. `arrow-rs` `Decimal` → `Float32` cast rounding from the exact digits (spiceai/arrow-rs#26) — a
    decimal read back as a 32-bit float is off in the low digits. The `Float64` cast is guarded by
    `decimal_to_float_cast_is_correctly_rounded`; `Float32` has its own code, and a guard needs the
    same test with a value that rounds twice on the way to `Float32`.
-9. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
+8. `snowflake-rs` chunked JSON responses and the order of a streamed result's batches, two rows —
    a large JSON-format result comes back truncated, or a result comes back in the wrong order.
    Neither needs a Snowflake account: `SnowflakeApiBuilder::with_client` takes a client with
    middleware, and a guard needs a middleware that returns prepared responses, one with several
    JSON chunks and one with an inline batch followed by downloaded chunks.
+9. `datafusion-table-providers` writes to a PostgreSQL source, three rows. Text, column
+    names and the table name escaped in `UPDATE` and `DELETE` (PRs #40 and #44): an apostrophe in a
+    value fails the statement, or a value shaped like SQL changes which rows it touches, so this is
+    a security loss too. A date literal in the unit of its type (PR #60): a date after 2038-01-19 or
+    before 1901-12-13 wraps, and the statement touches other rows. `InsertOp::Replace` refused
+    without an upsert target: the replace becomes a plain append; the method that sets the target is
+    compile-guarded, the refusal is not. `test/spicescript/postgres-dml.yaml` uses no quote and no
+    such date, so the first two need an `UPDATE` and a `DELETE` with each there, and the third a
+    unit test on the PostgreSQL writer with no target.
+10. `datafusion-table-providers` and `datafusion-federation` reads, five rows:
+    - a PostgreSQL `NUMERIC` with no declared scale gets a fixed one (table-providers PRs #53 and
+      #74): values that need more decimals than the first row's lose them, and a pushed-down `avg`
+      or `sum` over a `bigint` column fails on 19-digit results. A guard needs a column whose first
+      row has the fewest decimals, and an `avg` over a `bigint` column with such a result.
+    - a scan names its table with every part of its name (table-providers PR #643): it reads a table
+      of the same name in another schema, or fails. A guard needs two tables of one name in two schemas.
+    - a correlated reference in a subquery moves to the remote name with its table (federation PRs
+      #39, #81 and #95): the query fails at the source, or binds to another table of the same name.
+      A guard needs a correlated subquery over a dataset named differently from its source table;
+      `test/spicescript/unparse-projected-exists.yaml` runs them over tables with the same name.
+    - table rewrites keep output names, aliases and field metadata (federation PR #84): a computed
+      column stops resolving, or a column's alias or metadata changes. Its cases are in
+      `test/scripts/bigquery_pushdown.py`, which no workflow runs; a guard needs them on a source the
+      gate or the merge queue runs, such as PostgreSQL.
+    - PostgreSQL columns take the nullability the source declares (table-providers PR #490): a
+      `NOT NULL` column is reported as nullable. MySQL is guarded by `mysql_zero_date_test`; a guard
+      for PostgreSQL needs a schema check on a `NOT NULL` column.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
-10. `datafusion-ballista` scheduler lock hygiene (fork PR #60) and shuffle-fetch
+11. `datafusion-ballista` object-store shuffle storage (fork PRs #9, #18, #42 and #43) — this one is
+    expected to fail today, not only after a loss. The pinned revision does not carry fork PRs #40
+    and #41, so with an S3 `shuffle_location`, a stage that reads another stage's shuffle data from
+    that location is expected to fail its query. That comes from reading the code and was not run, and
+    no test here sets such a location. A stage that hash-repartitions is not affected: it writes local
+    files whatever the setting. A guard needs a cluster test with an S3 `shuffle_location` whose
+    query has a stage that reads another's output from it.
+
+    The pin also lacks fork PR #30, so a job is announced as completed before its final status is
+    saved; Spice polls for that status for up to two seconds.
+12. `datafusion-ballista` patches whose loss fails a distributed query or stops the cluster working,
+    five rows:
+    - physical uncorrelated scalar subqueries disabled under distributed stage splitting (fork PR #57,
+      upstream's now): TPC-H q11, q15 and q22 fail. A guard needs a distributed plan whose stage
+      splitting isolates an uncorrelated scalar subquery from its parent; no minimal one was built
+      here. The per-task file-scan restriction from the same fork PR is guarded by
+      `crates/runtime-http/tests/cluster/ballista_partition_scoped_scan.rs`.
+    - remote shuffle reads through Arrow Flight by default (fork PR #64): with `shuffle_format: vortex`,
+      a stage that reads another executor's output fails. A guard needs two executors with that format.
+    - the shuffle reader's batch coalescer built from the first batch (fork PR #24): a column planned as
+      `LargeUtf8` and read as `Utf8` panics the task. A guard needs a distributed query over such a CSV
+      column.
+    - an executor that sends no operating-system details is accepted: without that, no Spice executor
+      registers. Every cluster test that starts an executor sends such a registration, so one of them,
+      once seen to fail without the patch and named in the row, closes it.
+    - pending tasks counted by a background loop (fork PR #13): the metric stays at zero, or executors
+      are dropped as lost. A guard needs a check that the metric leaves zero with work queued.
+13. `datafusion-ballista` scheduler lock hygiene (fork PR #60) and shuffle-fetch
    resilience (fork PRs #36, #61–#63) — #36 is the quiet half, a `FetchFailed`
    that reaches the scheduler buried in `Shared(Arc(ArrowError(ExternalError(…))))`
    and is read as a non-retryable execution error, so the recovery that reruns
    the offending map stage never runs.
-11. `datafusion-ballista` cluster reliability, six rows across fork PRs #54, #57
+14. `datafusion-ballista` cluster reliability, six rows across fork PRs #54, #57
    and #59: a missing partition file read as an empty partition; shuffle-fetch
-   clients pooled per peer; the reconciliation sweep that revives a lost stage or
-   finishes a job whose graph already succeeded; job-graph persistence moved off
-   the event loop and awaited; task statuses re-delivered after a failed
+   clients pooled per peer, which Spice does not use today, so losing the pool changes
+   nothing until it passes an execution engine that has one; the reconciliation sweep that revives a lost stage or
+   finishes a job whose graph already succeeded; job-graph persistence moved outside
+   the graph's write lock and awaited; task statuses re-delivered after a failed
    `poll_work`; and the terminal job status persisted before the job leaves the
    active cache. Every one needs a running cluster to exhibit, and three are
    races, so each row records what the fork measured rather than what a test
    here could assert.
-12. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, Jinja
+15. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, Jinja
    loop controls in chat templates, and single-node loads plus the ring head's
    request queue in a `distributed` build — three rows. Each fails loudly (a load
    error, an HTTP 500, or a hang), never with wrong text. A guard needs a GGUF of
@@ -1433,7 +1480,7 @@ They are not equal in consequence; this is the order to close them in.
    no end if lost. The fork's `test-rpc-transport` checks the setting on both ends; a guard
    here would need a peer that stops answering with its socket open, which needs root to
    simulate.
-13. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
+16. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
 
@@ -1443,11 +1490,11 @@ They are not equal in consequence; this is the order to close them in.
     arrives. The fork's decode tests guard it there; a guard here needs a TDS
     endpoint that declares more than it sends.
 
-14. `datafusion-federation` rebuilding a local `DISTINCT ON` with its sort keys (federation PR #97) — covered by the
+17. `datafusion-federation` rebuilding a local `DISTINCT ON` with its sort keys (federation PR #97) — covered by the
    fork's test only. A guard here runs a federated `DISTINCT ON ... ORDER BY` whose sort stays local and checks
    that the query answers instead of panicking its worker.
 
-15. `datafusion-federation` empty-projection placeholder (federation PR #91), and a
+18. `datafusion-federation` empty-projection placeholder (federation PR #91), and a
    correlated subquery federated on its own (federation PR #90) — their guards ran on the
    SQLite accelerator. The `DuckDB` data connector still federates a scan that needs no
    column; a guard needs a `DuckDB` dataset that a statement only filters while another
@@ -1455,14 +1502,14 @@ They are not equal in consequence; this is the order to close them in.
    source that refuses one predicate of the query around a correlated scalar subquery,
    as `SQLite` refused TPC-H Q2's `LIKE`, so the subquery federates alone.
 
-16. `clickhouse-rs` bounds on data packets and compressed frames — losing them lets a
+19. `clickhouse-rs` bounds on data packets and compressed frames — losing them lets a
    ClickHouse server declare a temporary table name, row count, value length, offset
    or decoded size that aborts `spiced` on its allocation. A guard needs a local
    server that answers a query with a crafted data packet or compressed frame: the
    refusals show as a protocol error, and the 1 MiB reservation needs a memory
    measurement around the query. The `read_string` limit is guarded.
 
-17. `datafusion` unparser patches whose loss makes the source reject a federated query, ten rows.
+20. `datafusion` unparser patches whose loss makes the source reject a federated query, ten rows.
     The query fails with the source's own error, such as an unknown table or column:
     - a qualifier that an `UNNEST` or `LATERAL FLATTEN` alias or a struct field path binds is kept
       (#246, [#13442](https://github.com/spiceai/spiceai/issues/13442)). The schema-qualified table
@@ -1487,7 +1534,7 @@ They are not equal in consequence; this is the order to close them in.
       in the BigQuery dialect test.
 
     Each guard is a case in `crates/data_components/src/federation.rs`, beside the unparser guards there.
-18. `datafusion` planning and execution patches whose loss fails a query or stops `spiced`, seven rows:
+21. `datafusion` planning and execution patches whose loss fails a query or stops `spiced`, seven rows:
     - function arguments given by name, and an optional one left out in the middle, two rows:
       `ai_if(x, 'c', on_error => 'null')` fails to plan, or reads `'null'` as the model's name.
       `crates/runtime-decide/tests/decisions.rs::named_options_are_never_confused` checks both, but
@@ -1505,12 +1552,12 @@ They are not equal in consequence; this is the order to close them in.
       dropped.
     - a join drops a schema metadata key its inputs disagree on: without that, swapping the inputs
       fails the optimizer's schema check. A guard needs two inputs with conflicting metadata and a swap.
-19. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
+22. `vortex` one-shot result channels on the single-runtime path and for segment reads, two rows —
     a cancelled query can crash `spiced`, the hazard `crates/cayenne/tests/vortex_task_cancellation.rs`
     guards for tasks spawned on Tokio. That test reaches neither: Spice does not use the
     single runtime, so a guard for it needs the same test on that runtime, and one for segment
     reads needs reads cancelled after their first poll, under load.
-20. `snowflake-rs` async query responses and its `reqwest` 0.13, and `spark-connect-rs` trusting the
+23. `snowflake-rs` async query responses and its `reqwest` 0.13, and `spark-connect-rs` trusting the
     operating system's root certificates, three rows. Losing the first fails every long-running
     Snowflake query, and hides the message of an error that carries no `queryId` or `sqlState`; a
     guard needs the middleware of the `snowflake-rs` item above. Losing either of the others
@@ -1518,10 +1565,44 @@ They are not equal in consequence; this is the order to close them in.
     a proxy with a private one. That a Spark endpoint is dialled over TLS at all is guarded; a guard
     for the roots needs a TLS server whose authority is only in the operating system's store. For
     Snowflake a check of the resolved `reqwest` version and features would also do.
+24. `datafusion-federation` moving a query to the remote table's names, three rows. The rules that keep
+    the projections the SQL needs and push no filter below a subquery alias: a federated query with such
+    an alias fails. Columns, aliases, aggregates, limits and join keys moved to the remote name, and
+    `UNNEST` columns with them (PRs #21 and #28): a query over a dataset named differently from its
+    source table names a relation the source does not have. A guard needs a pushed-SQL check with a filter
+    above a subquery alias, and a federated script whose dataset names differ from the source's, with an
+    `UNNEST` in it.
+25. `datafusion-table-providers` connections, schemas and generated SQL, ten rows:
+    - an ADBC schema fetch leaves a query's own `WITH` at the top level (PR #71): BigQuery rejects a
+      recursive CTE. Its case in `test/scripts/bigquery_pushdown.py` runs in no workflow; a guard needs
+      a driver that uses the query-based schema fallback, today only a real BigQuery.
+    - a scan takes a filter only when it can write it as SQL (PR #637): the query fails. A guard needs a
+      unit test with a filter the dialect cannot write.
+    - names are written without quotes when the dialect has no quote character: every scan of a ScyllaDB
+      dataset fails. A guard needs an assertion on the SQL in the unit tests of `connector-scylladb`.
+    - names are escaped in `INSERT` and table lookups (PR #45): a table whose name holds a quote cannot
+      be written or found. A guard needs such a table.
+    - MySQL result columns keep the query's order (PR #632): some federated queries fail. A guard needs the
+      query that failed in [#10557](https://github.com/spiceai/spiceai/pull/10557).
+    - a MySQL column type with no Arrow form is an error (PR #29): it panics a worker instead. A guard
+      needs a table with a `GEOMETRY` column.
+    - `pg_sslrootcert` can hold the certificate text (PR #634): the connection fails. A guard needs a
+      PostgreSQL container with TLS.
+    - a PostgreSQL `name` column reads as text (PR #441): the dataset fails to load. A guard needs one such
+      column in an existing test.
+    - Redshift tables, external tables and datashares have schemas (PRs #409 and #18): the dataset or
+      catalog table fails to load. A guard needs a Redshift cluster.
+    - blocking driver calls run off the async runtime (PRs #450 and #22): while an ADBC or ODBC source
+      connects or answers, other work waits, health checks included. Asserting that is a timing test.
 
-**A known advisory only.** Nothing behaves differently; what returns is a vulnerable dependency:
+**Security.** Queries answer as before; what is lost is protection:
 
-21. `snowflake-rs` key-pair signing with `jsonwebtoken` 10 — `spiced` links `jsonwebtoken` 9 again,
+26. `datafusion-ballista` TLS and API keys between the scheduler and its executors (fork PR #3, upstream's
+    now) — cluster traffic falls back to plaintext and unauthenticated. Losing the settings fails the
+    build; losing only their use does not. The two Ballista tests in `crates/runtime-http/tests/tls/mod.rs`
+    never call the fork. A guard needs a cluster test in which a plaintext or unauthenticated executor
+    is refused.
+27. `snowflake-rs` key-pair signing with `jsonwebtoken` 10 — `spiced` links `jsonwebtoken` 9 again,
     which has GHSA-h395-gr6q-cpjc, and sign-in still works, so
     `test/spicescript/connector-errors.yaml` passes with either version. A guard needs a check that
     `Cargo.lock` holds no `jsonwebtoken` 9.
@@ -1529,12 +1610,12 @@ They are not equal in consequence; this is the order to close them in.
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-22. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+28. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-23. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+29. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on.
-24. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+30. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
@@ -1543,7 +1624,7 @@ writing a test; each says what would unblock it:
 
 **Reported late rather than wrongly.** The right answer, after an avoidable wait:
 
-25. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
+31. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
    `endpoint` is retried through the whole backoff budget before reporting, so a
    configuration error looks like a slow provider. What changes is *when* the
    error arrives, and asserting that is a timing test.
@@ -1551,18 +1632,25 @@ writing a test; each says what would unblock it:
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-26. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+32. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — plain `EXPLAIN` is guarded
    through the cluster harness, and `ANALYZE` is not issued through it by anything. Closing this needs the
    harness to submit the statement rather than build its text as a label.
 
-27. `datafusion` renaming an expression that already has an alias, and `spark-connect-rs` sending only
+33. `datafusion` renaming an expression that already has an alias, and `spark-connect-rs` sending only
     the configured user agent (fork PR #10), two rows. Losing the first shows two aliases in
     `EXPLAIN`, as in `count(Int64(1)) AS count(*) AS count`; a guard needs a check of what
     `Expr::alias` returns. Losing the second appends the library's own `os/… spark_connect_rs/…`, so
     Databricks attributes the traffic to another client string than the one Spice configured.
     `a_connection_string_user_agent_replaces_the_client_default` passes either way; a guard needs it
     to require exactly the configured value.
+34. `datafusion-federation` and `datafusion-table-providers` texts that explain a query, three rows.
+    Without the final SQL shown as `rewritten_sql`, `EXPLAIN` shows the text before a rewrite, not what
+    was sent; a guard needs an `EXPLAIN` over a dataset named differently from its source table. The
+    other two are messages of a query that fails either way: a failed cast of a remote value names the
+    column and both types (federation PR #63), which needs an assertion on the text beside the existing
+    strict-cast test in `crates/data_components/src/federation.rs`, and a PostgreSQL error shows the server's own message instead of `db error`,
+    which needs a statement PostgreSQL refuses.
 
 **Performance only.** A lost patch here costs throughput, not correctness. These are
 deliberately left to the benchmark suites (`testoperator`, the CH-benCH lab runs and
@@ -1570,7 +1658,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-28. `vortex` OnPair `LIKE` on the codes, a sample's winner
+35. `vortex` OnPair `LIKE` on the codes, a sample's winner
     compressed once and a dictionary run's search on the CPU pool; `iceberg-rust` parallel file scanning
     in `IcebergTableProvider`'s own scan (the constructor Spice calls is compile-guarded);
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
@@ -1605,6 +1693,9 @@ without becoming a flaky timing test:
     radix sort, an accumulator that stops calling it (the sort and its results are guarded); and for the
     statistics kept through a cast that only changes dictionary encoding, the distinct counts, bounds
     and byte size (the count, and when it is exact, are guarded);
+    `datafusion-ballista`'s encoded plan of a finished stage kept for later saves of its job (fork PR
+    #57) and a shuffle writer's buffered batches handed to the disk when the last write ends (fork PR
+    #76); `datafusion-table-providers`' MySQL values moved out of the row rather than copied (PR #94);
     `datafusion`'s `#[inline]` on `HashTableAllocExt::insert_accounted`, whose loss shows in
     a release `spiced`'s symbol table and as more aggregation CPU on a string `GROUP BY` of many
     groups (ClickBench q13), and its packed group values' new-group insert kept out of the lookup
@@ -1612,8 +1703,8 @@ without becoming a flaky timing test:
     (the `status by path` query of `crates/cayenne/benches/json_key_logs_queries.rs`;
     spiceai/datafusion#325).
 
-29. Eight rows whose loss a test here could see without timing anything, in a plan, an estimate or a
-    count:
+36. Thirteen rows not to leave to those suites: a test here could see the loss without timing anything,
+    in a plan, an estimate or a count:
     - `arrow-rs`, two rows: `get_byte_ranges` coalescing, without which a scan issues one request per
       column chunk, needs the requests counted in the recording store of the version-pinning tests; the
       column-index and offset-index policies applied one at a time, without which a read can skip fewer
@@ -1627,11 +1718,22 @@ without becoming a flaky timing test:
       as `k % 10`; the size estimate of a projection needs the byte size of a narrow projection with a
       string column; eager aggregation declined above a selective join and used through a renaming
       projection needs one plan of each; and a filter refused twice needs a plan that holds it once.
+    - `datafusion-federation`, one row, the costliest here: a statement whose only tables are inside a
+      subquery is federated (PR #83). Without it, each table reference is a scan of its own, and joins
+      and aggregates run in Spice; one such query sent 24 statements where one was correct. It needs a
+      unit test in `crates/data_components/src/federation.rs` that the plan is one remote node; its case
+      in `test/scripts/bigquery_pushdown.py` runs in no workflow.
+    - `datafusion-ballista`, three rows: `ORDER BY … LIMIT` of up to 1,000 merging in the stage that sorts
+      (fork PR #28) needs a distributed plan without the extra stage; the Parquet `metadata_size_hint`
+      restored on an executor (fork PR #29) needs the footer requests counted; and an executor that backs
+      off while its scheduler is down (fork PR #6) needs its polls counted.
+    - `datafusion-table-providers`, one row: `pg_connection_pool_min_idle` (PR #451) needs the idle
+      connections counted in `pg_stat_activity`.
 
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-30. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+37. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
