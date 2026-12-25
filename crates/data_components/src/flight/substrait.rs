@@ -40,6 +40,7 @@ use datafusion::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
         execution_plan::{Boundedness, EmissionType},
+        sorts::sort::SortExec,
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -1126,10 +1127,20 @@ impl SubstraitTemplate {
         Arc::clone(&self.plan)
             .transform_up(|node| {
                 if node.children().is_empty() {
-                    Ok(Transformed::yes(Arc::clone(&leaf)))
-                } else {
-                    node.reset_state().map(Transformed::yes)
+                    return Ok(Transformed::yes(Arc::clone(&leaf)));
                 }
+                // `reset_state` leaves every copy of a sort with a limit on one
+                // dynamic filter, so the bound another request's rows set would
+                // drop this one's.
+                if let Some(sort) = node.downcast_ref::<SortExec>()
+                    && sort.fetch().is_some()
+                {
+                    let own = SortExec::new(sort.expr().clone(), Arc::clone(sort.input()))
+                        .with_preserve_partitioning(sort.preserve_partitioning())
+                        .with_fetch(sort.fetch());
+                    return Ok(Transformed::yes(Arc::new(own)));
+                }
+                node.reset_state().map(Transformed::yes)
             })
             .map(|transformed| transformed.data)
     }
@@ -1422,6 +1433,123 @@ mod tests {
         Reads, SpiceProducer, conform_batch, encode_plan, from_table_scan, read_columns,
         rename_read,
     };
+
+    /// Plans bound from one template each keep the top rows of their own
+    /// upstream answer, whichever request finishes first. A sort with a limit
+    /// drops rows below the bound its dynamic filter has reached, so two plans
+    /// on one filter lose the rows of the request with the lower values.
+    #[tokio::test]
+    async fn plans_bound_from_one_template_keep_their_own_top_rows() {
+        use super::{PlanParameters, SubstraitExec, SubstraitTemplate, federated_provider};
+        use crate::flight::{
+            FlightTable,
+            tests::{Payload, TestServer, orders_schema},
+        };
+        use arrow::{array::AsArray, compute::SortOptions, datatypes::Int64Type};
+        use datafusion::{
+            common::{ScalarValue, TableReference},
+            datasource::provider_as_source,
+            logical_expr::{Expr, LogicalPlanBuilder, col, expr::Placeholder},
+            physical_expr::{LexOrdering, PhysicalSortExpr, expressions},
+            physical_plan::{ExecutionPlan, collect, displayable, sorts::sort::SortExec},
+            prelude::SessionContext,
+            sql::unparser::dialect::DefaultDialect,
+        };
+        use flight_client::{Credentials, FlightClient};
+
+        let server = TestServer::serving(Payload::OrdersOfCustomer).await;
+        let client = FlightClient::try_new(
+            Arc::from(format!("http://{}", server.addr)),
+            Credentials::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("client should connect");
+        let table = Arc::new(FlightTable::create_with_schema(
+            "spice.ai",
+            client.clone(),
+            TableReference::bare("orders"),
+            orders_schema(),
+            Arc::new(DefaultDialect {}),
+            None,
+        ));
+        let source = provider_as_source(Arc::new(federated_provider(table, Arc::from([]))));
+        let customer = Expr::Placeholder(Placeholder::new_with_field(
+            "$1".to_string(),
+            Some(Arc::new(Field::new("customer", DataType::Utf8, true))),
+        ));
+        let read = LogicalPlanBuilder::scan("orders", source, None)
+            .and_then(|scan| scan.filter(col("customer").eq(customer)))
+            .and_then(LogicalPlanBuilder::build)
+            .expect("the read should build");
+        let leaf = SubstraitExec::new(
+            client,
+            encode_plan(&read, Reads::Federated).expect("the read should encode"),
+            orders_schema(),
+            "orders".to_string(),
+        )
+        .with_parameters(
+            PlanParameters::of(read)
+                .expect("the parameters should read")
+                .expect("the read has a parameter"),
+        );
+        let amount = expressions::col("amount", &orders_schema()).expect("the column exists");
+        let descending = SortOptions {
+            descending: true,
+            nulls_first: false,
+        };
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(amount, descending)])
+            .expect("the ordering has a column");
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, Arc::new(leaf)).with_fetch(Some(2)));
+        let template = SubstraitTemplate::of(&plan).expect("a sort over one leaf is a template");
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let bind = |customer: &str| {
+            let bound = template
+                .bind(&[ScalarValue::Utf8(Some(customer.to_string()))], &state)
+                .expect("the value should bind");
+            assert_eq!(
+                displayable(bound.as_ref()).one_line().to_string(),
+                displayable(plan.as_ref()).one_line().to_string(),
+                "a bound plan is planned as its template"
+            );
+            bound
+        };
+        let amounts = async |bound: Arc<dyn ExecutionPlan>| {
+            collect(bound, ctx.task_ctx())
+                .await
+                .expect("the bound plan should run")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(1)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Both are bound before either runs, as two requests at once are.
+        let (high, low) = (bind("customer-high"), bind("customer-low"));
+        assert_eq!(amounts(high).await, vec![100, 90]);
+        assert_eq!(
+            amounts(low).await,
+            vec![5, 4],
+            "a request running after another finished"
+        );
+
+        let (high, low) = (bind("customer-high"), bind("customer-low"));
+        assert_eq!(
+            tokio::join!(amounts(high), amounts(low)),
+            (vec![100, 90], vec![5, 4]),
+            "two requests running at once"
+        );
+        server.shutdown().await;
+    }
 
     /// A read names only the columns it uses: its projection and the columns
     /// its filters reference. An embedding column the scan does not read is
