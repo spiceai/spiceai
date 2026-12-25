@@ -25,6 +25,9 @@ use crate::accelerated::refresh_task::SourceSchemaEvolution;
 use crate::accelerated::refresh_task::changes::{CdcSchemaEvolution, install_cdc_schema_evolution};
 use crate::accelerated::refresh_task::probe_acceleration_contents;
 use crate::accelerated::snapshots::{SnapshotRefreshState, reload_on_snapshot_notifications};
+use crate::accelerated::write::dual_write::{
+    cayenne_opened_before_takeover, quiesce_cayenne_maintenance,
+};
 use crate::accelerated::{
     self, AcceleratedTableBuilderError, SnapshotCreateTrigger, SnapshotCreationConfig,
 };
@@ -1147,6 +1150,8 @@ const DEFAULT_SNAPSHOT_CREATION_BATCHES: i64 = 100;
 pub struct PreparedAcceleratedTable {
     generation: PreparedGeneration<PreparedTable>,
     bootstrap: Option<Arc<BootstrapOwner>>,
+    /// Tells the table's own tasks that it is installed.
+    installed: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Bootstrap state and its exclusive storage-generation ownership.
@@ -4664,6 +4669,7 @@ impl DataFusion {
                 PreparedAcceleratedTable {
                     generation,
                     bootstrap: None,
+                    installed: None,
                 },
                 false,
             )
@@ -4766,6 +4772,7 @@ impl DataFusion {
                 })?;
         }
         let name = dataset.name.to_string();
+        let (installed, follow_installed) = tokio::sync::watch::channel(false);
         let generation = permit
             .construct(&self.io_runtime, async move {
                 let schema_guard = if let Some(rebind) = rebind {
@@ -4789,6 +4796,7 @@ impl DataFusion {
                         secrets,
                         bootstrap_status,
                         initial_partition_filters,
+                        follow_installed,
                     )
                     .await
                 {
@@ -4828,6 +4836,7 @@ impl DataFusion {
         Ok(PreparedAcceleratedTable {
             generation: generation.try_map(|result| result)?,
             bootstrap: bootstrap.owner,
+            installed: Some(installed),
         })
     }
 
@@ -4982,6 +4991,7 @@ impl DataFusion {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn build_accelerated_table(
         &self,
         dataset: &Dataset,
@@ -4990,6 +5000,7 @@ impl DataFusion {
         secrets: Arc<TokioRwLock<Secrets>>,
         mut bootstrap_status: BootstrapStatus,
         initial_partition_filters: Option<Vec<datafusion_expr::Expr>>,
+        mut installed: tokio::sync::watch::Receiver<bool>,
     ) -> Result<AcceleratedTable> {
         let AccelerationSetup {
             source_table_provider,
@@ -5685,7 +5696,13 @@ impl DataFusion {
 
         let writer_change = WriterRoleChange::Dataset(dataset.name.clone());
         let (writer_role, replica) = self
-            .configure_shared_acceleration(dataset, &mut accelerated_table_builder, &writer_change)
+            .configure_shared_acceleration(
+                dataset,
+                &accelerated_table_provider,
+                &mut accelerated_table_builder,
+                &writer_change,
+                Some(installed.clone()),
+            )
             .await?;
         if replica {
             // Never polled: the refresh that would consume it does not start.
@@ -5861,12 +5878,17 @@ impl DataFusion {
             },
         )?;
         if let Some(role) = writer_role {
-            accelerated_table.attach_task(self.io_runtime.spawn(watch_writer_role(
+            let watch = watch_writer_role(
                 role,
                 !replica,
                 writer_change,
                 self.writer_role_changes.clone(),
-            )));
+            );
+            accelerated_table.attach_task(self.io_runtime.spawn(async move {
+                if installed.wait_for(|installed| *installed).await.is_ok() {
+                    watch.await;
+                }
+            }));
         }
 
         if let Some((subscription, state)) = snapshot_subscription
@@ -6489,6 +6511,10 @@ impl DataFusion {
     }
 
     /// Creates `source`'s accelerator table through the engine registry.
+    ///
+    /// The engine takes no write from a table that opened before this instance
+    /// last became the writer of a shared acceleration. When that happens while
+    /// the table opens, the table is opened again.
     async fn create_accelerator_table_for(
         &self,
         source: &dyn AccelerationSource,
@@ -6497,17 +6523,29 @@ impl DataFusion {
         acceleration_settings: &Acceleration,
         secrets: &Arc<TokioRwLock<Secrets>>,
     ) -> std::result::Result<Arc<dyn TableProvider>, dataaccelerator::Error> {
-        self.accelerator_engine_registry
-            .create_accelerator_table(
-                source.name().clone(),
-                Arc::clone(schema),
-                constraints,
-                acceleration_settings,
-                Arc::clone(secrets),
-                Some(source),
-                Arc::clone(&self.ctx),
-            )
-            .await
+        loop {
+            let table = self
+                .accelerator_engine_registry
+                .create_accelerator_table(
+                    source.name().clone(),
+                    Arc::clone(schema),
+                    constraints,
+                    acceleration_settings,
+                    Arc::clone(secrets),
+                    Some(source),
+                    Arc::clone(&self.ctx),
+                )
+                .await?;
+            if !cayenne_opened_before_takeover(&table).await {
+                return Ok(table);
+            }
+            tracing::debug!(
+                "Opening the acceleration of '{}' again: this instance took it over while it opened",
+                source.name()
+            );
+            // Two tables' maintenance must not run on the same files at once.
+            quiesce_cayenne_maintenance(&table).await;
+        }
     }
 
     /// Rebuilds `source`'s acceleration for changed settings: clears the dataset
@@ -7160,6 +7198,9 @@ impl DataFusion {
         {
             permit.installation_failed();
             return Err(error);
+        }
+        if let Some(installed) = prepared.installed {
+            installed.send_replace(true);
         }
         // A metadata table left by a previous generation must not answer for this one
         // until the source connects and registers its own.
@@ -7938,12 +7979,20 @@ impl DataFusion {
 
     /// Select the same lease and initial-load behavior for datasets and views.
     /// A deferred `file_create` serves the committed state as a replica until
-    /// its writer can reopen it through the recreate.
+    /// its writer can reopen it through the recreate. So does a `table` that
+    /// opened before this instance last became the writer, until
+    /// [`watch_writer_role`] has it reopened.
+    ///
+    /// The table asks for no reload before it is `installed`: that would
+    /// supersede the load that is about to install it. A view's request says
+    /// itself whether its table is ([`WriterRoleChange::View`]).
     async fn configure_shared_acceleration(
         &self,
         source: &dyn AccelerationSource,
+        table: &Arc<dyn TableProvider>,
         builder: &mut AcceleratedTableBuilder,
         change: &WriterRoleChange,
+        installed: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(Option<data_accelerator_api::WriterRole>, bool)> {
         let registry = self.accelerator_engine_registry();
         let engine = match source.acceleration() {
@@ -7969,7 +8018,10 @@ impl DataFusion {
             }
             WriterRoleChange::View(..) => AcceleratedComponent::View,
         };
+        // Asked once `role` is followed, so a takeover after it reaches the watch.
+        let opened_before_takeover = cayenne_opened_before_takeover(table).await;
         let replica = !*role.writes.borrow()
+            || opened_before_takeover
             || engine.is_some_and(|engine| engine.recreate_awaits_writer(source));
         let initial_load = shared_initial_load_record(source, registry, component).await?;
         builder.shared(if replica {
@@ -7984,7 +8036,12 @@ impl DataFusion {
                 initial_load,
                 writes: role.writes.clone(),
                 reload: Arc::new(move || {
-                    let _ = reloads.send(change.clone());
+                    if installed
+                        .as_ref()
+                        .is_none_or(|installed| *installed.borrow())
+                    {
+                        let _ = reloads.send(change.clone());
+                    }
                 }),
             }
         });
@@ -8069,7 +8126,7 @@ impl DataFusion {
             table.clone(),
             Arc::new(federated),
             runtime_table::accelerated::VIEW_FEDERATED_SOURCE.to_string(),
-            accelerated_table_provider,
+            Arc::clone(&accelerated_table_provider),
             refresh,
             self.io_runtime.clone(),
         );
@@ -8101,7 +8158,13 @@ impl DataFusion {
         let instance = Arc::new(OnceLock::new());
         let change = WriterRoleChange::View(table.clone(), Arc::clone(&instance));
         let (writer_role, replica) = self
-            .configure_shared_acceleration(view, &mut builder, &change)
+            .configure_shared_acceleration(
+                view,
+                &accelerated_table_provider,
+                &mut builder,
+                &change,
+                None,
+            )
             .await?;
         let shared = writer_role.is_some();
         let mut accelerated_table =
@@ -9298,7 +9361,10 @@ pub(crate) const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 /// differ from what committed with one built from it. `built_as_writer` is the
 /// role the table was built for, and a reopen requested after the role was read
 /// counts, so a change between reading the role and starting this watch reloads
-/// it too. The task belongs to the table: while the table still serves the
+/// it too. A table built for the writer is reloaded after any change of role,
+/// also when this instance writes again by the time the change is seen: the
+/// engine takes no write from a table opened for an earlier turn as the writer.
+/// The task belongs to the table: while the table still serves the
 /// wrong role or still needs reopening, because a reload failed (its source
 /// could not be reached, say), it asks again, and a reload that replaces the
 /// table ends it. A reload also ends it when it stops the table's tasks and then
@@ -9318,12 +9384,18 @@ async fn watch_writer_role<T: Clone>(
             role.reopens.mark_unchanged();
             reopen = true;
         }
-        if *role.writes.borrow_and_update() == built_as_writer && !reopen {
+        let writes = {
+            let writes = role.writes.borrow_and_update();
+            reopen |= built_as_writer && writes.has_changed();
+            *writes
+        };
+        if writes == built_as_writer && !reopen {
             tokio::select! {
                 changed = role.writes.changed() => {
                     if changed.is_err() {
                         return;
                     }
+                    reopen |= built_as_writer;
                 }
                 changed = role.reopens.changed() => {
                     if changed.is_err() {
@@ -9439,6 +9511,36 @@ mod writer_role_watch_tests {
             next_reload(&mut watched).await,
             Some(TableReference::bare("orders")),
             "a handover asks for a reload"
+        );
+        watched.task.abort();
+    }
+
+    /// The watch sees only the last of two quick changes, and the table was
+    /// opened before the first.
+    #[tokio::test]
+    async fn a_writer_that_writes_again_at_once_still_reloads() {
+        let mut watched = watched(|_, _| {});
+        assert_eq!(next_reload(&mut watched).await, None, "nothing asked yet");
+        watched.writes.send_replace(false);
+        watched.writes.send_replace(true);
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a table opened before the handover asks for a reload"
+        );
+        watched.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_wrote_again_while_the_table_was_built_reloads() {
+        let mut watched = watched(|writes, _| {
+            writes.send_replace(false);
+            writes.send_replace(true);
+        });
+        assert_eq!(
+            next_reload(&mut watched).await,
+            Some(TableReference::bare("orders")),
+            "a change after the role was read still reloads"
         );
         watched.task.abort();
     }
