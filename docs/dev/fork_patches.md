@@ -115,13 +115,13 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `50caba91a0e9569b214f6c58b8f1a6fcfe68bce5` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
-| [datafusion-ballista](#datafusion-ballista) | `abfd308b00cde13e30e54f1644cdab7a6bc10022` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `27a4da9f8fb817c6386f395c4cec909711c7afb9` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `5b6c48874e235fbd5a1563ab571b23aea2b46e37` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion](#datafusion) | `7bff22a76fdf90c4f3a9f7029d20b10e95d4e756` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
+| [datafusion-ballista](#datafusion-ballista) | `e86f91d2af3cfcabf86e84e465b1dcdfa43c9701` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `d4582900325a5e271ea716365f7ce8a94fb60947` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `7c43ef67e68c80cefa9f107582bb1a7203827ab5` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `2461695a12d8f4599b2e0d675fcd3f088f9609f1` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
+| [iceberg-rust](#iceberg-rust) | `3831f8cb8254ee3edfcca1ddbf547ea44f7f81a5` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
 | [llama.cpp](#llamacpp) | `1d1d48874943d128ee77dc72fb9cef256822eef8` | `spiceai-v1.2.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -258,7 +258,7 @@ row here. Its behaviour is covered where the code lives, by
 ## datafusion
 
 Upstream [apache/datafusion](https://github.com/apache/datafusion), branch
-`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 34 commits on the
+`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 35 commits on the
 upstream tag `56.1.0-rc1`, with the content of the working branch in spiceai/datafusion#357. The
 audit of what happened to each patch in the move is a comment on #357.
 
@@ -449,7 +449,8 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Backport from `branch-56`: window expressions keep `FILTER`, `IGNORE NULLS` and their reversal in an encoded physical plan (apache/datafusion#27207) | A window decoded in another process, as on a cluster, ignores them and returns other values | silent (wrong data) | **GAP** — no guard here yet; in the fork, `roundtrip_window_filter` and `roundtrip_window_udf_ignore_nulls_and_reversed` |
 | Backports from `branch-56`, Parquet: a nested binary field is not decoded straight into text (apache/datafusion#27067), and a custom `PhysicalExprAdapter` runs on every file (#28048) | Bytes that are not UTF-8 become an unchecked string, and a projection the adapter should rewrite is read as it is | silent (wrong data / panic) | **GAP** — no guard here yet; in the fork, `parquet.slt` and `test_custom_adapter_rewrites_projection_without_predicate` |
 | Backports from `branch-56`, cost: a struct-valued `get_field` reads only the leaves under it (apache/datafusion#28049), and a hash join reserves a sliced list column's own values (#28231) | A Parquet scan reads the whole struct, and a join build over sliced lists reserves far more memory than it holds and can fail at the limit | silent (perf / memory) | **GAP** — no guard here yet; in the fork, `parquet_nested_schema_pruning.slt` and `concat_build_batches_sliced_list_reserves_copied_values` |
-| Optimizer: a comparison of a timestamp cast to a time zone keeps the cast on the column, unless the zone is UTC (spiceai/datafusion#361) | The cast moves to the literal without the UTC offset, so `ts AT TIME ZONE '+02:00' > …` keeps the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset` |
+| Optimizer: a comparison of a timestamp cast to a time zone keeps the cast on the column, as DataFusion 56 does too; only a cast to `UTC` or `+00:00` is removed (spiceai/datafusion#361) | The cast moves to the literal without the UTC offset, so `ts AT TIME ZONE '+02:00' > …` keeps the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset` |
+| A timestamp without a zone that is compared with, or subtracted from, a constant with one (literal or parameter) is read in UTC when no session time zone is set; with a zoned column, in the column's zone. The cast to UTC is removed from the column again, so the filter still prunes and is pushed down (spiceai/datafusion#371) | `ts = <parameter with a zone>` returns the rows of another hour | silent (wrong data) | `crates/runtime-http/tests/flight/prepared_statements.rs::test_timestamp_parameter_matrix` |
 | Parquet statistics: a file that stores a column as another type than the table keeps its bounds only if the cast keeps the order, and a null count that an old parquet-rs writer left out is 0 (spiceai/datafusion#360 and #361, apache/datafusion#27546) | `max` leaves such a file out, and `ORDER BY` over sorted files, or a `LIMIT` on it, returns the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::max_reads_a_parquet_file_that_stores_the_column_as_another_type`; **GAP** for the order and the null count, in the fork `parquet_statistics.slt` and `parquet_legacy_null_counts.slt` |
 
 ## arrow-rs
