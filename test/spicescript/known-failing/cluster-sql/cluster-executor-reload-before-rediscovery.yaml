@@ -57,11 +57,12 @@ steps:
       query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
       expect: { n: '100', ids: '100' }
   # Move the rows right after a discovery, so the next one is about 30
-  # seconds away, and give the executors a few of their 1 s refreshes.
+  # seconds away, and give the executors ten of their 1 s refreshes, so a
+  # slow runner still reloads well before the next discovery.
   - mark-metrics: before-discovery
   - wait-metric: { name: scheduler_partition_discovery_duration_ms_count, increases: true, since: before-discovery, timeout: 60s }
   - source-exec: { src: "UPDATE acct SET region = 'r1' WHERE region = 'r0'" }
-  - sleep: 4s
+  - sleep: 10s
   - stop-background:
       id: counter
       allow: ['no ready executor serves \d+ of its \d+ partitions; retry the query']
