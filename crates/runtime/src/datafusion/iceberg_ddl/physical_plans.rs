@@ -95,8 +95,7 @@ impl IcebergDdlAccelerationSource {
         app_name: String,
         name: TableReference,
         mut acceleration: RuntimeAcceleration,
-        time_column: Option<String>,
-        time_format: Option<crate::component::dataset::TimeFormat>,
+        dataset_options: &DatasetOptions,
         state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     ) -> Self {
         let app = App {
@@ -111,8 +110,11 @@ impl IcebergDdlAccelerationSource {
             app: Arc::new(app),
             name,
             acceleration,
-            time_column,
-            time_format,
+            time_column: dataset_options.time_column.clone(),
+            time_format: dataset_options
+                .time_format
+                .clone()
+                .map(crate::component::dataset::TimeFormat::from),
             state_location_check,
         }
     }
@@ -914,8 +916,7 @@ async fn create_accelerated_iceberg_table(
         catalog_name.to_string(),
         dataset_name.clone(),
         runtime_accel.clone(),
-        dataset_options.time_column.clone(),
-        dataset_options.time_format.clone().map(TimeFormat::from),
+        dataset_options,
         df.state_location_check.clone(),
     );
 
@@ -1573,8 +1574,7 @@ mod tests {
             "app".to_string(),
             TableReference::bare("t"),
             acceleration,
-            None,
-            None,
+            &DatasetOptions::default(),
             None,
         );
         assert!(
@@ -1587,26 +1587,30 @@ mod tests {
     /// `dataset.time_format` as the divisor that turns nanoseconds into that unit: a
     /// second is 1,000,000,000 nanoseconds and a millisecond is 1,000,000. Every other
     /// format, and no format, gives none. With another divisor, a retention period
-    /// compares the column with a time a thousand or a billion times off.
+    /// compares the column with a time a thousand or a billion times off. The source
+    /// is built from the statement's options as `CREATE TABLE` builds it, for each
+    /// spelling of a format the statement accepts.
     #[test]
     fn a_create_table_acceleration_takes_the_unit_of_its_unix_time_format() {
-        use crate::component::dataset::TimeFormat;
-
-        let cases: [(Option<&str>, Option<u128>); 8] = [
+        let cases: [(Option<&str>, Option<u128>); 12] = [
             (Some("unix_seconds"), Some(1_000_000_000)),
+            (Some("unixseconds"), Some(1_000_000_000)),
             (Some("unix_millis"), Some(1_000_000)),
+            (Some("unixmillis"), Some(1_000_000)),
             (Some("unix_nanos"), Some(1)),
+            (Some("unixnanos"), Some(1)),
+            (Some("UNIX_MILLIS"), Some(1_000_000)),
             (Some("timestamp"), None),
             (Some("timestamptz"), None),
-            (Some("iso8601"), None),
+            (Some("ISO8601"), None),
             (Some("date"), None),
             (None, None),
         ];
         for (format, expected) in cases {
-            let options: Vec<(String, String)> = format
-                .map(|format| ("dataset.time_format".to_string(), format.to_string()))
-                .into_iter()
-                .collect();
+            let mut options = vec![("dataset.time_column".to_string(), "event_time".to_string())];
+            options.extend(
+                format.map(|format| ("dataset.time_format".to_string(), format.to_string())),
+            );
             let dataset_options =
                 super::super::acceleration_options::parse_dataset_options(&options)
                     .expect("the dataset options of the CREATE TABLE");
@@ -1614,8 +1618,7 @@ mod tests {
                 "app".to_string(),
                 TableReference::bare("t"),
                 RuntimeAcceleration::default(),
-                Some("event_time".to_string()),
-                dataset_options.time_format.map(TimeFormat::from),
+                &dataset_options,
                 None,
             );
             assert_eq!(
