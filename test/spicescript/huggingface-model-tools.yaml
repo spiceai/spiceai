@@ -1,0 +1,88 @@
+name: huggingface-model-tools
+duration: 30s
+tags: [long]
+description: >
+  A model Spice serves itself, from a Hugging Face GGUF repository, uses
+  Spice's tools with `tools: auto`, streamed and not. Asked for a sum over a
+  dataset, Qwen3-0.6B calls the `sql` tool, Spice runs it, and the reply holds
+  the sum, which the model cannot know without the tool. The reply reports its
+  token usage, streamed and not, the token metrics count it, and
+  runtime.task_history links each model call and tool run to its request's
+  `ai_chat` task. The model runs at temperature 0 with reasoning off, at a
+  pinned revision.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-model-tools
+  runtime:
+    task_history: { captured_output: truncated }
+  datasets:
+    - from: 'file://${sources.lake.path}/orders.csv'
+      name: orders
+      description: One row per order, with its amount.
+  models:
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3
+      params: { tools: auto }
+
+steps:
+  - source-exec:
+      lake: |
+        orders.csv: |
+          id,amount
+          1,410
+          2,95
+          3,1207
+          4,33
+          5,868
+  - start: { ready-timeout: 600s }
+
+  # The amounts add up to 2613.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is the sum of the amount column in the orders table? Use the sql tool."}], "temperature": 0, "reasoning_effort": "none", "max_tokens": 512}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, matches: '\b2,?613\b' }
+        - { pointer: /choices/0/finish_reason, equals: stop }
+        - { pointer: /usage/prompt_tokens, above: 0 }
+        - { pointer: /usage/completion_tokens, above: 0 }
+
+  # The same question, streamed.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "What is the sum of the amount column in the orders table? Use the sql tool."}], "temperature": 0, "reasoning_effort": "none", "max_tokens": 512}'
+    expect:
+      status: 200
+      body-matches: '(?s)"finish_reason":"stop".*"usage":\{"prompt_tokens":[1-9].*data: \[DONE\]'
+
+  # Both replies hold the sum. A streamed one arrives a few characters at a time, so it is read
+  # whole from its task.
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'ai_chat' AND error_message IS NULL AND regexp_like(captured_output, '(^|[^0-9])2,?613([^0-9]|$)')
+    expect: { rows: [[2]] }
+    eventually: 30s
+  # Every model call and `sql` run is a child of its request's `ai_chat` task, in the same trace.
+  - query: >-
+      SELECT c.task, count(DISTINCT p.span_id) AS requests, count(c.error_message) AS errors
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE p.task = 'ai_chat' AND c.task IN ('ai_completion', 'tool_use::sql') GROUP BY 1 ORDER BY 1
+    expect:
+      rows:
+        - [ai_completion, 2, 0]
+        - ['tool_use::sql', 2, 0]
+    eventually: 30s
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: qwen3, stream: 'false' }, above: 0, timeout: 30s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: qwen3, stream: 'true' }, above: 0, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: qwen3, stream: 'false' }, above: 0, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: qwen3, stream: 'true' }, above: 0, timeout: 30s }

@@ -1,7 +1,11 @@
 ---
 name: Reclaim Runner Disk
 
-# Takes stale build output and dead workspaces off the self-hosted runners.
+# Takes stale build output, dead workspaces, and superseded CodeQL bundles
+# off the self-hosted runners. CodeQL versions are removed only from this
+# instance's `_tool/CodeQL`, only below the free-space floor, and only after
+# the newest two versions and anything touched inside the age limit are kept.
+# A later CodeQL job downloads a version that is no longer cached.
 #
 # The pool's hosts are long-lived and nothing ever removed anything from them,
 # so free space only moved one way. #12794 is where that ends: two volumes below
@@ -35,7 +39,7 @@ on:
         type: string
         default: '7'
       free_gib:
-        description: 'Leave build output alone on a host with at least this many GiB free'
+        description: 'Leave build output and superseded CodeQL bundles alone on a host with at least this many GiB free'
         type: string
         default: '100'
 
@@ -66,9 +70,11 @@ jobs:
         # is swept on a later run instead.
         slot: [1, 2, 3, 4]
     runs-on: ${{ matrix.pool }}
-    # The sweep is a bounded directory walk and some deletes. Anything past this
-    # is wedged, and a wedged job on a self-hosted pool holds a slot until
-    # GitHub's 6-hour default expires it (#12717).
+    # The sweep is a bounded directory walk and some deletes. Below the free
+    # space floor it also prints a read-only inventory, capped at eight
+    # minutes. Anything past this timeout is wedged, and a wedged job on a
+    # self-hosted pool holds a slot until GitHub's 6-hour default expires it
+    # (#12717).
     timeout-minutes: 30
     permissions:
       # Reads the repository to get the script, and nothing else.

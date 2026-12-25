@@ -84,6 +84,7 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         min_seq: _,
         max_seq: _,
         digest,
+        e_tag,
         stats,
         partition,
         // Never stored with an entry.
@@ -93,6 +94,7 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         && *rows == b.rows
         && *size == b.size
         && *digest == b.digest
+        && *e_tag == b.e_tag
         && *stats == b.stats
         && *partition == b.partition
 }
@@ -1745,6 +1747,7 @@ mod tests {
     #[test]
     fn a_replaced_snapshot_keeps_its_own_files_without_statistics() {
         let with_stats = |path: &str, seq: i64| FileEntry {
+            e_tag: Some(format!("etag-{path}")),
             stats: Some(p::RecordedStats {
                 blob: prost::bytes::Bytes::from(format!("stats-{path}")),
                 schema: 7,
@@ -1800,6 +1803,16 @@ mod tests {
             s2.values().all(|e| e.stats.is_some()),
             "the live snapshot keeps every file's statistics"
         );
+        assert_eq!(s1["b"].e_tag.as_deref(), Some("etag-b"));
+        assert_eq!(s2["b"].e_tag, s1["b"].e_tag);
+        assert!(!super::same_file(
+            &s2["b"],
+            &FileEntry {
+                e_tag: None,
+                ..with_stats("b", 2)
+            }
+        ));
+        assert_replays(&state);
         // Everything else about a is kept.
         assert_eq!(
             *s1["a"],

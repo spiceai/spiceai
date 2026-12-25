@@ -41,6 +41,9 @@ use datafusion::datasource::file_format::file_compression_type::FileCompressionT
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::file_format::{FileFormat, FileMeta};
 use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::parquet::metadata::{
+    DFParquetMetadata, ordering_from_parquet_metadata,
+};
 use datafusion::datasource::physical_plan::{
     FileScanConfig, FileSinkConfig, FileSource, ParquetFileReaderFactory, ParquetSource,
 };
@@ -48,7 +51,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
-use datafusion::parquet::basic::{LogicalType, Type as ParquetType};
+use datafusion::parquet::basic::{LogicalType, SortOrder, Type as ParquetType};
 use datafusion::parquet::errors::Result as ParquetResult;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::schema::types::ColumnDescriptor;
@@ -363,24 +366,64 @@ fn is_float_leaf(column: &ColumnDescriptor) -> bool {
     ) || column.logical_type_ref() == Some(&LogicalType::Float16)
 }
 
+/// Whether a leaf column has bounds in another order than its type. The
+/// deprecated `min` and `max`, all that a file of an old writer has, compare as
+/// signed: "é" is less than "a", and 4294967295 is -1. For booleans both orders
+/// are the same.
+fn has_bounds_in_another_order(metadata: &ParquetMetaData, index: usize) -> bool {
+    let column = metadata.file_metadata().schema_descr().column(index);
+    column.sort_order() != SortOrder::SIGNED
+        && column.physical_type() != ParquetType::BOOLEAN
+        && metadata.row_groups().iter().any(|row_group| {
+            let bounds = row_group.column(index).statistics();
+            bounds.is_some_and(|bounds| {
+                bounds.is_min_max_deprecated()
+                    && (bounds.min_bytes_opt().is_some() || bounds.max_bytes_opt().is_some())
+            })
+        })
+}
+
+/// Drop min/max on columns with [`has_bounds_in_another_order`].
+fn drop_bounds_in_another_order(
+    mut statistics: Statistics,
+    table_schema: &Schema,
+    footer: &ParquetMetaData,
+) -> Statistics {
+    let leaves = footer.file_metadata().schema_descr().columns();
+    for (index, leaf) in leaves.iter().enumerate() {
+        if has_bounds_in_another_order(footer, index)
+            && let Some(name) = leaf.path().parts().first()
+            && let Some((field, _)) = table_schema.column_with_name(name)
+            && let Some(column) = statistics.column_statistics.get_mut(field)
+        {
+            column.min_value = Precision::Absent;
+            column.max_value = Precision::Absent;
+        }
+    }
+    statistics
+}
+
 /// `metadata` without the statistics, column index and bloom filter of every
-/// float leaf in `filter_columns`, nested ones included. Row-group, page, bloom
-/// and runtime pruning all take their bounds from here, only those of the
-/// filter's columns, and keep what has none.
-fn hide_float_bounds(
+/// leaf in `filter_columns` that stores floats or has bounds in another order
+/// than its type, nested ones included. Row-group, page, bloom and runtime
+/// pruning all take their bounds from here, only those of the filter's columns,
+/// and keep what has none.
+fn hide_untrusted_bounds(
     metadata: Arc<ParquetMetaData>,
     filter_columns: &HashSet<String>,
 ) -> ParquetResult<Arc<ParquetMetaData>> {
-    let is_hidden = |column: &ColumnDescriptor| {
-        is_float_leaf(column)
-            && column
-                .path()
-                .parts()
-                .first()
-                .is_some_and(|name| filter_columns.contains(name))
-    };
     let schema = metadata.file_metadata().schema_descr_ptr();
-    if !schema.columns().iter().any(|column| is_hidden(column)) {
+    let hidden: Vec<bool> = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let name = column.path().parts().first();
+            name.is_some_and(|name| filter_columns.contains(name))
+                && (is_float_leaf(column) || has_bounds_in_another_order(&metadata, index))
+        })
+        .collect();
+    if !hidden.contains(&true) {
         return Ok(metadata);
     }
     let mut builder = Arc::unwrap_or_clone(metadata).into_builder();
@@ -392,8 +435,9 @@ fn hide_float_bounds(
             let columns = row_group
                 .take_columns()
                 .into_iter()
-                .map(|column| {
-                    if !is_hidden(column.column_descr()) {
+                .zip(&hidden)
+                .map(|(column, hidden)| {
+                    if !hidden {
                         return Ok(column);
                     }
                     column
@@ -409,7 +453,7 @@ fn hide_float_bounds(
             row_group.set_column_metadata(columns).build()
         })
         .collect::<ParquetResult<Vec<_>>>()?;
-    // A loaded column index still holds the float bounds. Without it the
+    // A loaded column index still holds the hidden bounds. Without it the
     // reader loads the index again, from the offsets that are left.
     Ok(Arc::new(
         builder
@@ -419,7 +463,7 @@ fn hide_float_bounds(
     ))
 }
 
-/// Readers that apply [`hide_float_bounds`] to every footer.
+/// Readers that apply [`hide_untrusted_bounds`] to every footer.
 #[derive(Debug)]
 struct FloatBoundsHiddenReaderFactory {
     inner: Arc<dyn ParquetFileReaderFactory>,
@@ -470,7 +514,7 @@ impl AsyncFileReader for FloatBoundsHiddenReader {
     ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
         async move {
             let metadata = self.inner.get_metadata(options).await?;
-            hide_float_bounds(metadata, &self.filter_columns)
+            hide_untrusted_bounds(metadata, &self.filter_columns)
         }
         .boxed()
     }
@@ -770,11 +814,8 @@ impl FileFormat for NanSafeParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Statistics> {
-        let inferred = self
-            .inner
-            .infer_stats(state, store, Arc::clone(&table_schema), object)
-            .await?;
-        Ok(drop_untrusted_float_bounds(inferred, table_schema.as_ref()))
+        let meta = self.infer_stats_and_ordering(state, store, table_schema, object);
+        Ok(meta.await?.statistics)
     }
 
     async fn infer_ordering(
@@ -796,15 +837,20 @@ impl FileFormat for NanSafeParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<FileMeta> {
-        let meta = self
-            .inner
-            .infer_stats_and_ordering(state, store, Arc::clone(&table_schema), object)
+        // One read for all: a second one can see another version of the file.
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let footer = DFParquetMetadata::new(store, object)
+            .with_metadata_size_hint(self.inner.metadata_size_hint())
+            .with_file_metadata_cache(Some(cache))
+            .fetch_metadata()
             .await?;
-        Ok(FileMeta::new(drop_untrusted_float_bounds(
-            meta.statistics,
-            table_schema.as_ref(),
-        ))
-        .with_ordering(meta.ordering))
+        let ordering = ordering_from_parquet_metadata(&footer, &table_schema)?;
+        let statistics = drop_untrusted_float_bounds(
+            DFParquetMetadata::statistics_from_parquet_metadata(&footer, &table_schema)?,
+            &table_schema,
+        );
+        let statistics = drop_bounds_in_another_order(statistics, &table_schema, &footer);
+        Ok(FileMeta::new(statistics).with_ordering(ordering))
     }
 
     async fn create_physical_plan(
@@ -965,7 +1011,7 @@ mod tests {
 
     /// Only leaves that store floats lose their bounds, at any depth.
     #[test]
-    fn hide_float_bounds_covers_nested_and_half_precision_leaves() {
+    fn hide_untrusted_bounds_covers_nested_and_half_precision_leaves() {
         use arrow::array::{
             ArrayRef, DictionaryArray, Float16Array, Float32Array, Float64Array, Int32Array,
             Int64Array, ListArray, RecordBatch, StructArray,
@@ -1047,7 +1093,7 @@ mod tests {
         assert_eq!(bounded(footer.metadata()).len(), 7);
         let hide = |filter_columns: &[&str]| {
             let filter_columns = filter_columns.iter().map(|name| (*name).to_string());
-            hide_float_bounds(Arc::clone(footer.metadata()), &filter_columns.collect())
+            hide_untrusted_bounds(Arc::clone(footer.metadata()), &filter_columns.collect())
                 .expect("hide bounds")
         };
         let all = hide(&["int", "double", "half", "list", "dict", "s"]);

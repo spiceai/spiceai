@@ -644,6 +644,7 @@ impl DeleteScanTable {
         catalog: &dyn MetadataCatalog,
         table_id: &str,
         manifest_paths: bool,
+        check_file_etags: bool,
     ) -> datafusion_common::Result<Self> {
         if !listing.options().table_partition_cols.is_empty() {
             return Ok(Self::listed(listing));
@@ -682,7 +683,9 @@ impl DeleteScanTable {
             })
         });
         let files = super::super::table::CayenneTableProvider::manifest_files_as_partitioned_files(
-            prefix, manifest,
+            prefix,
+            manifest,
+            check_file_etags,
         );
         Ok(Self {
             listing,
@@ -728,6 +731,11 @@ impl DeleteScanTable {
             .file_groups
             .into_iter()
             .flat_map(FileGroup::into_inner)
+            .map(|mut file| {
+                // A directory listing supplies no committed version to check.
+                file.object_meta.e_tag = None;
+                file
+            })
             .collect())
     }
 
@@ -1143,6 +1151,9 @@ impl CayenneDeletionSink {
                 &self.table_metadata.table_id,
                 self.pk_deletion_strategy.is_position_based()
                     && self.catalog.keeps_retirement_record(),
+                self.owner
+                    .as_ref()
+                    .is_some_and(|table| table.check_file_etags),
             )
             .await?
         } else {
