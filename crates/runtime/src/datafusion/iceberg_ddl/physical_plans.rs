@@ -1634,6 +1634,48 @@ mod tests {
         }
     }
 
+    /// A `CREATE TABLE` gives its acceleration the `dataset.time_column` of the
+    /// statement as it is written, whatever `dataset.time_format` says, and none when
+    /// the statement names none. A retention period compares that column.
+    #[test]
+    fn a_create_table_acceleration_takes_the_time_column_of_its_statement() {
+        let cases: [(Option<&str>, Option<&str>); 4] = [
+            (Some("Event_Time"), None),
+            (Some("Event_Time"), Some("unix_seconds")),
+            (Some("Event_Time"), Some("timestamp")),
+            (None, None),
+        ];
+        for (column, format) in cases {
+            let mut options: Vec<(String, String)> = Vec::new();
+            options.extend(
+                column.map(|column| ("dataset.time_column".to_string(), column.to_string())),
+            );
+            options.extend(
+                format.map(|format| ("dataset.time_format".to_string(), format.to_string())),
+            );
+            let dataset_options =
+                super::super::acceleration_options::parse_dataset_options(&options)
+                    .expect("the dataset options of the CREATE TABLE");
+            let source = IcebergDdlAccelerationSource::new(
+                "app".to_string(),
+                TableReference::bare("t"),
+                RuntimeAcceleration::default(),
+                &dataset_options,
+                None,
+            );
+            assert_eq!(
+                source.time_column(),
+                column,
+                "dataset.time_column: {column:?}, dataset.time_format: {format:?}"
+            );
+            assert_eq!(
+                source.clone_arc().time_column(),
+                column,
+                "dataset.time_column: {column:?}, dataset.time_format: {format:?}, on a clone of the source"
+            );
+        }
+    }
+
     /// The partitions of an existing table are found from its rows, recorded as
     /// the write path records them.
     #[tokio::test]
