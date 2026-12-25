@@ -5449,7 +5449,7 @@ mod tests {
         struct CountedBuild {
             encoded_len: usize,
             builds: Arc<AtomicUsize>,
-            open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            open: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
         }
 
         impl cdc::ChangeRows for CountedBuild {
@@ -5471,9 +5471,9 @@ mod tests {
             fn build(self: Box<Self>) -> Result<cdc::ChangeBatch, cdc::ChangeBatchError> {
                 if self.builds.fetch_add(1, AtomicOrdering::SeqCst) > 0 {
                     let (open, opened) = &*self.open;
-                    let mut open = open.lock().expect("build gate lock");
+                    let mut open = open.lock();
                     while !*open {
-                        open = opened.wait(open).expect("build gate lock");
+                        opened.wait(&mut open);
                     }
                 }
                 Box::new(OneRow {
@@ -5485,14 +5485,12 @@ mod tests {
 
         /// Opens the build gate when dropped, so a failed assertion cannot leave a
         /// build blocked and the runtime waiting on it.
-        struct OpenOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        struct OpenOnDrop(Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>);
 
         impl Drop for OpenOnDrop {
             fn drop(&mut self) {
                 let (open, opened) = &*self.0;
-                *open
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                *open.lock() = true;
                 opened.notify_all();
             }
         }
@@ -5501,7 +5499,7 @@ mod tests {
         const QUEUED: usize = 10;
 
         let builds = Arc::new(AtomicUsize::new(0));
-        let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let open = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
         let input = |encoded_len: usize| {
             cdc::ChangeEnvelope::new_from_rows(
                 Box::new(cdc::NoOpCommitter),
@@ -5583,6 +5581,7 @@ mod tests {
         );
         drop(gate);
         wait_for_pulled(&pulled, 4, "the stream reads past the first burst").await;
+        // That the stream reads no further can only be shown by giving it time to.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             (
@@ -8566,6 +8565,62 @@ mod tests {
         // The carried envelope alone is under the byte budget, so the second call
         // polls the stream again and observes it is exhausted.
         assert!(ended2);
+    }
+
+    /// The consume loop caps a group at the room its buffer budget has left.
+    #[test]
+    fn a_build_group_stays_within_a_smaller_byte_cap() {
+        let mut stream = caught(Box::pin(futures::stream::iter(vec![
+            Ok(deferred_envelope_of(100)),
+            Ok(deferred_envelope_of(100)),
+            Ok(deferred_envelope_of(100)),
+        ])));
+        let (group, ended, overflow) = take_ready_group(
+            Ok(deferred_envelope_of(100)),
+            &mut stream,
+            PREBUILD_GROUP_MAX_ENVELOPES,
+            250,
+        );
+        assert_eq!(group.len(), 2, "two 100-byte envelopes fit a 250-byte cap");
+        assert_eq!(
+            overflow
+                .expect("the third envelope is carried")
+                .expect("an envelope, not a panic")
+                .encoded_len(),
+            100
+        );
+        assert!(!ended);
+
+        // A first envelope over the cap is still taken, alone; so is any first
+        // envelope under a cap of zero.
+        for (first, cap) in [(300, 250), (100, 0)] {
+            let mut stream = caught(Box::pin(futures::stream::iter(vec![Ok(
+                deferred_envelope_of(8),
+            )])));
+            let (group, ended, overflow) = take_ready_group(
+                Ok(deferred_envelope_of(first)),
+                &mut stream,
+                PREBUILD_GROUP_MAX_ENVELOPES,
+                cap,
+            );
+            assert_eq!(group.len(), 1, "first {first}, cap {cap}");
+            assert!(overflow.is_none(), "first {first}, cap {cap}");
+            assert!(!ended, "first {first}, cap {cap}");
+        }
+
+        // A cap above the build group's own bound does not raise it.
+        let near = 7 * 1024 * 1024;
+        let mut stream = caught(Box::pin(futures::stream::iter(vec![Ok(
+            deferred_envelope_of(near),
+        )])));
+        let (group, _, overflow) = take_ready_group(
+            Ok(deferred_envelope_of(near)),
+            &mut stream,
+            PREBUILD_GROUP_MAX_ENVELOPES,
+            usize::MAX,
+        );
+        assert_eq!(group.len(), 1);
+        assert!(overflow.is_some());
     }
 
     #[test]

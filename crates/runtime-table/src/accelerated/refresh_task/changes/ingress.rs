@@ -256,8 +256,9 @@ impl RefreshTask {
         let mut carried: Option<SourceItem> = None;
         // The buffer charge taken for the envelopes in `built`: each takes its
         // share into `held_charge` when it becomes `held`, and keeps it until it
-        // is admitted or consumed some other way. What remains once `built` is
-        // empty is released.
+        // is admitted or consumed some other way. What remains when `built`
+        // empties (the shares of envelopes a snapshot consumed) is released when
+        // the loop next reads past it, or when an envelope cannot draw its share.
         let mut built_charge = BufferCharge::default();
         let mut held_charge: Option<BufferCharge> = None;
         let mut source_ended = false;
@@ -447,8 +448,10 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
-                        held_charge = None;
-                        if !self.consume_rebuild(&mut context, envelope, &ingress).await {
+                        if !self
+                            .consume_rebuild(&mut context, envelope, held_charge.take(), &ingress)
+                            .await
+                        {
                             break;
                         }
                         continue;
@@ -877,6 +880,7 @@ impl RefreshTask {
         &self,
         context: &mut ApplyContext<'_>,
         envelope: cdc::ChangeEnvelope,
+        prepaid: Option<BufferCharge>,
         ingress: &Arc<CdcIngress>,
     ) -> bool {
         if !self.prepare_rebuild(context).await {
@@ -930,7 +934,12 @@ impl RefreshTask {
         };
         let sink = self.change_sink().await;
         let rows = cdc::LazyChangeBatch::ready(batch);
-        let charge = match ingress.reserve_buffer(rows.encoded_len()).await {
+        // An envelope built ahead brings the charge it was built under.
+        let reserved = match prepaid {
+            Some(charge) => Ok(charge),
+            None => ingress.reserve_buffer(rows.encoded_len()).await,
+        };
+        let charge = match reserved {
             Ok(charge) => charge,
             Err(error) => {
                 self.source_error(context, &error).await;

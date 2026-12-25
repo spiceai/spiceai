@@ -2834,7 +2834,10 @@ mod test {
                 ..cayenne_test_accel("cayenne", true)
             };
             let ds = cayenne_test_dataset_from(from, "ds", accel);
-            cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
+            cayenne_workload(
+                Some(&cayenne_test_app(vec![ds], vec![])),
+                &engine_config(&HashMap::new()),
+            )
         };
 
         for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
