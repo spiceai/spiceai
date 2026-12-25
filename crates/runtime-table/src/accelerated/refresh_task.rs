@@ -1661,21 +1661,8 @@ impl RefreshTask {
             } else if let Some(period) = refresh.period {
                 // The window's start says nothing about the partition its oldest
                 // rows are in. A row already stored at or before the start does.
-                // The load itself needs no stored row: when they cannot be read,
-                // the time column alone bounds it, which reads more of the source
-                // and never fewer rows.
                 let start = get_timestamp(SystemTime::now() - period);
-                let partition = self
-                    .partition_mark(&refresh, start)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::debug!(
-                            "The refresh of {} {} reads its source without a bound on its partition column, because its stored rows could not be read: {e}",
-                            self.component_type(),
-                            self.dataset_name,
-                        );
-                        PartitionMark::Unbounded
-                    });
+                let partition = self.partition_mark_or_unbounded(&refresh, start).await;
                 filters.push(window_filter(converter, start, partition, &refresh));
             }
         }
@@ -1982,10 +1969,7 @@ impl RefreshTask {
                 let mark = match timestamp {
                     Some(time) => Some(AppendMark {
                         time,
-                        partition: self
-                            .partition_mark(refresh, time)
-                            .await
-                            .map_err(RetryError::permanent)?,
+                        partition: self.partition_mark_or_unbounded(refresh, time).await,
                     }),
                     None => None,
                 };
@@ -3289,6 +3273,24 @@ impl RefreshTask {
             .map_err(find_datafusion_root)
             .context(super::UnableToScanTableProviderSnafu)?;
         Ok(first_row.iter().any(|batch| batch.num_rows() > 0))
+    }
+
+    /// [`Self::partition_mark`], or no bound when the stored rows cannot be read:
+    /// one of them holds a time that cannot be compared with `mark`, for one.
+    ///
+    /// The load itself needs no stored row. Without a bound the time column alone
+    /// bounds it, which reads more of the source and never fewer rows.
+    async fn partition_mark_or_unbounded(&self, refresh: &Refresh, mark: i128) -> PartitionMark {
+        self.partition_mark(refresh, mark)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::debug!(
+                    "The refresh of {} {} reads its source without a bound on its partition column, because its stored rows could not be read: {e}",
+                    self.component_type(),
+                    self.dataset_name,
+                );
+                PartitionMark::Unbounded
+            })
     }
 
     /// What the stored rows say about `time_partition_column` at `mark`: the partition
