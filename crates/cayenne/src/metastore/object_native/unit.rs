@@ -3438,9 +3438,16 @@ mod tests {
             let writer_units = units(&store, "w", groups.clone());
             let standby_units = units(&store, "r", groups);
             let writer_a = open(&store, &writer_units, "w", "a", true).await;
-            let _writer_b = open(&store, &writer_units, "w", "b", true).await;
+            let writer_b = open(&store, &writer_units, "w", "b", true).await;
             let a = open(&store, &standby_units, "r", "a", false).await;
             let b = open(&store, &standby_units, "r", "b", false).await;
+            // Committed after the standby opened, so a read has to follow it.
+            for (writer, value) in [(&writer_a, 1), (&writer_b, 2)] {
+                writer
+                    .set_sidecar_value("k", Some(vec![value]))
+                    .await
+                    .expect("commit to a member");
+            }
             writer_a
                 .unit
                 .as_ref()
@@ -3458,11 +3465,18 @@ mod tests {
             let mut held = None;
             for _ in 0..2 {
                 let write = faults.wait_held(held).await;
-                for (name, member) in [("a", &a), ("b", &b)] {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), member.read())
-                        .await
-                        .unwrap_or_else(|_| panic!("a read of {name} waited for write {write}"))
-                        .expect("read a member");
+                for (name, member, value) in [("a", &a, 1), ("b", &b, 2)] {
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        member.sidecar_value("k"),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("a read of {name} waited for write {write}"));
+                    assert_eq!(
+                        read.expect("read a member"),
+                        Some(vec![value]),
+                        "a read of {name}"
+                    );
                 }
                 assert!(!taking.is_finished(), "precondition: the takeover waits");
                 faults.deliver(write).await.expect("apply the head write");

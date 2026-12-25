@@ -4790,12 +4790,17 @@ mod tests {
         );
     }
 
-    /// The value a read of `replica` returns, which must not take long.
+    /// The value a read of `replica` returns after following the head, which
+    /// must not take long. [`Domain::read`] would answer from the state last
+    /// published, without the wait a takeover could cause.
     async fn read_promptly(replica: &Domain, when: &str) -> Option<Vec<u8>> {
-        let read = tokio::time::timeout(std::time::Duration::from_secs(5), replica.read())
-            .await
-            .unwrap_or_else(|_| panic!("a read waited {when}"));
-        value(&read.expect("read the replica"))
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            replica.sidecar_value(KEY),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a read waited {when}"))
+        .expect("read the replica")
     }
 
     /// A takeover whose head write the store does not answer keeps no read of

@@ -519,8 +519,10 @@ source follows three rules:
 
 A replica keeps answering while it takes a dataset over: it opens the log as
 its writer beside the state it serves, and installs that writer in a second
-step. A takeover that waits for the store, or fails, therefore holds up no
-query that the store can answer. If the replica has meanwhile followed a later
+step. An attempt that waits for the store to open the log, or fails to, therefore
+holds up no query that the store can answer. Only once the writer is installed
+may queries wait, while it applies transactions across datasets that were decided
+before it took over. If the replica has meanwhile followed a later
 writer, the writer it opened is older than what it has served, so it discards
 that writer and stays a replica. Model: `standby-reads-install`, and its control
 `standby-reads-install-unchecked` (installing it anyway, so the instance's

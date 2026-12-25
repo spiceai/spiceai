@@ -510,7 +510,12 @@ impl Model for Protocol {
                 let Role::Acquired(generation) = s.instances[i].role else {
                     return None;
                 };
-                if !running(i) || !self.gate_open(s, i) || s.head.generation >= generation {
+                // A head write sent while the gate was open may land after it
+                // closed. The other graphs leave that out to stay tractable.
+                if !running(i)
+                    || !(self.gate_open(s, i) || self.has("install"))
+                    || s.head.generation >= generation
+                {
                     return None;
                 }
                 n.head.generation = generation;
