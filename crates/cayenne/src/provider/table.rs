@@ -103555,6 +103555,78 @@ mod tests {
                     "{case}: the predicate matched some of the {} rows and not others",
                     before.len()
                 );
+                // The hidden rows were asked as well, and those the predicate
+                // matched are no longer stored.
+                let hidden_left = usize::try_from(remove_stored_rows(&provider).await)
+                    .expect("count")
+                    - after.len();
+                assert!(
+                    0 < hidden_left && hidden_left < hidden.len(),
+                    "{case}: {hidden_left} of the {} hidden rows are left stored",
+                    hidden.len()
+                );
+            }
+        }
+    }
+
+    /// A `DELETE` statement with no filter on a table with a retention period
+    /// removes every stored row and counts the rows a scan showed. A table
+    /// without a primary key refuses a delete with no filter, and then the
+    /// statement removes no row: the rows a scan hides stay stored too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_delete_with_no_filter_removes_every_row_or_none() {
+        use datafusion::prelude::SessionConfig;
+        use util::session_state::with_statement_delete;
+
+        let time = PrunedDeleteTime::TimestampMicrosUtc;
+        for store in [PrunedDeleteStore::Listed, PrunedDeleteStore::Committed] {
+            for keyed in [false, true] {
+                let case = format!("{store:?} keyed={keyed}");
+                let mut random = PrunedDeleteRandom(pruned_delete_seed());
+                let ctx = SessionContext::new();
+                let name = format!("no_filter_{}_{keyed}", store as u8);
+                let (provider, _catalog, _dir) =
+                    create_pruned_delete_table(&name, time, store, keyed, true, &ctx).await;
+                let rows = insert_pruned_delete_files(&provider, &mut random, time, &[0, 2]).await;
+                let hidden = ids_matching(&rows, &pruned_delete_hidden_rows(time)).await;
+                let shown = scan_ids(&provider).await;
+                assert!(!hidden.is_empty() && !shown.is_empty());
+                assert_eq!(hidden.len() + shown.len(), rows.num_rows());
+
+                let statement =
+                    SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+                let plan = provider
+                    .delete_from(&statement.state(), vec![])
+                    .await
+                    .expect("delete plan");
+                let counted = collect(plan, statement.task_ctx())
+                    .await
+                    .map(|batches| update_count(&batches));
+
+                let shown_after = scan_ids(&provider).await;
+                let stored_after =
+                    usize::try_from(remove_stored_rows(&provider).await).expect("count");
+                if keyed {
+                    assert_eq!(
+                        usize::try_from(counted.expect("deleted")).expect("count"),
+                        shown.len(),
+                        "{case}: the count"
+                    );
+                    assert_eq!(
+                        shown_after,
+                        Vec::<i64>::new(),
+                        "{case}: the rows a scan shows"
+                    );
+                    assert_eq!(stored_after, 0, "{case}: the rows left stored");
+                } else {
+                    assert!(counted.is_err(), "{case}: {counted:?}");
+                    assert_eq!(shown_after, shown, "{case}: the rows a scan shows");
+                    assert_eq!(
+                        stored_after,
+                        rows.num_rows(),
+                        "{case}: the rows left stored"
+                    );
+                }
             }
         }
     }
@@ -105396,13 +105468,7 @@ mod tests {
                     let removed =
                         update_count(&collect(plan, pass.task_ctx()).await.expect("retained"));
                     let shown = scan_ids(&provider).await;
-                    // What is left stored: a delete that is no statement's and
-                    // not the pass's counts every stored row it removes.
-                    let plan = provider
-                        .delete_from(&ctx.state(), vec![col("id").gt_eq(lit(0_i64))])
-                        .await
-                        .expect("delete plan");
-                    let left = update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"));
+                    let left = remove_stored_rows(&provider).await;
 
                     if let Some(no_time) = no_time {
                         assert_eq!(shown, vec![no_time], "{case}: the rows a scan shows");
@@ -105452,6 +105518,18 @@ mod tests {
             .find(|&row| ids.contains(&id.value(row)) && n.is_valid(row) && t.is_valid(row))
             .map(|row| n.value(row))
             .expect("a row with a value and a time")
+    }
+
+    /// Removes every row `provider` stores and returns how many there were,
+    /// hidden by its retention period or not: a delete that is no statement's
+    /// and not the retention pass's counts every stored row it removes.
+    async fn remove_stored_rows(provider: &CayenneTableProvider) -> u64 {
+        let ctx = SessionContext::new();
+        let plan = provider
+            .delete_from(&ctx.state(), vec![datafusion_expr::col("id").is_not_null()])
+            .await
+            .expect("delete plan");
+        update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"))
     }
 
     /// Runs `DELETE … WHERE filter` as a SQL statement on `provider`, a table
@@ -105571,6 +105649,11 @@ mod tests {
                         scan_ids(&provider).await,
                         stored.difference(&hidden).copied().collect::<Vec<_>>(),
                         "{case}: the rows a scan shows"
+                    );
+                    assert_eq!(
+                        usize::try_from(remove_stored_rows(&provider).await).expect("count"),
+                        stored.len(),
+                        "{case}: the rows left stored, hidden or shown"
                     );
 
                     // A table that stores no hidden row.

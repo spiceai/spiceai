@@ -521,6 +521,11 @@ impl StatementDeletionSink {
         &self,
         context: Arc<TaskContext>,
     ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        // A table without a primary key refuses a delete with no filter. It
+        // refuses before any row is removed: the hidden rows too stay stored.
+        if self.filters.is_empty() && self.table.pk_deletion_strategy().is_position_based() {
+            return self.delete_where(None).delete_from(context).await;
+        }
         let shown = self.table.retention_keep_filter()?;
         if let Some(shown) = &shown {
             // Not TRUE, and not `NOT`: a row whose time the filter cannot judge
