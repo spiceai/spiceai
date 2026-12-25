@@ -7485,12 +7485,17 @@ name = "db_connection_pool"
 version = "2.5.0-unstable"
 dependencies = [
  "arrow",
+ "arrow-ipc",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "datafusion",
  "datafusion-table-providers",
  "futures",
+ "http 1.4.1",
  "pkcs8 0.10.2",
+ "reqwest 0.13.4",
+ "reqwest-middleware",
  "secrecy",
  "serde_json",
  "snafu",
