@@ -21,8 +21,8 @@
 //! it was applied on top of have committed; and no change commits without the
 //! changes it was applied on top of.
 //!
-//! Modes: `ordered` is the design. `marks-scope` lets a compaction run inside a
-//! write's scope mark the write's change as joining with its own record, and the
+//! Modes: `ordered` is the design. `marks-scope` lets a compaction run inside the
+//! first write's scope mark the write's change as joining with its own record, and the
 //! write then acknowledges outside the scope, so that change is not known as its
 //! own; it must find a write acknowledged before its change commits.
 //! `keeps-dependents` has a failed commit leave the changes buffered on top of it;
@@ -253,7 +253,8 @@ impl Model for Protocol {
             Action::Compact => {
                 if self.mode("marks-scope") {
                     for change in &mut state.changes {
-                        change.joining |= change.stage == Stage::Buffered;
+                        change.joining |=
+                            change.write == Some(0) && change.stage == Stage::Buffered;
                     }
                 }
                 buffer(&mut state, None);
@@ -262,13 +263,16 @@ impl Model for Protocol {
             Action::Cancel => state.cancelled = true,
             Action::Ask(write) => {
                 let due = Self::due(last, write);
-                // Its change has committed, and the record it leaves is buffered.
-                state.asked_past_the_record |= !last.time_ran_out
-                    && last
-                        .changes
+                // Its change has committed, and it waits for no buffered change,
+                // though the record is one and may still join.
+                state.asked_past_the_record |= last
+                    .changes
+                    .iter()
+                    .any(|c| c.write == Some(write) && c.stage == Stage::Committed)
+                    && Self::record(last).is_some_and(|c| c.stage == Stage::Buffered)
+                    && due
                         .iter()
-                        .any(|c| c.write == Some(write) && c.stage == Stage::Committed)
-                    && Self::record(last).is_some_and(|c| c.stage == Stage::Buffered);
+                        .all(|at| last.changes[*at].stage != Stage::Buffered);
                 state.writes[write] = Waiter::Waiting(due);
             }
             Action::BeginForWrite(write) => {
