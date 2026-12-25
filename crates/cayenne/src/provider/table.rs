@@ -118245,6 +118245,7 @@ mod tests {
     mod repeated_keys;
     mod replica_read_deadline;
     mod retired_segment_release;
+    mod rows_written_after_delete;
     mod scan_deletes_across_compaction;
     mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;
