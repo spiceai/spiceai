@@ -253,6 +253,10 @@ async fn test_postgres_columns_take_the_declared_nullability() -> Result<(), any
 
             let pool =
                 Arc::new(common::get_postgres_connection_pool(usize::from(port), None).await?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture: the reads name no function"
+            )]
             let factory = PostgresTableFactory::new(pool);
             let provider = factory
                 .table_provider(TableReference::bare("nullability"))

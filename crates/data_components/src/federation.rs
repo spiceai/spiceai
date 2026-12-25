@@ -5702,7 +5702,8 @@ mod tests {
             let ctx = context(t_source, u_source);
             let mut mismatches = vec![];
             for sql in statements {
-                let expected = sqlite(&[("t", T_ROWS), ("u", U_ROWS)], sql).map_or_else(|e| panic!("{sql}: {e}"), &answer);
+                let expected = sqlite(&[("t", T_ROWS), ("u", U_ROWS)], sql)
+                    .map_or_else(|e| panic!("{sql}: {e}"), &answer);
                 let sent = match sent(&ctx, sql).await {
                     Ok(sent) => sent,
                     Err(e) => {

@@ -643,6 +643,10 @@ async fn test_postgres_replace_needs_an_upsert_target() -> Result<(), anyhow::Er
             let client = common::connect(port).await?;
             let pool =
                 Arc::new(common::get_postgres_connection_pool(usize::from(port), None).await?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture: only writes through the factory"
+            )]
             let factory = PostgresTableFactory::new(Arc::clone(&pool));
             let ctx = SessionContext::new();
 
