@@ -7404,7 +7404,7 @@ fn spicepod_places_in_state_location(
     use spicepod::acceleration::Mode;
 
     matches!(
-        acceleration.mode,
+        acceleration.mode(),
         Mode::File | Mode::FileCreate | Mode::FileUpdate
     ) && config.cluster_role.is_none()
         && cayenne::vnext_enabled(config.runtime_params).unwrap_or(false)
@@ -8785,7 +8785,7 @@ mod tests {
             };
             let acceleration = spicepod::acceleration::Acceleration {
                 engine: Some("cayenne".to_string()),
-                mode,
+                mode: Some(mode),
                 refresh_mode: Some(spicepod::acceleration::RefreshMode::Changes),
                 ..Default::default()
             };
@@ -8859,7 +8859,7 @@ mod tests {
                 .spicepod_write_profile(
                     &spicepod::acceleration::Acceleration {
                         engine: Some("cayenne".to_string()),
-                        mode: Mode::File,
+                        mode: Some(Mode::File),
                         refresh_mode: Some(refresh_mode),
                         refresh_check_interval: interval,
                         ..Default::default()
@@ -8879,7 +8879,7 @@ mod tests {
             .spicepod_write_profile(
                 &spicepod::acceleration::Acceleration {
                     engine: Some("cayenne".to_string()),
-                    mode: Mode::File,
+                    mode: Some(Mode::File),
                     ..Default::default()
                 },
                 RefreshMode::Full,

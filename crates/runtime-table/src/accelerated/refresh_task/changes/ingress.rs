@@ -69,7 +69,7 @@ fn cdc_item_budget_bytes(item: &ChangeStreamItem) -> usize {
 
 /// `first` plus whatever else `stream` has ready right now, without waiting,
 /// as one [`cdc::prebuild_offloaded`] group of at most `max_envelopes`
-/// envelopes and [`PREBUILD_GROUP_MAX_BYTES`]; whether the stream ended while
+/// envelopes and `max_bytes` (at most [`PREBUILD_GROUP_MAX_BYTES`]); whether the stream ended while
 /// gathering; and the next source item, which must follow the group in source
 /// order: an envelope that would push the group over the byte budget, or the
 /// panic that ended the source.
@@ -82,6 +82,7 @@ pub(super) fn take_ready_group<S>(
     first: ChangeStreamItem,
     stream: &mut S,
     max_envelopes: usize,
+    max_bytes: usize,
 ) -> (Vec<ChangeStreamItem>, bool, Option<SourceItem>)
 where
     S: Stream<Item = SourceItem> + Unpin,
@@ -94,7 +95,8 @@ where
     if !needs_build {
         return (group, false, None);
     }
-    while group.len() < max_envelopes && bytes < PREBUILD_GROUP_MAX_BYTES {
+    let max_bytes = max_bytes.min(PREBUILD_GROUP_MAX_BYTES);
+    while group.len() < max_envelopes && bytes < max_bytes {
         match stream.next().now_or_never() {
             Some(Some(Ok(item))) => {
                 let item_bytes = cdc_item_budget_bytes(&item);
@@ -102,7 +104,7 @@ where
                 // each under the budget must not form an over-budget group; the
                 // overflowing one starts the next group. An individually
                 // oversized envelope is allowed only when alone.
-                if bytes.saturating_add(item_bytes) > PREBUILD_GROUP_MAX_BYTES {
+                if bytes.saturating_add(item_bytes) > max_bytes {
                     return (group, false, Some(Ok(item)));
                 }
                 bytes = bytes.saturating_add(item_bytes);
@@ -481,13 +483,29 @@ impl RefreshTask {
                 // the build overlaps that apply instead of adding to the next one.
                 // An idle or lingering sink builds its burst in one handoff, so
                 // envelopes then go to it unbuilt.
+                //
+                // On a lane with a buffer budget, the group stays within the room
+                // the budget has left, so the rows built ahead are rows the budget
+                // can admit: an envelope that does not fit waits for room unbuilt,
+                // like any other input, instead of being pulled and built past the
+                // bound.
                 Event::Source(Some(Ok(Ok(envelope))))
-                    if ingress.is_applying() && !envelope.is_materialized() =>
+                    if ingress.is_applying()
+                        && !envelope.is_materialized()
+                        && ingress
+                            .buffer_room()
+                            .is_none_or(|room| room >= envelope.encoded_len()) =>
                 {
                     let room = metadata_limit
                         .saturating_sub(retained)
                         .clamp(1, PREBUILD_GROUP_MAX_ENVELOPES);
-                    let (group, ended, next) = take_ready_group(Ok(envelope), &mut source, room);
+                    let max_bytes = ingress
+                        .buffer_room()
+                        .map_or(PREBUILD_GROUP_MAX_BYTES, |bytes| {
+                            bytes.min(PREBUILD_GROUP_MAX_BYTES)
+                        });
+                    let (group, ended, next) =
+                        take_ready_group(Ok(envelope), &mut source, room, max_bytes);
                     source_ended |= ended;
                     carried = next;
                     built.extend(cdc::prebuild_offloaded(group).await);

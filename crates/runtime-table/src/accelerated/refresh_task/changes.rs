@@ -5212,6 +5212,140 @@ mod tests {
         join.abort();
     }
 
+    /// A change sink backend that applies nothing. Each apply first waits for a
+    /// permit from `apply_gate`, if it has one, and every publication waits for a
+    /// permit from `release`.
+    struct HeldPublications {
+        schema: SchemaRef,
+        apply_gate: Option<Arc<tokio::sync::Semaphore>>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl runtime_acceleration::change_sink::ChangeSinkBackend for HeldPublications {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+        fn capabilities(&self) -> runtime_acceleration::change_sink::ChangeCapabilities {
+            use runtime_acceleration::change_sink::{
+                ChangeCapabilities, ReplacementSupport, SchemaEvolutionSupport,
+            };
+            ChangeCapabilities {
+                replacement: ReplacementSupport::Ordered,
+                deferred_durability: false,
+                deferred_deletes: false,
+                schema_evolution: SchemaEvolutionSupport::Restart,
+                coalesces_while_publishing: true,
+            }
+        }
+        async fn apply(
+            &self,
+            _write: runtime_acceleration::change_sink::ChangeWrite,
+            _options: runtime_acceleration::change_sink::WriteOptions,
+            _context: &SessionContext,
+            _positions: Vec<runtime_acceleration::change_sink::PositionWrite>,
+        ) -> DataFusionResult<runtime_acceleration::change_sink::BackendWrite> {
+            if let Some(gate) = &self.apply_gate {
+                gate.acquire()
+                    .await
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                    .forget();
+            }
+            let release = Arc::clone(&self.release);
+            Ok(runtime_acceleration::change_sink::BackendWrite {
+                changed: true,
+                durability: runtime_acceleration::change_sink::StorageDurability::Durable,
+                finalizer: Some(Box::pin(async move {
+                    release
+                        .acquire()
+                        .await
+                        .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                        .forget();
+                    Ok(())
+                })),
+            })
+        }
+        fn set_durability_observer(
+            &self,
+            _observer: Arc<dyn runtime_acceleration::change_sink::DurabilityObserver>,
+        ) {
+        }
+        async fn flush(&self) -> DataFusionResult<()> {
+            Ok(())
+        }
+        async fn evolve_schema(
+            &self,
+            _plan: &arrow_tools::schema_evolution::WideningPlan,
+        ) -> DataFusionResult<()> {
+            Ok(())
+        }
+    }
+
+    fn held_publications_sink(
+        schema: SchemaRef,
+        apply_gate: Option<&Arc<tokio::sync::Semaphore>>,
+        release: &Arc<tokio::sync::Semaphore>,
+    ) -> runtime_acceleration::change_sink::ChangeSink {
+        runtime_acceleration::change_sink::ChangeSink::new(
+            Arc::new(HeldPublications {
+                schema,
+                apply_gate: apply_gate.map(Arc::clone),
+                release: Arc::clone(release),
+            }),
+            SessionContext::new(),
+            &tokio::runtime::Handle::current(),
+            16,
+        )
+    }
+
+    /// A refresh task that writes through `sink`, as `Refresher::start_changes_stream`
+    /// builds one.
+    fn refresh_task_on_sink(
+        sink: &runtime_acceleration::change_sink::ChangeSink,
+        name: &str,
+    ) -> RefreshTask {
+        use crate::accelerated::refresh_task::RefreshTaskBuilder;
+        use crate::federated::FederatedTable;
+        let accelerator = make_mem_table() as Arc<dyn TableProvider>;
+        RefreshTaskBuilder::new(
+            runtime_status::RuntimeStatus::new(),
+            TableReference::bare(name),
+            Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator))),
+            None,
+            accelerator,
+            tokio::runtime::Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        )
+        .with_change_sink(Some(sink.clone()))
+        .build()
+    }
+
+    /// A source fed from a channel that counts the envelopes it hands out.
+    fn counted_source(
+        receiver: tokio::sync::mpsc::UnboundedReceiver<ChangeEnvelope>,
+        pulled: Arc<AtomicUsize>,
+    ) -> ChangesStream {
+        futures::stream::unfold(receiver, move |mut receiver| {
+            let pulled = Arc::clone(&pulled);
+            async move {
+                let envelope = receiver.recv().await?;
+                pulled.fetch_add(1, AtomicOrdering::SeqCst);
+                Some((Ok(envelope), receiver))
+            }
+        })
+        .boxed()
+    }
+
+    async fn wait_for_pulled(pulled: &AtomicUsize, count: usize, what: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pulled.load(AtomicOrdering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
     /// A refresh task's changes stream restarts on a new `RefreshTask` that shares
     /// the table's change sink (`Refresher::start_changes_stream`). The bursts the
     /// previous stream handed over still hold their buffer charges until they
@@ -5219,119 +5353,9 @@ mod tests {
     /// a fresh budget, or one table holds twice what startup reserved for it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restarted_changes_stream_waits_for_the_budget_its_predecessor_holds() {
-        use runtime_acceleration::change_sink::{
-            BackendWrite, ChangeCapabilities, ChangeSink, ChangeSinkBackend, ChangeWrite,
-            PositionWrite, ReplacementSupport, SchemaEvolutionSupport, StorageDurability,
-            WriteOptions,
-        };
-
-        /// Applies nothing and holds every publication until `release` has a permit.
-        struct HeldPublications {
-            release: Arc<tokio::sync::Semaphore>,
-        }
-
-        #[async_trait]
-        impl ChangeSinkBackend for HeldPublications {
-            fn schema(&self) -> SchemaRef {
-                Arc::new(create_test_data_schema())
-            }
-            fn capabilities(&self) -> ChangeCapabilities {
-                ChangeCapabilities {
-                    replacement: ReplacementSupport::Ordered,
-                    deferred_durability: false,
-                    deferred_deletes: false,
-                    schema_evolution: SchemaEvolutionSupport::Restart,
-                    coalesces_while_publishing: true,
-                }
-            }
-            async fn apply(
-                &self,
-                _write: ChangeWrite,
-                _options: WriteOptions,
-                _context: &SessionContext,
-                _positions: Vec<PositionWrite>,
-            ) -> DataFusionResult<BackendWrite> {
-                let release = Arc::clone(&self.release);
-                Ok(BackendWrite {
-                    changed: true,
-                    durability: StorageDurability::Durable,
-                    finalizer: Some(Box::pin(async move {
-                        release
-                            .acquire()
-                            .await
-                            .map_err(|error| DataFusionError::Execution(error.to_string()))?
-                            .forget();
-                        Ok(())
-                    })),
-                })
-            }
-            fn set_durability_observer(
-                &self,
-                _observer: Arc<dyn runtime_acceleration::change_sink::DurabilityObserver>,
-            ) {
-            }
-            async fn flush(&self) -> DataFusionResult<()> {
-                Ok(())
-            }
-            async fn evolve_schema(
-                &self,
-                _plan: &arrow_tools::schema_evolution::WideningPlan,
-            ) -> DataFusionResult<()> {
-                Ok(())
-            }
-        }
-
-        /// A source fed from a channel that counts the envelopes it hands out.
-        fn counted_source(
-            receiver: tokio::sync::mpsc::UnboundedReceiver<ChangeEnvelope>,
-            pulled: Arc<AtomicUsize>,
-        ) -> ChangesStream {
-            futures::stream::unfold(receiver, move |mut receiver| {
-                let pulled = Arc::clone(&pulled);
-                async move {
-                    let envelope = receiver.recv().await?;
-                    pulled.fetch_add(1, AtomicOrdering::SeqCst);
-                    Some((Ok(envelope), receiver))
-                }
-            })
-            .boxed()
-        }
-
-        async fn wait_for(pulled: &AtomicUsize, count: usize, what: &str) {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while pulled.load(AtomicOrdering::SeqCst) < count {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("{what}"));
-        }
-
         let release = Arc::new(tokio::sync::Semaphore::new(0));
-        let sink = ChangeSink::new(
-            Arc::new(HeldPublications {
-                release: Arc::clone(&release),
-            }),
-            SessionContext::new(),
-            &tokio::runtime::Handle::current(),
-            16,
-        );
-        let task_on_sink = || {
-            use crate::accelerated::refresh_task::RefreshTaskBuilder;
-            use crate::federated::FederatedTable;
-            let accelerator = make_mem_table() as Arc<dyn TableProvider>;
-            RefreshTaskBuilder::new(
-                runtime_status::RuntimeStatus::new(),
-                TableReference::bare("restarted_budget"),
-                Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator))),
-                None,
-                accelerator,
-                tokio::runtime::Handle::current(),
-                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
-            )
-            .with_change_sink(Some(sink.clone()))
-            .build()
-        };
+        let sink = held_publications_sink(Arc::new(create_test_data_schema()), None, &release);
+        let task_on_sink = || refresh_task_on_sink(&sink, "restarted_budget");
         let log = CommitLog::new();
         let input_bytes = make_tracked_envelope(0, Arc::clone(&log), false).encoded_len();
         assert!(input_bytes > 0, "the budget needs a non-empty input");
@@ -5360,7 +5384,7 @@ mod tests {
                 .send(make_tracked_envelope(id, Arc::clone(&log), false))
                 .expect("first stream is running");
         }
-        wait_for(&first_pulled, 2, "the first stream takes both inputs").await;
+        wait_for_pulled(&first_pulled, 2, "the first stream takes both inputs").await;
         // Let both inputs reach the sink with their charges.
         tokio::time::sleep(Duration::from_millis(200)).await;
         first.abort();
@@ -5380,7 +5404,7 @@ mod tests {
                 .send(make_tracked_envelope(id, Arc::clone(&log), false))
                 .expect("second stream is running");
         }
-        wait_for(
+        wait_for_pulled(
             &second_pulled,
             1,
             "the restarted stream reads its first input",
@@ -5395,13 +5419,79 @@ mod tests {
 
         // Once those publish, the restarted stream reads the rest.
         release.add_permits(1024);
-        wait_for(
+        wait_for_pulled(
             &second_pulled,
             3,
             "the restarted stream reads on once its predecessor's inputs publish",
         )
         .await;
         second.abort();
+    }
+
+    /// While the sink applies a burst, the stream pulls whatever else the source
+    /// has ready and builds it ahead. On a lane with a buffer budget, that group
+    /// must stay within the room the budget has left: rows pulled and built past
+    /// it are memory the startup reservation does not count, and the source is
+    /// not held back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn building_ahead_stays_within_the_buffer_budget() {
+        const INPUT: usize = 64 * 1024;
+        const QUEUED: usize = 10;
+
+        let apply_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let sink = held_publications_sink(schema, Some(&apply_gate), &release);
+        let task = refresh_task_on_sink(&sink, "build_ahead_budget");
+        // A burst is two inputs, so the budget (twice the burst) holds four.
+        let cfg = CdcConfig {
+            prefetch_buffer: 16,
+            max_coalesced_envelopes: 1,
+            max_coalesced_bytes: 2 * INPUT,
+            max_coalesce_age_ms: 0,
+            commit_timeout: Duration::from_secs(30),
+            delete_subbatch_max: CDC_DELETE_SUBBATCH_MAX_DEFAULT,
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let source = counted_source(rx, Arc::clone(&pulled));
+        let stream =
+            tokio::spawn(async move { run_changes_stream_with_config(&task, cfg, source).await });
+
+        // The first burst takes half the budget, and its apply waits on the gate,
+        // so the lane stays applying.
+        tx.send(deferred_envelope_of(2 * INPUT))
+            .expect("the stream is running");
+        wait_for_pulled(&pulled, 1, "the stream reads the first burst").await;
+        // Let the burst reach the sink's apply.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Ten more inputs are ready at once. The budget has room for two: the
+        // stream builds those ahead and reads one more, which starts the next
+        // group and waits for room.
+        for _ in 0..QUEUED {
+            tx.send(deferred_envelope_of(INPUT))
+                .expect("the stream is running");
+        }
+        wait_for_pulled(&pulled, 2, "the stream reads past the first burst").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            pulled.load(AtomicOrdering::SeqCst),
+            4,
+            "building ahead must read only the inputs the buffer budget has room for"
+        );
+
+        // Once the apply finishes and the bursts publish, the stream reads the rest.
+        apply_gate.add_permits(1024);
+        release.add_permits(1024);
+        wait_for_pulled(
+            &pulled,
+            1 + QUEUED,
+            "the stream reads on once the budget has room",
+        )
+        .await;
+        stream.abort();
     }
 
     /// Counts every poll on the inner stream, and lets us pull on demand via
@@ -8255,6 +8345,7 @@ mod tests {
             Ok(eager_envelope()),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group.len(), 1);
         assert!(!ended);
@@ -8271,6 +8362,7 @@ mod tests {
             Ok(deferred_envelope()),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group.len(), 4);
         assert!(
@@ -8288,6 +8380,7 @@ mod tests {
             Ok(deferred_envelope()),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group.len(), 3);
         assert!(!ended);
@@ -8298,7 +8391,12 @@ mod tests {
         let mut stream = caught(Box::pin(futures::stream::iter(
             (0..10).map(|_| Ok(deferred_envelope())),
         )));
-        let (group, ended, _overflow) = take_ready_group(Ok(deferred_envelope()), &mut stream, 4);
+        let (group, ended, _overflow) = take_ready_group(
+            Ok(deferred_envelope()),
+            &mut stream,
+            4,
+            PREBUILD_GROUP_MAX_BYTES,
+        );
         assert_eq!(group.len(), 4);
         assert!(!ended);
     }
@@ -8316,6 +8414,7 @@ mod tests {
             Ok(deferred_envelope_of(third)),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group.len(), 2);
         assert!(
@@ -8337,6 +8436,7 @@ mod tests {
             Ok(deferred_envelope_of(near)),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group.len(), 1);
         assert!(overflow.is_some());
@@ -8347,6 +8447,7 @@ mod tests {
                 .expect("an envelope, not a panic"),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group2.len(), 1);
         assert!(overflow2.is_none());
@@ -8365,6 +8466,7 @@ mod tests {
             Ok(deferred_envelope_of(over)),
             &mut stream,
             PREBUILD_GROUP_MAX_ENVELOPES,
+            PREBUILD_GROUP_MAX_BYTES,
         );
         assert_eq!(group.len(), 1);
         // `first` alone already meets the budget, so the loop does not poll; the
