@@ -566,8 +566,6 @@ impl SchemaProvider for IcebergSchemaProvider {
 
 fn handle_iceberg_error(e: iceberg::Error) -> Error {
     if let Some(refusal) = AccessRefusal::of(&e) {
-        // The message leaves out the response's headers and URL; keep them here.
-        tracing::debug!("The Iceberg catalog or its object store refused access: {e}");
         return Error::AccessRefused { refusal };
     }
 

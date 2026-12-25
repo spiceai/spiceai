@@ -28,8 +28,10 @@ use datafusion::error::DataFusionError;
 use snafu::prelude::*;
 use util::single_line;
 
-/// The longest reason quoted from a service's answer, in characters.
-const MAX_REASON_CHARS: usize = 200;
+/// The longest reason quoted from a service's answer, in bytes. A longer one is left
+/// out rather than cut: secrets are redacted from the finished message by matching
+/// them whole, so a cut through an echoed token would leave part of it readable.
+const MAX_REASON_BYTES: usize = 1000;
 
 /// A service that refused the credentials Spice sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,15 +123,12 @@ pub fn name_refused_table(table: &impl fmt::Display, error: DataFusionError) -> 
     };
     match external.downcast::<iceberg::Error>() {
         Ok(source) => match AccessRefusal::of(&source) {
-            Some(refusal) => {
-                // Clients print an error's sources after its message, so the raw text
-                // goes to the log rather than into a source.
-                tracing::debug!("Access to the Iceberg table '{table}' was refused: {source}");
-                DataFusionError::External(Box::new(TableAccessRefused {
-                    table: table.to_string(),
-                    refusal,
-                }))
-            }
+            // Clients print an error's sources after its message, so the raw error is
+            // not kept as one.
+            Some(refusal) => DataFusionError::External(Box::new(TableAccessRefused {
+                table: table.to_string(),
+                refusal,
+            })),
             None => DataFusionError::External(source),
         },
         Err(external) => DataFusionError::External(external),
@@ -219,18 +218,13 @@ fn response_reason(body: &str) -> Option<String> {
     .and_then(readable)
 }
 
-/// `text` on one line and bounded, or `None` when it is blank or a web page.
+/// `text` on one line, or `None` when it is blank, a web page or too long to quote.
 fn readable(text: &str) -> Option<String> {
     let text = text.trim();
-    if text.is_empty() || text.starts_with('<') {
+    if text.is_empty() || text.starts_with('<') || text.len() > MAX_REASON_BYTES {
         return None;
     }
-    let line = single_line(text);
-    let mut reason: String = line.chars().take(MAX_REASON_CHARS).collect();
-    if reason.len() < line.len() {
-        reason.push('…');
-    }
-    Some(reason)
+    Some(single_line(text).into_owned())
 }
 
 #[cfg(test)]
@@ -302,9 +296,20 @@ mod tests {
             )
         );
 
-        // An empty body and a proxy's web page give no reason.
+        // A quoted reason is whole, so that redaction can find a token echoed in it.
+        let echoed = format!("Invalid bearer token: {}", "x".repeat(400));
+        let answer = ResponseTemplate::new(401).set_body_string(echoed.clone());
+        assert_eq!(
+            load_message(config, answer, &token).await,
+            format!(
+                "The Iceberg catalog did not accept the credentials (HTTP 401): {echoed}. Verify the credentials: {FIX}"
+            )
+        );
+
+        // An empty body, a proxy's web page and an overlong body give no reason.
         for answer in [
             ResponseTemplate::new(401),
+            ResponseTemplate::new(401).set_body_string("x".repeat(MAX_REASON_BYTES + 1)),
             ResponseTemplate::new(401).set_body_string("<html>Sign in</html>"),
         ] {
             assert_eq!(
