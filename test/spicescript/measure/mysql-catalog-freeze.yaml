@@ -1,0 +1,69 @@
+name: mysql-catalog-freeze
+duration: 250s
+tags: [long]
+description: >
+  Measures a MySQL catalog while its server is down at startup, stops under a query, and stops answering without closing connections.
+sources:
+  src: { kind: mysql }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog-freeze
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  catalogs:
+    - from: mysql
+      name: my
+      include: ['${sources.src.namespace}.*']
+      params: ${sources.src.params}
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id INT PRIMARY KEY);
+        INSERT INTO t VALUES (1);
+        CREATE VIEW slow AS SELECT SLEEP(30) AS s;
+  - stop-source: src
+  - start: { ready: false }
+  - wait-metric: { name: catalog_load_state, labels: { catalog: my }, above: 2, timeout: 60s }
+  - wait-metric: { name: catalog_load_errors, labels: { catalog: my }, above: 0, timeout: 60s }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+  - http: { path: /v1/ready, query: { allow_unhealthy: 'true' } }
+    expect: { status: 200 }
+  - http: { path: /health }
+    expect: { status: 200 }
+  - start-source: src
+  - query: SELECT * FROM my."${sources.src.namespace}".t
+    expect: { rows: [[1]] }
+    eventually: 240s
+  - wait-metric: { name: catalog_load_state, labels: { catalog: my }, below: 2, timeout: 30s }
+  # Stops under a query.
+  - background: { id: mid, query: 'SELECT * FROM my."${sources.src.namespace}".slow', concurrency: 1, every: 60s }
+  - sleep: 5s
+  - stop-source: src
+  - sleep: 5s
+  - stop-background: mid
+  - query: SELECT id FROM my."${sources.src.namespace}".t
+    expect-error: print
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+  - assert-log: { contains: ["Failed to refresh catalog 'my'"] }
+    eventually: 120s
+  - start-source: src
+  - query: SELECT id + 0 FROM my."${sources.src.namespace}".t
+    expect: { rows: [[1]] }
+    eventually: 60s
+  # Stops answering, connections open.
+  - pause-source: src
+  - background: { id: frozen, query: 'SELECT id FROM my."${sources.src.namespace}".t', concurrency: 1 }
+  - sleep: 70s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+  - unpause-source: src
+  - sleep: 3s
+  - stop-background: frozen
+  - source-exec: { src: CREATE TABLE after_freeze (id INT) }
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'my' AND table_name = 'after_freeze'
+    expect: { rows: [[after_freeze]] }
+    eventually: 180s
+  - assert-log: { contains: [print] }

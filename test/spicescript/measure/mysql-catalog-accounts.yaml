@@ -1,0 +1,82 @@
+name: mysql-catalog-accounts
+duration: 200s
+tags: [long]
+description: >
+  Measures how a MySQL catalog behaves at an account's connection limit, across password changes, a revoked grant and a statement time limit.
+sources:
+  src: { kind: mysql }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog-accounts
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  catalogs:
+    - from: mysql
+      name: cap
+      params: { $merge: '${sources.src.params}', mysql_user: 'a_${sources.src.namespace}', mysql_pass: pw }
+    - from: mysql
+      name: rot
+      params: { $merge: '${sources.src.params}', mysql_user: 'b_${sources.src.namespace}', mysql_pass: pw }
+    - from: mysql
+      name: dual
+      params: { $merge: '${sources.src.params}', mysql_user: 'c_${sources.src.namespace}', mysql_pass: pw, mysql_connection_max_lifetime: 5s }
+    - from: mysql
+      name: rev
+      params: { $merge: '${sources.src.params}', mysql_user: 'd_${sources.src.namespace}', mysql_pass: pw }
+steps:
+  - source-exec:
+      src: |
+        SET GLOBAL max_connections = 500;
+        CREATE TABLE t1 (id INT PRIMARY KEY);
+        INSERT INTO t1 VALUES (1);
+        CREATE TABLE t2 (id INT PRIMARY KEY);
+        INSERT INTO t2 VALUES (2);
+        CREATE VIEW slow AS SELECT SLEEP(5) AS s;
+        CREATE VIEW heavy AS SELECT COUNT(*) AS n FROM information_schema.columns a, information_schema.columns b, information_schema.columns c;
+        CREATE USER 'a_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw' WITH MAX_USER_CONNECTIONS 5;
+        CREATE USER 'b_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        CREATE USER 'c_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        CREATE USER 'd_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        GRANT SELECT ON `${sources.src.namespace}`.* TO 'a_${sources.src.namespace}'@'%', 'b_${sources.src.namespace}'@'%', 'c_${sources.src.namespace}'@'%';
+        GRANT SELECT ON t1 TO 'd_${sources.src.namespace}'@'%';
+        GRANT SELECT ON t2 TO 'd_${sources.src.namespace}'@'%';
+  - start: {}
+  # Connection limit of the account.
+  - background: { id: cap, query: 'SELECT * FROM cap."${sources.src.namespace}".slow', concurrency: 12 }
+  - sleep: 8s
+  - stop-background: cap
+  # Revoked grant.
+  - query: SELECT * FROM rev."${sources.src.namespace}".t1
+    expect: { rows: [[1]] }
+  - source-exec: { src: "REVOKE SELECT ON t1 FROM 'd_${sources.src.namespace}'@'%'" }
+  - query: SELECT id FROM rev."${sources.src.namespace}".t1
+    expect-error: print
+  # Password replaced, old one refused.
+  - query: SELECT * FROM rot."${sources.src.namespace}".t1
+    expect: { rows: [[1]] }
+  - source-exec: { src: "ALTER USER 'b_${sources.src.namespace}'@'%' IDENTIFIED BY 'new'" }
+  - query: SELECT id FROM rot."${sources.src.namespace}".t1
+    expect: { rows: [[1]] }
+  - background: { id: rot, query: 'SELECT * FROM rot."${sources.src.namespace}".slow', concurrency: 12 }
+  - sleep: 8s
+  - stop-background: rot
+  # Password replaced, old one kept. Connections are replaced after 5 to 6 seconds.
+  - source-exec: { src: "ALTER USER 'c_${sources.src.namespace}'@'%' IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD" }
+  - sleep: 75s
+  - query: SELECT * FROM dual."${sources.src.namespace}".t1
+    expect: { rows: [[1]] }
+  - assert-log: { contains: ["Failed to refresh catalog 'rot'"], lacks: ["Failed to refresh catalog 'dual'"] }
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'rev' AND table_schema = '${sources.src.namespace}'
+    expect: { rows: [[t2]] }
+    eventually: 90s
+  # Statement time limit, on new sessions.
+  - source-exec: { src: "SET GLOBAL max_execution_time = 2000" }
+  - sleep: 15s
+  - query: SELECT * FROM dual."${sources.src.namespace}".heavy
+    expect-error: print
+  - source-exec: { src: "ALTER USER 'c_${sources.src.namespace}'@'%' DISCARD OLD PASSWORD" }
+  - sleep: 15s
+  - query: SELECT id FROM dual."${sources.src.namespace}".t1
+    expect-error: print
+  - assert-log: { contains: [print] }

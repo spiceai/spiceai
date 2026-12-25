@@ -1,0 +1,64 @@
+name: mysql-catalog-load
+duration: 200s
+tags: [long]
+description: >
+  Measures what a MySQL catalog sends to the server on each refresh and how many connections it opens.
+sources:
+  src: { kind: mysql }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog-load
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  catalogs:
+    - from: mysql
+      name: my
+      include: ['${sources.src.namespace}.*']
+      params: { $merge: '${sources.src.params}', mysql_user: 'u_${sources.src.namespace}', mysql_pass: pw, mysql_pool_max: '7' }
+steps:
+  - source-exec:
+      src: |
+        SET GLOBAL max_connections = 500;
+        CREATE TABLE t1 (id INT PRIMARY KEY);
+        INSERT INTO t1 VALUES (1);
+        CREATE TABLE t2 (id INT PRIMARY KEY);
+        CREATE TABLE t3 (id INT PRIMARY KEY);
+        CREATE VIEW slow AS SELECT SLEEP(10) AS s;
+        CREATE DATABASE `${sources.src.namespace}_b`;
+        CREATE TABLE `${sources.src.namespace}_b`.a (id INT);
+        CREATE TABLE `${sources.src.namespace}_b`.b (id INT);
+        CREATE TABLE `${sources.src.namespace}_b`.c (id INT);
+        CREATE USER 'u_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        GRANT SELECT ON `${sources.src.namespace}`.* TO 'u_${sources.src.namespace}'@'%';
+        GRANT SELECT ON `${sources.src.namespace}_b`.* TO 'u_${sources.src.namespace}'@'%';
+        SET GLOBAL log_output = 'TABLE';
+        SET GLOBAL general_log = ON;
+  - start: {}
+  - sleep: 75s
+  - source-query:
+      src: >
+        WITH l AS (SELECT event_time t, command_type c, LEFT(REPLACE(CONVERT(argument USING utf8mb4), '\n', ' '), 70) a FROM mysql.general_log WHERE user_host LIKE 'u\_%'),
+        s AS (SELECT t FROM l WHERE a LIKE 'SELECT SCHEMA_NAME%' AND c = 'Query'),
+        w AS (SELECT t t0, LEAD(t) OVER (ORDER BY t) t1 FROM s)
+        SELECT ROUND(TIMESTAMPDIFF(MICROSECOND, t0, t1) / 1000) AS ms FROM w
+    expect: { rows: [[print]] }
+  - source-query:
+      src: >
+        WITH l AS (SELECT event_time t, command_type c, LEFT(REPLACE(CONVERT(argument USING utf8mb4), '\n', ' '), 70) a FROM mysql.general_log WHERE user_host LIKE 'u\_%'),
+        s AS (SELECT MIN(t) t0 FROM l WHERE a LIKE 'SELECT SCHEMA_NAME%' AND c = 'Query'),
+        e AS (SELECT MIN(t) t1 FROM l, s WHERE a LIKE 'SELECT SCHEMA_NAME%' AND c = 'Query' AND t > t0)
+        SELECT c, a, COUNT(*) AS n FROM l, s, e WHERE t >= t0 AND t < t1 GROUP BY c, a ORDER BY c, a
+    expect: { rows: [[print]] }
+  - background: { id: slow, query: 'SELECT * FROM my."${sources.src.namespace}".slow', concurrency: 130 }
+  - sleep: 6s
+  - source-query: { src: "SELECT command, COUNT(*) AS n FROM information_schema.processlist WHERE user LIKE 'u\\_%' GROUP BY command" }
+    expect: { rows: [[print]] }
+  - sleep: 10s
+  - source-query: { src: "SELECT command, COUNT(*) AS n FROM information_schema.processlist WHERE user LIKE 'u\\_%' GROUP BY command" }
+    expect: { rows: [[print]] }
+  - stop-background: slow
+  - sleep: 45s
+  - source-query: { src: "SELECT command, COUNT(*) AS n FROM information_schema.processlist WHERE user LIKE 'u\\_%' GROUP BY command" }
+    expect: { rows: [[print]] }
+  - assert-log: { contains: ['mysql_pool_max'] }
