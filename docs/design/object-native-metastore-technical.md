@@ -1637,7 +1637,10 @@ reads afterwards (row counts, runs, statistics, deletes, the sorted-run claim)
 comes from that capture, never from a second read by snapshot id, which can
 name other files. Caches that outlive a view are keyed
 by immutable objects (a data file, a run) or by the listing generation an
-in-place commit bumps.
+in-place commit bumps. The release of a retired input's cached segments waits
+for every view pinned before the commit was published in memory, whatever
+snapshot the view names
+([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 
 Model: `replace-in-place`, `replace-in-place-overwrite`,
 `replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
@@ -2016,6 +2019,29 @@ their own (decision D2). The sweeps run in the writer's process.
   T; a durable removal time is deferred.
 - Scans hold nothing back: T alone protects a query, on the sweeping instance as
   on any other. A restore point holds the table's file deletions.
+- **A retired file leaves the process's caches at its retirement, not at its
+  deletion,** once no scan that may still open it runs (#17365). Released while
+  such a scan runs, the file is read from the store again and its segments are
+  cached again until it is deleted. The rule is the instance's local scan-pin
+  order. A scan, or a cached scan view, takes a pin, numbered in the order
+  taken, at the end of a capture that holds the listing fence shared. A queued
+  release fixes its boundary, the next pin number, while it holds `write_lock`
+  and the listing fence exclusively and no change that retires files is between
+  its commit and its in-memory publish, and it waits for every pin before the
+  boundary, whatever snapshot the pin names: a compaction committed in place
+  retires files from a snapshot that stays current
+  ([Compaction in place](#compaction-in-place)). A change that retires files
+  commits and publishes inside one listing-fence section, holds `write_lock`
+  from its commit through that section, or marks itself as publishing (a merge
+  or bake of protected snapshots, which run without `write_lock`). So by the
+  boundary every retirement the queue holds is published, and only a scan
+  planned before it can capture a retired file. A replica queues a retirement
+  after the reload that applied it, under `write_lock`. Pins are local to the
+  instance and never compared across instances. Scans planned after the
+  boundary never hold a release, a cached view built before it holds it until
+  the view is evicted, and it is made at T at the latest. Only what the caches
+  hold waits; query results do not depend on it, and deletion at T is
+  unchanged, so the protocol model does not cover it.
 - **Snapshots share files.** A record that makes a new snapshot keeps the files
   it carries in place, so several snapshots can name one file. A compaction
   committed in place makes no snapshot ([Compaction in place](#compaction-in-place)).
