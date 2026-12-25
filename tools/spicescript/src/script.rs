@@ -1033,6 +1033,8 @@ pub struct BackgroundStep {
     /// invariant that a concurrent change could break is checked on every
     /// iteration.
     pub expect: Option<BTreeMap<String, Option<String>>>,
+    /// For a query: an iteration whose answer takes longer fails.
+    pub query_timeout: Option<Duration>,
     /// For a query: a numeric column of its one row to sample on every
     /// iteration; `stop-background` prints the samples' count, P99, P99.9 and
     /// maximum, and fails when one reached `below`.
@@ -2840,6 +2842,11 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 expect.is_none() || matches!(work, BackgroundWork::Query(_)),
                 "background `expect` applies to a `query`"
             );
+            let query_timeout = inner.duration("query-timeout")?;
+            ensure!(
+                query_timeout.is_none() || matches!(work, BackgroundWork::Query(_)),
+                "background `query-timeout` applies to a `query`"
+            );
             let measure = match inner.take("measure") {
                 None => None,
                 Some(Value::String(column)) => Some(Measure {
@@ -2887,6 +2894,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 concurrency,
                 every,
                 expect,
+                query_timeout,
                 measure,
             })
         }
