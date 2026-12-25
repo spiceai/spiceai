@@ -526,19 +526,6 @@ pub fn and_expression_support(
     ))
 }
 
-/// Aggregates whose `ORDER BY` is left out of the SQL although `DataFusion` does not
-/// declare them order-insensitive the way it does `count`, `sum`, `min` and
-/// `max`: they keep `AggregateUDFImpl::order_sensitivity`'s conservative default.
-///
-/// `median` is a function of the values alone. So is `avg` in exact arithmetic.
-/// In floating point, the order of the additions can change the result, as it
-/// can for `sum`. But an `ORDER BY` does not fix that order in `DataFusion`
-/// either. Over `1e16, -1e16, 1` it answers `0.0` for `avg(x ORDER BY id)`, for
-/// `ORDER BY id DESC` and with no `ORDER BY` at all, where `PostgreSQL` answers
-/// `0.333…` for each. So the clause asks the backend for nothing an unordered
-/// `avg` does not.
-const ORDER_INDEPENDENT_AGGREGATES: &[&str] = &["avg", "median"];
-
 /// Whether the SQL the unparser writes for this aggregate call asks the backend
 /// for the answer `DataFusion` would compute, so the call can federate.
 ///
@@ -564,29 +551,28 @@ pub fn aggregate_clauses_survive_unparsing(
         || renders_order_by(name)
 }
 
-/// Whether an `ORDER BY` among the arguments of `func` leaves its value the same:
-/// `DataFusion` declares it order-insensitive, or it is one of the
-/// `ORDER_INDEPENDENT_AGGREGATES`. Never true of an aggregate that takes
-/// `WITHIN GROUP`, whose ordering names the values it reads.
+/// Whether `DataFusion` declares that an `ORDER BY` among the arguments of `func`
+/// leaves its value the same. Never true of an aggregate that takes `WITHIN GROUP`,
+/// whose ordering names the values it reads.
+///
+/// The order of floating-point additions can change `sum` and `avg`, but the
+/// clause does not fix that order in `DataFusion` either: over `1e16, -1e16, 1` it
+/// answers `0.0` for `avg(x ORDER BY id)`, for `ORDER BY id DESC` and with no
+/// `ORDER BY`. So leaving it out asks the backend for nothing else.
 #[must_use]
 pub fn order_by_cannot_change_aggregate(func: &AggregateUDF) -> bool {
     !func.supports_within_group_clause()
-        && (matches!(
+        && matches!(
             func.order_sensitivity(),
             AggregateOrderSensitivity::Insensitive
-        ) || ORDER_INDEPENDENT_AGGREGATES
-            .iter()
-            .any(|independent| func.name().eq_ignore_ascii_case(independent)))
+        )
 }
 
 /// Whether the SQL the unparser writes for this window call asks the backend for
 /// the answer `DataFusion` would compute, so the call can federate.
 ///
-/// The unparser never renders `IGNORE NULLS` on a window, so `lag`, `lead`,
-/// `first_value`, `last_value` and `nth_value` would reach the backend respecting
-/// nulls: `lag(v) IGNORE NULLS OVER (ORDER BY id)` came back from `PostgreSQL` as
-/// `[NULL, 10, NULL, 30, NULL]` where `DataFusion` answers `[NULL, 10, 10, 30, 30]`.
-/// Such a window stays local.
+/// `IGNORE NULLS` is a syntax error on a backend such as `PostgreSQL` 17, so a
+/// window with it stays local.
 #[must_use]
 pub fn window_clauses_survive_unparsing(call: &WindowFunction) -> bool {
     !matches!(call.params.null_treatment, Some(NullTreatment::IgnoreNulls))
@@ -643,8 +629,7 @@ pub fn calls_local_models(function: &datafusion::logical_expr::ScalarUDF) -> boo
 ///   gives;
 /// * functions that call this runtime's models ([`calls_local_models`]);
 /// * calls whose clauses a backend may not have ([`aggregate_clauses_survive_unparsing`],
-///   [`window_clauses_survive_unparsing`]): `string_agg(s, '|' ORDER BY i)` would
-///   reach that runtime as `string_agg(s, '|')` and come back in its scan order;
+///   [`window_clauses_survive_unparsing`]);
 /// * expressions the unparser writes as something else
 ///   ([`expression_survives_unparsing`]).
 #[must_use]

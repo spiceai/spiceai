@@ -136,7 +136,7 @@ pub(crate) async fn assert_round_trips(
                 ));
             }
             (Pushed::Nothing, Ok(plan))
-                if !plan.contains("EmptyRelation: rows=0") || (tables.shows_pushdown)(&plan) =>
+                if !plan.contains("EmptyExec") || (tables.shows_pushdown)(&plan) =>
             {
                 failures.push(format!(
                     "{federated_sql}\n    expected an empty plan that asks the source nothing, \

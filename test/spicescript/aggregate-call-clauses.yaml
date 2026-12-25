@@ -32,11 +32,11 @@ defaults:
 
 steps:
   - source-exec:
-      pg: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50);
+      pg: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50), (6,'b',30);
   - source-exec:
-      my: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50);
+      my: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50), (6,'b',30);
   - source-exec:
-      duck: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50);
+      duck: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50), (6,'b',30);
   - start: {}
   - query: SELECT g, sum(v ORDER BY id) AS s FROM t GROUP BY g ORDER BY g
   - explain: SELECT g, sum(v ORDER BY id) AS s FROM t GROUP BY g ORDER BY g
@@ -49,10 +49,13 @@ steps:
   - query: SELECT g FROM t GROUP BY g HAVING sum(v ORDER BY id) > 20 ORDER BY sum(v ORDER BY id DESC)
   - query: SELECT id, lag(v) RESPECT NULLS OVER (ORDER BY id) AS w FROM t ORDER BY id
     oracle-sql: SELECT id, lag(v) OVER (ORDER BY id) AS w FROM t ORDER BY id
+  - query: SELECT g, array_agg(v) RESPECT NULLS AS a FROM t WHERE id IN (1, 5) GROUP BY g ORDER BY g
+    oracle-sql: SELECT g, array_agg(v) AS a FROM t WHERE id IN (1, 5) GROUP BY g ORDER BY g
+    except: mysql # has no array_agg
   # The order of the rows is part of these answers.
   - query: SELECT string_agg(g, ',' ORDER BY id DESC) AS s FROM t
   - query: SELECT g, array_agg(id ORDER BY id DESC) AS a FROM t GROUP BY g ORDER BY g
   - query: SELECT first_value(id ORDER BY id DESC) AS f, last_value(id ORDER BY id DESC) AS l FROM t
     oracle-sql: SELECT max(id) AS f, min(id) AS l FROM t
   - query: SELECT id, lag(v) IGNORE NULLS OVER (ORDER BY id) AS w FROM t ORDER BY id
-    oracle-sql: SELECT * FROM (VALUES (1, NULL), (2, 10), (3, 10), (4, 30), (5, 30)) AS x(id, w)
+    oracle-sql: SELECT * FROM (VALUES (1, NULL), (2, 10), (3, 10), (4, 30), (5, 30), (6, 50)) AS x(id, w)

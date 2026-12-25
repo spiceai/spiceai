@@ -32,7 +32,7 @@ use datafusion::{
 use runtime_udfs_api::order_by_cannot_change_aggregate;
 
 /// Drops an aggregate's `ORDER BY` when it cannot change the aggregate's value,
-/// and `RESPECT NULLS`, the default, from a window. Output names are kept.
+/// and `RESPECT NULLS`, the default, from any call. Output names are kept.
 #[derive(Default, Debug)]
 pub struct DefaultCallClauses;
 
@@ -65,21 +65,26 @@ impl OptimizerRule for DefaultCallClauses {
 
 fn without_default_clauses(expr: Expr) -> Transformed<Expr> {
     match expr {
-        Expr::AggregateFunction(mut call)
-            if !call.params.order_by.is_empty() && order_by_cannot_change_aggregate(&call.func) =>
-        {
-            call.params.order_by.clear();
-            Transformed::yes(Expr::AggregateFunction(call))
+        Expr::AggregateFunction(mut call) => {
+            let order_by =
+                !call.params.order_by.is_empty() && order_by_cannot_change_aggregate(&call.func);
+            if order_by {
+                call.params.order_by.clear();
+            }
+            let nulls = drop_respect_nulls(&mut call.params.null_treatment);
+            Transformed::new_transformed(Expr::AggregateFunction(call), order_by || nulls)
         }
-        Expr::WindowFunction(mut call)
-            if matches!(
-                call.params.null_treatment,
-                Some(NullTreatment::RespectNulls)
-            ) =>
-        {
-            call.params.null_treatment = None;
-            Transformed::yes(Expr::WindowFunction(call))
+        Expr::WindowFunction(mut call) => {
+            let nulls = drop_respect_nulls(&mut call.params.null_treatment);
+            Transformed::new_transformed(Expr::WindowFunction(call), nulls)
         }
         expr => Transformed::no(expr),
     }
+}
+
+/// Whether there was a `RESPECT NULLS` to drop.
+fn drop_respect_nulls(treatment: &mut Option<NullTreatment>) -> bool {
+    treatment
+        .take_if(|treatment| matches!(treatment, NullTreatment::RespectNulls))
+        .is_some()
 }
