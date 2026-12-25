@@ -4122,6 +4122,7 @@ mod tests {
     /// name files retired at its own stamp, and hold no release of them.
     #[tokio::test]
     async fn a_listing_is_stamped_from_the_state_its_files_were_read_from() {
+        use crate::catalog::MetadataCatalog;
         let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
         let domain = Arc::new(domain);
         let prefix = Path::from("catalog");
@@ -4270,6 +4271,7 @@ mod tests {
     /// keep the commit of the state the buffer was built on.
     #[tokio::test]
     async fn a_joined_commit_changes_the_retired_set_at_the_commit_that_carried_it() {
+        use crate::catalog::MetadataCatalog;
         let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
         let prefix = Path::from("catalog");
         let before = head_commit(&store, &prefix).await;
