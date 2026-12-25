@@ -1349,9 +1349,22 @@
     {
       "run": "object-native-writer-paused-in-publication[paused=holding_head]",
       "who": "b",
-      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\",\"could not take the dataset over.*local writes remained busy\"]}",
+      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\"]}",
       "kind": "other",
-      "signature": "2 log problems in <path>",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "with": {
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
+      }
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
       "group": "cayenne"
     },
     {
@@ -1373,9 +1386,22 @@
     {
       "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
       "who": "b",
-      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\",\"could not take the dataset over.*local writes remained busy\"]}",
+      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\"]}",
       "kind": "other",
-      "signature": "2 log problems in <path>",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "with": {
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
+      }
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
       "group": "cayenne"
     }
   ]
