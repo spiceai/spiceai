@@ -107046,7 +107046,7 @@ mod tests {
             .await
             .expect("list data files");
         assert_eq!(files.len(), 2, "one data file an insert: {files:?}");
-        let partitioned = url.prefix().child("partitioned");
+        let partitioned = url.prefix().clone().join("partitioned");
         for file in &files {
             let bytes = objects
                 .get(&file.location)
@@ -107057,7 +107057,7 @@ mod tests {
                 .expect("its bytes");
             let name = file.location.filename().expect("a file name");
             objects
-                .put(&partitioned.child("p=a").child(name), bytes.into())
+                .put(&partitioned.clone().join("p=a").join(name), bytes.into())
                 .await
                 .expect("copy the file");
         }
