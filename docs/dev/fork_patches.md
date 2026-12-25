@@ -1087,8 +1087,9 @@ They are not equal in consequence; this is the order to close them in.
    [#14738](https://github.com/spiceai/spiceai/issues/14738)) have none: each needs
    a federated query whose pushed SQL a real engine answers differently without
    the patch, as the other unparser guards in `crates/data_components/src/federation.rs` do.
-4. `datafusion` fixes that came with the move to `56.0.0`, sixteen rows, covered by the
-   fork's tests only, four of them in part: the order and null count of Parquet files (#361), `TRY_CAST` comparisons (spiceai/datafusion#357),
+4. `datafusion` fixes that came with the move to `56.0.0`, seventeen rows, covered by the
+   fork's tests only, five of them in part: the order and null count of Parquet files (#361), the
+   order of their row groups and the bounds of old writers (#363), `TRY_CAST` comparisons (spiceai/datafusion#357),
    a mark join passed up (#250), and #357's null-aware joins and parentheses in the unparser,
    null-aware keys in eager aggregation, correlated aggregates, `ANY`/`ALL`, `array_has` in
    PostgreSQL, volatile keys of a `DISTINCT ON`, filters above aggregates, named arguments and
