@@ -1,0 +1,75 @@
+name: kafka-acl
+duration: 120s
+tags: [long]
+description: Measures the Kafka permissions a dataset needs, and two datasets in one consumer group (throwaway).
+sources:
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [19092]
+    command: [redpanda, start, --set, redpanda.enable_sasl=true, --set, 'redpanda.superusers=["admin"]',
+      --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-acl
+  datasets:
+    - from: kafka:t
+      name: full
+      params: &p
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: SASL_PLAINTEXT
+        kafka_sasl_mechanism: SCRAM-SHA-256
+        kafka_sasl_username: full
+        kafka_sasl_password: pw123456
+      acceleration: &a { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: kafka:t
+      name: nogroup
+      params: { <<: *p, kafka_sasl_username: nogroup }
+      acceleration: *a
+    - from: kafka:t
+      name: named
+      params: { <<: *p, kafka_sasl_username: named, kafka_consumer_group_id: spice-named }
+      acceleration: *a
+    - from: kafka:t
+      name: notopic
+      params: { <<: *p, kafka_sasl_username: notopic }
+      acceleration: *a
+    - from: kafka:t
+      name: pair_a
+      params: { <<: *p, kafka_consumer_group_id: pair }
+      acceleration: *a
+    - from: kafka:t
+      name: pair_b
+      params: { <<: *p, kafka_consumer_group_id: pair }
+      acceleration: *a
+steps:
+  - source-exec:
+      kafka: |
+        set -e
+        rpk acl user create admin -p pw123456 --mechanism SCRAM-SHA-256 -X brokers=localhost:9092
+        A="--user admin --password pw123456 --sasl-mechanism SCRAM-SHA-256"
+        for u in full nogroup named notopic; do rpk acl user create $u -p pw123456 --mechanism SCRAM-SHA-256 -X brokers=localhost:9092; done
+        rpk topic create t -p 4 $A
+        for u in full nogroup named; do rpk acl create --allow-principal User:$u --operation read --topic t $A; done
+        rpk acl create --allow-principal User:full --operation read --group '*' $A
+        rpk acl create --allow-principal User:named --operation read --group spice-named $A
+        for p in 0 1 2 3; do for g in $(seq 1 25); do echo "{\"id\": $((p * 25 + g))}"; done | rpk topic produce t -p $p $A; done
+  - start: { ready: false }
+  - sleep: 50s
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-contains: print }
+  - query: SELECT count(*) AS n FROM "full"
+    expect: { rows: [[print]] }
+  - query: SELECT count(*) AS n FROM named
+    expect: { rows: [[print]] }
+  - query: SELECT count(*) AS n FROM pair_a
+    expect: { rows: [[print]] }
+  - query: SELECT count(*) AS n FROM pair_b
+    expect: { rows: [[print]] }
+  - query: SELECT count(*) AS n FROM nogroup
+    expect: { rows: [[print]] }
+  - assert-log: { contains: [print] }

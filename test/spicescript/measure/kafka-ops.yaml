@@ -1,0 +1,88 @@
+name: kafka-ops
+duration: 480s
+tags: [long]
+description: Measures a Kafka dataset's consumer group, restart, outage, retention and partition behavior (throwaway).
+sources:
+  src: { kind: kafka }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-ops
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: t
+      params: ${sources.src.table_params}
+      metrics: [{ name: records_lag }, { name: records_consumed_total }, { name: bytes_consumed_total }]
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - source-exec:
+      src: |
+        rpk topic create ${sources.src.namespace}_t -p 2 && for g in $(seq 1 100); do echo "{\"id\": $g}"; done | rpk topic produce ${sources.src.namespace}_t
+  - start: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['100']] }
+    eventually: 30s
+  - sleep: 10s
+  - source-query: { src: 'rpk group list; for g in $(rpk group list | tail -n +2 | awk "{print \$2}"); do rpk group describe $g; done' }
+    expect: { rows: [[print]] }
+  - assert-log: { lacks: [PartitionEOF] }
+  - http: { path: /metrics }
+    expect: { body-contains: print-kafka }
+  # A restart.
+  - restart: {}
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['100']] }
+  # Partitions added while running.
+  - source-exec:
+      src: |
+        rpk topic add-partitions ${sources.src.namespace}_t -n 1 && sleep 2 && echo '{"id": 101}' | rpk topic produce ${sources.src.namespace}_t -p 2
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['101']] }
+    eventually: 330s
+  # A broker outage.
+  - stop-source: src
+  - sleep: 40s
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['101']] }
+  - http: { path: /v1/ready }
+    expect: { status: 200, body-contains: print }
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-contains: print }
+  - start-source: src
+  - source-exec:
+      src: |
+        until rpk cluster health | grep -E 'Healthy:.+true'; do sleep 1; done; echo '{"id": 102}' | rpk topic produce ${sources.src.namespace}_t -p 0
+  - query: SELECT count(*) AS n FROM t
+    expect: { rows: [['102']] }
+    eventually: 90s
+  # Messages that expire while Spice is down.
+  - stop: {}
+  - source-exec:
+      src: |
+        set -e
+        for g in $(seq 103 112); do echo "{\"id\": $g}"; done | rpk topic produce ${sources.src.namespace}_t -p 0
+        end=$(rpk topic describe ${sources.src.namespace}_t -p | awk '$1 == 0 { print $NF }')
+        rpk topic trim-prefix ${sources.src.namespace}_t -p 0 -o $((end - 3)) --no-confirm
+  - start: {}
+  - sleep: 15s
+  - query: SELECT id FROM t WHERE id > 102 ORDER BY id
+    expect: { rows: [[print]] }
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-contains: print }
+  # A message that is not JSON.
+  - source-exec:
+      src: |
+        printf '%s\n' '{"id": 200}' 'not json' '{"id": 201}' | rpk topic produce ${sources.src.namespace}_t -p 0
+  - sleep: 10s
+  - query: SELECT id FROM t WHERE id >= 200 ORDER BY id
+    expect: { rows: [[print]] }
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-contains: print }
+  - http: { path: /v1/ready }
+    expect: { status: 200, body-contains: print }
+  - restart: {}
+  - sleep: 5s
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-contains: print }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d FROM t
+    expect: { rows: [[print]] }
