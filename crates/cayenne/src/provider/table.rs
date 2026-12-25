@@ -96,6 +96,7 @@ use crate::metadata::{
     PkConflictDetection, RecordedFileStatistics, SnapshotFile, SnapshotFileStatistics,
     TableMetadata, TableStatistics,
 };
+use crate::metastore::state_reader::{DatasetStateReader, InlineEntryDigests};
 use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
 };
@@ -4003,6 +4004,10 @@ pub struct CayenneTableProvider {
     replica_index_load: Arc<ParkingMutex<Option<ReplicaIndexLoad>>>,
     replica_served_read: Arc<ParkingMutex<Option<ReplicaHeadRead>>>,
     replica_catalog_reload_incomplete: Arc<AtomicBool>,
+    /// The inline entries of the state this table last followed, and the schema
+    /// the inline view holds them in, while the view may be extended by what the
+    /// next state adds ([`Self::follow_inline_entries`]).
+    followed_inline_entries: Arc<ParkingMutex<Option<(SchemaRef, InlineEntryDigests)>>>,
     /// When the latest head confirmation that found the location unreachable
     /// gave up, and its error; `None` once a later one ends otherwise. A query
     /// that arrived before it gave up fails with it rather than make an
@@ -4162,6 +4167,10 @@ pub struct CayenneTableProvider {
     /// `listing_fence.read()`. Consumed on first fire.
     #[cfg(test)]
     test_pre_scan_capture_fence_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a followed state's inline entries are read,
+    /// before its counters are. Consumed on first fire.
+    #[cfg(test)]
+    test_followed_inline_entries_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam after selecting a scan view, before building its file plan.
     /// Consumed on first fire, outside the listing fence.
     #[cfg(test)]
@@ -18349,6 +18358,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_scan_capture_fence_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_followed_inline_entries_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_snapshot_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -18515,6 +18526,7 @@ impl CayenneTableProvider {
             )),
             replica_index_load: Arc::new(ParkingMutex::new(None)),
             replica_catalog_reload_incomplete: Arc::new(AtomicBool::new(false)),
+            followed_inline_entries: Arc::new(ParkingMutex::new(None)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
@@ -21497,6 +21509,7 @@ impl CayenneTableProvider {
             replica_index_load: Arc::clone(&self.replica_index_load),
             replica_served_read: Arc::clone(&self.replica_served_read),
             replica_catalog_reload_incomplete: Arc::clone(&self.replica_catalog_reload_incomplete),
+            followed_inline_entries: Arc::clone(&self.followed_inline_entries),
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
@@ -21549,6 +21562,8 @@ impl CayenneTableProvider {
             test_post_scan_input_capture_hook: Arc::clone(&self.test_post_scan_input_capture_hook),
             #[cfg(test)]
             test_pre_scan_capture_fence_hook: Arc::clone(&self.test_pre_scan_capture_fence_hook),
+            #[cfg(test)]
+            test_followed_inline_entries_hook: Arc::clone(&self.test_followed_inline_entries_hook),
             #[cfg(test)]
             test_post_scan_view_selection_hook: Arc::clone(
                 &self.test_post_scan_view_selection_hook,
@@ -48416,6 +48431,14 @@ impl CayenneTableProvider {
             }
             cache.count_exact = count_exact && !distrusted;
         }
+        let (inline_entries, extended_view) = self.follow_inline_entries().await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_followed_inline_entries_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         let table_id = &self.table_metadata.table_id;
         let inlined = self
             .catalog
@@ -48433,10 +48456,22 @@ impl CayenneTableProvider {
         // renewed publishes above the watermark set below. Only a block refill
         // holds the allocator across an await.
         self.seq_allocator.lock().await.skip_past(sequence);
-        // Drop the materialized inline view first: invalidating also zeroes the
-        // counters, which are then set to what the catalog holds, and the
-        // structural bump publishes them to the next scan.
-        self.invalidate_inlined_cache();
+        // The view and the counters must be of one state: another table that
+        // shares this log can have followed it further in between.
+        let extended_view = match extended_view {
+            Some((state, view)) => self
+                .current_native_state()
+                .await?
+                .filter(|now| Arc::ptr_eq(now, &state))
+                .map(|_| view),
+            None => None,
+        };
+        // Drop the materialized inline view first, unless it was extended:
+        // invalidating also zeroes the counters, which are then set to what the
+        // catalog holds, and the bump below publishes them to the next scan.
+        if extended_view.is_none() {
+            self.invalidate_inlined_cache();
+        }
         self.inlined_row_count
             .store(inlined.record_count, Ordering::Release);
         self.durable_inlined_row_count
@@ -48445,8 +48480,104 @@ impl CayenneTableProvider {
             .store(inlined.tombstone_metastore_bytes(), Ordering::Release);
         self.published_inlined_seq
             .fetch_max(sequence, Ordering::AcqRel);
-        self.bump_inlined_structural_epoch();
+        if let Some(mut view) = extended_view {
+            view.materialized_through_sequence = self.published_inlined_seq.load(Ordering::Acquire);
+            // Stored before the bump. A scan that saw the new generation without
+            // this view would extend the old one by sequence, and an entry the
+            // writer committed late can lie below the old view's boundary.
+            self.store_inlined_cache(&Arc::new(view));
+            self.bump_inlined_generation();
+        } else {
+            self.bump_inlined_structural_epoch();
+        }
+        *self.followed_inline_entries.lock() =
+            inline_entries.map(|entries| (self.table_schema(), entries));
         Ok(())
+    }
+
+    /// The state this table's reads see now, when its log is object-native.
+    async fn current_native_state(&self) -> Result<Option<Arc<DatasetStateReader>>> {
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(None);
+        };
+        native
+            .current_state(&self.table_metadata.table_id)
+            .await
+            .map(Some)
+            .map_err(|source| Error::Catalog { source })
+    }
+
+    /// The inline entries of the state just followed, and that state with the
+    /// inline view of the one followed before it, the added entries decoded into
+    /// it. There is no view when an entry was removed or rewritten, when the
+    /// schema changed, or when the cached view is not of exactly the entries
+    /// followed before: the next scan rebuilds it.
+    ///
+    /// Only for a table without a primary key, as in
+    /// [`Self::inline_cache_extension_point`]: a key delete can hide rows of
+    /// entries the view already holds. And only for a table that never writes
+    /// again: a writer's commit in flight can land later with a sequence below
+    /// the view's boundary, where the next scan does not look for it.
+    async fn follow_inline_entries(
+        &self,
+    ) -> Result<(
+        Option<InlineEntryDigests>,
+        Option<(Arc<DatasetStateReader>, InlinedCache)>,
+    )> {
+        // Taken, so a reload that fails leaves the next one nothing to extend.
+        let held = self.followed_inline_entries.lock().take();
+        if !self.is_position_based()
+            || self.table_writes.after_suspension() != crate::catalog::AfterSuspension::Ended
+        {
+            return Ok((None, None));
+        }
+        let Some(state) = self.current_native_state().await? else {
+            return Ok((None, None));
+        };
+        let base = self.inlined_cache.load_full();
+        let held = held.filter(|(schema, entries)| {
+            Arc::ptr_eq(schema, &self.table_schema())
+                && base.generation == self.inlined_generation.load(Ordering::Acquire)
+                && base.structural_epoch == self.inlined_structural_epoch.load(Ordering::Acquire)
+                && base.view.len() == entries.len()
+                && base
+                    .view
+                    .iter()
+                    .all(|entry| entries.contains(&entry.envelope.inlined_id))
+        });
+        let (entries, added) = state.inlined_data_since(
+            &self.table_metadata.table_id,
+            held.as_ref().map(|(_, entries)| entries),
+        );
+        let entries = Some(entries);
+        let Some(added) = added else {
+            return Ok((entries, None));
+        };
+        let mut view = (*base.view).clone();
+        if !added.is_empty() {
+            self.count_inline_cache_refill(true);
+            if let Err(error) = self
+                .extend_inline_view(&mut view, added, InlinedDeletionMaps::default())
+                .await
+            {
+                tracing::debug!(table = %self.table_metadata.table_name, %error,
+                    "Could not extend the inline view by the followed rows; the next scan rebuilds it");
+                return Ok((entries, None));
+            }
+            view.sort_by_key(|entry| entry.envelope.sequence_number);
+        }
+        let view = Self::assemble_inlined_cache(
+            base.generation.saturating_add(1),
+            base.structural_epoch,
+            base.materialized_through_sequence,
+            base.tombstone_delta_seq,
+            view,
+        );
+        Ok((entries, Some((state, view))))
     }
 
     /// Reload deletion vectors, protected snapshots, the current snapshot and the
@@ -51697,14 +51828,7 @@ impl CayenneTableProvider {
         generation: u64,
         structural_epoch: u64,
     ) -> Result<InlinedCache> {
-        self.inline_cache_refills.fetch_add(1, Ordering::Relaxed);
-        telemetry::cayenne::track_inline_cache_populate(
-            false,
-            &[telemetry::KeyValue::new(
-                "table",
-                self.table_metadata.table_name.clone(),
-            )],
-        );
+        self.count_inline_cache_refill(false);
 
         // Capture the watermark BEFORE the corpus read so the materialized
         // boundary is the value entries were filtered against. A publish that
@@ -52019,14 +52143,7 @@ impl CayenneTableProvider {
         structural_epoch: u64,
         base: &InlinedCache,
     ) -> Result<InlinedCache> {
-        self.inline_cache_refills.fetch_add(1, Ordering::Relaxed);
-        telemetry::cayenne::track_inline_cache_populate(
-            true,
-            &[telemetry::KeyValue::new(
-                "table",
-                self.table_metadata.table_name.clone(),
-            )],
-        );
+        self.count_inline_cache_refill(true);
 
         // cycle-5 TASK 1: snapshot the tombstone removals published since `base`
         // was built (those with `seq > base.tombstone_delta_seq`) plus the queue's
@@ -52113,36 +52230,8 @@ impl CayenneTableProvider {
                 .into_iter()
                 .filter(|entry| entry.sequence_number <= new_watermark)
                 .collect();
-            // The view the extension makes, measured as the flush caps measure
-            // the stored tier: past its admitted caps it grows only into memory
-            // the pool grants.
-            let backlog = inlined_view_stats(
-                view.iter()
-                    .map(|entry| entry.envelope.as_ref())
-                    .chain(published.iter()),
-            );
-            if self.inline_view_over_admitted_caps(backlog) {
-                let payload = self.admit_inline_payload(
-                    backlog,
-                    published.iter().map(|entry| entry.data_ipc.len()).sum(),
-                )?;
-                view.extend(
-                    self.decode_inlined_entries_within(
-                        payload,
-                        published,
-                        &inlined_deletions,
-                        backlog,
-                    )
-                    .await?,
-                );
-            } else {
-                view.extend(
-                    self.count_inlined_entries(
-                        self.decode_and_filter_inlined_entries(published, inlined_deletions)
-                            .await?,
-                    ),
-                );
-            }
+            self.extend_inline_view(&mut view, published, inlined_deletions)
+                .await?;
         }
 
         Ok(Self::assemble_inlined_cache(
@@ -52152,6 +52241,54 @@ impl CayenneTableProvider {
             new_tombstone_seq,
             view,
         ))
+    }
+
+    /// Count a fill of the inline cache from the metastore: `delta` when only new
+    /// entries were decoded, a full rebuild otherwise.
+    fn count_inline_cache_refill(&self, delta: bool) {
+        self.inline_cache_refills.fetch_add(1, Ordering::Relaxed);
+        telemetry::cayenne::track_inline_cache_populate(
+            delta,
+            &[telemetry::KeyValue::new(
+                "table",
+                self.table_metadata.table_name.clone(),
+            )],
+        );
+    }
+
+    /// Decode `added`, without the rows `deletions` hides, onto the end of `view`.
+    async fn extend_inline_view(
+        &self,
+        view: &mut Vec<Arc<InlinedViewEntry>>,
+        added: Vec<InlinedData>,
+        deletions: InlinedDeletionMaps,
+    ) -> Result<()> {
+        // The view the extension makes, measured as the flush caps measure
+        // the stored tier: past its admitted caps it grows only into memory
+        // the pool grants.
+        let backlog = inlined_view_stats(
+            view.iter()
+                .map(|entry| entry.envelope.as_ref())
+                .chain(added.iter()),
+        );
+        if self.inline_view_over_admitted_caps(backlog) {
+            let payload = self.admit_inline_payload(
+                backlog,
+                added.iter().map(|entry| entry.data_ipc.len()).sum(),
+            )?;
+            view.extend(
+                self.decode_inlined_entries_within(payload, added, &deletions, backlog)
+                    .await?,
+            );
+        } else {
+            view.extend(
+                self.count_inlined_entries(
+                    self.decode_and_filter_inlined_entries(added, deletions)
+                        .await?,
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// Re-filter an already-materialized base entry's batches against a tombstone
@@ -118385,6 +118522,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
+    mod object_native_replica_inline;
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
