@@ -42,6 +42,8 @@ steps:
       pg: ALTER TABLE t ADD COLUMN added INT DEFAULT 7
   - source-exec:
       my: ALTER TABLE t ADD COLUMN added INT DEFAULT 7
+  # A catalog refreshes every 60s, and CI caps `eventually` at 30s for known-failing scripts.
+  - sleep: 60s
   - query: >
       SELECT table_catalog, column_name FROM information_schema.columns
       WHERE table_catalog IN ('pg', 'my') AND table_name = 't' ORDER BY 1, ordinal_position
