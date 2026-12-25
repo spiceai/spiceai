@@ -18,7 +18,7 @@ limitations under the License.
 //! size, which compaction then leaves alone, and the memory all tables of one
 //! query memory pool may hold them in.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use parking_lot::Mutex;
 
+use crate::catalog::DataWriteGate;
 use crate::metadata::InlinedDataStats;
 
 /// Most decoded bytes one flush takes.
@@ -149,6 +150,13 @@ impl InlineTails {
             .map(|table| bytes(&table))
             .fold(0, u64::saturating_add)
     }
+
+    /// The decoded rows that wait in the table where the most do.
+    fn most_waiting_bytes(&self) -> u64 {
+        let tables = self.tables.lock();
+        let tables = tables.iter().filter_map(Weak::upgrade);
+        tables.map(|table| table.waiting_bytes()).max().unwrap_or(0)
+    }
 }
 
 impl std::fmt::Display for InlineTails {
@@ -233,8 +241,13 @@ pub(crate) struct InlineTail {
     captured_rows: AtomicI64,
     /// What the last capture measured; `None` before the first.
     measured: Mutex<Option<Measured>>,
-    /// The rows and the bytes of all batches staged here.
-    staged: (AtomicU64, AtomicU64),
+    /// The rows inline when the table opened, by their stored size.
+    opened: Measured,
+    /// The rows and the bytes of all batches staged here or added here to the inline rows.
+    arrived: (AtomicU64, AtomicU64),
+    /// Whether this instance writes the table, and whether its maintenance is closed.
+    writes: DataWriteGate,
+    closed: Arc<AtomicBool>,
     /// When a batch was last staged here.
     last_staged: Mutex<Option<Instant>>,
     /// The uncompressed bytes of a slice whose files are encoded, until
@@ -251,14 +264,29 @@ pub(crate) struct InlineTail {
 }
 
 impl InlineTail {
-    /// A table's tail among `tails`, whose inline rows `rows` counts.
-    pub(crate) fn new(tails: Arc<InlineTails>, rows: Arc<AtomicI64>) -> Arc<Self> {
+    /// A table's tail among `tails`, whose inline rows `rows` counts and which opens
+    /// with an inline tier of size `stats`. This instance
+    /// flushes them while `writes` allows it and its maintenance is not `closed`.
+    pub(crate) fn new(
+        tails: Arc<InlineTails>,
+        rows: Arc<AtomicI64>,
+        stats: &InlinedDataStats,
+        writes: DataWriteGate,
+        closed: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         let tail = Arc::new(Self {
             tails,
             rows,
             captured_rows: AtomicI64::new(0),
             measured: Mutex::default(),
-            staged: Default::default(),
+            opened: Measured {
+                rows: u64::try_from(stats.record_count).unwrap_or(0),
+                stored_bytes: 0,
+                decoded_bytes: u64::try_from(stats.ipc_bytes).unwrap_or(0),
+            },
+            arrived: Default::default(),
+            writes,
+            closed,
             last_staged: Mutex::default(),
             encoded_bytes: AtomicU64::new(0),
             written: Mutex::default(),
@@ -296,25 +324,50 @@ impl InlineTail {
         )
     }
 
-    /// The decoded size of all inline rows, zero until a flush has measured them.
-    #[cfg(test)]
+    /// The decoded size of all inline rows, those a running flush captured included.
     pub(crate) fn inline_bytes(&self) -> u64 {
         self.bytes_of(self.rows.load(Ordering::Relaxed))
     }
 
+    /// The decoded size of the rows that wait for a flush of this instance.
     fn waiting_bytes(&self) -> u64 {
+        if self.closed.load(Ordering::Acquire) || !self.writes.allows() {
+            return 0;
+        }
         self.bytes_of(
             self.rows.load(Ordering::Relaxed) - self.captured_rows.load(Ordering::Relaxed),
         )
     }
 
+    /// The decoded size of `rows` inline rows, by those the last flush measured, or
+    /// before the first by the batches that arrived here. Until one arrives, only the
+    /// rows the table opened with count, by their stored size: a few of them say nothing
+    /// about the size of rows another instance adds.
     fn bytes_of(&self, rows: i64) -> u64 {
-        (*self.measured.lock()).map_or(0, |measured| measured.decoded(rows, measured.rows))
+        if let Some(measured) = *self.measured.lock() {
+            return measured.decoded(rows, measured.rows);
+        }
+        let arrived = Measured {
+            rows: self.arrived.0.load(Ordering::Relaxed),
+            stored_bytes: 0,
+            decoded_bytes: self.arrived.1.load(Ordering::Relaxed),
+        };
+        if arrived.rows > 0 {
+            return arrived.decoded(rows, arrived.rows);
+        }
+        let opened = self.opened;
+        opened.decoded(rows, opened.rows).min(opened.decoded_bytes)
     }
 
     /// Whether the rows waiting in all tables of the pool fill a slice.
     pub(crate) fn tables_fill_a_slice(&self) -> bool {
         self.tails.waiting_bytes() >= self.tails.slice_bytes as u64
+    }
+
+    /// Whether the rows waiting in all tables of the pool fill a slice, and no table
+    /// has more of them than this one, by their size.
+    pub(crate) fn leads_a_full_slice(&self) -> bool {
+        self.tables_fill_a_slice() && self.waiting_bytes() >= self.tails.most_waiting_bytes()
     }
 
     /// Whether the inline rows of the tables that share this one's pool, those a flush
@@ -330,7 +383,7 @@ impl InlineTail {
     }
 
     fn tables_hold(&self, slices: usize) -> bool {
-        self.tails.sum(InlineTail::held_bytes)
+        self.tails.sum(InlineTail::inline_bytes)
             >= self.tails.slice_bytes.saturating_mul(slices) as u64
     }
 
@@ -344,21 +397,11 @@ impl InlineTail {
         (*self.last_staged.lock()).is_some_and(|at| at.elapsed() <= period)
     }
 
-    /// Count a batch of `rows` rows staged here, `ipc_len` bytes as an Arrow stream.
-    pub(crate) fn staged(&self, rows: u64, ipc_len: usize) {
-        self.staged.0.fetch_add(rows, Ordering::Relaxed);
-        self.staged.1.fetch_add(ipc_len as u64, Ordering::Relaxed);
-    }
-
-    /// The decoded size of all inline rows, by the batches staged here until a flush
-    /// has measured it: an instance that only stages never flushes.
-    fn held_bytes(&self) -> u64 {
-        let measured = (*self.measured.lock()).unwrap_or_else(|| Measured {
-            rows: self.staged.0.load(Ordering::Relaxed),
-            stored_bytes: 0,
-            decoded_bytes: self.staged.1.load(Ordering::Relaxed),
-        });
-        measured.decoded(self.rows.load(Ordering::Relaxed), measured.rows)
+    /// Count a batch of `rows` rows staged here or added here to the inline rows,
+    /// `ipc_len` bytes as an Arrow stream.
+    pub(crate) fn arrived(&self, rows: u64, ipc_len: usize) {
+        self.arrived.0.fetch_add(rows, Ordering::Relaxed);
+        self.arrived.1.fetch_add(ipc_len as u64, Ordering::Relaxed);
     }
 
     /// Whether the oldest row has waited [`MAX_WAIT`].

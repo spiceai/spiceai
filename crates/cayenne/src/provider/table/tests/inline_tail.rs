@@ -22,6 +22,7 @@ use super::inline_backlog_drain::{
     InlinePool, Location, NAME, ROWS_PER_ENTRY, config, entry_batch, occupy, pool_of, schema,
 };
 use super::*;
+use crate::catalog::DataWriteGate;
 use crate::provider::compaction::CompactionRunner;
 use crate::provider::inline_flush::InlineFlushStep;
 use crate::provider::inline_tail::{InlineTail, InlineTails, gather_sorted};
@@ -375,7 +376,13 @@ async fn a_slice_of_json_rows_is_written_as_the_files_it_fills() {
 #[test]
 fn a_first_file_holds_what_filled_the_files_before_it_up_to_a_bound() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
-    let tail = InlineTail::new(InlineTails::with_slice(&pool, SLICE), Arc::default());
+    let tail = InlineTail::new(
+        InlineTails::with_slice(&pool, SLICE),
+        Arc::default(),
+        &InlinedDataStats::default(),
+        DataWriteGate::open(),
+        Arc::default(),
+    );
     let wrote = |uncompressed, file_bytes| {
         tail.encoded(uncompressed);
         tail.wrote(file_bytes);
@@ -442,6 +449,212 @@ async fn tables_that_fill_a_slice_together_flush_before_one_fills_it() {
     );
     for (provider, next) in [first, second].into_iter().zip(next) {
         assert_every_row_once(&provider, 0..next * ROWS_PER_ENTRY).await;
+    }
+}
+
+/// 10 rows of 100 KiB, `part` after `part`: the fifth fills [`SLICE`].
+fn wide_part(part: i64) -> RecordBatch {
+    let payloads = vec!["w".repeat(100 * 1024); 10];
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(arrow::array::Int64Array::from_iter_values(
+                part * 10..(part + 1) * 10,
+            )),
+            Arc::new(arrow::array::StringArray::from(payloads)),
+        ],
+    )
+    .expect("wide part")
+}
+
+/// A table that has flushed nothing, with the default caps of a table of small writes:
+/// under 256 rows it is known without a look at their size to be under every cap.
+async fn unmeasured_table(
+    location: &Location,
+    runtime_env: &Arc<RuntimeEnv>,
+    name: &str,
+) -> CayenneTableProvider {
+    let config = VortexConfig {
+        sort_columns: vec!["id DESC".to_string()],
+        inline_max_bytes: 1024 * 1024,
+        inline_flush_max_bytes: 256 * 1024 * 1024,
+        compaction_background_interval_ms: 3_600_000,
+        ..VortexConfig::default()
+    };
+    location
+        .builder(Arc::clone(runtime_env))
+        .create(options(location, name, config))
+        .await
+        .expect("table created")
+}
+
+/// Rows so wide that they fill a slice far under every flush cap are flushed then,
+/// though no flush has measured them yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_rows_are_flushed_once_they_fill_a_slice_before_a_flush_has_measured_them() {
+    let location = Location::sqlite().await;
+    let (_pool, runtime_env, _tails) = slices(1 << 30);
+    let provider = unmeasured_table(&location, &runtime_env, NAME).await;
+    for part in 0..5 {
+        assert_eq!(
+            provider.cached_inlined_row_count(),
+            part * 10,
+            "the rows wait"
+        );
+        insert_batch(&provider, wide_part(part)).await;
+        wait_until_idle(&provider).await;
+    }
+    let left = provider.cached_inlined_row_count();
+    assert!(left <= 10, "a slice is flushed, {left} rows are left");
+    assert_every_row_once(&provider, 0..50).await;
+}
+
+/// Fills a slice from four tables with none at a flush cap, after a flush of each when
+/// `measured`. They do not keep it, or no table would take rows inline again: the one
+/// with the most rows waiting is flushed, also when it is not written to.
+async fn wide_rows_of_four_tables(measured: bool, parts_of_tables: [i64; 4]) {
+    let location = Location::sqlite().await;
+    let (_pool, runtime_env, _tails) = slices(1 << 30);
+    let mut tables = Vec::new();
+    for name in ["tail_a", "tail_b", "tail_c", "tail_d"] {
+        tables.push(unmeasured_table(&location, &runtime_env, name).await);
+    }
+    let before = i64::from(measured);
+    if measured {
+        for table in &tables {
+            insert_batch(table, wide_part(0)).await;
+            let _held = table.write_lock_arc().lock_owned().await;
+            table.checkpoint_inlined_data().await.expect("flush");
+        }
+    }
+    for (table, parts) in tables.iter().zip(parts_of_tables) {
+        for part in before..before + parts {
+            insert_batch(table, wide_part(part)).await;
+            wait_until_idle(table).await;
+        }
+    }
+    for table in &tables {
+        table.on_background_tick();
+        wait_until_idle(table).await;
+    }
+    let waiting: u64 = tables.iter().map(inline_bytes).sum();
+    let rows: i64 = tables
+        .iter()
+        .map(CayenneTableProvider::cached_inlined_row_count)
+        .sum();
+    assert!(
+        waiting < SLICE as u64 && rows < 50,
+        "{rows} rows of {waiting} bytes fill a slice and no flush is due"
+    );
+    for (table, parts) in tables.iter().zip(parts_of_tables) {
+        assert_every_row_once(table, 0..(before + parts) * 10).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_do_not_keep_a_slice_of_wide_rows_no_flush_has_measured() {
+    wide_rows_of_four_tables(false, [3, 2, 2, 2]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_do_not_keep_a_slice_of_wide_rows_under_their_caps() {
+    wide_rows_of_four_tables(true, [2, 1, 1, 1]).await;
+}
+
+/// Rows that waited for a larger slice when their tables closed do not keep a slice once
+/// the tables open again, though nothing is written to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_do_not_keep_a_slice_of_wide_rows_they_open_with() {
+    let location = Location::sqlite().await;
+    let names = ["tail_a", "tail_b"];
+    {
+        let (_pool, runtime_env) = pool_of(1 << 30);
+        let _tails = InlineTails::with_slice(&runtime_env.memory_pool, 16 * SLICE);
+        for name in names {
+            let table = unmeasured_table(&location, &runtime_env, name).await;
+            for part in 0..4 {
+                insert_batch(&table, wide_part(part)).await;
+            }
+            wait_until_idle(&table).await;
+            table.quiesce().await;
+        }
+    }
+    let (_pool, runtime_env, _tails) = slices(1 << 30);
+    let mut tables = Vec::new();
+    for name in names {
+        let builder = location.builder(Arc::clone(&runtime_env));
+        tables.push(builder.open(name).await.expect("the table reopens"));
+    }
+    let waiting = || -> i64 {
+        let rows = tables
+            .iter()
+            .map(CayenneTableProvider::cached_inlined_row_count);
+        rows.sum()
+    };
+    assert_eq!(waiting(), 80, "premise: the rows are still inline");
+    for table in &tables {
+        table.on_background_tick();
+        wait_until_idle(table).await;
+    }
+    let left = waiting();
+    assert!(left <= 40, "a table is flushed, {left} rows are left");
+    for table in &tables {
+        assert_every_row_once(table, 0..40).await;
+    }
+}
+
+/// The rows another instance adds do not count by the size of the few the table opened
+/// with, which as a batch of one row take far more bytes each.
+#[test]
+fn rows_added_elsewhere_do_not_count_by_the_rows_the_table_opened_with() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let rows = Arc::new(AtomicI64::new(1));
+    let stats = InlinedDataStats {
+        record_count: 1,
+        ipc_bytes: 5_000,
+        ..InlinedDataStats::default()
+    };
+    let tail = InlineTail::new(
+        InlineTails::with_slice(&pool, SLICE),
+        Arc::clone(&rows),
+        &stats,
+        DataWriteGate::closed(),
+        Arc::default(),
+    );
+    assert_eq!(tail.inline_bytes(), 5_000);
+    rows.store(1_000_000, Ordering::Relaxed);
+    assert_eq!(tail.inline_bytes(), 5_000);
+    tail.arrived(1_000, 400_000);
+    assert_eq!(tail.inline_bytes(), 400_000_000, "by the rows that arrive");
+}
+
+/// The table that makes room is one this instance can flush, whatever another instance
+/// or a closed provider still holds.
+#[test]
+fn a_table_this_instance_cannot_flush_does_not_lead_a_full_slice() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let tails = InlineTails::with_slice(&pool, SLICE);
+    let tail = |bytes, writes, closed| {
+        let tail = InlineTail::new(
+            Arc::clone(&tails),
+            Arc::new(AtomicI64::new(1)),
+            &InlinedDataStats::default(),
+            writes,
+            Arc::new(AtomicBool::new(closed)),
+        );
+        tail.arrived(1, bytes);
+        tail
+    };
+    let of_another = tail(SLICE - 1, DataWriteGate::closed(), false);
+    let closed = tail(SLICE - 1, DataWriteGate::open(), true);
+    let largest = tail(SLICE / 2, DataWriteGate::open(), false);
+    assert!(!largest.leads_a_full_slice(), "half a slice waits here");
+    let small = tail(SLICE / 4, DataWriteGate::open(), false);
+    let smaller = tail(SLICE / 4 - 1, DataWriteGate::open(), false);
+    let last = tail(1, DataWriteGate::open(), false);
+    assert!(largest.leads_a_full_slice());
+    for other in [of_another, closed, small, smaller, last] {
+        assert!(!other.leads_a_full_slice());
     }
 }
 

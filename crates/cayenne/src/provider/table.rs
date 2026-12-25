@@ -18183,7 +18183,13 @@ impl CayenneTableProvider {
         .then(|| super::inline_tail::InlineTails::of(&context.runtime_env().memory_pool))
         .flatten()
         .map(|tails| {
-            super::inline_tail::InlineTail::new(tails, Arc::clone(&durable_inlined_row_count))
+            super::inline_tail::InlineTail::new(
+                tails,
+                Arc::clone(&durable_inlined_row_count),
+                &inlined_stats,
+                table_writes.clone(),
+                Arc::clone(&maintenance_closed),
+            )
         });
         let inline_cache_memory = Arc::new(
             datafusion::execution::memory_pool::MemoryConsumer::new(format!(
@@ -60236,6 +60242,9 @@ impl CayenneTableProvider {
         let (all_rows, all_bytes) = &*self.inline_appended;
         all_rows.fetch_add(rows, Ordering::Relaxed);
         all_bytes.fetch_add(ipc_len as u64, Ordering::Relaxed);
+        if let Some(tail) = &self.inline_tail {
+            tail.arrived(rows, ipc_len);
+        }
     }
 
     /// Whether the in-process row count and the decoded rows' size prove the inline
@@ -60252,7 +60261,12 @@ impl CayenneTableProvider {
             self.context.inline_flush_max_rows(),
             self.context.inline_flush_max_segments(),
         );
-        cached_rows < safe_skip_threshold && !self.inline_rows_fill_their_pool_part()
+        cached_rows < safe_skip_threshold
+            && !self.inline_rows_fill_their_pool_part()
+            && !self
+                .inline_tail
+                .as_ref()
+                .is_some_and(|tail| tail.leads_a_full_slice())
     }
 
     /// Which of its flush caps an inline tier of size `stats` has reached.
@@ -60269,7 +60283,9 @@ impl CayenneTableProvider {
     /// on a table whose rows wait for a whole slice ([`super::inline_tail`]) a
     /// slice of decoded rows. There a cap counts until a first flush has measured
     /// the rows, once the rows waiting in all tables of the pool fill a slice,
-    /// and once the oldest row has waited long enough.
+    /// and once the oldest row has waited long enough. Wide rows may fill a slice
+    /// with no table at a cap, and as writes add none past two slices none would
+    /// get there: the table where the most wait flushes without one.
     fn inline_flush_due(&self, stats: InlinedDataStats) -> Option<InlineMemtablePressure> {
         let reached = self.inline_flush_caps_reached(stats);
         let Some(tail) = &self.inline_tail else {
@@ -60278,13 +60294,13 @@ impl CayenneTableProvider {
                     .then_some(InlineMemtablePressure::MemoryPool)
             });
         };
-        let Some(decoded) = tail.decoded_bytes(&stats) else {
-            return reached;
-        };
-        if decoded >= tail.slice_bytes() as u64 {
+        let decoded = tail.decoded_bytes(&stats);
+        if decoded.is_some_and(|decoded| decoded >= tail.slice_bytes() as u64)
+            || tail.leads_a_full_slice()
+        {
             return Some(InlineMemtablePressure::IpcBytes);
         }
-        reached.filter(|_| tail.tables_fill_a_slice() || tail.waited_long())
+        reached.filter(|_| decoded.is_none() || tail.tables_fill_a_slice() || tail.waited_long())
     }
 
     /// Bytes one flush of a position-based table takes while its caller holds
@@ -68434,13 +68450,13 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // its commits.
         self.maybe_schedule_orphan_sweep();
 
-        // Writes start a table's flushes; the rows of one that went idle before
-        // they filled a slice are flushed from here.
+        // Writes start a table's flushes; the rows of one that went idle are flushed
+        // from here once they waited long, or leave the other tables no room.
         if self.writes_dataset()
             && self
                 .inline_tail
                 .as_ref()
-                .is_some_and(|tail| tail.waited_long())
+                .is_some_and(|tail| tail.waited_long() || tail.leads_a_full_slice())
         {
             self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
         }

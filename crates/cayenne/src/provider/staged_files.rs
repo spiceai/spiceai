@@ -1847,7 +1847,7 @@ impl CayenneTableProvider {
             }
         };
         if let Some(tail) = &self.inline_tail {
-            tail.staged(rows as u64, ipc_len);
+            tail.arrived(rows as u64, ipc_len);
         }
         if payload.bytes.len() > max_rows_bytes {
             return Ok(Err(NotStagedAsRows {

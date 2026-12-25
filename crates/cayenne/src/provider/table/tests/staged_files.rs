@@ -9658,14 +9658,17 @@ async fn batches_are_staged_as_files_while_the_rows_inline_fill_two_slices() {
 
 /// The writer takes the rows another instance staged while it could not see the writer's
 /// until three slices wait, one more than those at which it stops staging rows itself.
-/// Then it refuses them, and the same rows staged again as data files commit.
+/// Then it refuses them, though no flush cap was reached and no flush has ended, and the
+/// same rows staged again as data files commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
     const SLICE: u64 = 1 << 20;
     const ROWS: i64 = 20_000;
     let (ctx, _tails) = slices_ctx(1 << 20);
     let config = VortexConfig {
-        inline_flush_max_rows: 4,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
         ..waiting_config()
     };
     let fixture = table_of("three_slices", &ctx, config).await;
@@ -9674,7 +9677,7 @@ async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
     let mut hold = writer.hold_inline_flush_encode().await;
 
     let mut ids: Vec<i64> = Vec::new();
-    let (mut number, mut past_two) = (1, 0);
+    let (mut number, mut past_two, mut flushing) = (1, 0, false);
     let refused = loop {
         let first = i64::try_from(ids.len()).expect("an id");
         let rows: Vec<i64> = (first..first + ROWS).collect();
@@ -9696,16 +9699,28 @@ async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
                 break rows;
             }
         }
-        if number == 1 {
-            // It measures the rows, which the bytes inline are counted by.
-            hold.wait_until_encoding().await.expect("a flush is held");
-        }
         ids.extend(rows);
         past_two += usize::from(stops);
         number += 1;
+        if !flushing && held() >= SLICE {
+            // It measures the rows, and from then on their size is counted by that.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                hold.wait_until_encoding(),
+            )
+            .await
+            .expect("a flush is due")
+            .expect("a flush is held");
+            flushing = true;
+        }
         assert!(number < 100, "the writer refuses rows in the end");
     };
     assert!(past_two > 0, "rows staged before the stop still commit");
+    let bytes = ids.len() as u64 * 16;
+    assert!(
+        bytes < 4 * SLICE,
+        "no flush had to measure the rows first: {bytes} bytes were taken"
+    );
     let waiting = writer.cached_inlined_row_count();
     assert_eq!(waiting, i64::try_from(ids.len()).expect("rows"));
 
