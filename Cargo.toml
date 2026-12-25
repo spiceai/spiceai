@@ -303,30 +303,30 @@ clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "9
     "tokio_io",
     "tls",
 ] } # branch: async-await
-datafusion = "56.0.0"
-datafusion-catalog = "56.0.0"
-datafusion-common = "56.0.0"
-datafusion-common-runtime = "56.0.0"
-datafusion-datasource = "56.0.0"
-datafusion-datasource-csv = "56.0.0"
-datafusion-execution = "56.0.0"
-datafusion-expr = "56.0.0"
+datafusion = "56.1.0"
+datafusion-catalog = "56.1.0"
+datafusion-common = "56.1.0"
+datafusion-common-runtime = "56.1.0"
+datafusion-datasource = "56.1.0"
+datafusion-datasource-csv = "56.1.0"
+datafusion-execution = "56.1.0"
+datafusion-expr = "56.1.0"
 datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "1abd52fae12cf417d05e45664316109e70b36d44", features = ["sql"] } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-federation#98
-datafusion-functions = "56.0.0"
-datafusion-functions-aggregate = "56.0.0"
-datafusion-functions-aggregate-common = "56.0.0"
-datafusion-functions-nested = "56.0.0"
+datafusion-functions = "56.1.0"
+datafusion-functions-aggregate = "56.1.0"
+datafusion-functions-aggregate-common = "56.1.0"
+datafusion-functions-nested = "56.1.0"
 datafusion-functions-json = "0.56.0"
 jiter = "0.17.0"
-datafusion-physical-expr = "56.0.0"
-datafusion-physical-expr-adapter = "56.0.0"
-datafusion-physical-expr-common = "56.0.0"
-datafusion-physical-plan = "56.0.0"
-datafusion-proto = { version = "56.0.0", features = ["json"] }
-datafusion-proto-common = "56.0.0"
-datafusion-pruning = "56.0.0"
-datafusion-spark = "56.0.0"
-datafusion-substrait = "56.0.0"
+datafusion-physical-expr = "56.1.0"
+datafusion-physical-expr-adapter = "56.1.0"
+datafusion-physical-expr-common = "56.1.0"
+datafusion-physical-plan = "56.1.0"
+datafusion-proto = { version = "56.1.0", features = ["json"] }
+datafusion-proto-common = "56.1.0"
+datafusion-pruning = "56.1.0"
+datafusion-spark = "56.1.0"
+datafusion-substrait = "56.1.0"
 datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "bd75d2ac59f58b1a500b19b55547dfb6c4c677c6" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-table-providers#151
 delta_kernel = { version = "0.30.1", features = ["arrow-60", "internal-api"] }
 delta_kernel_default_engine = { version = "0.30.1", default-features = false, features = [
