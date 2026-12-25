@@ -2037,9 +2037,11 @@ their own (decision D2). The sweeps run in the writer's process.
   boundary every retirement the queue holds is published, and only a scan
   planned before it can capture a retired file. A replica queues a retirement
   after the reload that applied it, under `write_lock`. Pins are local to the
-  instance and never compared across instances. Scans planned after the
-  boundary never hold a release, a cached view built before it holds it until
-  the view is evicted, and it is made at T at the latest. Only what the caches
+  instance and never compared across instances. Fixing a boundary stops
+  serving the cached scan views, all pinned before it, and unpublishes them, so
+  a view kept in use cannot hold a release; the next query captures afresh, and
+  a scan already reading a view keeps it pinned until it ends. Scans planned
+  after the boundary never hold a release, and it is made at T at the latest. Only what the caches
   hold waits; query results do not depend on it, and deletion at T is
   unchanged, so the protocol model does not cover it.
 - **Snapshots share files.** A record that makes a new snapshot keeps the files
