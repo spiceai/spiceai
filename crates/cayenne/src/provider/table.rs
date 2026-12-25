@@ -5828,6 +5828,43 @@ struct RetiredReleases {
     /// [`CayenneTableProvider::pin_boundary_wanted`].
     next_fence_wait: Option<Instant>,
     fence_wait_backoff: Duration,
+    /// How many publishes that retire files without holding `write_lock` have
+    /// committed, or are committing, without having published in memory yet:
+    /// see [`RetiringPublish`].
+    retiring_publishes: usize,
+}
+
+/// Held by a change that can retire files and publishes it without holding
+/// `write_lock` from its commit through its listing-fence section, from before
+/// its commit until it has published in memory. While one is held, no
+/// release's pin boundary is fixed: a scan planned before the publish can
+/// still capture the files it retires (see
+/// [`CayenneTableProvider::take_due_releases`]).
+pub(crate) struct RetiringPublish {
+    queue: Arc<ParkingMutex<RetiredReleases>>,
+}
+
+impl RetiringPublish {
+    fn begin(queue: &Arc<ParkingMutex<RetiredReleases>>) -> Self {
+        queue.lock().retiring_publishes += 1;
+        Self {
+            queue: Arc::clone(queue),
+        }
+    }
+}
+
+impl Drop for RetiringPublish {
+    fn drop(&mut self) {
+        let mut releases = self.queue.lock();
+        releases.retiring_publishes = releases.retiring_publishes.saturating_sub(1);
+    }
+}
+
+/// What a release's pin boundary is fixed under: `write_lock` and the listing
+/// fence, both held exclusively. See [`CayenneTableProvider::take_due_releases`].
+struct PinBoundary {
+    _write: tokio::sync::OwnedMutexGuard<()>,
+    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 /// Owned by the task draining [`RetiredReleases`]: clears `draining` if the
@@ -15268,45 +15305,37 @@ impl CayenneTableProvider {
     /// How often a scan that outlives a retirement is checked for, while the
     /// files it retired wait to be released.
     const OLD_SCAN_POLL: Duration = Duration::from_secs(1);
-    /// How long a queued release tries for the listing fence before the
-    /// queue's check waits for it.
+    /// How long a queued release tries for `write_lock` and the listing fence
+    /// before the queue's check waits for them.
     const PIN_BOUNDARY_TRY_FOR: Duration = Duration::from_secs(10);
-    /// The longest the queue's check waits for the listing fence.
+    /// The longest the queue's check waits for `write_lock` and the listing
+    /// fence together.
     const PIN_BOUNDARY_FENCE_WAIT: Duration = Duration::from_millis(100);
     /// The longest the queue's check backs off between waits for the listing
     /// fence that time out.
     const PIN_BOUNDARY_WAIT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-    /// Whether a live scan pin names a snapshot that is neither current nor
-    /// protected now (see [`Self::oldest_stale_scan_pin`]).
+    /// Whether a scan pin is live (see [`Self::oldest_scan_pin`]).
     #[cfg(test)]
-    fn stale_scans_running(&self) -> bool {
-        self.oldest_stale_scan_pin().1.is_some()
+    fn scans_running(&self) -> bool {
+        self.oldest_scan_pin().1.is_some()
     }
 
     /// Release `paths` once no scan that may still open them is running.
     /// No committed snapshot names a retired file, so only a scan planned
-    /// before the retirement can open one. Released while such a scan runs, a
-    /// file is read from the store again and its segments cached again, the
-    /// scan paying the misses on the query path. Such a scan pins a snapshot
-    /// the retirement took out of the current and protected set, and so does
-    /// a cached scan view built before it. So the release waits for the pins
-    /// taken before the retirement was in effect that name such a snapshot,
-    /// and only for those: scans planned later do not hold it, so a steady
+    /// before the retirement was published in memory can open one. Released
+    /// while such a scan runs, a file is read from the store again and its
+    /// segments cached again, the scan paying the misses on the query path. So
+    /// the release waits for every scan pin, cached scan views included, taken
+    /// before its boundary, the first pin place after the retirement was
+    /// published (see [`Self::take_due_releases`]), whatever snapshot the pin
+    /// names: a compaction committed in place retires files and leaves the
+    /// snapshot id current. Scans planned later do not hold it, so a steady
     /// query load, or a long scan planned after it, does not defer it. A
-    /// delete that takes files out of the current snapshot leaves it current,
-    /// so no pin waits for their release, and a scan planned before the delete
-    /// reads them from the store.
-    ///
-    /// Which pins came before is fixed after the release was queued (see
-    /// [`Self::take_due_releases`]): the writer commits a compaction before it
-    /// takes the inputs out of its in-memory protected set, and a scan planned
-    /// in between pins inputs that still look protected. A publish that has
-    /// not even reached the listing fence a poll after its commit can still let
-    /// such a scan read the files after their release; it then reads them from
-    /// the store, what it caches stays until the sweep deletes the files, and
-    /// query results are unaffected either way. Waiting stops at the data-file
-    /// retention, when that sweep releases whatever is still cached.
+    /// release a scan still outlives costs that scan reads from the store and
+    /// cached segments until the sweep deletes the files; query results are
+    /// unaffected either way. Waiting stops at the data-file retention, when
+    /// that sweep releases whatever is still cached.
     ///
     /// `snapshot_dir` names the retired snapshot directory on local disk the
     /// paths were listed from: a restore can return it to service, so its
@@ -15396,22 +15425,22 @@ impl CayenneTableProvider {
                     Self::release_now(context, table_id, left).await;
                     return;
                 };
-                let fence = match table.pin_boundary_wanted() {
+                let boundary = match table.pin_boundary_wanted() {
                     None => None,
-                    Some(PinBoundaryWait::Try) => table.listing_fence.try_write().ok(),
+                    Some(PinBoundaryWait::Try) => table.try_pin_boundary(),
                     Some(PinBoundaryWait::Wait) => {
-                        let fence = tokio::time::timeout(
+                        let boundary = tokio::time::timeout(
                             Self::PIN_BOUNDARY_FENCE_WAIT,
-                            table.listing_fence.write(),
+                            table.pin_boundary(),
                         )
                         .await
                         .ok();
-                        table.fence_wait_finished(fence.is_some());
-                        fence
+                        table.fence_wait_finished(boundary.is_some());
+                        boundary
                     }
                 };
-                let due = table.take_due_releases(fence.is_some());
-                drop(fence);
+                let due = table.take_due_releases(boundary.as_ref());
+                drop(boundary);
                 let Some(due) = due else {
                     task.cleared = true;
                     return;
@@ -15440,27 +15469,37 @@ impl CayenneTableProvider {
     }
 
     /// The paths of every queued release that is due, removed from the
-    /// queue: a release is due once no scan pin taken before it was in effect
-    /// names a snapshot that is neither current nor protected now, or once
-    /// its deadline has passed. Files of a retired directory that is current
-    /// or protected again are dropped from the queue without being released.
-    /// `None` once the queue is empty, which also ends the draining task.
+    /// queue: a release is due once no scan pin taken before its boundary is
+    /// live, or once its deadline has passed. Files of a retired directory
+    /// that is current or protected again are dropped from the queue without
+    /// being released. `None` once the queue is empty, which also ends the
+    /// draining task.
     ///
-    /// Which pins a release waits for is fixed at a later check than the one
-    /// that finds it queued, at least [`Self::OLD_SCAN_POLL`] after it was
-    /// queued, and only while the caller holds the listing fence exclusively
-    /// (`fence_held`). A scan takes its pin at the end of a capture that holds
-    /// the fence shared, so no capture is part-way through: every scan that
-    /// captured the state before the retirement holds a pin taken earlier.
-    /// And the writer commits a compaction before it publishes it in memory
-    /// under the same fence, so a scan planned in between pins inputs that
-    /// still look protected; the fence is fair, so a publish waiting on it
-    /// takes it first, and a poll after the commit the publish has almost
-    /// always had its turn. A replica queues a retirement only after the
-    /// reload that applied it, under `write_lock`, so its releases have no
-    /// such window. A check without the fence fixes them at a later check
-    /// (see [`Self::pin_boundary_wanted`]); the deadline applies either way.
-    fn take_due_releases(&self, fence_held: bool) -> Option<HashSet<ObjectStorePath>> {
+    /// A release's boundary is the place of the next scan pin, fixed at a
+    /// later check than the one that finds it queued, at least
+    /// [`Self::OLD_SCAN_POLL`] after it was queued, and only while the caller
+    /// holds both `write_lock` and the listing fence exclusively (`boundary`)
+    /// and no [`RetiringPublish`] is held. A scan takes its pin at the end of a
+    /// capture that holds the fence shared, so no capture is part-way through.
+    /// A change that retires files either commits and publishes in one
+    /// listing-fence section, holds `write_lock` from its commit through that
+    /// section, or holds a [`RetiringPublish`] across both, so with both locks
+    /// held and none of those, every retirement the queue holds has been
+    /// published in memory: a scan that can still capture a retired file took
+    /// its pin before the boundary. A replica queues a retirement only after
+    /// the reload that applied it, under `write_lock`.
+    ///
+    /// Every pin before the boundary holds the release, whatever snapshot it
+    /// names: a compaction committed in place retires files and leaves the
+    /// snapshot id current, so the snapshot a scan names does not tell whether
+    /// it captured them. A cached scan view built before the boundary holds it
+    /// until the view is dropped. A check that could not take both locks fixes
+    /// no boundary (see [`Self::pin_boundary_wanted`]); the deadline applies
+    /// either way.
+    fn take_due_releases(
+        &self,
+        boundary: Option<&PinBoundary>,
+    ) -> Option<HashSet<ObjectStorePath>> {
         let mut releases = self.retired_releases.lock();
         if releases.waiting.is_empty() {
             releases.draining = false;
@@ -15469,8 +15508,8 @@ impl CayenneTableProvider {
         let now = Instant::now();
         // Judged under the queue's lock, so no entry queued after the check is
         // released by it.
-        let (next_pin, oldest_stale_pin) = self.oldest_stale_scan_pin();
-        if fence_held {
+        let (next_pin, oldest_pin) = self.oldest_scan_pin();
+        if boundary.is_some() && releases.retiring_publishes == 0 {
             for waiting in &mut releases.waiting {
                 if waiting.first_later_pin.is_none()
                     && now.duration_since(waiting.queued_at) >= Self::OLD_SCAN_POLL
@@ -15485,9 +15524,7 @@ impl CayenneTableProvider {
         releases.waiting.retain_mut(|waiting| {
             let held = match waiting.first_later_pin {
                 None => true,
-                Some(first_later_pin) => {
-                    oldest_stale_pin.is_some_and(|oldest| oldest < first_later_pin)
-                }
+                Some(first_later_pin) => oldest_pin.is_some_and(|oldest| oldest < first_later_pin),
             };
             let ended = !held || now >= waiting.deadline;
             if ended {
@@ -15504,12 +15541,43 @@ impl CayenneTableProvider {
         Some(due)
     }
 
+    /// `write_lock` and the listing fence, each taken only if free, for a
+    /// release's pin boundary (see [`Self::take_due_releases`]).
+    fn try_pin_boundary(&self) -> Option<PinBoundary> {
+        let write = self.write_lock_arc().try_lock_owned().ok()?;
+        let fence = Arc::clone(&self.listing_fence).try_write_owned().ok()?;
+        Some(PinBoundary {
+            _write: write,
+            _fence: fence,
+        })
+    }
+
+    /// `write_lock`, then the listing fence, waited for in that order, the
+    /// order a writer takes them in, for a release's pin boundary (see
+    /// [`Self::take_due_releases`]). The caller bounds the wait.
+    async fn pin_boundary(&self) -> PinBoundary {
+        let write = self.write_lock_arc().lock_owned().await;
+        let fence = Arc::clone(&self.listing_fence).write_owned().await;
+        PinBoundary {
+            _write: write,
+            _fence: fence,
+        }
+    }
+
+    /// Held by a change that retires files without holding `write_lock` from
+    /// its commit through its in-memory publish: taken before the commit and
+    /// dropped once the publish has run (see [`RetiringPublish`]).
+    pub(crate) fn begin_retiring_publish(&self) -> RetiringPublish {
+        RetiringPublish::begin(&self.retired_releases)
+    }
+
     /// Whether a queued release is ready to have its pin boundary fixed (see
-    /// [`Self::take_due_releases`]), and how the check should take the
-    /// listing fence for it: try it, or, once a release has waited
-    /// [`Self::PIN_BOUNDARY_TRY_FOR`] for a turn that continuous scan captures
-    /// keep taking, wait for it up to [`Self::PIN_BOUNDARY_FENCE_WAIT`], as a
-    /// compaction's publish waits for it. A waiting writer holds back scans
+    /// [`Self::take_due_releases`]), and how the check should take
+    /// `write_lock` and the listing fence for it: try them, or, once a release
+    /// has waited [`Self::PIN_BOUNDARY_TRY_FOR`] for a turn that continuous
+    /// writes and scan captures keep taking, wait for them up to
+    /// [`Self::PIN_BOUNDARY_FENCE_WAIT`], as a compaction's publish waits for
+    /// them. A waiting writer holds back scans
     /// that would start capturing meanwhile, so after a wait that timed out
     /// the check only tries again, until a backoff that doubles with each
     /// timeout, up to [`Self::PIN_BOUNDARY_WAIT_BACKOFF_MAX`], has passed.
@@ -15550,27 +15618,10 @@ impl CayenneTableProvider {
     }
 
     /// The place the next scan pin will take, and the place of the oldest
-    /// live pin that names a snapshot neither current nor protected now: a
-    /// scan, or a cached scan view, planned before a retirement the in-memory
-    /// state has since applied.
-    fn oldest_stale_scan_pin(&self) -> (u64, Option<u64>) {
-        let (next_pin, pins): (u64, Vec<(u64, Vec<String>)>) = {
-            let refs = self.snapshot_scan_refs.lock();
-            (
-                refs.next_pin(),
-                refs.pins().map(|(pin, ids)| (pin, ids.to_vec())).collect(),
-            )
-        };
-        let protected = self.protected_snapshots.load();
-        let current = self.get_current_snapshot_id();
-        let oldest = pins
-            .iter()
-            .find(|(_, ids)| {
-                ids.iter()
-                    .any(|id| *id != current && !protected.contains_key(id))
-            })
-            .map(|(pin, _)| *pin);
-        (next_pin, oldest)
+    /// live pin: a scan, or a cached scan view.
+    fn oldest_scan_pin(&self) -> (u64, Option<u64>) {
+        let refs = self.snapshot_scan_refs.lock();
+        (refs.next_pin(), refs.pins().next().map(|(pin, _)| pin))
     }
 
     /// On a replica, release what the Vortex caches hold of the files the head
@@ -43472,6 +43523,10 @@ impl CayenneTableProvider {
         let full_text_runs = self
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
+        // The swap retires the inputs' files, and this pass publishes it under
+        // the listing fence without `write_lock`: until that publish, no
+        // release's pin boundary may be fixed.
+        let _retiring = self.begin_retiring_publish();
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -44504,6 +44559,10 @@ impl CayenneTableProvider {
         let full_text_runs = self
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
+        // The swap retires the inputs' files, and this pass publishes it under
+        // the listing fence without `write_lock`: until that publish, no
+        // release's pin boundary may be fixed.
+        let _retiring = self.begin_retiring_publish();
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
