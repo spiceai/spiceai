@@ -3425,6 +3425,58 @@ mod tests {
             let _ = (own, shared);
         }
 
+        /// While a shared unit's takeover waits for the store on one of its
+        /// datasets, every dataset of the unit answers reads.
+        #[tokio::test]
+        async fn a_unit_serves_reads_of_every_member_while_one_waits_for_the_store() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let groups = WriteUnits::default().with_consumer("s", &["a", "b"]);
+            let writer_units = units(&store, "w", groups.clone());
+            let standby_units = units(&store, "r", groups);
+            let writer_a = open(&store, &writer_units, "w", "a", true).await;
+            let _writer_b = open(&store, &writer_units, "w", "b", true).await;
+            let a = open(&store, &standby_units, "r", "a", false).await;
+            let b = open(&store, &standby_units, "r", "b", false).await;
+            writer_a
+                .unit
+                .as_ref()
+                .expect("a leased log has a unit")
+                .hand_over(Handoff::Transfer(None))
+                .await;
+
+            for path in ["a/head", "b/head"] {
+                faults.arm(Op::Cas, move |p| p.as_ref() == path, Fault::Hold);
+            }
+            let taking = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { keep(&a).await }
+            });
+            let mut held = None;
+            for _ in 0..2 {
+                let write = faults.wait_held(held).await;
+                for (name, member) in [("a", &a), ("b", &b)] {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), member.read())
+                        .await
+                        .unwrap_or_else(|_| panic!("a read of {name} waited for write {write}"))
+                        .expect("read a member");
+                }
+                assert!(!taking.is_finished(), "precondition: the takeover waits");
+                faults.deliver(write).await.expect("apply the head write");
+                faults.answer(write).expect("answer the head write");
+                held = Some(write);
+            }
+            taking.await.expect("the takeover ends");
+            assert_eq!(
+                (a.data_writes.allows(), b.data_writes.allows()),
+                (true, true),
+                "the unit writes both datasets"
+            );
+        }
+
         /// A member a shared unit's instance opened as a replica (another
         /// instance held the unit) counts toward its next generation, so its
         /// first takeover exceeds a head another lease raised meanwhile.
