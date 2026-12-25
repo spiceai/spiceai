@@ -172,6 +172,10 @@ fn bump_scan_input_version(version: Option<&AtomicU64>) {
 }
 
 /// The rows a delete removed.
+///
+/// A delete by key counts `removed` in keys and `shown` in rows. The two are
+/// one count while a table holds one live row for a key. On a table that
+/// holds two, `shown` can pass `removed`, so neither is taken from the other.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeletedRows {
     /// Every stored row the delete removed.
@@ -1788,8 +1792,12 @@ impl CayenneDeletionSink {
             PkDeletionStrategyWithCache::Int64Pk { .. } => {
                 let mut pending_pk_values: Vec<i64> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
-                // The keys with a live matched row the shown filter is TRUE for.
-                let mut shown_pks: HashSet<i64> = HashSet::new();
+                // A key counts as shown when any live matched row of it passes the
+                // shown filter. The liveness check below leaves a key one live row,
+                // so the rows that pass are counted as they come. The delete holds
+                // one set of the keys it removes; a set of the keys shown beside it
+                // would double that.
+                let mut shown_live_rows: usize = 0;
                 let mut delete_sequence: Option<i64> = None;
                 let mut staged = StagedPkDelete::new(
                     &self.pk_deletion_strategy,
@@ -1829,7 +1837,7 @@ impl CayenneDeletionSink {
                                 continue;
                             }
                             if shown.as_ref().is_some_and(|shown| shown.value(row)) {
-                                shown_pks.insert(pk);
+                                shown_live_rows += 1;
                             }
                             pending_pk_values.push(pk);
                         }
@@ -1870,7 +1878,7 @@ impl CayenneDeletionSink {
                 }
                 self.prepare_staged_pk_deletions(
                     staged,
-                    shown_rows.is_some().then_some(shown_pks.len()),
+                    shown_rows.is_some().then_some(shown_live_rows),
                 )
                 .map(Some)
             }
@@ -1885,8 +1893,9 @@ impl CayenneDeletionSink {
 
                 let mut pending_row_keys: Vec<Box<[u8]>> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
-                // The keys with a live matched row the shown filter is TRUE for.
-                let mut shown_keys: HashSet<Box<[u8]>> = HashSet::new();
+                // See the Int64 branch: the live matched rows that pass the shown
+                // filter, counted as they come.
+                let mut shown_live_rows: usize = 0;
                 let mut delete_sequence: Option<i64> = None;
                 let mut staged = StagedPkDelete::new(
                     &self.pk_deletion_strategy,
@@ -1921,10 +1930,8 @@ impl CayenneDeletionSink {
                             if !self.is_live_row_key(&key, source) {
                                 continue;
                             }
-                            if shown.as_ref().is_some_and(|shown| shown.value(row))
-                                && !shown_keys.contains(&key)
-                            {
-                                shown_keys.insert(key.clone());
+                            if shown.as_ref().is_some_and(|shown| shown.value(row)) {
+                                shown_live_rows += 1;
                             }
                             pending_row_keys.push(key);
                         }
@@ -1966,7 +1973,7 @@ impl CayenneDeletionSink {
                 }
                 self.prepare_staged_pk_deletions(
                     staged,
-                    shown_rows.is_some().then_some(shown_keys.len()),
+                    shown_rows.is_some().then_some(shown_live_rows),
                 )
                 .map(Some)
             }
@@ -2227,14 +2234,14 @@ impl CayenneDeletionSink {
             .await
     }
 
-    /// The publish of `staged`. `shown_keys` is how many of its keys have a
-    /// live matched row the delete's shown filter is TRUE for, which is what a
-    /// scan showed of a key; `None` for a delete with no such filter, every key
-    /// of which counts.
+    /// The publish of `staged`. `shown_live_rows` is how many live matched rows
+    /// the delete's shown filter is TRUE for, which is what a scan showed of
+    /// the keys; `None` for a delete with no such filter, every key of which
+    /// counts.
     fn prepare_staged_pk_deletions(
         &self,
         mut staged: StagedPkDelete,
-        shown_keys: Option<usize>,
+        shown_live_rows: Option<usize>,
     ) -> super::super::Result<PreparedDeletionPublish> {
         let count = |rows: usize, what: &str| {
             convert_to_u64_box(rows, what).map_err(|error| Error::Internal {
@@ -2243,7 +2250,7 @@ impl CayenneDeletionSink {
             })
         };
         let deleted_count = count(staged.new_count(), "deleted row count")?;
-        let shown_count = match shown_keys {
+        let shown_count = match shown_live_rows {
             Some(shown) => count(shown, "deleted shown row count")?,
             None => deleted_count,
         };
