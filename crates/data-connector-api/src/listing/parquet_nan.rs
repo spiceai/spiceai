@@ -1018,6 +1018,79 @@ mod tests {
         assert!(Arc::ptr_eq(&hide(&["int"]), footer.metadata()));
     }
 
+    /// Records the footer size hint of every reader.
+    #[derive(Debug)]
+    struct HintRecorder {
+        inner: DefaultParquetFileReaderFactory,
+        hints: std::sync::mpsc::Sender<Option<usize>>,
+    }
+
+    impl ParquetFileReaderFactory for HintRecorder {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            self.hints
+                .send(metadata_size_hint)
+                .map_err(|e| internal_datafusion_err!("{e}"))?;
+            self.inner.create_reader(
+                partition_index,
+                partitioned_file,
+                metadata_size_hint,
+                metrics,
+            )
+        }
+    }
+
+    /// A decoded source has the hint only in its options. Without it the reader
+    /// needs a second request for each footer.
+    #[tokio::test]
+    async fn wrapped_listing_parquet_scan_reads_footers_with_the_size_hint_of_its_options() {
+        use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion_datasource::source::DataSource;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ids.parquet");
+        let ids = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)]).expect("valid batch");
+        let file = std::fs::File::create(&path).expect("create parquet");
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+        let size = std::fs::metadata(&path).expect("file size").len();
+
+        let (hints, recorded) = std::sync::mpsc::channel();
+        let store = Arc::new(object_store::local::LocalFileSystem::new());
+        let mut options = TableParquetOptions::new();
+        options.global.metadata_size_hint = Some(4096);
+        let source = ParquetSource::new(batch.schema())
+            .with_table_parquet_options(options)
+            .with_parquet_file_reader_factory(Arc::new(HintRecorder {
+                inner: DefaultParquetFileReaderFactory::new(store),
+                hints,
+            }));
+        let url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+        let config = FileScanConfigBuilder::new(url, Arc::new(source))
+            .with_file(PartitionedFile::new(path.to_string_lossy(), size))
+            .build();
+        let decoded: Arc<dyn DataSource> = Arc::new(config);
+        let scan = wrap_listing_parquet_scans_to_refuse_untrusted_float_filters(Arc::new(
+            DataSourceExec::new(decoded),
+        ))
+        .expect("wrap the scan");
+        assert!(is_nan_safe_listing_parquet_scan(&scan));
+
+        let batches = datafusion::physical_plan::collect(scan, Arc::new(TaskContext::default()))
+            .await
+            .expect("read the file");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert_eq!(recorded.try_iter().collect::<Vec<_>>(), [Some(4096)]);
+    }
+
     #[test]
     fn listing_parquet_format_disables_untrusted_float_pruning() {
         let mut options = TableParquetOptions::new();
