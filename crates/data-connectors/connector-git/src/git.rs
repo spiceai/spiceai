@@ -1043,10 +1043,12 @@ impl GitClient {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
-                let mut offered = false;
+                let mut offered_to = None;
                 callbacks.credentials(move |url, username_from_url, allowed_types| {
                     let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
-                    if is_http_url(url) && std::mem::replace(&mut offered, true) {
+                    if let Some(origin) = http_origin(url)
+                        && offered_to.replace(origin.clone()) == Some(origin)
+                    {
                         return Err(rejected_credentials());
                     }
                     Ok(cred)
@@ -1765,14 +1767,18 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+/// The scheme, host and port of an HTTP(S) URL. `None` for any other URL.
+fn http_origin(url: &str) -> Option<url::Origin> {
+    let url = Url::parse(url).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin())
 }
 
-/// The error for an HTTP remote that asks for credentials a second time in one clone or fetch.
-/// libgit2 sends credentials it was given with every later request, so a second challenge means the
-/// server refused them. Left to itself, libgit2 offers them until its replay limit, and then reports
-/// an error that does not say authentication failed.
+/// The error for an HTTP server that asks for credentials twice in a row in one clone or fetch.
+/// libgit2 sends the credentials it was given with every later request to the same scheme, host and
+/// port, so a second challenge from there means the server refused them. A redirect to another port,
+/// or to HTTPS, starts over: that server's first challenge is not a refusal. Left to itself, libgit2
+/// offers refused credentials until its replay limit, and then reports an error that does not say
+/// authentication failed.
 fn rejected_credentials() -> git2::Error {
     git2::Error::new(
         git2::ErrorCode::Auth,
@@ -2424,10 +2430,16 @@ mod tests {
         Some(String::from_utf8_lossy(&request_bytes).to_ascii_lowercase())
     }
 
-    /// Answers every request with a `401` Basic challenge, whatever it carries. Returns the URL of a
-    /// repository on it, and the number of requests received that carried credentials. The thread
-    /// serves until the test process ends.
-    fn start_rejecting_server() -> (String, Arc<AtomicU64>) {
+    const BASIC_CHALLENGE: &str = concat!(
+        "HTTP/1.1 401 Unauthorized\r\n",
+        "WWW-Authenticate: Basic realm=\"spice-test\"\r\n",
+        "Content-Length: 0\r\n\r\n",
+    );
+
+    /// Answers a request without credentials with a `401` Basic challenge, and one that carries them
+    /// with `response`. Returns the URL of a repository on it, and the number of requests received
+    /// that carried credentials. The thread serves until the test process ends.
+    fn start_auth_server(response: String) -> (String, Arc<AtomicU64>) {
         use std::io::Write;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
@@ -2437,15 +2449,13 @@ mod tests {
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 while let Some(head) = read_request_head(&mut stream) {
-                    if head.contains("\r\nauthorization:") {
+                    let answer = if head.contains("\r\nauthorization:") {
                         counted.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let challenge = concat!(
-                        "HTTP/1.1 401 Unauthorized\r\n",
-                        "WWW-Authenticate: Basic realm=\"spice-test\"\r\n",
-                        "Content-Length: 0\r\n\r\n",
-                    );
-                    if stream.write_all(challenge.as_bytes()).is_err() {
+                        response.as_str()
+                    } else {
+                        BASIC_CHALLENGE
+                    };
+                    if stream.write_all(answer.as_bytes()).is_err() {
                         break;
                     }
                 }
@@ -2484,7 +2494,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_token_is_offered_once_and_disables_the_connector() {
-        let (repo_url, offers) = start_rejecting_server();
+        let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
         let cache = tempfile::tempdir().expect("create the cache's parent directory");
         let client = client_with_token(&repo_url, &cache.path().join("cache"), true);
 
@@ -2512,7 +2522,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_token_is_offered_again_by_the_next_scan_when_disabling_is_off() {
-        let (repo_url, offers) = start_rejecting_server();
+        let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
         let cache = tempfile::tempdir().expect("create the cache's parent directory");
         let client = client_with_token(&repo_url, &cache.path().join("cache"), false);
 
@@ -2523,6 +2533,28 @@ mod tests {
             ));
             assert_eq!(offers.load(Ordering::SeqCst), scan);
         }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_port_is_offered_the_credentials_again() {
+        let (target, target_offers) =
+            start_auth_server("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        let (repo_url, offers) = start_auth_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let mut client = client_with_token(&repo_url, &cache.path().join("cache"), true);
+        client.resilience.max_retries = 0;
+
+        let Err(error) = client.get_repository().await else {
+            panic!("the redirect's target has no repository");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to access Git repository: unexpected http status code: 404; class=Http (34)"
+        );
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+        assert_eq!(target_offers.load(Ordering::SeqCst), 1);
     }
 
     /// A local HTTP server that answers every request with a `401` Basic
