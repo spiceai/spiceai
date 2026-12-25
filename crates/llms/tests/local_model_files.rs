@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Models mistral.rs loads from files on disk, with no network: a two-layer LLaMA with
+//! Models mistral.rs loads from files on disk, with no network: a two-layer Llama with
 //! generated safetensors weights, and the errors for files that are missing or damaged.
 //!
 //! Selected in the `nextest` gate (see `NEXTEST_FILTER` in the Makefile), like the other
@@ -192,7 +192,7 @@ async fn a_safetensors_model_answers() {
     let request = CreateChatCompletionRequestArgs::default()
         .model("test")
         .messages([message.into()])
-        .temperature(0.0)
+        .temperature(0.0_f32)
         .max_completion_tokens(8u32)
         .build()
         .expect("a request");
