@@ -1,5 +1,5 @@
 name: mysql-catalog-outage
-duration: 170s
+duration: 151s
 tags: [long]
 description: >
   A MySQL catalog whose database is down when Spice starts loads by itself

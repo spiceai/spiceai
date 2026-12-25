@@ -1,5 +1,5 @@
 name: mysql-catalog
-duration: 90s
+duration: 79s
 tags: [long]
 description: >
   A MySQL catalog registers exactly the tables and views its include and exclude
@@ -111,7 +111,9 @@ steps:
   - query: SELECT * FROM limited."${sources.src.namespace}".orders
     expect-error: not found
 
-  # Source DDL and grants reach the catalogs on their own periodic refresh.
+  # Source DDL and grants reach the catalogs on their own periodic refresh. Each query below has
+  # text not asked before: known-failing/schema-evolution/catalog-refresh-repeated-query.yaml
+  # covers a repeated one.
   - source-exec:
       src: |
         CREATE TABLE later (id INT PRIMARY KEY, v TEXT);
@@ -145,13 +147,13 @@ steps:
     oracle-sql: SELECT * FROM later
   - query: SELECT * FROM my."${sources.src.namespace}".orders_v2
     oracle-sql: SELECT * FROM orders_v2
-  - query: SELECT * FROM my."${sources.src.namespace}".typed
+  - query: SELECT * FROM my."${sources.src.namespace}".typed AS t
     oracle-sql: SELECT * FROM typed
   - query: SELECT * FROM my."${sources.src.namespace}_other2".t2
     oracle-sql: SELECT * FROM `${sources.src.namespace}_other2`.t2
-  - query: SELECT * FROM my."${sources.src.namespace}".orders
+  - query: SELECT id FROM my."${sources.src.namespace}".orders
     expect-error: not found
-  - query: SELECT * FROM my."${sources.src.namespace}_other".orders
+  - query: SELECT id FROM my."${sources.src.namespace}_other".orders
     expect-error: not found
-  - query: SELECT * FROM limited."${sources.src.namespace}".typed
+  - query: SELECT id FROM limited."${sources.src.namespace}".typed
     expect-error: not found
