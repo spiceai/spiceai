@@ -442,6 +442,8 @@ pub struct CayenneAccelerationExec {
     /// aggregate above it may answer whole files from the cache (see
     /// [`super::file_aggregate_cache`]). `None` everywhere else.
     file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
+    /// Whether the table's files are read over a network.
+    remote_store: bool,
 }
 
 impl CayenneAccelerationExec {
@@ -460,6 +462,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -479,6 +482,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -502,6 +506,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -528,6 +533,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -588,6 +594,17 @@ impl CayenneAccelerationExec {
         &self,
     ) -> Option<&Arc<super::file_aggregate_cache::FileAggregateCache>> {
         self.file_aggregate_cache.as_ref()
+    }
+
+    /// Says whether the table's files are read over a network.
+    #[must_use]
+    pub(crate) fn with_remote_store(mut self, remote_store: bool) -> Self {
+        self.remote_store = remote_store;
+        self
+    }
+
+    pub(crate) fn reads_remote_store(&self) -> bool {
+        self.remote_store
     }
 
     /// Returns the maintained aggregate registry and scan epoch captured for
@@ -665,6 +682,7 @@ impl CayenneAccelerationExec {
             table_name: self.table_name.clone(),
             lookup_index: self.lookup_index.clone(),
             file_aggregate_cache: self.file_aggregate_cache.clone(),
+            remote_store: self.remote_store,
         }
     }
 
@@ -680,7 +698,7 @@ impl CayenneAccelerationExec {
     ///
     /// See [`partition_decode_share`] for how a total that does not divide evenly
     /// is split, and [`output_decode_share`] for when a share may be zero.
-    fn decode_fan_out(&self, partition: usize) -> Option<usize> {
+    pub(super) fn decode_fan_out(&self, partition: usize) -> Option<usize> {
         let total = (*self
             .decode_concurrency
             .get_or_init(|| plan_decode_concurrency(&self.inner)))?;
@@ -2087,7 +2105,7 @@ fn scan_memory_refusal(
 /// (from the second batch on), a scan can decode one batch per partition against
 /// this charge rather than its true size. At 1 MiB x 20 partitions that is ~20
 /// MiB of slack, against the tens of GiB this bounds in steady state.
-const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
+pub(super) const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
 
 impl<S> MemoryAccountedScanStream<S> {
     fn new(

@@ -32,6 +32,9 @@ const FILES_PER_PAGE = 100;
 const MAX_FILE_PAGES = 30;
 // A comparison returns at most this many files.
 const MAX_COMPARED_FILES = 300;
+// A base merge whose PR side GitHub cannot compare is checked path by path, in
+// one query of the trees that hold the paths; past this many paths it is not.
+const MAX_PATHS_READ_FROM_TREES = 100;
 
 // The files that need a developer sign-off: the same pattern Attestation's no-Rust
 // fast-track uses in pr.yml. test_pr_evidence.mjs fails if the two copies differ.
@@ -218,9 +221,40 @@ async function comparedFiles(github, owner, repo, base, head) {
 }
 
 /**
+ * The mode and object each path holds at each commit, read from the trees that
+ * hold the paths in one GraphQL query: a Map from "commit:path" to "mode oid",
+ * or to null where the path holds nothing.
+ */
+async function treeEntries(github, owner, repo, commits, paths) {
+  const directory = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
+  const trees = [];
+  for (const commit of commits) {
+    for (const dir of new Set(paths.map(directory))) trees.push({ commit, dir, expression: dir === '' ? `${commit}^{tree}` : `${commit}:${dir}` });
+  }
+  const variables = Object.fromEntries(trees.map((tree, index) => [`e${index}`, tree.expression]));
+  const query =
+    `query($owner: String!, $repo: String!, ${trees.map((_, index) => `$e${index}: String!`).join(', ')}) { repository(owner: $owner, name: $repo) { ` +
+    trees.map((_, index) => `t${index}: object(expression: $e${index}) { ... on Tree { entries { name mode oid } } }`).join(' ') +
+    ' } }';
+  const { repository } = await github.graphql(query, { owner, repo, ...variables });
+  const entries = new Map();
+  trees.forEach((tree, index) => {
+    for (const entry of repository[`t${index}`]?.entries ?? []) {
+      entries.set(`${tree.commit}:${tree.dir === '' ? '' : `${tree.dir}/`}${entry.name}`, `${entry.mode} ${entry.oid}`);
+    }
+  });
+  const held = new Map();
+  for (const commit of commits) for (const path of paths) held.set(`${commit}:${path}`, entries.get(`${commit}:${path}`) ?? null);
+  return held;
+}
+
+/**
  * The staleness inputs a later commit changes, or a reason it cannot be told. A
  * merge whose second parent is on the base branch counts only for files it changes
  * against both parents: files both sides touched, or edited by hand while merging.
+ * When the base brought in more files than GitHub compares, each staleness input
+ * the merge changes against the base, under its name and any name it had before,
+ * is read from the trees of the merge and of its PR side.
  * Any other merge counts for everything it brings in.
  */
 async function laterChanges(github, owner, repo, commit, baseSha) {
@@ -233,15 +267,23 @@ async function laterChanges(github, owner, repo, commit, baseSha) {
   }
   const [prSide, otherSide] = parents;
   const fromPr = await comparedFiles(github, owner, repo, prSide, commit.sha);
-  if (fromPr.files === null) return { unknown: 'more files than GitHub compares' };
   const onBase = await comparedFiles(github, owner, repo, otherSide, baseSha);
   if (onBase.status !== 'ahead' && onBase.status !== 'identical') {
+    if (fromPr.files === null) return { unknown: 'more files than GitHub compares' };
     return { paths: fromPr.files.filter(touchesStalenessInput).map((file) => file.filename) };
   }
   const fromBase = await comparedFiles(github, owner, repo, otherSide, commit.sha);
   if (fromBase.files === null) return { unknown: 'more files than GitHub compares' };
-  const changedAgainstBase = new Set(fromBase.files.filter(touchesStalenessInput).map((file) => file.filename));
-  return { paths: fromPr.files.filter(touchesStalenessInput).map((file) => file.filename).filter((name) => changedAgainstBase.has(name)) };
+  const inputsAgainstBase = fromBase.files.filter(touchesStalenessInput);
+  if (fromPr.files !== null) {
+    const changedAgainstBase = new Set(inputsAgainstBase.map((file) => file.filename));
+    return { paths: fromPr.files.filter(touchesStalenessInput).map((file) => file.filename).filter((name) => changedAgainstBase.has(name)) };
+  }
+  const candidates = [...new Set(inputsAgainstBase.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean)))];
+  if (candidates.length > MAX_PATHS_READ_FROM_TREES) return { unknown: 'more files than GitHub compares' };
+  if (candidates.length === 0) return { paths: [] };
+  const held = await treeEntries(github, owner, repo, [prSide, commit.sha], candidates);
+  return { paths: candidates.filter((path) => held.get(`${prSide}:${path}`) !== held.get(`${commit.sha}:${path}`)) };
 }
 
 /**

@@ -214,6 +214,15 @@ pub struct ScenarioArgs {
     #[arg(long, env = "RUN_ID", default_value = "local")]
     pub run_id: String,
 
+    /// Scenario name for the `test_scenario` and `scenario` labels on every OTLP
+    /// metric, so dashboards can tell apart scenarios that run this tool.
+    #[arg(
+        long,
+        env = "SCENARIO_TEST_SCENARIO",
+        default_value = "log-ingest-query"
+    )]
+    pub test_scenario: String,
+
     /// Scenario configuration name (e.g. `recommended`, `baseline`).
     #[arg(long, env = "SCENARIO_CONFIG", default_value = "recommended")]
     pub config: String,
@@ -2960,24 +2969,7 @@ async fn run_benchmark(
     };
     let row_ledger = row_verify.as_ref().map(|(_, _, ledger)| Arc::clone(ledger));
 
-    let mut res_attrs = BTreeMap::new();
-    res_attrs.insert("test_scenario".to_string(), "log-ingest-query".to_string());
-    res_attrs.insert("scenario".to_string(), "log-ingest-query".to_string());
-    res_attrs.insert("service.name".to_string(), "otlp-logs-bench".to_string());
-    res_attrs.insert("config".to_string(), cfg.args.config.clone());
-    res_attrs.insert("run_id".to_string(), cfg.args.run_id.clone());
-    res_attrs.insert("profile".to_string(), cfg.args.profile.clone());
-    res_attrs.insert("github_run_id".to_string(), cfg.args.github_run_id.clone());
-    res_attrs.insert(
-        "github_run_attempt".to_string(),
-        cfg.args.github_run_attempt.clone(),
-    );
-    res_attrs.insert("github_ref".to_string(), cfg.args.github_ref.clone());
-    res_attrs.insert("git_sha".to_string(), cfg.args.git_sha.clone());
-    res_attrs.insert("version".to_string(), cfg.args.version.clone());
-    res_attrs.insert("variant".to_string(), cfg.args.variant.clone());
-    res_attrs.insert("trigger".to_string(), cfg.args.trigger.clone());
-    res_attrs.insert("units".to_string(), format_units(cfg.args.units));
+    let res_attrs = resource_attributes(&cfg.args);
 
     let search_probe_endpoints = if search_probes_enabled(&cfg.args) {
         search_endpoints(&cfg.args)
@@ -5692,6 +5684,29 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+/// The OTLP resource attributes every metric of a run carries.
+fn resource_attributes(args: &ScenarioArgs) -> BTreeMap<String, String> {
+    let mut res_attrs = BTreeMap::new();
+    res_attrs.insert("test_scenario".to_string(), args.test_scenario.clone());
+    res_attrs.insert("scenario".to_string(), args.test_scenario.clone());
+    res_attrs.insert("service.name".to_string(), "otlp-logs-bench".to_string());
+    res_attrs.insert("config".to_string(), args.config.clone());
+    res_attrs.insert("run_id".to_string(), args.run_id.clone());
+    res_attrs.insert("profile".to_string(), args.profile.clone());
+    res_attrs.insert("github_run_id".to_string(), args.github_run_id.clone());
+    res_attrs.insert(
+        "github_run_attempt".to_string(),
+        args.github_run_attempt.clone(),
+    );
+    res_attrs.insert("github_ref".to_string(), args.github_ref.clone());
+    res_attrs.insert("git_sha".to_string(), args.git_sha.clone());
+    res_attrs.insert("version".to_string(), args.version.clone());
+    res_attrs.insert("variant".to_string(), args.variant.clone());
+    res_attrs.insert("trigger".to_string(), args.trigger.clone());
+    res_attrs.insert("units".to_string(), format_units(args.units));
+    res_attrs
+}
+
 fn format_units(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 {
         format!("{v:.0}")
@@ -6240,6 +6255,7 @@ mod tests {
             http_endpoint: http_ep.clone(),
             otel_metrics_endpoint: format!("{http_ep}/v1/metrics"),
             run_id: "unit-test-run".to_string(),
+            test_scenario: "log-ingest-query".to_string(),
             config: "recommended".to_string(),
             profile: "smoke".to_string(),
             github_run_id: "1".to_string(),
@@ -8159,6 +8175,23 @@ mod tests {
                 .all(|r| r["duration_seconds"].as_f64() >= Some(1.0))
         );
         assert!(rows[1]["start_offset_seconds"].as_f64() >= rows[0]["duration_seconds"].as_f64());
+        Ok(())
+    }
+
+    #[test]
+    fn the_scenario_label_defaults_to_log_ingest_query_and_can_be_set() -> Result<()> {
+        let labels = |extra: &[&str]| -> Result<(String, String)> {
+            let args = ScenarioArgs::try_parse_from(["scenario"].iter().chain(extra))?;
+            let attrs = resource_attributes(&args);
+            Ok((attrs["test_scenario"].clone(), attrs["scenario"].clone()))
+        };
+        let default = "log-ingest-query".to_string();
+        assert_eq!(labels(&[])?, (default.clone(), default));
+        let other = "search-freshness".to_string();
+        assert_eq!(
+            labels(&["--test-scenario", "search-freshness"])?,
+            (other.clone(), other)
+        );
         Ok(())
     }
 

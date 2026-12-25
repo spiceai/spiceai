@@ -168,6 +168,7 @@ struct HeldFile {
 /// commit that names the file to record.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WrittenFileRecord {
+    pub(crate) e_tag: Option<String>,
     /// The footer statistics its writer computed.
     pub(crate) statistics: Option<RecordedFileStatistics>,
     /// The encoded partition key every row of the file has, when the write split
@@ -774,9 +775,11 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
         _digest: Option<u128>,
+        e_tag: Option<&str>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {
+                e_tag: e_tag.map(str::to_owned),
                 statistics: self.recorded_statistics(file_path, footer),
                 partition_values: self.encode_partition_values(file_path, partition),
                 sketch_pending: self.sketch.is_some(),

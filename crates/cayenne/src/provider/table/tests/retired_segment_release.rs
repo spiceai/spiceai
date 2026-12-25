@@ -170,6 +170,14 @@ async fn create_in(
         .weak_self
         .set(Arc::downgrade(&provider))
         .expect("precondition: nothing set the weak self-reference yet");
+    // No write-driven pass on an upsert table: the last write would start one,
+    // which can take the protected snapshots before the merge these tests run.
+    // The other tables' tests start or wait for their passes themselves.
+    if keys == Keys::Keyed {
+        provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    }
     (provider, bucket, data_url)
 }
 
@@ -1275,11 +1283,6 @@ async fn writer_and_replica(
     name: &'static str,
 ) -> (Arc<CayenneTableProvider>, Arc<CayenneTableProvider>) {
     let (writer, bucket, data_url) = create_in(name, Keys::Keyed).await;
-    // As if a write-driven compaction task were running, so no write starts
-    // one that merges the protected snapshots before the test does.
-    writer
-        .post_write_compaction_state
-        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
     let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
         Arc::clone(&bucket),
         ObjectStorePath::from(CATALOG_PREFIX),

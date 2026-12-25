@@ -58,8 +58,9 @@ pub async fn write_access_refusal() -> Option<String> {
 }
 
 /// Denies an OTLP gRPC export from a caller without write access. The OTLP gRPC services run on
-/// the Flight server, outside the HTTP API's write-access route layer, so each export handler
-/// calls this before it reads the request.
+/// the Flight server, outside the HTTP API's write-access route layer, so the gRPC receiver
+/// calls this before it reads a request, and each export handler calls it before it stores
+/// one.
 pub async fn ensure_otlp_grpc_write_access() -> Result<(), tonic::Status> {
     if let Some(refusal) = write_access_refusal().await {
         return Err(tonic::Status::permission_denied(refusal));
