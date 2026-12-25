@@ -47715,9 +47715,10 @@ impl CayenneTableProvider {
     /// Returns an error when the head cannot be read or the reload fails; the
     /// query then fails rather than answer from a state it could not confirm.
     ///
-    /// The caller holds `write_lock`, taken before the scan view's build
-    /// admission: a rewrite takes them in that order too. On a copy the
-    /// caller also holds the publication read lock.
+    /// The caller holds `write_lock` from [`Self::write_lock_for_follow`],
+    /// taken before the scan view's build admission: a rewrite takes them in
+    /// that order too. On a copy the caller also holds the publication read
+    /// lock.
     async fn confirm_head(&self, strict_requested_at: Option<Instant>) -> Result<HeadConfirmation> {
         let reload_incomplete = self
             .replica_catalog_reload_incomplete
@@ -47992,6 +47993,85 @@ impl CayenneTableProvider {
         Some(publication.read_owned().await)
     }
 
+    /// `write_lock`, for a follow of the dataset head, once no inline write to
+    /// this table is buffered or committed and not yet published. Such a write
+    /// no longer holds the lock. The follow sets the inline watermark and the
+    /// row counters from the catalog, so a write published after or during it
+    /// could lie below that watermark, count twice or not count: its rows
+    /// would stay hidden.
+    ///
+    /// A scope that has not sealed takes the lock again before its record
+    /// commits, so the lock is given up while one holds a write.
+    ///
+    /// # Errors
+    ///
+    /// *Location unreachable* when a write has not published after waits of
+    /// [`crate::metastore_layout::HEAD_CONFIRM_DEADLINE`] in all, not counting
+    /// the time in the queue for the lock. A query that arrived at
+    /// `requested_at`, before another gave up under the lock, fails with it, so
+    /// queries queued behind one another fail together instead of each waiting
+    /// in turn. Failing serves no rows, so sharing a failure can never serve a
+    /// stale view.
+    ///
+    /// An internal error when the current task's own scope holds such a write.
+    async fn write_lock_for_follow(
+        &self,
+        requested_at: Option<Instant>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        {
+            let scopes = self.held_publishes.borrow();
+            let scope = crate::catalog::same_record_scope_id();
+            if scopes.publishes > scopes.publishes_of_others(scope) {
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "An earlier write to the table has not committed, so the table \
+                              could not read the dataset's latest state; retry the query"
+                        .to_string(),
+                });
+            }
+        }
+        let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+        let mut left = deadline;
+        loop {
+            let guard = self.write_lock.lock().await;
+            if let Some(requested_at) = requested_at
+                && let Some((gave_up_at, error)) = self.failed_head_confirmation.lock().as_ref()
+                && *gave_up_at >= requested_at
+            {
+                return Err(Error::QueryRead {
+                    source: error.clone(),
+                });
+            }
+            let since = tokio::time::Instant::now();
+            let published = tokio::time::timeout(left, self.sealed_inline_writes_published()).await;
+            if published == Ok(true) {
+                return Ok(guard);
+            }
+            left = left.saturating_sub(since.elapsed());
+            // `Ok(false)`: a scope that has not sealed holds a write.
+            if published.is_ok() && !left.is_zero() {
+                drop(guard);
+                let since = tokio::time::Instant::now();
+                self.wait_for_unsealed_inline_writes(left).await;
+                left = left.saturating_sub(since.elapsed());
+                continue;
+            }
+            let error = self.replica_location_unreachable(format!(
+                "an earlier write did not commit within {}",
+                crate::metastore_layout::describe_duration(deadline)
+            ));
+            // Nothing queued behind a wait without the lock, and only a query's
+            // later head read clears the failure.
+            if published.is_err()
+                && requested_at.is_some()
+                && let Error::QueryRead { source } = &error
+            {
+                *self.failed_head_confirmation.lock() = Some((Instant::now(), source.clone()));
+            }
+            return Err(error);
+        }
+    }
+
     /// Confirm the head and return the catalog revision this table serves.
     /// A replica uses it to rebuild sidecar search indexes. Strict callers
     /// wait for the version switch, including the lookup index load.
@@ -48004,7 +48084,7 @@ impl CayenneTableProvider {
         let requested_at = strict.then(Instant::now);
         loop {
             let confirmed = {
-                let _guard = self.write_lock.lock().await;
+                let _guard = self.write_lock_for_follow(None).await?;
                 let _build_permit = self.scan_view_cache.build_lock.lock().await;
                 let _late_arrival_view = self.read_late_arrival_publication().await;
                 self.confirm_head(requested_at).await?
@@ -52987,10 +53067,13 @@ impl CayenneTableProvider {
                     continue;
                 }
                 last_idle_confirm = Some(now);
-                let _reload_guard = provider.write_lock.lock().await;
-                let _build_permit = provider.scan_view_cache.build_lock.lock().await;
-                let _late_arrival_view = provider.read_late_arrival_publication().await;
-                if let Err(error) = provider.confirm_head(None).await {
+                let confirmed = async {
+                    let _reload_guard = provider.write_lock_for_follow(None).await?;
+                    let _build_permit = provider.scan_view_cache.build_lock.lock().await;
+                    let _late_arrival_view = provider.read_late_arrival_publication().await;
+                    provider.confirm_head(None).await
+                };
+                if let Err(error) = confirmed.await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
                         %error,
@@ -53002,16 +53085,18 @@ impl CayenneTableProvider {
             let refreshed = if provider.replica_view_lag().is_zero() {
                 // A strict query reuses no view built before it arrived, so
                 // only the read of the head and the reload are done ahead of it.
-                let _reload_guard = provider.write_lock.lock().await;
-                // Match the query/rewrite lock order and keep captures out while
-                // the reload awaits I/O under the structural mutation guard.
-                let _build_permit = provider.scan_view_cache.build_lock.lock().await;
-                let _late_arrival_view = provider.read_late_arrival_publication().await;
-                provider
-                    .confirm_head(None)
+                let confirmed = async {
+                    let _reload_guard = provider.write_lock_for_follow(None).await?;
+                    // Match the query/rewrite lock order and keep captures out while
+                    // the reload awaits I/O under the structural mutation guard.
+                    let _build_permit = provider.scan_view_cache.build_lock.lock().await;
+                    let _late_arrival_view = provider.read_late_arrival_publication().await;
+                    provider.confirm_head(None).await
+                };
+                confirmed
                     .await
                     .map(|_| ())
-                    .map_err(|error| error.to_string())
+                    .map_err(|error: Error| error.to_string())
             } else {
                 // Rebuilt every round unless a query rebuilt it within the last
                 // half period: rounds and builds drift against each other, and
@@ -53555,23 +53640,8 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
-            let guard = self.write_lock.lock().await;
-            // A confirmation that found the location unreachable after this
-            // query arrived answers this query too: its read went unanswered
-            // across the query's arrival, so queries queued behind it fail
-            // together instead of each waiting out an attempt of its own in
-            // turn. Failing serves no rows, so sharing a failure can never
-            // serve a stale view. A success is shared only as the view it
-            // built, under the reuse check below, which requires the
-            // confirmation to have been sent after the query arrived.
-            if let Some((gave_up_at, error)) = self.failed_head_confirmation.lock().as_ref()
-                && *gave_up_at >= requested_at
-            {
-                return Err(DataFusionError::External(Box::new(Error::QueryRead {
-                    source: error.clone(),
-                })));
-            }
-            Some(guard)
+            let guard = self.write_lock_for_follow(Some(requested_at)).await;
+            Some(guard.map_err(|error| DataFusionError::External(Box::new(error)))?)
         } else {
             None
         };
@@ -117662,6 +117732,7 @@ mod tests {
     mod object_native_append_during_compaction;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
+    mod object_native_publish_after_follow;
     mod object_native_scan_consistency;
     mod object_native_transaction_publish_window;
     mod object_native_unknown_outcome_reopen;
