@@ -1,0 +1,699 @@
+name: cdc-push-column-types
+duration: 25s
+description: >
+  A Debezium change event pushed to `POST /v1/datasets/{name}/cdc` is stored only when each value is of a
+  JSON type its declared column is read from. A value of another JSON type (the string "75.25" for a `float64`
+  column, a number for a `text` column), a number the column cannot hold, or a `null` for a column declared
+  `nullable: false` gets `400` with a message that names the dataset, the column, its declared type and the
+  kind of value received. Nothing from that request is stored: not a NULL in place of the value, which is how
+  an update used to erase a stored value (#17751), and not the request's other events. A JSON `null` in a
+  nullable column is still a NULL, and an integer is a value of a float column when the float holds it
+  exactly. The column `UnitPrice` has uppercase letters, the batch cases send several events in one request,
+  and an empty batch is refused. The strings "NaN", "Infinity" and "-Infinity" are the one exception: a float
+  column stores the float each names, and no other spelling. An update applied by primary key is stored from
+  `after`, and no value of its `before` is read. A delete is read like any other event, its key and every other
+  column of `before`: a value its column cannot hold refuses the delete, and the row stays.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-push-column-types
+  datasets:
+  - from: cdc:orders
+    name: orders
+    columns:
+    - { name: id, type: bigint }
+    - { name: customer_id, type: bigint }
+    - { name: amount, type: float64 }
+    - { name: note, type: text }
+    - { name: qty, type: int }
+    - { name: paid, type: boolean }
+    - { name: UnitPrice, type: float64 }
+    - { name: ratio, type: real }
+    - { name: ordered_on, type: date }
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: changes
+      primary_key: id
+  - from: cdc:required
+    name: required
+    columns:
+    - { name: id, type: bigint }
+    - { name: code, type: text, nullable: false }
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: changes
+      primary_key: id
+  - from: cdc:ck
+    name: ck
+    columns:
+    - { name: id, type: int }
+    - { name: version, type: smallint, nullable: false }
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: changes
+      primary_key: id
+defaults:
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+steps:
+- start: {}
+
+# One stored row, with every column set.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, customer_id, amount, note, qty, paid, "UnitPrice", ratio, ordered_on FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', '1', '50.0', ok, '3', 'true', '12.5', '0.5', '2024-06-26']
+  eventually: 30s
+
+# The update #17751 reports: `amount` is the string "75.25". It was answered 200 and stored NULL over 50.0.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok"}, "after": {"id": 20, "customer_id": 1, "amount": "75.25", "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 2, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# A string for an integer column.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": "4", "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 3, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'qty' is declared `Int32`, but a change event carries a string for it. Send a JSON integer within the range of `Int32`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# A number for a string column.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": 7, "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 4, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'note' is declared `Utf8`, but a change event carries an integer for it. Send a JSON string, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# A number with a fraction for an integer column.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 4.5, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 5, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'qty' is declared `Int32`, but a change event carries a non-integer number for it. Send a JSON integer within the range of `Int32`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# A boolean for a float column, and a number for a boolean column.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": true, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 6, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries a boolean for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": 1, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 7, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'paid' is declared `Boolean`, but a change event carries an integer for it. Send `true` or `false`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# Integers beyond the column's range: 2^31 for `int`, 2^63 for `bigint`.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 2147483648, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 8, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'qty' is declared `Int32`, but a change event carries an integer outside the range of `Int32` for it. Send a JSON integer within the range of `Int32`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 9223372036854775808, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 9, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'customer_id' is declared `Int64`, but a change event carries an integer outside the range of `Int64` for it. Send a JSON integer within the range of `Int64`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# The column with uppercase letters is named as declared.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": "12.75", "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 10, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'UnitPrice' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# 2^53 + 1 is an integer no `float64` equals, and 2^24 + 1 one no `real` equals.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 9007199254740993, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 11, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries an integer that `Float64` cannot hold exactly for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 16777217, "ordered_on": 19900}, "op": "u", "ts_ms": 12, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'ratio' is declared `Float32`, but a change event carries an integer that `Float32` cannot hold exactly for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# A date is read from a count of days, not from a date string.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": "2026-12-23"}, "op": "u", "ts_ms": 13, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'ordered_on' is declared `Date32`, but a change event carries a string for it. Send a JSON integer of days since 1970-01-01, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# One bad event between two good ones: the whole request is refused, and neither good event is stored.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[{"before": null, "after": {"id": 21, "customer_id": 2, "amount": 1.5, "note": "first", "qty": 1, "paid": false, "UnitPrice": 1.5, "ratio": 1.5, "ordered_on": 19901}, "op": "c", "ts_ms": 14, "source": {}}, {"before": null, "after": {"id": 22, "customer_id": 2, "amount": 2.5, "note": 7, "qty": 2, "paid": false, "UnitPrice": 2.5, "ratio": 2.5, "ordered_on": 19902}, "op": "c", "ts_ms": 15, "source": {}}, {"before": null, "after": {"id": 23, "customer_id": 2, "amount": 3.5, "note": "third", "qty": 3, "paid": false, "UnitPrice": 3.5, "ratio": 3.5, "ordered_on": 19903}, "op": "c", "ts_ms": 16, "source": {}}]'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'note' is declared `Utf8`, but a change event carries an integer for it. Send a JSON string, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# An empty batch is refused too.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[]'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': Empty CDC ingest body. Send one or more Debezium change events as a JSON object, a JSON array, or newline-delimited JSON"
+
+# After every refused request the dataset still holds the one row, unchanged.
+- query: SELECT id, customer_id, amount, note, qty, paid, "UnitPrice", ratio, ordered_on FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', '1', '50.0', ok, '3', 'true', '12.5', '0.5', '2024-06-26']
+  consistently: 3s
+
+# A JSON null is a NULL: it is the value the source sent.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": null, "amount": null, "note": null, "qty": null, "paid": null, "UnitPrice": null, "ratio": null, "ordered_on": null}, "op": "u", "ts_ms": 17, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, customer_id, amount, note, qty, paid, "UnitPrice", ratio, ordered_on FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', null, null, null, null, null, null, null, null]
+  eventually: 30s
+
+# An integer is a value of a float column when the float holds it exactly: 2^53 in a `float64`, 2^24 in a `real`.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 9007199254740992, "note": "ok", "qty": 2147483647, "paid": false, "UnitPrice": 75, "ratio": 16777216, "ordered_on": 19900}, "op": "u", "ts_ms": 18, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, customer_id, CAST(amount AS BIGINT) AS amount, note, qty, paid, "UnitPrice", CAST(ratio AS BIGINT) AS ratio, ordered_on FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', '1', '9007199254740992', ok, '2147483647', 'false', '75.0', '16777216', '2024-06-26']
+  eventually: 30s
+
+# Several good events in one request are all stored, and the number 75.25 is stored where the string "75.25" was refused.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 75.25, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 19, "source": {}}, {"before": null, "after": {"id": 21, "customer_id": 2, "amount": -1.5, "note": "", "qty": -2147483648, "paid": false, "UnitPrice": 0, "ratio": -0.25, "ordered_on": 0}, "op": "c", "ts_ms": 20, "source": {}}]'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 2 }
+- query: SELECT id, customer_id, amount, note, qty, paid, "UnitPrice", ratio, ordered_on FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', '1', '75.25', ok, '3', 'true', '12.5', '0.5', '2024-06-26']
+    - ['21', '2', '-1.5', '', '-2147483648', 'false', '0.0', '-0.25', '1970-01-01']
+  eventually: 30s
+
+# A null for a column declared `nullable: false` is refused, and the stored value stays.
+- http:
+    path: /v1/datasets/required/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 1, "code": "A"}, "op": "c", "ts_ms": 1, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, code FROM required
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['1', A]
+  eventually: 30s
+- http:
+    path: /v1/datasets/required/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 1, "code": null}, "op": "u", "ts_ms": 2, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'required': column 'code' is declared not nullable, but a change event carries null for it. Send a value for the column, or declare the column nullable. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- query: SELECT id, code FROM required
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['1', A]
+  consistently: 3s
+
+# JSON has no number for a float that is not finite, so Debezium sends it as the string "NaN", "Infinity" or
+# "-Infinity". A float column stores the float the string names: here in a create and in an update.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[{"before": null, "after": {"id": 30, "customer_id": 1, "amount": "NaN", "note": "ok", "qty": 3, "paid": true, "UnitPrice": "Infinity", "ratio": "-Infinity", "ordered_on": 19900}, "op": "c", "ts_ms": 20, "source": {}}, {"before": null, "after": {"id": 21, "customer_id": 2, "amount": "-Infinity", "note": "", "qty": -2147483648, "paid": false, "UnitPrice": "NaN", "ratio": "Infinity", "ordered_on": 0}, "op": "u", "ts_ms": 21, "source": {}}]'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 2 }
+- query: SELECT id, CAST(amount AS VARCHAR) AS amount, CAST("UnitPrice" AS VARCHAR) AS unit_price, CAST(ratio AS VARCHAR) AS ratio, isnan(amount) AS amount_is_nan FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', '75.25', '12.5', '0.5', 'false']
+    - ['21', '-inf', 'NaN', 'inf', 'false']
+    - ['30', 'NaN', 'inf', '-inf', 'true']
+  eventually: 30s
+
+# Only those three spellings name a float. Another spelling or a padded one is a string, and is refused as one.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": "nan", "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 22, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": "Infinity ", "ordered_on": 19900}, "op": "u", "ts_ms": 23, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'ratio' is declared `Float32`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": "+Infinity", "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 24, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'UnitPrice' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# They name a float only in a float column: in an integer column "NaN" is a string.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 20, "customer_id": 1, "amount": 50.0, "note": "ok", "qty": "NaN", "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 25, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'qty' is declared `Int32`, but a change event carries a string for it. Send a JSON integer within the range of `Int32`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# Nor do they name a float when the event carries a schema that says the source field is not a float: here the
+# source column is text that spells "NaN".
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"schema": {"type": "struct", "optional": false, "name": "orders.Envelope", "fields": [{"field": "before", "type": "struct", "optional": true, "fields": [{"field": "id", "type": "int64", "optional": false}, {"field": "amount", "type": "string", "optional": true}]}, {"field": "after", "type": "struct", "optional": true, "fields": [{"field": "id", "type": "int64", "optional": false}, {"field": "amount", "type": "string", "optional": true}]}, {"field": "op", "type": "string", "optional": false}, {"field": "ts_ms", "type": "int64", "optional": true}]}, "payload": {"before": null, "after": {"id": 20, "customer_id": 1, "amount": "NaN", "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 26}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# The same when the schema describes only `before`, the image a delete is read from: the delete is refused, and
+# row 30, which no step before the query below writes, is still there in it.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"schema": {"type": "struct", "optional": false, "name": "orders.Envelope", "fields": [{"field": "before", "type": "struct", "optional": true, "fields": [{"field": "id", "type": "int64", "optional": false}, {"field": "amount", "type": "string", "optional": true}]}]}, "payload": {"before": {"id": 30, "customer_id": 1, "amount": "NaN"}, "after": null, "op": "d", "ts_ms": 25, "source": {}}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+
+# An update applied by primary key stores `after` and reads nothing from `before`, so no value in `before` refuses it.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 20, "customer_id": 1, "amount": "NaN", "note": 7, "qty": "three", "paid": null, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "after": {"id": 20, "customer_id": 1, "amount": 80.5, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "op": "u", "ts_ms": 26, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, CAST(amount AS VARCHAR) AS amount, CAST("UnitPrice" AS VARCHAR) AS unit_price, CAST(ratio AS VARCHAR) AS ratio, isnan(amount) AS amount_is_nan FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20', '80.5', '12.5', '0.5', 'false']
+    - ['21', '-inf', 'NaN', 'inf', 'false']
+    - ['30', 'NaN', 'inf', '-inf', 'true']
+  eventually: 30s
+
+# A delete is applied by its primary key. A key its column cannot hold refuses it, and the row stays.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": "30", "customer_id": 1, "amount": 50.0, "note": "ok", "qty": 3, "paid": true, "UnitPrice": 12.5, "ratio": 0.5, "ordered_on": 19900}, "after": null, "op": "d", "ts_ms": 27, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is declared `Int64`, but a change event carries a string for it. Send a JSON integer within the range of `Int64`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- query: SELECT id FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20']
+    - ['21']
+    - ['30']
+  consistently: 3s
+
+# The key itself must be in `before`. A delete without it, or with a null for it, is refused before anything of
+# its request is applied, whether or not the rest of `before` can be read: the truncate ahead of it in the same
+# batch is not applied, and the dataset takes the next push.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[{"before": null, "after": null, "op": "t", "ts_ms": 27, "source": {}}, {"before": {"customer_id": 1, "amount": 50.0}, "after": null, "op": "d", "ts_ms": 27, "source": {}}]'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a delete event carries no value for it in `before`. A delete is applied by its primary key, so send every primary key column in `before`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[{"before": null, "after": null, "op": "t", "ts_ms": 27, "source": {}}, {"before": {"customer_id": 1, "amount": "fifty", "note": 7}, "after": null, "op": "d", "ts_ms": 27, "source": {}}]'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a delete event carries no value for it in `before`. A delete is applied by its primary key, so send every primary key column in `before`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": null, "customer_id": 1, "amount": 50.0}, "after": null, "op": "d", "ts_ms": 27, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'id' is a primary key column, but a delete event carries no value for it in `before`. A delete is applied by its primary key, so send every primary key column in `before`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- query: SELECT id FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20']
+    - ['21']
+    - ['30']
+  consistently: 3s
+
+# A delete is read like any other event: its key, and every other column of `before`. A value its column cannot
+# hold refuses the delete, and the row stays. The delete does not go by its key alone: an image the dataset cannot
+# read may be the image of another table, whose key is not this one. Here `note` is a number and `qty` a string.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 30, "customer_id": 1, "amount": "NaN", "note": 7, "qty": "three", "paid": true, "UnitPrice": "Infinity", "ratio": "-Infinity", "ordered_on": 19900}, "after": null, "op": "d", "ts_ms": 28, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'orders': column 'note' is declared `Utf8`, but a change event carries an integer for it. Send a JSON string, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- query: SELECT id FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20']
+    - ['21']
+    - ['30']
+  consistently: 3s
+
+# The strings that name a float are values a float column reads, so the delete of a row that holds them, whose
+# `before` carries them under `REPLICA IDENTITY FULL`, is applied.
+- http:
+    path: /v1/datasets/orders/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 30, "customer_id": 1, "amount": "NaN", "note": "ok", "qty": 3, "paid": true, "UnitPrice": "Infinity", "ratio": "-Infinity", "ordered_on": 19900}, "after": null, "op": "d", "ts_ms": 28, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id FROM orders ORDER BY id
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['20']
+    - ['21']
+  eventually: 30s
+
+# The same for a column declared `nullable: false`: a delete whose `before` leaves it out, has a value it cannot
+# hold, or has a null for it is refused, and the row stays.
+- http:
+    path: /v1/datasets/required/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 1}, "after": null, "op": "d", "ts_ms": 3, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'required': Missing the required field 'code' in a change event row. The row's values are not shown. Make the column nullable or resnapshot the source so every change event carries it"
+- http:
+    path: /v1/datasets/required/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 1, "code": 7}, "after": null, "op": "d", "ts_ms": 3, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'required': column 'code' is declared `Utf8`, but a change event carries an integer for it. Send a JSON string, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/required/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 1, "code": null}, "after": null, "op": "d", "ts_ms": 3, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'required': column 'code' is declared not nullable, but a change event carries null for it. Send a value for the column, or declare the column nullable. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- query: SELECT id, code FROM required
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['1', A]
+  consistently: 3s
+# A delete whose whole `before` is read deletes its row.
+- http:
+    path: /v1/datasets/required/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 1, "code": "A"}, "after": null, "op": "d", "ts_ms": 4, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT count(*) AS n FROM required
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['0']
+  eventually: 30s
+
+# What a Debezium connector sends after its source widens `version` to an integer and makes it part of the
+# primary key, for a dataset that still declares `version smallint` and the key `id`:
+#   INSERT INTO ck VALUES (7, 40000); DELETE FROM ck WHERE version = 40000; UPDATE ck SET version = 3 WHERE id = 8;
+# The source then holds (7, 1) and (8, 3). Read by the declared key, the delete of (7, 40000) names the row
+# (7, 1), which the source did not delete, so it must be refused, as the insert before it is.
+- http:
+    path: /v1/datasets/ck/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '[{"before": null, "after": {"id": 7, "version": 1}, "op": "r", "ts_ms": 1, "source": {}}, {"before": null, "after": {"id": 8, "version": 2}, "op": "r", "ts_ms": 1, "source": {}}]'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 2 }
+- query: SELECT id, version FROM ck ORDER BY id, version
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['7', '1']
+    - ['8', '2']
+  eventually: 30s
+- http:
+    path: /v1/datasets/ck/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 7, "version": 40000}, "op": "c", "ts_ms": 2, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'ck': column 'version' is declared `Int16`, but a change event carries an integer outside the range of `Int16` for it. Send a JSON integer within the range of `Int16`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/ck/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 7, "version": 40000}, "after": null, "op": "d", "ts_ms": 3, "source": {}}'
+  expect:
+    status: 400
+    json:
+    - pointer: /message
+      equals: "Failed to decode CDC body for dataset 'ck': column 'version' is declared `Int16`, but a change event carries an integer outside the range of `Int16` for it. Send a JSON integer within the range of `Int16`, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+- http:
+    path: /v1/datasets/ck/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": {"id": 8, "version": 2}, "after": null, "op": "d", "ts_ms": 4, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- http:
+    path: /v1/datasets/ck/cdc
+    method: POST
+    headers: { content-type: application/json }
+    body: '{"before": null, "after": {"id": 8, "version": 3}, "op": "c", "ts_ms": 5, "source": {}}'
+  expect:
+    status: 200
+    json:
+    - { pointer: /applied, equals: 1 }
+- query: SELECT id, version FROM ck ORDER BY id, version
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['7', '1']
+    - ['8', '3']
+  eventually: 30s
+- query: SELECT id, version FROM ck ORDER BY id, version
+  comparison: exact
+  protocols: [flight, http]
+  expect:
+    rows:
+    - ['7', '1']
+    - ['8', '3']
+  consistently: 3s
+
+# Refusing a request never took a panic.
+- assert-log:
+    lacks: ["panicked"]

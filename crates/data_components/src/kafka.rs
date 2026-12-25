@@ -3273,6 +3273,12 @@ mod tests {
         id.iter().flatten().collect()
     }
 
+    /// Held by each test that makes the stream skip a change event: every one
+    /// reads the process-wide count of skipped events before and after its own
+    /// skip, so two of them must not run at once.
+    #[cfg(feature = "debezium")]
+    static SKIPPED_EVENT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A poll chunk with a valid event, a bad event, and another valid event
     /// applies both valid events in order, increments the decode-error metric,
     /// marks the dataset Error, and never puts the payload in the status message.
@@ -3280,6 +3286,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn debezium_applies_valid_events_when_a_chunk_contains_a_bad_event() {
         const BATCH_WINDOW: Duration = Duration::from_secs(2);
+        let _serial = SKIPPED_EVENT_TESTS.lock().await;
         let bad = format!(r#"{{"payload": {{"after": {{"secret": "{SECRET}"}}, "op": "c"}}}}"#);
         let cluster = cluster_holding_payloads(&[
             &debezium_create_payload(1),
@@ -3368,6 +3375,114 @@ mod tests {
         assert_eq!(
             runtime_status.get_dataset_status(&dataset),
             Some(runtime_status::ComponentStatus::Ready)
+        );
+    }
+
+    /// The `id` and `amount` of each row in `envelope`, a NULL amount as `None`.
+    #[cfg(feature = "debezium")]
+    fn change_amounts(envelope: &ChangeEnvelope) -> Vec<(i64, Option<f64>)> {
+        use arrow::array::{Array, Float64Array, Int64Array, StructArray};
+
+        let batch = envelope.change_batch().expect("change batch");
+        let data = batch
+            .record
+            .column_by_name("data")
+            .expect("data column")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("data is a struct");
+        let id = data
+            .column_by_name("id")
+            .expect("id field")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id is Int64");
+        let amount = data
+            .column_by_name("amount")
+            .expect("amount field")
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("amount is Float64");
+        id.iter().flatten().zip(amount.iter()).collect()
+    }
+
+    /// Regression test for #17751 on the Kafka path. An event that carries a
+    /// string for a `Float64` column was applied with a NULL in that column.
+    /// It is skipped like any other event that cannot be decoded: its valid
+    /// neighbors apply in order with their values, the decode-error metric
+    /// rises by one, and the dataset is Error with a cause that names the
+    /// column and both types, and nothing of the row.
+    #[cfg(feature = "debezium")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn debezium_skips_an_event_whose_value_its_column_cannot_hold() {
+        const BATCH_WINDOW: Duration = Duration::from_secs(2);
+        let _serial = SKIPPED_EVENT_TESTS.lock().await;
+        let order = |id: i64, amount: &str| {
+            format!(r#"{{"payload": {{"after": {{"id": {id}, "amount": {amount}}}, "op": "c"}}}}"#)
+        };
+        let cluster = cluster_holding_payloads(&[
+            &order(1, "50.0"),
+            &order(2, &format!(r#""{SECRET}""#)),
+            &order(3, "75.25"),
+        ]);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let dataset = datafusion::common::TableReference::bare("orders");
+        let runtime_status = runtime_status::RuntimeStatus::new();
+        runtime_status.update_dataset(&dataset, runtime_status::ComponentStatus::Ready);
+        let before = runtime_metrics::acceleration::cdc_decode_errors_recorded();
+        let debezium = crate::debezium_kafka::DebeziumKafka::new(
+            schema,
+            vec!["id".to_string()],
+            consumer_subscribed_to_t(&cluster),
+            (10_000, BATCH_WINDOW),
+            None,
+        )
+        .with_dataset_name(dataset.to_string())
+        .with_runtime_status(Arc::clone(&runtime_status));
+        let mut stream = debezium.stream_changes();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut rows = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Err(_) | Ok(None) => break,
+                Ok(Some(Err(e))) => panic!("decode of one event must not fail the poll chunk: {e}"),
+                Ok(Some(Ok(envelope))) if envelope.num_rows_hint() > 0 => {
+                    rows.extend(change_amounts(&envelope));
+                    if rows.len() >= 2 {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+
+        assert_eq!(
+            rows,
+            vec![(1, Some(50.0)), (3, Some(75.25))],
+            "the event with a string amount is skipped, not applied with a NULL amount"
+        );
+        assert_eq!(
+            runtime_metrics::acceleration::cdc_decode_errors_recorded(),
+            before + 1,
+            "the skipped event must increment dataset_acceleration_cdc_decode_errors"
+        );
+        assert!(
+            runtime_status.is_changes_decode_degraded(&dataset),
+            "a skipped event must set the sticky decode-error condition"
+        );
+        let status = runtime_status
+            .get_dataset_status(&dataset)
+            .expect("dataset status");
+        assert_eq!(
+            status.error_message(),
+            Some(
+                "Failed to decode a change event for dataset 'orders' from Kafka topic 't' partition 0 offset 1, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: column_type_mismatch: column 'amount' is declared `Float64`, but a change event carries a string for it. See: https://spiceai.org/docs/components/data-connectors/debezium"
+            ),
+            "the status names the column and both types, and nothing of the row"
         );
     }
 }
