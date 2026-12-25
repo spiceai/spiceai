@@ -1315,8 +1315,8 @@ They are not equal in consequence; this is the order to close them in.
    a mark join passed up (#250), and #357's null-aware joins and parentheses in the unparser,
    null-aware keys in eager aggregation, correlated aggregates, `ANY`/`ALL`, `array_has` in
    PostgreSQL, volatile keys of a `DISTINCT ON`, filters above aggregates, named arguments and
-   encoded scans. Ten of them have a test in `fork_backport_guards.rs`, some for a part of the row, which
-   their rows name: the two Parquet rows, `TRY_CAST`, eager aggregation, correlated aggregates,
+   encoded scans. Ten of them have a test in `fork_backport_guards.rs` that exercises the gap, some for a part
+   of the row, which their rows name: the two Parquet rows, `TRY_CAST`, eager aggregation, correlated aggregates,
    `ANY`/`ALL`, volatile keys, filters above aggregates, named arguments and encoded scans. Each of
    these needs a run on a fork without the patch: a test that fails there is the guard. For the others, a guard
    runs the query against an oracle, as `fork_backport_guards.rs` does for the fixes before them;
