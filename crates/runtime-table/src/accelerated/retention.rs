@@ -1095,7 +1095,10 @@ mod tests {
         let format = data_type_to_timestamp_format(&DataType::Utf8, None).expect("ISO8601");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None);
         let cutoff = u128::try_from(cutoff_secs).expect("after 1970") * 1_000_000_000;
-        let conjoined = converter.convert(cutoff, Operator::Lt);
+        let conjoined = converter.convert(
+            i128::try_from(cutoff).expect("within the signed range"),
+            Operator::Lt,
+        );
         let Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr {
             op: Operator::And,
             right: instant,

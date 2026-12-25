@@ -1767,6 +1767,23 @@ impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
     }
 }
 
+/// What [`MetadataCatalog::stage_table_statistics`] stored, for the commit that
+/// records the statistics. Empty for a metastore that keeps them in its record.
+#[derive(Default)]
+pub struct StagedTableStatistics {
+    pub(crate) parts: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The statistics record a commit writes with its other changes.
+#[derive(Clone, Copy)]
+pub struct StatisticsCommit<'a> {
+    /// The record.
+    pub record: &'a TableStatistics,
+    /// What was stored for the record beforehand. A part of the record that is
+    /// not among it is stored by the commit.
+    pub staged: Option<&'a StagedTableStatistics>,
+}
+
 /// Trait for metadata catalog operations.
 ///
 /// This trait provides the core operations needed to manage a Cayenne catalog,
@@ -2306,9 +2323,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// With [`TombstoneClear::DeleteFiles`], steps 1 and 2 instead delete exactly
     /// the listed delete files and no insert record, and point each relinked
     /// delete file at its new data file path.
+    ///
+    /// `table_statistics` replaces the table's statistics record in the same
+    /// commit, so no stop leaves the new snapshot with the statistics of the rows
+    /// it replaced; `None` leaves the record as it is.
     #[expect(
         clippy::too_many_arguments,
-        reason = "The replacement manifest is optional and independent of the snapshot and sequence guards"
+        reason = "The replacement manifest and statistics are optional and independent of the snapshot and sequence guards"
     )]
     async fn commit_compaction_fenced(
         &self,
@@ -2319,6 +2340,7 @@ pub trait MetadataCatalog: Send + Sync {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<StatisticsCommit<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -2407,6 +2429,16 @@ pub trait MetadataCatalog: Send + Sync {
     /// Replaces existing stats for the given table. The statistics blob contains
     /// a serialized Vortex `FileStatistics` flatbuffer with per-column stats.
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()>;
+
+    /// Store now the parts of `stats` that a commit of them would store outside
+    /// its record, for a caller that then commits while others wait. Pass the
+    /// result to that commit ([`StatisticsCommit::staged`]) and keep it until the
+    /// commit ends: dropping it gives up what no commit named. A wrapper must
+    /// forward this.
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<StagedTableStatistics>;
 
     /// Get table-level aggregate statistics for a table.
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>>;

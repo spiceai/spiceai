@@ -42,7 +42,10 @@ pub enum Error {
     ))]
     EmptyBody,
 
-    #[snafu(display("Failed to convert Debezium change events to Arrow: {source}"))]
+    /// A change event that cannot be stored as the dataset's columns declare.
+    /// The decoder's message is the whole cause: it names the column and what
+    /// to change, and follows the dataset name in the response to a push.
+    #[snafu(display("{source}"))]
     Convert { source: super::arrow::Error },
 
     #[snafu(display("{message}"))]
@@ -231,6 +234,56 @@ mod tests {
         ]"#;
         let events = parse_json_change_events(body).expect("parse");
         assert_eq!(events.len(), 2);
+    }
+
+    /// Regression test for #17751, on the request the issue reports: an update
+    /// whose `amount` is the string "75.25" for a `Float64` column. The body is
+    /// refused, where it used to decode with a NULL in `amount`. The error is
+    /// the cause alone, which the push response puts after the dataset name.
+    #[test]
+    fn a_body_with_a_value_of_the_wrong_type_is_refused() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("customer_id", DataType::Int64, true),
+            Field::new("amount", DataType::Float64, true),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        let body = br#"{"before":{"id":20,"customer_id":1,"amount":50.0,"note":"ok"},"after":{"id":20,"customer_id":1,"amount":"75.25","note":"ok"},"op":"u","ts_ms":6,"source":{}}"#;
+        let err = json_body_to_change_batch(&schema, &["id".to_string()], body)
+            .expect_err("a string must not decode into a Float64 column");
+        assert_eq!(
+            err.to_string(),
+            "column 'amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+        );
+    }
+
+    /// One event that cannot be decoded refuses the whole body: no batch comes
+    /// back, so none of the request's events reaches the dataset.
+    #[test]
+    fn one_bad_event_refuses_the_whole_body() {
+        use crate::debezium::arrow::{Error as DecodeError, UnexpectedValue};
+
+        let body = br#"[
+          {"before":null,"after":{"id":1,"name":"a"},"op":"c","ts_ms":1,"source":{}},
+          {"before":null,"after":{"id":2,"name":7},"op":"c","ts_ms":2,"source":{}},
+          {"before":null,"after":{"id":3,"name":"c"},"op":"c","ts_ms":3,"source":{}}
+        ]"#;
+        let err = json_body_to_change_batch(&table_schema(), &["id".to_string()], body)
+            .expect_err("a number must not decode into a Utf8 column");
+        assert!(
+            matches!(
+                &err,
+                Error::Convert {
+                    source: DecodeError::ColumnTypeMismatch {
+                        column,
+                        data_type: DataType::Utf8,
+                        found: UnexpectedValue::JsonType("an integer"),
+                        in_array: false,
+                    },
+                } if column == "name"
+            ),
+            "got: {err:?}"
+        );
     }
 
     #[test]

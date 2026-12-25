@@ -117,12 +117,13 @@ pub enum Error {
     #[snafu(display(
         "Hugging Face {kind} '{repo}' is gated{access}. See: {docs}",
         kind = repo.kind(),
-        access = gated_access(repo_url, token.as_ref(), *token_scope),
+        access = gated_access(repo_url, *request, token.as_ref(), *token_scope),
         docs = docs_url(repo.kind())
     ))]
     Gated {
         repo: RepoId,
         repo_url: String,
+        request: AccessRequest,
         token: Option<TokenSource>,
         token_scope: TokenScope,
     },
@@ -261,9 +262,52 @@ fn private_hint(kind: RepoType, token: Option<&TokenSource>, token_scope: TokenS
     }
 }
 
+/// How far the account a token belongs to has come in getting access to a gated repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessRequest {
+    /// The account asked for access, and the repository's authors have not answered.
+    Pending,
+    /// The repository's authors turned the account's request down.
+    Rejected,
+    /// Neither: the account has not asked, no token was sent, or the Hub did not say.
+    NotReported,
+}
+
+impl AccessRequest {
+    /// Reads the Hub's `x-error-message`, the only place it tells these apart: the
+    /// `GatedRepo` error code is the same for all of them. The texts are "Your request to
+    /// access model o/m is awaiting a review from the repo authors." and "Your request to
+    /// access model o/m has been rejected by the repo's authors.".
+    fn from_hub_message(message: Option<&str>) -> Self {
+        let message = message.unwrap_or_default().to_ascii_lowercase();
+        if !message.contains("your request to access") {
+            Self::NotReported
+        } else if message.contains("awaiting a review") {
+            Self::Pending
+        } else if message.contains("has been rejected") {
+            Self::Rejected
+        } else {
+            Self::NotReported
+        }
+    }
+}
+
 /// What follows "is gated": where access is granted, and with which account.
-fn gated_access(repo_url: &str, token: Option<&TokenSource>, token_scope: TokenScope) -> String {
+fn gated_access(
+    repo_url: &str,
+    request: AccessRequest,
+    token: Option<&TokenSource>,
+    token_scope: TokenScope,
+) -> String {
     match token {
+        Some(token) if request == AccessRequest::Pending => format!(
+            ", and its authors have not yet reviewed the access request of the account {} belongs to: check the request at {repo_url}",
+            token_object(token)
+        ),
+        Some(token) if request == AccessRequest::Rejected => format!(
+            ", and its authors rejected the access request of the account {} belongs to: use a token of an account with access to {repo_url}",
+            token_object(token)
+        ),
         Some(token) => format!(
             ": accept its access conditions at {repo_url} with the account {} belongs to",
             token_object(token)
@@ -1345,6 +1389,7 @@ impl Hub {
             (_, Some("GatedRepo")) => Error::Gated {
                 repo: repo.clone(),
                 repo_url: self.repo_url(repo),
+                request: AccessRequest::from_hub_message(message.as_deref()),
                 token,
                 token_scope,
             },
@@ -1412,11 +1457,13 @@ impl Error {
             Error::Gated {
                 repo,
                 repo_url,
+                request,
                 token,
                 token_scope,
             } => Error::Gated {
                 repo: repo.clone(),
                 repo_url: repo_url.clone(),
+                request: *request,
                 token: token.clone(),
                 token_scope: *token_scope,
             },

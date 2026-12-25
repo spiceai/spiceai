@@ -92,19 +92,19 @@ mod test {
             Field::new("timestamp", DataType::Int64, false),
             TimeFormat::UnixMillis,
             1_620_000_000_000_000_000,
-            "timestamp > UInt64(1620000000000)",
+            "timestamp > Int64(1620000000000)",
         );
         test(
             Field::new("timestamp", DataType::Int64, false),
             TimeFormat::UnixSeconds,
             1_620_000_000_000_000_000,
-            "timestamp > UInt64(1620000000)",
+            "timestamp > Int64(1620000000)",
         );
         test(
             Field::new("timestamp", DataType::Int64, false),
             TimeFormat::UnixNanos,
             1_620_000_000_000_000_000,
-            "timestamp > UInt64(1620000000000000000)",
+            "timestamp > Int64(1620000000000000000)",
         );
         test(
             Field::new(
@@ -162,7 +162,7 @@ mod test {
 
         assert_eq!(
             result.to_string(),
-            "timestamp > UInt64(1620000000000) AND partition_ts > UInt64(1620000000000)"
+            "timestamp > Int64(1620000000000) AND partition_ts > Int64(1620000000000)"
         );
 
         // Test case with timestamp and partition columns having different formats
@@ -189,7 +189,7 @@ mod test {
 
         assert_eq!(
             result.to_string(),
-            "timestamp > UInt64(1620000000000) AND CAST(partition_ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)"
+            "timestamp > Int64(1620000000000) AND CAST(partition_ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)"
         );
     }
 
@@ -242,13 +242,16 @@ mod test {
 
         assert_eq!(
             converter
-                .convert_high_water_mark(1_620_000_000_000_000_000)
+                .convert_high_water_mark(
+                    1_620_000_000_000_000_000,
+                    util::timestamp_filter::PartitionMark::Unbounded,
+                )
                 .to_string(),
             "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
         );
     }
 
-    fn test(field: Field, time_format: TimeFormat, timestamp: u128, expected: &str) {
+    fn test(field: Field, time_format: TimeFormat, timestamp: i128, expected: &str) {
         let time_column = "timestamp".to_string();
         let timestamp_filter_convert = create_timestamp_filter_convert(
             Some(field),
