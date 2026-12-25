@@ -1356,6 +1356,15 @@ impl Default for CommitReceipts {
 }
 
 impl CommitReceipts {
+    /// Receipts of their own, which join no enclosing scope's. For a change let
+    /// to join another commit ([`MetadataCatalog::commit_pending_for_joining`]):
+    /// a flush may leave such a change out of what it waits for, which must
+    /// never happen to a change the enclosing scope buffered.
+    #[must_use]
+    pub fn separate() -> Self {
+        Self(Arc::new(ScopeChanges::default()))
+    }
+
     /// Run `work` within these receipts.
     pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
         SCOPE_CHANGES.scope(Arc::clone(&self.0), work).await
@@ -1817,8 +1826,26 @@ pub trait MetadataCatalog: Send + Sync {
 
     /// As [`Self::commit_pending`], for the changes to one table: what a
     /// single dataset's acknowledgement depends on. Changes to other tables may
-    /// stay pending. No default, as for [`Self::commit_pending`].
+    /// stay pending, and so may a change of the table that another caller lets
+    /// join a commit ([`Self::commit_pending_for_joining`]), which nothing this
+    /// caller acknowledges depends on. No default, as for
+    /// [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// As [`Self::commit_pending_for`], for a change nobody waits on, such as a
+    /// compaction's: for up to `join_for`, a commit another change begins may
+    /// carry it, and only then does it begin a commit of its own. A catalog that
+    /// commits one record at a time would otherwise make a write that arrives
+    /// meanwhile wait for that commit before its own. Call it in the deferred
+    /// scope that buffered the change ([`with_deferred_commits`]), which is how
+    /// the catalog tells it from other callers' changes, and holding nothing a
+    /// write needs, or no such commit can begin. No default, as for
+    /// [`Self::commit_pending`].
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()>;
 
     /// Wait until every change this catalog has begun has finished or been
     /// abandoned, a change whose caller stopped waiting for it included, so a

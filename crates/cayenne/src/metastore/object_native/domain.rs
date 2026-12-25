@@ -2979,6 +2979,7 @@ impl Inner {
                 checkpoint_upload: None,
                 pending: Vec::new(),
                 in_flight: None,
+                joining: std::collections::BTreeMap::new(),
                 committed: None,
                 outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
