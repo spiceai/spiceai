@@ -25,24 +25,6 @@
       "group": "schema-evolution"
     }
   ],
-  "catalog-refresh-repeated-query": [
-    {
-      "run": "catalog-refresh-repeated-query",
-      "who": "default",
-      "key": "query: SELECT * FROM pg.public.t #2",
-      "kind": "other",
-      "signature": "the oracle returned 3 columns (id, v, added) but Spice returned 2 (id, v)",
-      "group": "schema-evolution"
-    },
-    {
-      "run": "catalog-refresh-repeated-query",
-      "who": "default",
-      "key": "query: SELECT * FROM my.\"${sources.my.namespace}\".t #2",
-      "kind": "other",
-      "signature": "the oracle returned 3 columns (id, v, added) but Spice returned 2 (id, v)",
-      "group": "schema-evolution"
-    }
-  ],
   "schema-add-column-full-refresh": [
     {
       "run": "schema-add-column-full-refresh",
