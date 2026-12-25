@@ -98,22 +98,30 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// names, read as `DuckDB` reads it. `None` for another database, such as
 /// `postgres:` or `sqlite:`, and for a remote file, which `DuckDB` only reads.
 fn local_metadata_file(metadata_path: &str) -> Option<PathBuf> {
-    let path = match metadata_path.split_once(':') {
-        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("file") => {
-            let rest = rest.strip_prefix("//").unwrap_or(rest);
-            rest.strip_prefix("localhost").unwrap_or(rest)
-        }
-        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("duckdb") => rest,
-        // One letter is a Windows drive.
-        Some((prefix, _))
-            if prefix.len() != 1
+    let after = |path: &str, prefix: &str| {
+        path.split_once(':')
+            .filter(|(p, _)| p.eq_ignore_ascii_case(prefix))
+            .map(|(p, _)| p.len() + 1)
+    };
+    // `duckdb:` only names the kind of database: what follows is any path
+    // DuckDB opens, a URL included.
+    let path = after(metadata_path, "duckdb").map_or(metadata_path, |at| &metadata_path[at..]);
+    let path = if let Some(at) = after(path, "file") {
+        let rest = &path[at..];
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        rest.strip_prefix("localhost").unwrap_or(rest)
+    } else {
+        let names_another_database = path.split_once(':').is_some_and(|(prefix, _)| {
+            // One letter is a Windows drive.
+            prefix.len() != 1
                 && prefix
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
-        {
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if names_another_database {
             return None;
         }
-        _ => metadata_path,
+        path
     };
     match path.strip_prefix("~/") {
         Some(rest) => util::home_dir::home_dir().map(|home| home.join(rest)),
@@ -659,6 +667,7 @@ mod tests {
             ("file:/lake/m.ducklake", "/lake/m.ducklake"),
             ("file:///lake/m.ducklake", "/lake/m.ducklake"),
             ("file://localhost/lake/m.ducklake", "/lake/m.ducklake"),
+            ("duckdb:file:///lake/m.ducklake", "/lake/m.ducklake"),
             ("/lake/a:b.ducklake", "/lake/a:b.ducklake"),
             ("C:/lake/m.ducklake", "C:/lake/m.ducklake"),
         ] {
@@ -675,6 +684,8 @@ mod tests {
             "mysql:database=x",
             "sqlite:/lake/m.sqlite",
             ":memory:",
+            "duckdb::memory:",
+            "duckdb:s3://bucket/m.ducklake",
         ] {
             assert_eq!(local_metadata_file(metadata), None, "{metadata}");
         }
