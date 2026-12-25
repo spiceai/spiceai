@@ -49593,6 +49593,11 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         replaces_current: bool,
     ) -> Result<()> {
+        // Like a reload from the catalog, this reads snapshot ids from the
+        // catalog and publishes them in memory later, where the next capture
+        // reads them, so it holds every cache release that carries a commit,
+        // unstamped, from before its first read until it has published.
+        let _recovering = super::scan::ScanCapture::begin(&self.snapshot_scan_refs);
         let fresh_strategy = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             snapshot_id,

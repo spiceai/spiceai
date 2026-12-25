@@ -2113,7 +2113,9 @@ their own (decision D2). The sweeps run in the writer's process.
   memory names that is not live in the state unstamped, as between a commit
   and its publish. A capture takes its pin when it starts, unstamped until it
   records what it listed, and a replica's reload of a table holds unstamped
-  from before it reads the catalog until it has published what it read. The release is due once no holder is below c. Scans and
+  from before it reads the catalog until it has published what it read, as
+  does a writer's recovery of a commit whose in-memory publication was cut
+  short. The release is due once no holder is below c. Scans and
   views listed at c or later never hold the release, so a steady query load
   does not defer it. A release with no commit, of a retired snapshot directory
   on local disk, keeps the pin order: it fixes a boundary, the next pin
