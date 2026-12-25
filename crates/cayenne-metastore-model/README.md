@@ -1335,24 +1335,26 @@ history: a cancel followed by a crash is explored only by the deep runs, whose
 budget of two covers every pair. Each run must reach `cancel after staging` (a cancel
 that drops staged changes), except the SQLite runs, whose engine stages none.
 
-All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
+All six mutations are based on `mem-tier-seal-delete-only`. Three are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
 safe or hidden. `mem-tier-cancel-no-flush` reloads after a cancel without committing what the
 table buffered, so a later commit carries the cancelled operation's changes
 into a catalog the reloaded table never read; it requires `recovered reads
-match the source`. The sixth, `mem-tier-late-stamp`, is a `rule-not-required` run:
-it expects to hold, because its
-mutation is unobservable rather than unexplored: an insert stamp makes a row
+match the source`. The other three, `mem-tier-late-stamp`, `mem-tier-no-insert-records`
+and `mem-tier-no-one-call`, are `rule-not-required` runs: they expect to hold.
+The first two mutate insert stamps, which is
+unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
 snapshot exists (`table.rs`, `InsertRecordHandling`), and every
 checkpoint that writes
 insert records also publishes a protected snapshot. A full rewrite removes that
-snapshot only together with every stamp at or below its cutoff. The run checks
-that a late stamp stays safe under that rule; the
+snapshot only together with every stamp at or below its cutoff. The runs check
+that a late or missing stamp stays safe under that rule; the
 [object-native design](../../docs/design/object-native-metastore-technical.md#commit-numbers-and-sequence-numbers)
 records why a design that read the stamp elsewhere would make it required
-again. Bounds
+again. `mem-tier-no-one-call` holds because a crash between its two calls
+leaves the applies unacknowledged, and their redelivery repairs what the first call wrote. Bounds
 are three source applies, two seals, two explicit checkpoints, two bakes,
 one full-rewrite attempt and one crash/recovery, with budgets retained across
 restart. The second seal is what lets a later seal acknowledge an apply that
@@ -1480,8 +1482,8 @@ an apply overlapping rewrite, and a later protected snapshot retained by rewrite
 
 | Control | Mutation | Required failure |
 |---|---|---|
-| `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | `recovered reads match the source` |
-| `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | `recovered reads match the source` |
+| `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | none: holds (see above) |
+| `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | none: holds (see above) |
 | `mem-tier-no-capture-reservation` | Reserve the pure-delete seal's shadow sequence after releasing capture | `recovered reads match the source` |
 | `mem-tier-no-pruned-floor` | Tag a bake from the RAM index's delete max alone, without the pruned-delete floor | `recovered reads match the source` |
 | `mem-tier-late-stamp` | Reserve a fresh insert-record stamp at checkpoint staging after a post-capture apply | none: holds (see above) |

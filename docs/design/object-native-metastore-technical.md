@@ -1048,8 +1048,8 @@ files in no file group read a reinsert `seq`, and only while the table has no
 file group. A re-inserted row is read from the newer file that holds it, so
 honoring the re-insert over an older file's version of the key would serve both.
 That rule is also why a checkpoint's insert records need not be stamped at the
-checkpoint's own `seq` (`mem-tier-late-stamp` holds within its bounds; leaving
-the insert records out fails: `mem-tier-no-insert-records`). Cross-key cutoffs
+checkpoint's own `seq` (`mem-tier-late-stamp` holds within its bounds, and so
+does `mem-tier-no-insert-records`, which leaves them out). Cross-key cutoffs
 within a table equal commit order: the bake's cutoff, compaction's "clear
 deletes at or below the cutoff", the deletion-vector sweep's floor, file-group
 fences, and the transaction begin token `sequence_high_water()`.
