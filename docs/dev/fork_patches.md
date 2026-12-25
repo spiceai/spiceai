@@ -115,13 +115,13 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `7bff22a76fdf90c4f3a9f7029d20b10e95d4e756` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
-| [datafusion-ballista](#datafusion-ballista) | `e86f91d2af3cfcabf86e84e465b1dcdfa43c9701` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `d4582900325a5e271ea716365f7ce8a94fb60947` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `7c43ef67e68c80cefa9f107582bb1a7203827ab5` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion](#datafusion) | `6ac15bf33e4b5b0ee87448e7d09be0bf855917d9` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
+| [datafusion-ballista](#datafusion-ballista) | `6e71a4bdc7c23624cee5c0aebdd3cf2e56461cea` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1abd52fae12cf417d05e45664316109e70b36d44` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `bd75d2ac59f58b1a500b19b55547dfb6c4c677c6` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `3831f8cb8254ee3edfcca1ddbf547ea44f7f81a5` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
+| [iceberg-rust](#iceberg-rust) | `8c835bf76f1f57c02cebdd21043c702f9ff5237e` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -258,7 +258,7 @@ row here. Its behaviour is covered where the code lives, by
 ## datafusion
 
 Upstream [apache/datafusion](https://github.com/apache/datafusion), branch
-`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 35 commits on the
+`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 36 commits on the
 upstream tag `56.1.0-rc1`, with the content of the working branch in spiceai/datafusion#357. The
 audit of what happened to each patch in the move is a comment on #357.
 
@@ -452,6 +452,7 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Optimizer: a comparison of a timestamp cast to a time zone keeps the cast on the column, as DataFusion 56 does too; only a cast to `UTC` or `+00:00` is removed (spiceai/datafusion#361) | The cast moves to the literal without the UTC offset, so `ts AT TIME ZONE '+02:00' > …` keeps the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_filter_on_a_timestamp_cast_to_a_time_zone_counts_the_offset` |
 | A timestamp without a zone that is compared with, or subtracted from, a constant with one (literal or parameter) is read in UTC when no session time zone is set; with a zoned column, in the column's zone. The cast to UTC is removed from the column again, so the filter still prunes and is pushed down (spiceai/datafusion#371) | `ts = <parameter with a zone>` returns the rows of another hour | silent (wrong data) | `crates/runtime-http/tests/flight/prepared_statements.rs::test_timestamp_parameter_matrix` |
 | Parquet statistics: a file that stores a column as another type than the table keeps its bounds only if the cast keeps the order, and a null count that an old parquet-rs writer left out is 0 (spiceai/datafusion#360 and #361, apache/datafusion#27546) | `max` leaves such a file out, and `ORDER BY` over sorted files, or a `LIMIT` on it, returns the wrong rows | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::max_reads_a_parquet_file_that_stores_the_column_as_another_type`; **GAP** for the order and the null count, in the fork `parquet_statistics.slt` and `parquet_legacy_null_counts.slt` |
+| Parquet order and old bounds: a file counts as sorted only as far as the bounds of its row groups prove it, and never by float bounds; the deprecated bounds of strings and unsigned integers are not used (spiceai/datafusion#363, with apache/datafusion#27163 and #24525). Those of a `BOOLEAN` column are used, because its order is the same signed and unsigned | `ORDER BY` returns the row groups one after the other although their ranges overlap, and a filter on a string or unsigned column skips a row group that holds matches. If only the `BOOLEAN` part is lost, a filter on such a column reads more row groups | silent (wrong data) | **GAP** for the order and the refused bounds: Spice's own listing check refuses those bounds too, so its test passes without the patch; in the fork, the tests of `datasource-parquet`. For `BOOLEAN`: `crates/data-connector-api/src/listing/connector.rs::listing_parquet_does_not_use_deprecated_unsigned_bounds` |
 
 ## arrow-rs
 
@@ -1052,7 +1053,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**110 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**111 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
