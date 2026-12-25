@@ -1,5 +1,5 @@
 name: file-model-tools
-duration: 81s
+duration: 25s
 tags: [long]
 description: >
   A GGUF model loaded from a file on disk, with `from: file:<path>`, uses

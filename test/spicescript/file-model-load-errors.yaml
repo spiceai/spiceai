@@ -1,5 +1,5 @@
 name: file-model-load-errors
-duration: 92s
+duration: 1s
 description: >
   A `file:` model that cannot load says which file is missing, damaged or in a
   format Spice cannot run, and `/v1/models` reports it as an error that is not
