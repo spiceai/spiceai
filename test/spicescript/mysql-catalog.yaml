@@ -20,12 +20,12 @@ spicepod:
   catalogs:
     - from: mysql
       name: my
-      include: ['${sources.src.namespace}.*', 'mcat_other*.*']
+      include: ['${sources.src.namespace}.*', '${sources.src.namespace}_other*.*']
       exclude: ['${sources.src.namespace}.secret', '*.tmp_*']
       params: ${sources.src.params}
     - from: mysql
       name: limited
-      params: { $merge: '${sources.src.params}', mysql_user: mcat_reader, mysql_pass: pw }
+      params: { $merge: '${sources.src.params}', mysql_user: 'r_${sources.src.namespace}', mysql_pass: pw }
 
 defaults:
   expect: { oracle: src }
@@ -49,17 +49,17 @@ steps:
         CREATE VIEW stale_view AS SELECT id FROM doomed;
         DROP TABLE doomed;
         CREATE TABLE shapes (id INT PRIMARY KEY, p POINT);
-        CREATE DATABASE mcat_other;
-        CREATE TABLE mcat_other.orders (id INT, v VARCHAR(10));
-        INSERT INTO mcat_other.orders VALUES (1, 'one'), (2, NULL);
-        CREATE DATABASE mcat_ignored;
-        CREATE TABLE mcat_ignored.x (id INT);
-        CREATE USER 'mcat_reader'@'%' IDENTIFIED BY 'pw';
-        GRANT SELECT ON typed TO 'mcat_reader'@'%';
+        CREATE DATABASE `${sources.src.namespace}_other`;
+        CREATE TABLE `${sources.src.namespace}_other`.orders (id INT, v VARCHAR(10));
+        INSERT INTO `${sources.src.namespace}_other`.orders VALUES (1, 'one'), (2, NULL);
+        CREATE DATABASE `${sources.src.namespace}_ignored`;
+        CREATE TABLE `${sources.src.namespace}_ignored`.x (id INT);
+        CREATE USER 'r_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw';
+        GRANT SELECT ON typed TO 'r_${sources.src.namespace}'@'%';
   - start: {}
 
   - query: &main >
-      SELECT CASE WHEN table_schema = '${sources.src.namespace}' THEN 'main' ELSE table_schema END AS db, table_name
+      SELECT replace(table_schema, '${sources.src.namespace}', 'main') AS db, table_name
       FROM information_schema.tables WHERE table_catalog = 'my' AND table_schema <> 'information_schema' ORDER BY 1, 2
     expect:
       rows:
@@ -69,7 +69,7 @@ steps:
         - [main, items]
         - [main, orders]
         - [main, typed]
-        - [mcat_other, orders]
+        - [main_other, orders]
   - query: &limited >
       SELECT table_name FROM information_schema.tables
       WHERE table_catalog = 'limited' AND table_schema <> 'information_schema' ORDER BY 1
@@ -78,8 +78,8 @@ steps:
 
   - query: SELECT * FROM my."${sources.src.namespace}".orders
     oracle-sql: SELECT * FROM orders
-  - query: SELECT * FROM my.mcat_other.orders
-    oracle-sql: SELECT * FROM mcat_other.orders
+  - query: SELECT * FROM my."${sources.src.namespace}_other".orders
+    oracle-sql: SELECT * FROM `${sources.src.namespace}_other`.orders
   - query: SELECT * FROM my."${sources.src.namespace}".item_totals
     oracle-sql: SELECT * FROM item_totals
   - query: SELECT * FROM my."${sources.src.namespace}".typed
@@ -100,13 +100,13 @@ steps:
       JOIN items i ON o.item_id = i.id WHERE o.note IS NOT NULL GROUP BY i.name
   - query: >
       SELECT o.id, o.note, p.v FROM my."${sources.src.namespace}".orders o
-      LEFT JOIN my.mcat_other.orders p ON o.id = p.id WHERE o.id <= 5
-    oracle-sql: SELECT o.id, o.note, p.v FROM orders o LEFT JOIN mcat_other.orders p ON o.id = p.id WHERE o.id <= 5
+      LEFT JOIN my."${sources.src.namespace}_other".orders p ON o.id = p.id WHERE o.id <= 5
+    oracle-sql: SELECT o.id, o.note, p.v FROM orders o LEFT JOIN `${sources.src.namespace}_other`.orders p ON o.id = p.id WHERE o.id <= 5
   - query: SELECT * FROM my."${sources.src.namespace}".secret
     expect-error: not found
   - query: SELECT * FROM my."${sources.src.namespace}".tmp_load
     expect-error: not found
-  - query: SELECT * FROM my.mcat_ignored.x
+  - query: SELECT * FROM my."${sources.src.namespace}_ignored".x
     expect-error: not found
   - query: SELECT * FROM limited."${sources.src.namespace}".orders
     expect-error: not found
@@ -120,12 +120,12 @@ steps:
         DROP TABLE items;
         RENAME TABLE orders TO orders_v2;
         ALTER TABLE typed ADD COLUMN added INT DEFAULT 7;
-        CREATE DATABASE mcat_other2;
-        CREATE TABLE mcat_other2.t2 (id INT);
-        INSERT INTO mcat_other2.t2 VALUES (42);
-        DROP DATABASE mcat_other;
-        GRANT SELECT ON later TO 'mcat_reader'@'%';
-        REVOKE SELECT ON typed FROM 'mcat_reader'@'%';
+        CREATE DATABASE `${sources.src.namespace}_other2`;
+        CREATE TABLE `${sources.src.namespace}_other2`.t2 (id INT);
+        INSERT INTO `${sources.src.namespace}_other2`.t2 VALUES (42);
+        DROP DATABASE `${sources.src.namespace}_other`;
+        GRANT SELECT ON later TO 'r_${sources.src.namespace}'@'%';
+        REVOKE SELECT ON typed FROM 'r_${sources.src.namespace}'@'%';
   - query: *main
     expect:
       rows:
@@ -134,7 +134,7 @@ steps:
         - [main, later]
         - [main, orders_v2]
         - [main, typed]
-        - [mcat_other2, t2]
+        - [main_other2, t2]
     eventually: 150s
   - query: *limited
     expect: { rows: [[later]] }
@@ -147,11 +147,11 @@ steps:
     oracle-sql: SELECT * FROM orders_v2
   - query: SELECT * FROM my."${sources.src.namespace}".typed
     oracle-sql: SELECT * FROM typed
-  - query: SELECT * FROM my.mcat_other2.t2
-    oracle-sql: SELECT * FROM mcat_other2.t2
+  - query: SELECT * FROM my."${sources.src.namespace}_other2".t2
+    oracle-sql: SELECT * FROM `${sources.src.namespace}_other2`.t2
   - query: SELECT * FROM my."${sources.src.namespace}".orders
     expect-error: not found
-  - query: SELECT * FROM my.mcat_other.orders
+  - query: SELECT * FROM my."${sources.src.namespace}_other".orders
     expect-error: not found
   - query: SELECT * FROM limited."${sources.src.namespace}".typed
     expect-error: not found
