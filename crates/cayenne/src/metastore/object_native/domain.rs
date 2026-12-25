@@ -5015,7 +5015,7 @@ mod tests {
         )
         .await
         .expect("open the log to checkpoint it");
-        let mut commits = 0;
+        let mut commits = 0u8;
         loop {
             let (reader, _) = Reader::open(Arc::clone(&storage), prefix.clone())
                 .await
@@ -5025,10 +5025,13 @@ mod tests {
             }
             commits += 1;
             assert!(commits < 32, "no checkpoint passed the replica's cursor");
+            // Another value each time: setting the one it holds commits nothing.
             checkpointing
-                .set_sidecar_value(KEY, Some(LATEST_VALUE.to_vec()))
+                .set_sidecar_value(KEY, Some(vec![commits]))
                 .await
                 .expect("commit to the old log");
+            // A checkpoint's upload finishes between commits.
+            tokio::task::yield_now().await;
         }
 
         faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
