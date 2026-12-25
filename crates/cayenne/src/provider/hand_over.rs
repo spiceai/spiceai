@@ -109,6 +109,9 @@ pub(crate) struct WriteAdmission {
     /// ([`HandOver::on_wait_for_writes`]).
     #[cfg(test)]
     on_wait: ParkingMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Test-only: the snapshot whose manifest [`FencedCatalog`] fails to read.
+    #[cfg(test)]
+    pub(crate) test_unreadable_snapshot: ParkingMutex<Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +145,8 @@ impl WriteAdmission {
             maintenance_close,
             #[cfg(test)]
             on_wait: ParkingMutex::new(None),
+            #[cfg(test)]
+            test_unreadable_snapshot: ParkingMutex::new(None),
         })
     }
 
@@ -536,6 +541,16 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.inner.commit_pending_for(table_id).await
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        self.inner
+            .commit_pending_for_joining(table_id, join_for)
+            .await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
@@ -1058,6 +1073,12 @@ impl MetadataCatalog for FencedCatalog {
         table_id: &str,
         snapshot_id: &str,
     ) -> CatalogResult<Vec<SnapshotFile>> {
+        #[cfg(test)]
+        if self.admission.test_unreadable_snapshot.lock().as_deref() == Some(snapshot_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("injected: cannot read the manifest of snapshot {snapshot_id}"),
+            });
+        }
         self.inner.get_snapshot_files(table_id, snapshot_id).await
     }
 

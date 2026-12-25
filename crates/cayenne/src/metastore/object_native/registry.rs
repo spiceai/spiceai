@@ -1888,6 +1888,27 @@ impl ObjectNativeCatalog {
             .revision
     }
 
+    /// The number of the last commit this process made to `table_id`'s dataset
+    /// log since its checkpoint, or 0 when it made none: one per head written,
+    /// unlike [`Self::dataset_revision`], which counts the changes applied.
+    #[cfg(test)]
+    pub(crate) async fn test_last_commit(&self, table_id: &str) -> u64 {
+        self.for_table(table_id)
+            .inner
+            .take()
+            .await
+            .since_floor
+            .last()
+            .map_or(0, |(commit, _)| *commit)
+    }
+
+    /// Whether a change buffered on `table_id`'s dataset log is waiting to join
+    /// another change's commit.
+    #[cfg(test)]
+    pub(crate) async fn test_joining(&self, table_id: &str) -> bool {
+        self.for_table(table_id).test_joining().await
+    }
+
     /// Status of the copy's served state. The caller holds the publication
     /// read lock through the provider reload so it uses this same revision.
     pub(crate) async fn published_late_arrival_commits(
@@ -2132,7 +2153,10 @@ impl ObjectNativeCatalog {
         let domain = self.for_table(table_id);
         // Its outcome does not matter here: a change that failed will never
         // commit, and a log stopped by an unknown outcome is read back below.
-        if let Err(error) = domain.group_flush(Some(table_id)).await {
+        if let Err(error) = domain
+            .group_flush(Some(table_id), super::group_commit::Flush::All)
+            .await
+        {
             tracing::debug!(
                 table_id,
                 %error,
