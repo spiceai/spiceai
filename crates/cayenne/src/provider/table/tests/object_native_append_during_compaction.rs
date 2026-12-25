@@ -366,7 +366,7 @@ async fn count_and_sum(provider: &CayenneTableProvider) -> (i64, i64) {
 
 /// Every seeded and racing row.
 fn every_row() -> (i64, i64) {
-    let rows = (SEEDED_WRITES + 1) * ROWS_PER_WRITE;
+    let rows = INLINE_TABLE_ROWS;
     (rows, (0..rows).map(|id| id * 10).sum())
 }
 
@@ -1997,7 +1997,7 @@ async fn cancelled_insert_publication_across_a_take_over(name: &'static str, sha
         "the replacement's open waits for the cancelled INSERT's publication"
     );
     // Expected rows come from the generated ids, never from the table.
-    let expected = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    let expected = rows_in(0..INLINE_TABLE_ROWS);
     assert_eq!(
         rows_on_open, expected,
         "the rows the replacement serves once it opens"
@@ -3285,10 +3285,17 @@ async fn a_cancelled_held_update_marks_its_outcome_before_it_releases_the_scan_f
     );
 }
 
-/// A [`Placed`] table that keeps small writes inline, its seed and one more
-/// append flushed into two files of the current snapshot, so a rewrite
-/// beside a held UPDATE has two files to rewrite and the UPDATE's own rows
-/// are the only ones inline. Holds ids `0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE`.
+/// Rows in each append to [`seeded_inline_in_two_files`] that is too large
+/// to stay inline, so it writes a file.
+const FILE_SIZED_WRITE: i64 = 1_100;
+
+/// The ids of [`seeded_inline_in_two_files`]: `0..INLINE_TABLE_ROWS`.
+const INLINE_TABLE_ROWS: i64 = SEEDED_WRITES * ROWS_PER_WRITE + 2 * FILE_SIZED_WRITE;
+
+/// A [`Placed`] table that keeps small writes inline, with two appends too
+/// large to stay inline after its seed, so its current snapshot names two
+/// files for a rewrite beside a held UPDATE, and the UPDATE's own rows are
+/// the only ones inline. Holds ids `0..INLINE_TABLE_ROWS`.
 async fn seeded_inline_in_two_files(name: &'static str) -> Placed {
     let placed = Placed::seeded_with(
         name,
@@ -3298,16 +3305,19 @@ async fn seeded_inline_in_two_files(name: &'static str) -> Placed {
         },
     )
     .await;
-    insert_batch(
-        &placed.provider,
-        rows(SEEDED_WRITES * ROWS_PER_WRITE, ROWS_PER_WRITE),
-    )
-    .await;
-    placed
-        .provider
-        .checkpoint_inlined_data()
-        .await
-        .expect("flush the last append into a second file");
+    assert!(
+        usize::try_from(FILE_SIZED_WRITE).expect("a row count")
+            > crate::metadata::DEFAULT_INLINE_MAX_ROWS,
+        "precondition: each later append is too large to stay inline"
+    );
+    let base = SEEDED_WRITES * ROWS_PER_WRITE;
+    for k in 0..2 {
+        insert_batch(
+            &placed.provider,
+            rows(base + k * FILE_SIZED_WRITE, FILE_SIZED_WRITE),
+        )
+        .await;
+    }
     let files = placed
         .provider
         .list_snapshot_files_with_sizes(&placed.provider.get_current_snapshot_id())
@@ -3325,7 +3335,7 @@ async fn seeded_inline_in_two_files(name: &'static str) -> Placed {
     );
     assert_eq!(
         sorted_rows(&placed.provider).await,
-        rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE),
+        rows_in(0..INLINE_TABLE_ROWS),
         "precondition: the seed"
     );
     placed
@@ -3366,7 +3376,7 @@ async fn a_held_update_with_inline_writes_refused_once_applies_on_its_second_att
         "premise: the UPDATE's new rows went inline"
     );
     let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
-    expected.extend(rows_in(10..(SEEDED_WRITES + 1) * ROWS_PER_WRITE));
+    expected.extend(rows_in(10..INLINE_TABLE_ROWS));
     expected.sort_unstable();
     assert_eq!(
         sorted_rows(&placed.provider).await,
@@ -3388,7 +3398,7 @@ async fn a_held_update_with_inline_writes_refused_once_applies_on_its_second_att
 async fn a_held_update_with_inline_writes_cancelled_before_its_hand_over_needs_no_reload() {
     use crate::provider::update_exec::BEFORE_HELD_COMMIT;
     let placed = seeded_inline_in_two_files("held_update_inline_cancel_early").await;
-    let seeded = rows_in(0..(SEEDED_WRITES + 1) * ROWS_PER_WRITE);
+    let seeded = rows_in(0..INLINE_TABLE_ROWS);
     let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
     let stall = Box::pin(async move {
         let _ = reached_tx.send(());
@@ -3446,7 +3456,7 @@ async fn a_held_update_with_inline_writes_cancelled_before_its_hand_over_needs_n
         "premise: an UPDATE's new rows go inline on this table"
     );
     let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
-    expected.extend(rows_in(10..(SEEDED_WRITES + 1) * ROWS_PER_WRITE));
+    expected.extend(rows_in(10..INLINE_TABLE_ROWS));
     expected.sort_unstable();
     assert_eq!(
         sorted_rows(&placed.provider).await,
