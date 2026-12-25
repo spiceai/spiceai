@@ -284,7 +284,20 @@ pub(crate) fn check_settings() {
 /// whenever its acceleration commits them
 /// ([`staged_ingest::commits_staged_batches`]).
 pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
-    staged_ingest::commits_staged_batches(df, &table.to_string()).await
+    staged_ingest::commits_staged_batches(df, &staged_name(table)).await
+}
+
+/// `table` as the text staged ingest takes a dataset by. Staged ingest reads its name as
+/// SQL, so the text is one that reads back as `table`: the name as it is displayed when
+/// that does, and with what SQL would fold or split in quotes otherwise. `"Mixed"` stays
+/// the table it is, and is never read as `mixed`, another table.
+fn staged_name(table: &TableReference) -> String {
+    let shown = table.to_string();
+    if TableReference::parse_str(&shown) == *table {
+        shown
+    } else {
+        table.to_quoted_string()
+    }
 }
 
 /// One export waiting for a lane.
@@ -369,28 +382,48 @@ impl Stager {
 /// to another spelling of the same table changes the name each later staging and send uses,
 /// a send repeated until its outcome is known included.
 #[derive(Clone)]
-struct DatasetName(Arc<parking_lot::Mutex<String>>);
+struct DatasetName(Arc<parking_lot::Mutex<Spellings>>);
 
-impl DatasetName {
-    fn new(name: &str) -> Self {
-        Self(Arc::new(parking_lot::Mutex::new(name.to_string())))
-    }
+/// A dataset's name as staged ingest takes it ([`staged_name`]) and as log lines and
+/// answers show it.
+#[derive(PartialEq, Eq)]
+struct Spellings {
+    staged: String,
+    shown: String,
+}
 
-    fn get(&self) -> String {
-        self.0.lock().clone()
-    }
-
-    fn set(&self, name: &str) {
-        let mut current = self.0.lock();
-        if *current != name {
-            *current = name.to_string();
+impl Spellings {
+    fn of(table: &TableReference) -> Self {
+        Self {
+            staged: staged_name(table),
+            shown: table.to_string(),
         }
     }
 }
 
+impl DatasetName {
+    fn new(table: &TableReference) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(Spellings::of(table))))
+    }
+
+    /// The name staged ingest takes the dataset by.
+    fn get(&self) -> String {
+        self.0.lock().staged.clone()
+    }
+
+    fn set(&self, table: &TableReference) {
+        let spellings = Spellings::of(table);
+        let mut current = self.0.lock();
+        if *current != spellings {
+            *current = spellings;
+        }
+    }
+}
+
+/// The name as log lines and answers show it.
 impl std::fmt::Display for DatasetName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0.lock())
+        f.write_str(&self.0.lock().shown)
     }
 }
 
@@ -437,7 +470,7 @@ pub(crate) async fn store_export(
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let (stored, answer) = oneshot::channel();
-    let stager = stager(df, &dataset, signal);
+    let stager = stager(df, table, signal);
     let place = Arc::clone(&stager.places)
         .acquire_owned()
         .await
@@ -514,19 +547,19 @@ impl Stager {
 /// what the dataset stores refuses the exports of the old signal still
 /// waiting, as retryable. The lanes name their slices by signal, so two
 /// stagers of one dataset never share a slice.
-fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager> {
+fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> Arc<Stager> {
     let key = (
-        crate::datafusion::resolve_table_reference(TableReference::from(dataset)),
+        crate::datafusion::resolve_table_reference(table.clone()),
         signal,
     );
     let mut stagers = STAGERS.lock();
     if let Some(stager) = stagers.get(&key) {
-        stager.name.set(dataset);
+        stager.name.set(table);
         return Arc::clone(stager);
     }
     let runtime = df.ingest_runtime();
     let stager = Arc::new(Stager {
-        name: DatasetName::new(dataset),
+        name: DatasetName::new(table),
         waiting: parking_lot::Mutex::new(Waiting::default()),
         changed: Notify::new(),
         places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
@@ -1118,9 +1151,14 @@ impl Lane {
             }
             Outcome::StageAgainAsFiles(cause) => {
                 tracing::debug!(
-                    "Staging the OpenTelemetry log exports of batch {number} of staged slice '{}' of dataset '{}' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: {cause}",
-                    self.slice(),
-                    self.dataset
+                    "{}",
+                    staged_again_as_files(
+                        self.signal,
+                        number,
+                        &self.slice(),
+                        &self.dataset,
+                        &cause
+                    )
                 );
                 // Nothing of the batch committed, and no later batch of the
                 // slice commits after it: none of them is sent again.
@@ -1163,13 +1201,29 @@ fn answer(exports: Vec<Export>, answer: &Result<(), String>) {
 }
 
 /// How the lanes' log lines name a signal's exports: `log exports`,
-/// `metric exports` or `trace exports`.
+/// `metric exports`, `trace exports` or `profile exports`.
 const fn exports_noun(signal: OtlpSignal) -> &'static str {
     match signal {
         OtlpSignal::Logs => "log exports",
         OtlpSignal::Metrics => "metric exports",
         OtlpSignal::Traces => "trace exports",
+        OtlpSignal::Profiles => "profile exports",
     }
+}
+
+/// The line for a batch of `signal`'s exports whose writer did not take the rows it carried:
+/// what is staged again, and why.
+fn staged_again_as_files(
+    signal: OtlpSignal,
+    number: u64,
+    slice: &str,
+    dataset: &DatasetName,
+    cause: &str,
+) -> String {
+    format!(
+        "Staging the OpenTelemetry {} of batch {number} of staged slice '{slice}' of dataset '{dataset}' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: {cause}",
+        exports_noun(signal)
+    )
 }
 
 /// A staged batch: batch `number` of `slice`, encoded for its writer, in the
@@ -1323,7 +1377,7 @@ mod tests {
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {
         Arc::new(Stager {
-            name: DatasetName::new("ev"),
+            name: DatasetName::new(&TableReference::bare("ev")),
             waiting: parking_lot::Mutex::new(Waiting::default()),
             changed: Notify::new(),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
@@ -1397,6 +1451,66 @@ mod tests {
         exports.iter().map(|export| export.rows).collect()
     }
 
+    /// A batch staged again as data files is logged as its own signal's exports.
+    #[test]
+    fn a_batch_staged_again_as_files_is_logged_as_its_signals_exports() {
+        let dataset = DatasetName::new(&TableReference::bare("p"));
+        for (signal, exports) in [
+            (OtlpSignal::Logs, "log exports"),
+            (OtlpSignal::Traces, "trace exports"),
+            (OtlpSignal::Profiles, "profile exports"),
+        ] {
+            assert_eq!(
+                staged_again_as_files(signal, 3, "otlp-0-1", &dataset, "no"),
+                format!(
+                    "Staging the OpenTelemetry {exports} of batch 3 of staged slice 'otlp-0-1' of dataset 'p' again as data files, with those of its later batches: its writer did not take the rows it carried. Cause: no"
+                )
+            );
+        }
+    }
+
+    /// Staged ingest reads the name it is given as SQL. The name a table is given by
+    /// reads back as that table, also when SQL would fold it or split it, and is the name
+    /// as it is displayed whenever that reads back as the table.
+    #[test]
+    fn the_name_given_to_staged_ingest_reads_back_as_the_table() {
+        for table in [
+            TableReference::bare("p"),
+            TableReference::bare("Mixed"),
+            TableReference::bare("a.b"),
+            TableReference::bare("with space"),
+            TableReference::bare("a\"b"),
+            TableReference::bare("valid@identifier"),
+            TableReference::partial("audit", "p"),
+            TableReference::partial("Audit", "p"),
+            TableReference::full("spice", "public", "Mixed Case"),
+        ] {
+            let staged = staged_name(&table);
+            assert_eq!(TableReference::parse_str(&staged), table, "{staged}");
+            if TableReference::parse_str(&table.to_string()) == table {
+                assert_eq!(staged, table.to_string());
+            }
+        }
+        // A name SQL reads as it is written is given as it is displayed.
+        assert_eq!(staged_name(&TableReference::bare("p")), "p");
+        assert_eq!(
+            staged_name(&TableReference::partial("audit", "p")),
+            "audit.p"
+        );
+        // As it is displayed, `Mixed` reads back as `mixed`, another table, and `a.b` as
+        // the table `b` of the schema `a`: each is given in quotes.
+        assert_eq!(staged_name(&TableReference::bare("Mixed")), "\"Mixed\"");
+        assert_eq!(staged_name(&TableReference::bare("a.b")), "\"a.b\"");
+        // Log lines and answers show the name as it is displayed, whatever it is staged by.
+        let name = DatasetName::new(&TableReference::bare("Mixed"));
+        assert_eq!(
+            (name.get().as_str(), name.to_string().as_str()),
+            ("\"Mixed\"", "Mixed")
+        );
+        name.set(&TableReference::bare("p"));
+        assert_eq!((name.get().as_str(), name.to_string().as_str()), ("p", "p"));
+    }
+
     /// A lane keeps its slice until it has gone `SLICE_IDLE_ROLL` without a
     /// batch staged, and never leaves one with a batch waiting for an answer,
     /// whose later batches must follow it in the same slice.
@@ -1431,7 +1545,7 @@ mod tests {
         let stager = empty_stager();
         let mut lane = Lane {
             df,
-            dataset: DatasetName::new("no_such_dataset"),
+            dataset: DatasetName::new(&TableReference::bare("no_such_dataset")),
             signal: OtlpSignal::Logs,
             index: 0,
             stager: Arc::clone(&stager),
@@ -1781,7 +1895,7 @@ mod tests {
         );
         Lane {
             df,
-            dataset: DatasetName::new("no_such_dataset"),
+            dataset: DatasetName::new(&TableReference::bare("no_such_dataset")),
             signal: OtlpSignal::Logs,
             index: 0,
             stager: Arc::clone(stager),
@@ -2020,7 +2134,7 @@ mod tests {
             NEVER,
             send_until_definite(
                 df,
-                DatasetName::new("ev"),
+                DatasetName::new(&TableReference::bare("ev")),
                 OtlpSignal::Logs,
                 StagedBatch {
                     slice: "s".to_string(),

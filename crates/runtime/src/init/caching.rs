@@ -20,6 +20,7 @@ use cache::{Caching, QueryResultsCacheProvider, SimpleCache, get_hash_builder, l
 use spicepod::component::caching::{
     CacheConfig, Caching as CachingConfig, HashingAlgorithm, SQLResultsCacheConfig,
 };
+use spicepod::component::runtime::ZeroDataRetention;
 
 use crate::{Runtime, datafusion::SPICE_RUNTIME_SCHEMA};
 
@@ -30,8 +31,12 @@ pub(crate) const DEFAULT_CACHED_PLANS_MAX_CAPACITY: u64 = 512;
 pub(crate) const CACHED_PLANS_TTL: Duration = Duration::from_hours(1);
 
 impl Runtime {
+    /// Plans contain SQL literals. Search and embedding cache keys contain request text.
     #[must_use]
-    pub fn init_caching(cache_config: Option<&CachingConfig>) -> Arc<Caching> {
+    pub fn init_caching(
+        cache_config: Option<&CachingConfig>,
+        zero_data_retention: ZeroDataRetention,
+    ) -> Arc<Caching> {
         let Some(cache_config) = cache_config else {
             return Arc::new(Caching::new());
         };
@@ -78,6 +83,10 @@ impl Runtime {
             }
         }
 
+        if zero_data_retention.is_enabled() {
+            return Arc::new(caching);
+        }
+
         match get_hash_builder(sql_results_config.hashing_algorithm) {
             Ok(hash_builder) => {
                 let plans_cache_provider = Arc::new(SimpleCache::new(
@@ -118,5 +127,25 @@ impl Runtime {
         }
 
         Arc::new(caching)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_retention_excludes_caches_that_hold_request_text() {
+        let config = CachingConfig::default();
+        let standard = Runtime::init_caching(Some(&config), ZeroDataRetention::Disabled);
+        assert!(standard.plans.is_some());
+        assert!(standard.search.is_some());
+        assert!(standard.embeddings.is_some());
+
+        let zero = Runtime::init_caching(Some(&config), ZeroDataRetention::Enabled);
+        assert!(zero.plans.is_none());
+        assert!(zero.search.is_none());
+        assert!(zero.embeddings.is_none());
+        assert!(zero.results.is_some());
     }
 }

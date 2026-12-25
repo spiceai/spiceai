@@ -528,6 +528,7 @@ mod tests {
             otlp(OtlpSignal::Logs),
             otlp(OtlpSignal::Metrics),
             otlp(OtlpSignal::Traces),
+            otlp(OtlpSignal::Profiles),
             (
                 metrics_sink,
                 Some(LoadedStore {

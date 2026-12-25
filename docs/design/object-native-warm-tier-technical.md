@@ -59,7 +59,7 @@ flowchart TB
   DS --> C["Warm tier wrapper"]
   C -- "resident" --> D[("Slabs on local disk")]
   C -- "not resident: merged ranged GET" --> M["MeteredStore (cayenne_data)"]
-  C -- "HEAD, conditional reads, other paths" --> M
+  C -- "HEAD, conditions the tier cannot answer, other paths" --> M
   M --> O[("Object store: runtime.state.location")]
   R["Reconciler per table"] -. "remove what the table no longer names" .-> C
 ```
@@ -159,7 +159,7 @@ Never held, passed to the store unchanged:
 | Request | Why |
 |---|---|
 | HEAD | Metadata is the store's answer. A HEAD always goes to the store, including for a file this instance wrote |
-| Reads with `If-Match`, `If-None-Match`, modified-since, unmodified-since or a version | A conditional read asks the store a question |
+| Reads with `If-None-Match`, modified-since, unmodified-since or a version | Only a single `If-Match` can be answered from the recorded ETag |
 | Heads, manifests, batches, checkpoints, staged files | Rewritten, conditionally replaced, or not committed |
 | Lookup-index runs (`_lookup_index/**/*.run`) | Written with an unconditional `put` under a name not derived from their bytes, so a path can hold other bytes later |
 | Lists, and empty or invalid ranges | The store returns its own result or error |
@@ -845,8 +845,9 @@ Each names what keeps it.
    admits; admission is atomic.
 9. **Two warm tiers never share a directory.** An exclusive lock, held until the
    last task that can touch the files is gone.
-10. **No HEAD, conditional read, or non-allowlisted path is served from the
-    warm tier**, no read holds more than 16 chunks in memory, and no read hands
+10. **No HEAD or non-allowlisted path is served from the warm tier**. A
+    conditional read can hit only when its sole condition is `If-Match` and the
+    recorded ETag matches. No read holds more than 16 chunks in memory, and no read hands
     out bytes of two versions of an object.
 11. **An index or tombstone file never outlives its slab**, and slab numbers
     are never reused.

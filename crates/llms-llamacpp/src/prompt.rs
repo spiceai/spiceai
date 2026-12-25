@@ -1582,18 +1582,25 @@ mod tests {
                 let live: Vec<_> = markup.all.spelled(prompt.markup()).collect();
                 let own: Vec<_> = markup.all.spelled(&expected).collect();
                 assert_eq!(live, own, "{at}");
-                let mut text = prompt.clone().into_text();
-                if file.ends_with("muse-spark.jinja") {
-                    // It writes a message's `<|` as `< |` itself.
-                    text = text.replace("< |", "<|");
-                }
+                let text = prompt.into_text();
+                // Muse Glimmer 1.5 calls esc on both content and tool schemas. Muse Spark
+                // calls it on content but writes the schemas directly with tojson.
+                let escapes_markup = file.ends_with("muse-glimmer-1.5.jinja")
+                    || (file.ends_with("muse-spark.jinja") && shape != "a tool's description");
                 // It can write a JSON result as it is, from its values, or as a JSON string.
                 let written = [
                     all.clone(),
                     escape(&all),
                     escape(&all).replace('\\', "\\\\"),
                 ]
-                .map(|all| expected.replace(WORD, &all));
+                .map(|value| {
+                    let value = if escapes_markup {
+                        value.replace("<|", "< |")
+                    } else {
+                        value
+                    };
+                    expected.replace(WORD, &value)
+                });
                 assert!(written.contains(&text), "{at}:\n{text}\n{expected}");
                 checked += 1;
             }

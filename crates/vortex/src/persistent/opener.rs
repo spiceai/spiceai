@@ -167,7 +167,7 @@ impl FileOpener for VortexOpener {
 
         let reader = self
             .vortex_reader_factory
-            .create_reader(file.path().as_ref(), &session)?;
+            .create_reader(&file.object_meta, &session)?;
 
         let reader =
             InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
@@ -1464,7 +1464,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store, false)),
             projection: ProjectionExprs::from_indices(&[0], table_schema.file_schema()),
             filter,
             file_pruning_predicate: None,
@@ -2360,7 +2360,10 @@ mod tests {
         let make_opener = |filter| VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store.clone())),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(
+                object_store.clone(),
+                false,
+            )),
             projection: ProjectionExprs::from_indices(&[0], table_schema.file_schema()),
             filter: Some(filter),
             file_pruning_predicate: None,
@@ -2440,7 +2443,7 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store, false)),
             projection: ProjectionExprs::from_indices(&[0, 1, 2], &table_schema),
             filter: None,
             file_pruning_predicate: None,
@@ -2588,7 +2591,10 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store.clone())),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(
+                object_store.clone(),
+                false,
+            )),
             projection: ProjectionExprs::from_indices(
                 projection.as_ref(),
                 table_schema.file_schema(),
@@ -2652,7 +2658,7 @@ mod tests {
         VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store)),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store, false)),
             projection,
             filter: None,
             file_pruning_predicate: None,
@@ -2884,7 +2890,10 @@ mod tests {
         let opener = VortexOpener {
             partition: 1,
             session: SESSION.clone(),
-            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(object_store.clone())),
+            vortex_reader_factory: Arc::new(DefaultVortexReaderFactory::new(
+                object_store.clone(),
+                false,
+            )),
             projection,
             filter: None,
             file_pruning_predicate: None,
@@ -3290,11 +3299,11 @@ mod tests {
     impl VortexReaderFactory for CountingReaderFactory {
         fn create_reader(
             &self,
-            path: &str,
+            object: &object_store::ObjectMeta,
             session: &VortexSession,
         ) -> DFResult<crate::persistent::reader::VortexReader> {
-            let inner = DefaultVortexReaderFactory::new(Arc::clone(&self.object_store))
-                .create_reader(path, session)?;
+            let inner = DefaultVortexReaderFactory::new(Arc::clone(&self.object_store), false)
+                .create_reader(object, session)?;
             Ok(Arc::new(CountingReadAt {
                 inner,
                 bytes: Arc::clone(&self.bytes),

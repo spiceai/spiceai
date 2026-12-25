@@ -1403,6 +1403,7 @@ pub fn one_file(table_id: &str, snapshot: &str) -> [cayenne::metadata::SnapshotF
         min_sequence: 0,
         max_sequence: 0,
         digest: None,
+        e_tag: None,
         recorded_statistics: None,
         partition_values: None,
         sketch_pending: false,

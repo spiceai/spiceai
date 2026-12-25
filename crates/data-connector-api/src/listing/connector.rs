@@ -7375,6 +7375,121 @@ mod tests {
         }
     }
 
+    /// Files of old writers have only the deprecated bounds, which compare as
+    /// signed. Those of strings and unsigned integers prune nothing and answer
+    /// no `max`; signed integers and booleans still prune.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
+        use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+        use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use datafusion::parquet::file::statistics::Statistics;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(1..5)) as ArrayRef,
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec!["a", "é", "b", "c"])) as ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(UInt32Array::from(vec![1, u32::MAX, 2, 3])) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(BooleanArray::from(vec![true, true, false, false])) as ArrayRef,
+            ),
+        ])
+        .expect("batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+
+        let mut old = file.clone();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(file.clone()))
+            .expect("footer");
+        let strings = |min: &str, max: &str| {
+            Statistics::byte_array(Some(min.into()), Some(max.into()), None, Some(0), true)
+        };
+        let integers =
+            |min: i32, max: i32| Statistics::int32(Some(min), Some(max), None, Some(0), true);
+        let boolean = |value| Statistics::boolean(Some(value), Some(value), None, Some(0), true);
+        let row_groups = metadata
+            .row_groups()
+            .iter()
+            .zip([
+                [strings("é", "a"), integers(-1, 1), boolean(true)],
+                [strings("b", "c"), integers(2, 3), boolean(false)],
+            ])
+            .map(|(row_group, bounds)| {
+                let mut columns = row_group.columns().to_vec();
+                for (column, bounds) in columns[1..].iter_mut().zip(bounds) {
+                    *column = column
+                        .clone()
+                        .into_builder()
+                        .set_statistics(bounds)
+                        .build()
+                        .expect("column");
+                }
+                let row_group = row_group.clone().into_builder();
+                row_group
+                    .set_column_metadata(columns)
+                    .build()
+                    .expect("row group")
+            })
+            .collect();
+        let metadata = metadata.into_builder().set_row_groups(row_groups).build();
+        let length = old[old.len() - 8..][..4].try_into().expect("footer length");
+        old.truncate(old.len() - 8 - u32::from_le_bytes(length) as usize);
+        ParquetMetaDataWriter::new(&mut old, &metadata)
+            .finish()
+            .expect("write footer");
+
+        for (file, matched) in [(file, "1"), (old, "2")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("t.parquet"), file).expect("write file");
+            let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+            ctx.sql("SET datafusion.execution.target_partitions = 1")
+                .await
+                .expect("set target_partitions");
+            for (filter, matched) in [
+                ("s = 'a'", matched),
+                ("u = 1", matched),
+                ("id = 1", "1"),
+                ("b AND id % 2 = 1", "1"),
+            ] {
+                let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
+                let (rows, metric) =
+                    rows_and_scan_metric(plan, &ctx, "row_groups_pruned_statistics").await;
+                assert_eq!(cells(&rows), ["1"], "{filter}");
+                assert_eq!(metric, format!("2 total → {matched} matched"), "{filter}");
+            }
+            for (sql, expected) in [
+                ("SELECT id FROM t ORDER BY s LIMIT 1", "1"),
+                ("SELECT max(u) FROM t", "4294967295"),
+            ] {
+                let batches = ctx.sql(sql).await.expect("plan").collect().await;
+                let rows =
+                    arrow::util::pretty::pretty_format_batches(&batches.expect("collect rows"))
+                        .expect("format rows")
+                        .to_string();
+                assert_eq!(cells(&rows), [expected], "{sql}");
+            }
+        }
+    }
+
     /// The table schema comes from one file. A file that stores the same column
     /// as `DOUBLE` has bounds without `NaN`, which reads as `true`, also when the
     /// scan is decoded on a cluster executor.
@@ -10430,6 +10545,143 @@ mod tests {
                 !matches!(options.range, Some(object_store::GetRange::Suffix(_))),
                 "a read fell back to a suffix range, which Azure Blob Storage does not serve: \
                  {options:?}"
+            );
+        }
+    }
+
+    /// A Parquet file with an `Id` and a `Name` column, stored in `store`, and what the
+    /// store reports about it.
+    async fn put_two_column_parquet(store: &VersionRecordingStore) -> (RecordBatch, ObjectMeta) {
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("Id", arrow::datatypes::DataType::Int32, false),
+            arrow::datatypes::Field::new("Name", arrow::datatypes::DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![1, 2, 3])),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .expect("builds a batch");
+
+        let mut buffer = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, schema, None).expect("creates a Parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        let location = Path::from("versioned.parquet");
+        store
+            .put(&location, buffer.into())
+            .await
+            .expect("stores the file");
+        let meta = store.head(&location).await.expect("heads the file");
+        store.forget_reads();
+        (batch, meta)
+    }
+
+    /// A footer read by suffix range, for a caller that does not know the file's size, names
+    /// the object version too: otherwise the footer can come from a newer file than the pages.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_versioned_parquet_suffix_read_pins_the_object_version() {
+        use datafusion::parquet::arrow::async_reader::{ObjectVersionType, ParquetObjectReader};
+        use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+
+        const VERSION: &str = "the-listed-version";
+
+        let store = Arc::new(VersionRecordingStore::new(VERSION));
+        let (_, meta) = put_two_column_parquet(&store).await;
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+
+        let metadata = ParquetMetaDataReader::new()
+            .load_via_suffix_and_finish(&mut reader)
+            .await
+            .expect("reads the footer by suffix");
+        assert_eq!(metadata.file_metadata().num_rows(), 3);
+
+        let reads = store.reads();
+        assert!(!reads.is_empty(), "the footer read reached the store");
+        for options in &reads {
+            assert!(
+                matches!(options.range, Some(object_store::GetRange::Suffix(_))),
+                "the footer is read by suffix range: {options:?}"
+            );
+            assert_eq!(
+                (options.version.as_deref(), options.if_match.as_deref()),
+                (Some(VERSION), None),
+                "a suffix read did not pin the object version: {options:?}"
+            );
+        }
+    }
+
+    /// `set_object_version` applies to the page reads that follow it. A listing carries no
+    /// version id, so until it is called the pin is the listed `ETag`.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_parquet_version_set_after_the_footer_pins_the_page_reads() {
+        use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+        use datafusion::parquet::arrow::async_reader::{
+            AsyncFileReader, ObjectVersionType, ParquetObjectReader,
+            ParquetRecordBatchStreamBuilder,
+        };
+        use futures::TryStreamExt;
+
+        const VERSION: &str = "the-version-from-the-head";
+
+        let store = Arc::new(VersionRecordingStore::new(VERSION));
+        let (batch, mut meta) = put_two_column_parquet(&store).await;
+        meta.version = None;
+        let etag = meta.e_tag.clone().expect("the listing carries an ETag");
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+
+        let metadata = reader.get_metadata(None).await.expect("reads the footer");
+        let footer_reads = store.reads();
+        assert!(
+            !footer_reads.is_empty(),
+            "the footer read reached the store"
+        );
+        for options in &footer_reads {
+            assert_eq!(
+                (options.version.as_deref(), options.if_match.as_deref()),
+                (None, Some(etag.as_str())),
+                "a footer read did not pin the listed ETag: {options:?}"
+            );
+        }
+        store.forget_reads();
+
+        reader.set_object_version(VERSION);
+        let metadata = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::default())
+            .expect("converts the footer's schema");
+        let batches: Vec<RecordBatch> =
+            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
+                .build()
+                .expect("builds the record-batch stream")
+                .try_collect()
+                .await
+                .expect("reads the pages");
+        assert_eq!(batches, vec![batch]);
+
+        let page_reads = store.reads();
+        assert!(!page_reads.is_empty(), "the page reads reached the store");
+        for options in &page_reads {
+            assert_eq!(
+                (options.version.as_deref(), options.if_match.as_deref()),
+                (Some(VERSION), None),
+                "a page read did not pin the version that was set: {options:?}"
             );
         }
     }

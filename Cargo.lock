@@ -475,6 +475,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "percent-encoding",
  "serde",
+ "serde_json",
  "snafu",
  "spicepod",
  "tempfile",
@@ -4461,6 +4462,7 @@ dependencies = [
  "snafu",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -7485,12 +7487,17 @@ name = "db_connection_pool"
 version = "2.5.0-unstable"
 dependencies = [
  "arrow",
+ "arrow-ipc",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "datafusion",
  "datafusion-table-providers",
  "futures",
+ "http 1.4.1",
  "pkcs8 0.10.2",
+ "reqwest 0.13.4",
+ "reqwest-middleware",
  "secrecy",
  "serde_json",
  "snafu",
@@ -11961,8 +11968,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-src"
-version = "1.2.0"
-source = "git+https://github.com/spiceai/llama.cpp?rev=1d1d48874943d128ee77dc72fb9cef256822eef8#1d1d48874943d128ee77dc72fb9cef256822eef8"
+version = "1.2.13702"
+source = "git+https://github.com/spiceai/llama.cpp?rev=ae6713cbe257c75bb191108f83a2f7aeb0d50d9e#ae6713cbe257c75bb191108f83a2f7aeb0d50d9e"
 
 [[package]]
 name = "llguidance"
@@ -14967,6 +14974,7 @@ dependencies = [
  "hex",
  "http 1.4.1",
  "object_store 0.13.2",
+ "object_store_occ",
  "opentelemetry-proto 0.32.0",
  "prost 0.14.3",
  "rand 0.10.4",
@@ -14993,6 +15001,22 @@ dependencies = [
  "prost 0.14.3",
  "rayon",
  "snmalloc-rs",
+]
+
+[[package]]
+name = "otlp-profiles"
+version = "2.5.0-unstable"
+dependencies = [
+ "arrow",
+ "base64 0.22.1",
+ "opentelemetry-proto 0.32.0",
+ "opentelemetry-proto 0.33.1",
+ "prost 0.14.3",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "snafu",
+ "twox-hash",
 ]
 
 [[package]]
@@ -17984,6 +18008,7 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "otel-arrow",
  "otlp-logs-decode",
+ "otlp-profiles",
  "parking_lot",
  "paste",
  "pem",
@@ -21167,6 +21192,7 @@ dependencies = [
  "flight_client",
  "futures",
  "hex",
+ "http 1.4.1",
  "humantime",
  "indexmap 2.15.0",
  "md-5 0.10.6",
@@ -26323,6 +26349,7 @@ dependencies = [
  "llms",
  "model-capabilities",
  "rand 0.10.4",
+ "serde_json",
  "spicepod",
  "tokio",
  "tracing",

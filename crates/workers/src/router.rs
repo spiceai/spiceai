@@ -87,12 +87,30 @@ impl RouterModel {
         .ok()
     }
 
-    async fn select_from_weighted(&self) -> Result<Arc<dyn Chat>, OpenAIError> {
-        let Some(name) = select_from_weighted(&self.models_cfg) else {
-            return Err(OpenAIError::InvalidArgument(format!(
-                "Model router '{}' incorrectly initialized",
-                self.router_name
-            )));
+    /// The route's targets whose model is loaded and serves chat, with that model. A target
+    /// that did not load is reported and left out, so the strategy chooses among the others.
+    async fn loaded_targets(&self) -> Vec<(worker::RouterConfig, Arc<dyn Chat>)> {
+        let mut loaded = Vec::with_capacity(self.models_cfg.len());
+        for target in &self.models_cfg {
+            let name = target.from();
+            match self.chat_model(&name).await {
+                Some(model) => loaded.push((target.clone(), model)),
+                None => report_unloaded_target(&name),
+            }
+        }
+        loaded
+    }
+
+    /// The model of the target `select` chooses among the loaded targets.
+    async fn select_loaded(
+        &self,
+        select: impl FnOnce(&[worker::RouterConfig]) -> Option<String>,
+    ) -> Result<Arc<dyn Chat>, OpenAIError> {
+        let loaded = self.loaded_targets().await;
+        let targets: Vec<worker::RouterConfig> =
+            loaded.iter().map(|(target, _)| target.clone()).collect();
+        let Some(name) = (!targets.is_empty()).then(|| select(&targets)).flatten() else {
+            return Err(no_loaded_target(&self.router_name));
         };
         tracing::info!(
             target: "task_history",
@@ -100,13 +118,14 @@ impl RouterModel {
                 "Worker '{}' deferring request to model '{name}'", self.router_name.clone()
             )).to_jsonl(),
         );
-        let Some(model) = self.chat_model(&name).await else {
-            return Err(OpenAIError::InvalidArgument(format!(
-                "Model router '{}' expects a model '{name}' to exist, but does not",
-                self.router_name
-            )));
-        };
-        Ok(model)
+        loaded
+            .into_iter()
+            .find_map(|(target, model)| (target.from() == name).then_some(model))
+            .ok_or_else(|| no_loaded_target(&self.router_name))
+    }
+
+    async fn select_from_weighted(&self) -> Result<Arc<dyn Chat>, OpenAIError> {
+        self.select_loaded(select_from_weighted).await
     }
 
     async fn select_from_round_robin(&self) -> Result<Arc<dyn Chat>, OpenAIError> {
@@ -116,28 +135,20 @@ impl RouterModel {
                 self.router_name
             )));
         };
-
-        let Some(name) = select_from_round_robin(incr, self.models_cfg.as_slice()) else {
-            return Err(OpenAIError::InvalidArgument(format!(
-                "Model router '{}' incorrectly initialized",
-                self.router_name
-            )));
-        };
-
-        tracing::info!(
-            target: "task_history",
-            progress = Progress::log().title(format!(
-                "Worker '{}' deferring request to model '{name}'", self.router_name.clone()
-            )).to_jsonl(),
-        );
-        let Some(model) = self.chat_model(&name).await else {
-            return Err(OpenAIError::InvalidArgument(format!(
-                "Model router '{}' expects a model '{name}' to exist, but does not",
-                self.router_name
-            )));
-        };
-        Ok(model)
+        self.select_loaded(|targets| select_from_round_robin(incr, targets))
+            .await
     }
+}
+
+fn no_loaded_target(router_name: &str) -> OpenAIError {
+    OpenAIError::ApiError(ApiError {
+        message: format!(
+            "No model in model router '{router_name}' is loaded. Check logging for the reason each model did not load"
+        ),
+        r#type: None,
+        param: None,
+        code: None,
+    })
 }
 
 #[async_trait::async_trait]
@@ -190,10 +201,8 @@ impl Chat for RouterModel {
                         )).to_jsonl(),
                     );
                     let Some(model) = self.chat_model(&name).await else {
-                        return Err(OpenAIError::InvalidArgument(format!(
-                            "Model router '{}' expects a model '{name}' to exist, but does not",
-                            self.router_name.clone()
-                        )));
+                        report_unloaded_target(&name);
+                        continue;
                     };
 
                     match model.chat_stream(req.clone()).instrument(span.clone()).await {
@@ -274,10 +283,8 @@ impl Chat for RouterModel {
                         )).to_jsonl(),
                     );
                     let Some(model) = self.chat_model(&name).await else {
-                        return Err(OpenAIError::InvalidArgument(format!(
-                            "Model router '{}' expects a model '{name}' to exist, but does not",
-                            self.router_name.clone()
-                        )));
+                        report_unloaded_target(&name);
+                        continue;
                     };
 
                     match model.chat_request(req.clone()).instrument(span.clone()).await {
@@ -324,6 +331,17 @@ impl Chat for RouterModel {
     }
 }
 
+/// A fallback target that is not loaded is passed over like one that fails: the next target
+/// gets the request.
+fn report_unloaded_target(name: &str) {
+    tracing::error!(
+        target: "task_history",
+        progress = Progress::error()
+            .title(format!("Model '{name}' is not loaded, so the router passes over it"))
+            .to_jsonl(),
+    );
+}
+
 /// Assumes all elements of `cfg` are [`worker::RouterConfig::Weighted`].
 /// Returns `None` if `cfg.len() <=0`
 fn select_from_weighted(cfg: &[worker::RouterConfig]) -> Option<String> {
@@ -366,6 +384,9 @@ fn into_ordered_fallbacks(cfg: &[worker::RouterConfig]) -> Vec<(String, u32)> {
 }
 
 fn select_from_round_robin(incr: &AtomicUsize, models: &[worker::RouterConfig]) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
     let idx = incr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     models
         .get(idx % models.len())
@@ -375,6 +396,241 @@ fn select_from_round_robin(incr: &AtomicUsize, models: &[worker::RouterConfig]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod unloaded_target {
+        use super::*;
+        use async_openai::types::chat::CreateChatCompletionStreamResponse;
+
+        /// A chat model that answers every request with its own name.
+        struct Answers(&'static str);
+
+        #[async_trait::async_trait]
+        impl Chat for Answers {
+            fn as_sql(&self) -> Option<&dyn SqlGeneration> {
+                None
+            }
+
+            async fn chat_request(
+                &self,
+                _req: CreateChatCompletionRequest,
+            ) -> Result<CreateChatCompletionResponse, OpenAIError> {
+                Ok(serde_json::from_value(serde_json::json!({
+                    "id": "1", "object": "chat.completion", "created": 0, "model": self.0,
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": self.0}}]
+                }))
+                .expect("response"))
+            }
+
+            async fn chat_stream(
+                &self,
+                _req: CreateChatCompletionRequest,
+            ) -> Result<ChatCompletionResponseStream, OpenAIError> {
+                let chunk: CreateChatCompletionStreamResponse =
+                    serde_json::from_value(serde_json::json!({
+                        "id": "1", "object": "chat.completion.chunk", "created": 0, "model": self.0,
+                        "choices": [{"index": 0, "finish_reason": null,
+                            "delta": {"role": "assistant", "content": self.0}}]
+                    }))
+                    .expect("chunk");
+                Ok(Box::pin(futures::stream::iter([Ok(chunk)])))
+            }
+        }
+
+        /// A route over `cfg` where only the models named in `loaded` are in the model store.
+        fn router(cfg: &[worker::RouterConfig], loaded: &[&'static str]) -> RouterModel {
+            let models: HashMap<String, Arc<dyn Chat>> = loaded
+                .iter()
+                .map(|name| {
+                    (
+                        (*name).to_string(),
+                        Arc::new(Answers(name)) as Arc<dyn Chat>,
+                    )
+                })
+                .collect();
+            RouterModel::new(
+                "chat".to_string(),
+                cfg,
+                Arc::new(RwLock::new(models)),
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+        }
+
+        /// `local` failed to load, so only `hosted` is in the model store.
+        fn router_over_unloaded_first_target() -> RouterModel {
+            router(
+                &[
+                    worker::RouterConfig::Fallback {
+                        from: "local".to_string(),
+                        order: 1,
+                    },
+                    worker::RouterConfig::Fallback {
+                        from: "hosted".to_string(),
+                        order: 2,
+                    },
+                ],
+                &["hosted"],
+            )
+        }
+
+        async fn answer(router: &RouterModel) -> Result<String, OpenAIError> {
+            let response = router.chat_request(request()).await?;
+            Ok(response.choices[0]
+                .message
+                .content
+                .clone()
+                .unwrap_or_default())
+        }
+
+        fn request() -> CreateChatCompletionRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "chat",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("request")
+        }
+
+        #[tokio::test]
+        async fn a_target_that_did_not_load_falls_back_to_the_next() {
+            let response = router_over_unloaded_first_target()
+                .chat_request(request())
+                .await
+                .expect("the loaded target must answer");
+            assert_eq!(
+                response.choices[0].message.content.as_deref(),
+                Some("hosted")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stream_falls_back_past_a_target_that_did_not_load() {
+            let mut stream = router_over_unloaded_first_target()
+                .chat_stream(request())
+                .await
+                .expect("the loaded target must stream");
+            let chunk = stream
+                .next()
+                .await
+                .expect("one chunk")
+                .expect("not an error");
+            assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hosted"));
+        }
+
+        #[tokio::test]
+        async fn a_route_with_no_loaded_target_reports_that_all_failed() {
+            let router = RouterModel::new(
+                "chat".to_string(),
+                &[worker::RouterConfig::Fallback {
+                    from: "local".to_string(),
+                    order: 1,
+                }],
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(RwLock::new(HashMap::new())),
+            );
+            let error = router
+                .chat_request(request())
+                .await
+                .expect_err("nothing can answer");
+            assert!(
+                error
+                    .to_string()
+                    .contains("All models in model router 'chat' failed"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_weighted_route_sends_every_request_to_a_loaded_target() {
+            let router = router(
+                &[
+                    worker::RouterConfig::Weighted {
+                        from: "local".to_string(),
+                        weight: 100,
+                    },
+                    worker::RouterConfig::Weighted {
+                        from: "hosted".to_string(),
+                        weight: 1,
+                    },
+                ],
+                &["hosted"],
+            );
+            for _ in 0..50 {
+                assert_eq!(answer(&router).await.expect("hosted answers"), "hosted");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_weighted_stream_goes_to_a_loaded_target() {
+            let mut stream = router(
+                &[
+                    worker::RouterConfig::Weighted {
+                        from: "local".to_string(),
+                        weight: 100,
+                    },
+                    worker::RouterConfig::Weighted {
+                        from: "hosted".to_string(),
+                        weight: 1,
+                    },
+                ],
+                &["hosted"],
+            )
+            .chat_stream(request())
+            .await
+            .expect("the loaded target must stream");
+            let chunk = stream
+                .next()
+                .await
+                .expect("one chunk")
+                .expect("not an error");
+            assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hosted"));
+        }
+
+        #[tokio::test]
+        async fn a_round_robin_route_turns_only_to_loaded_targets() {
+            let router = router(
+                &[
+                    worker::RouterConfig::RoundRobin {
+                        from: "local".to_string(),
+                    },
+                    worker::RouterConfig::RoundRobin {
+                        from: "hosted".to_string(),
+                    },
+                    worker::RouterConfig::RoundRobin {
+                        from: "spare".to_string(),
+                    },
+                ],
+                &["hosted", "spare"],
+            );
+            let mut answers = Vec::new();
+            for _ in 0..4 {
+                answers.push(answer(&router).await.expect("a loaded target answers"));
+            }
+            assert_eq!(answers, ["hosted", "spare", "hosted", "spare"]);
+        }
+
+        #[tokio::test]
+        async fn a_balanced_route_with_no_loaded_target_says_so() {
+            for cfg in [
+                worker::RouterConfig::Weighted {
+                    from: "local".to_string(),
+                    weight: 1,
+                },
+                worker::RouterConfig::RoundRobin {
+                    from: "local".to_string(),
+                },
+            ] {
+                let error = answer(&router(&[cfg], &[]))
+                    .await
+                    .expect_err("nothing can answer");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("No model in model router 'chat' is loaded"),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     mod weighted {
 
@@ -504,6 +760,7 @@ mod tests {
                 },
             ];
             let incr = AtomicUsize::new(0);
+            assert_eq!(select_from_round_robin(&incr, &[]), None);
             assert_eq!(
                 select_from_round_robin(&incr, cfg.as_slice()),
                 Some("example1.com".to_string())

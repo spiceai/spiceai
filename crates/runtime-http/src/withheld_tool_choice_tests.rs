@@ -256,6 +256,7 @@ async fn chat_completions_answer_a_withheld_tool_choice_with_a_400() {
                 Extension(Arc::new(RwLock::new(store))),
                 Extension(Arc::new(RwLock::new(HashMap::new()))),
                 Extension(RuntimeStatus::new()),
+                None,
                 axum::http::HeaderMap::new(),
                 Json(req),
             ))
