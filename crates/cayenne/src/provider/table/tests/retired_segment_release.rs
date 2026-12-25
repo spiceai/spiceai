@@ -1227,10 +1227,6 @@ async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
         before > 0,
         "precondition: the retired files have cached segments"
     );
-    assert!(
-        provider.scans_running(),
-        "precondition: the parked capture holds its pin"
-    );
     tokio::time::sleep(HELD_FOR).await;
     assert_eq!(
         cached_for(&retired).await,
@@ -1238,6 +1234,7 @@ async fn a_capture_waiting_for_the_listing_fence_holds_the_release() {
         "the retired files' segments stay cached while a capture begun before the merge waits \
          for the listing fence"
     );
+    assert!(provider.scans_running(), "the parked capture holds its pin");
 
     resume_tx
         .send(())
