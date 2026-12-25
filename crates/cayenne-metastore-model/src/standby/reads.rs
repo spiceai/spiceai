@@ -48,6 +48,15 @@
 //! takeover, the new writer's rewrite and the delete, and a read that meets a
 //! deleted file fails the query. Any wait before the delete is as good as
 //! another here, since the pause is unbounded.
+//!
+//! A takeover of the head is two steps: the instance opens the log as its
+//! writer, which raises the head's generation and reads what committed, and
+//! later installs that writer. In between it still answers as a replica, by
+//! confirming the head. A renewal the store refuses meanwhile does not stop
+//! the install, as in the code, where the takeover runs beside the renewals.
+//! With `install`, the lease may lapse again in between, so another instance
+//! can take over and commit, and the first can follow that commit before its
+//! own install: it then discards the writer it opened, whose state is older.
 use stateright::{Model, Property};
 
 /// Lease duration.
@@ -81,6 +90,9 @@ enum Role {
     Standby,
     /// Holds the lease at this generation and has not yet raised the head's.
     Acquired(u8),
+    /// Raised the head's generation to the first, and opened a writer whose
+    /// state reaches the second; it serves as a replica until it installs it.
+    Raised(u8, u8),
     /// Writes the head at this generation.
     Writer(u8),
 }
@@ -99,6 +111,8 @@ struct Instance {
     gate: u8,
     /// The change its local committed state reaches.
     local: u8,
+    /// The newest head generation it followed as a replica, with `install`.
+    seen: u8,
     /// A renewal: when it was sent on its own clock, and its outcome once
     /// the store applied it.
     renewal: Option<(u8, Option<bool>)>,
@@ -174,6 +188,11 @@ pub(crate) struct State {
     suspends: u8,
     /// A writer suspended before a takeover woke and confirmed the head.
     woken_confirms: bool,
+    /// An instance's local state moved to an earlier change.
+    went_back: bool,
+    /// A takeover came to its install after its instance followed a later
+    /// writer's commit.
+    overtaken: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Action {
@@ -186,7 +205,10 @@ pub(crate) enum Action {
     RenewRespond(usize),
     Watch(usize),
     TakeLease(usize),
+    /// Opens the log as its writer, which raises the head's generation.
     TakeHead(usize),
+    /// Installs the writer it opened, or discards it.
+    Install(usize),
     Commit(usize),
     Query(usize),
     Respond(usize),
@@ -228,6 +250,11 @@ impl Protocol {
             s.pauses
         }
     }
+    /// Takeovers of the lease: `install` needs a second, by another instance
+    /// while the first has yet to install its writer.
+    fn max_takeovers(&self) -> u8 {
+        if self.has("install") { 2 } else { 1 }
+    }
     /// Instance clocks drift in rate.
     fn drifts(&self) -> bool {
         self.has("clock-rate") || self.has("boot-clock")
@@ -264,8 +291,7 @@ impl Protocol {
         D - self.rate_margin()
     }
     fn gate_open(&self, s: &State, i: usize) -> bool {
-        matches!(s.instances[i].role, Role::Acquired(_) | Role::Writer(_))
-            && self.gate_clock(s, i) < s.instances[i].gate
+        s.instances[i].role != Role::Standby && self.gate_clock(s, i) < s.instances[i].gate
     }
     /// Advances real time; a suspended instance's process clock stands still.
     fn advance(n: &mut State) {
@@ -329,6 +355,8 @@ impl Model for Protocol {
                     reclaimed_error: false,
                     suspends: 0,
                     woken_confirms: false,
+                    went_back: false,
+                    overtaken: false,
                 });
             }
         }
@@ -353,6 +381,7 @@ impl Model for Protocol {
                 Action::Watch(i),
                 Action::TakeLease(i),
                 Action::TakeHead(i),
+                Action::Install(i),
                 Action::Commit(i),
                 Action::Query(i),
                 Action::Respond(i),
@@ -431,8 +460,9 @@ impl Model for Protocol {
                         sent
                     };
                     m.gate = m.gate.max(from + self.gate_span());
-                } else {
+                } else if !matches!(m.role, Role::Raised(..)) {
                     // Another instance wrote the lease: this one is a replica now.
+                    // A takeover in progress still comes to its install.
                     Self::step_down(m);
                 }
             }
@@ -458,7 +488,7 @@ impl Model for Protocol {
                 // The lapse is timed on the process clock.
                 if !running(i)
                     || m.role != Role::Standby
-                    || s.takeovers >= 1
+                    || s.takeovers >= self.max_takeovers()
                     || Self::mono(s, i).saturating_sub(from) < D
                     || version != s.lease.version
                 {
@@ -492,9 +522,28 @@ impl Model for Protocol {
                 }
                 n.sweeper = i;
                 let m = &mut n.instances[i];
-                m.role = Role::Writer(generation);
-                m.local = s.head.pos;
+                m.role = Role::Raised(generation, s.head.pos);
+                // Read only once it is the writer. Without a second takeover
+                // no other instance changes them before the install.
                 m.local_files = s.files_live;
+            }
+            Action::Install(i) => {
+                let Role::Raised(generation, pos) = s.instances[i].role else {
+                    return None;
+                };
+                if !running(i) {
+                    return None;
+                }
+                let m = &mut n.instances[i];
+                n.overtaken |= pos < m.local;
+                let moved_on = pos < m.local || m.seen > generation;
+                if moved_on && !self.has("install-unchecked") {
+                    Self::step_down(m);
+                } else {
+                    n.went_back |= pos < m.local;
+                    m.role = Role::Writer(generation);
+                    m.local = pos;
+                }
             }
             Action::Commit(i) => {
                 let Role::Writer(generation) = s.instances[i].role else {
@@ -550,6 +599,11 @@ impl Model for Protocol {
                 n.resumed_sees_new_commit |= after_resume
                     && s.instances[i].paused_as_writer
                     && s.head.pos > s.instances[i].local;
+                // A replica follows the head it read.
+                if self.has("install") && !matches!(s.instances[i].role, Role::Writer(_)) {
+                    n.instances[i].local = s.head.pos;
+                    n.instances[i].seen = s.head.generation;
+                }
             }
             Action::Pause(i) => {
                 if !running(i) || self.freezes(s) >= 1 {
@@ -654,6 +708,9 @@ impl Model for Protocol {
                 format!("instance {i} takes over the lease it watched lapse")
             }
             Action::TakeHead(i) => format!("instance {i} raises the head's generation"),
+            Action::Install(i) => {
+                format!("instance {i} installs the writer it opened, or discards it")
+            }
             Action::Commit(i) => format!("instance {i} commits and acknowledges a change"),
             Action::Query(i) => format!("a query starts on instance {i}"),
             Action::Respond(i) => format!("instance {i}'s head read responds"),
@@ -696,6 +753,8 @@ impl Model for Protocol {
                     s.woken_confirms,
                 ),
                 ("BAD rows with a file missing", s.bad_rows),
+                ("BAD local state went back", s.went_back),
+                ("a takeover was overtaken before its install", s.overtaken),
             ]),
         ]))
     }
@@ -740,6 +799,7 @@ impl Model for Protocol {
                 Action::TakeHead(i) | Action::Commit(i) | Action::Rewrite(i) => {
                     Event::on(i, label).to(head)
                 }
+                Action::Install(i) => Event::on(i, label).tone(Tone::Actor),
                 Action::Query(i) if after.instances[i].query.is_some() => {
                     Event::on(i, "query confirms the head")
                         .to(head)
@@ -766,6 +826,9 @@ impl Model for Protocol {
                 let role = match m.role {
                     Role::Standby => "replica: confirms the head".to_string(),
                     Role::Acquired(g) => format!("took the lease at generation {g}"),
+                    Role::Raised(g, pos) => {
+                        format!("replica; opened a writer at generation {g}, change {pos}")
+                    }
                     Role::Writer(g) => format!("writer at generation {g}"),
                 };
                 let facts = vec![
@@ -813,6 +876,10 @@ impl Model for Protocol {
                 "no two instances' gates are open at once",
                 |_, s: &State| !s.gates_overlap,
             ),
+            Property::always(
+                "an instance's local state never goes back",
+                |_, s: &State| !s.went_back,
+            ),
             Property::sometimes(
                 "a writer answers a query locally while its gate is open",
                 |_, s: &State| s.local_answer,
@@ -834,6 +901,12 @@ impl Model for Protocol {
                 |_, s: &State| s.late_renewal_response,
             ),
         ];
+        if self.has("install") {
+            properties.push(Property::sometimes(
+                "a takeover is overtaken by a later writer before its install",
+                |_, s: &State| s.overtaken,
+            ));
+        }
         if self.has("boot-clock") {
             properties.push(Property::sometimes(
                 "a writer suspended before a takeover wakes and confirms the head",

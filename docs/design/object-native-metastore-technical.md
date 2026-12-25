@@ -517,6 +517,15 @@ source follows three rules:
   redelivers undeleted messages, so the new holder skips files the log already
   records.
 
+A replica keeps answering while it takes a dataset over: it opens the log as
+its writer beside the state it serves, and installs that writer in a second
+step. A takeover that waits for the store, or fails, therefore holds up no
+query that the store can answer. If the replica has meanwhile followed a later
+writer, the writer it opened is older than what it has served, so it discards
+that writer and stays a replica. Model: `standby-reads-install`, and its control
+`standby-reads-install-unchecked` (installing it anyway, so the instance's
+state goes back).
+
 The name registry is a unit of its own, never balanced, and only its holder
 registers a dataset. Instances started together with one Spicepod all load
 each dataset, and the holder creates it. So an instance that loads a dataset
@@ -1438,9 +1447,10 @@ write, the object-native placement did not show the file. The same test counted
   sequence through that table's write gate, which allows a write only while
   the instance writes at the generation the table opened at, and records the
   files only if the gate still allows the write, checked under the log. A
-  takeover by this instance holds the log while it closes the gate and drops
-  every change buffered before it, so a recorded batch saw no takeover since
-  its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
+  takeover by this instance closes the gate under the log, opens the log as its
+  writer, and drops every change buffered before it in the step that installs
+  that writer. The gate stays closed in between, so nothing is recorded until
+  then, and a recorded batch saw no takeover since its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
   `staged-stamps-reservation-gate-only-2-exhaust` (the gate checked only at
   the reservation), `staged-stamps-gate-unbound-2-exhaust` (the record checks
   only that the instance writes, not its generation),

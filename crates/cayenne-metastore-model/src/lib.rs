@@ -889,6 +889,22 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "standby-reads-install",
+            family: "standby",
+            mode: "standby-reads-install",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-install-unchecked",
+            family: "standby",
+            mode: "standby-reads-install-unchecked",
+            bound: 0,
+            seed: None,
+            failure: "an instance's local state never goes back",
+        },
+        Run {
             name: "standby-reads-response-time",
             family: "standby",
             mode: "standby-reads-response-time",
