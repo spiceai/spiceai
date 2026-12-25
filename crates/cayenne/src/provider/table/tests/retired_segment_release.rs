@@ -875,10 +875,27 @@ async fn a_scan_planned_between_an_in_place_commit_and_its_publish_holds_the_rel
         "precondition: nothing is pinned once the scan ended and its view is evicted"
     );
     wait_for_release(&inputs, "after the scan planned before the publish ended").await;
+    // A scan pinned after the boundary is planned from a listing without the
+    // inputs, though the listing cached before the commit, under the same
+    // snapshot id, named them.
+    let ctx = SessionContext::new();
+    let after = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan a scan after the release");
+    let listed_after = datafusion::physical_plan::displayable(after.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        input_names
+            .iter()
+            .all(|name| !listed_after.contains(name.as_str())),
+        "a scan planned after the release lists none of the retired inputs:\n{listed_after}"
+    );
     assert_eq!(
-        scan_sum(provider).await,
-        fixture.expected.1,
-        "rows after the compaction"
+        rows_and_sum(&ctx, after).await,
+        fixture.expected,
+        "the scan planned after the release reads every row once"
     );
 }
 
