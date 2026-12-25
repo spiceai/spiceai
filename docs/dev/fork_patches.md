@@ -115,13 +115,13 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `3a0f5fc0b13c943a4d6ba15bdd4a722ff46d60b5` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
-| [datafusion-ballista](#datafusion-ballista) | `155c168faefb62d0442109761fda44d39fb35190` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `380dba92bcfb9d639b741a420efaffa15adeca3b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `2a1abe6e26e691359038a91e2923fdc929abcfd6` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion](#datafusion) | `50caba91a0e9569b214f6c58b8f1a6fcfe68bce5` | `sgrebnov/spiceai-56.1-patches` (TEMPORARY: spiceai/datafusion#371) |
+| [datafusion-ballista](#datafusion-ballista) | `abfd308b00cde13e30e54f1644cdab7a6bc10022` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `27a4da9f8fb817c6386f395c4cec909711c7afb9` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-federation#98) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `5b6c48874e235fbd5a1563ab571b23aea2b46e37` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `6d3666a90a8deed21b7743006a75c0ce61f3f007` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
+| [iceberg-rust](#iceberg-rust) | `2461695a12d8f4599b2e0d675fcd3f088f9609f1` | `sgrebnov/spiceai-0.11.0-df-56-patches` (TEMPORARY: spiceai/iceberg-rust#65) |
 | [llama.cpp](#llamacpp) | `1d1d48874943d128ee77dc72fb9cef256822eef8` | `spiceai-v1.2.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -258,7 +258,7 @@ row here. Its behaviour is covered where the code lives, by
 ## datafusion
 
 Upstream [apache/datafusion](https://github.com/apache/datafusion), branch
-`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 31 commits on the
+`sgrebnov/spiceai-56.1-patches` (spiceai/datafusion#371): the Spice patches as 34 commits on the
 upstream tag `56.1.0-rc1`, with the content of the working branch in spiceai/datafusion#357. The
 audit of what happened to each patch in the move is a comment on #357.
 
