@@ -107414,7 +107414,10 @@ mod tests {
     ///
     /// A table whose committed state names its files, each with the `ETag` it
     /// was written as, reads file 2 by the statistics recorded with it and
-    /// refuses the changed file, as its scan does. A table that lists its
+    /// refuses the changed file, as its scan does. A delete of `n >= 400`,
+    /// which that record rules out, does not open file 2, as a scan with that
+    /// filter does not: it removes and counts the rows of file 4, and a scan
+    /// that opens file 2 is still refused. A table that lists its
     /// directory keeps no record of what it wrote: its files are the ones the
     /// listing finds, to its delete as to its scan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -107560,6 +107563,85 @@ mod tests {
                     .to_string();
                 assert!(error.contains(REFUSED), "{case}: {error}");
 
+                // A statement does not verify a file it skips. The record of file
+                // 2 rules out `n >= 400`, so a delete and a scan of those rows
+                // open file 4 alone, and neither finds file 2 changed.
+                let of_file_4 = col("n").gt_eq(lit(400_i64));
+                let ids_of_4 = ids_matching(&rows_of_4, &of_file_4).await;
+                assert!(
+                    ids_of_4.len() > 20 && ids_matching(&rows_of_2, &of_file_4).await.is_empty(),
+                    "{case}: the filter matches rows of file 4 only"
+                );
+                let scan_of_file_4 = || async {
+                    let plan = provider
+                        .scan(&ctx.state(), None, std::slice::from_ref(&of_file_4), None)
+                        .await
+                        .expect("plan the scan");
+                    let ids: std::collections::BTreeSet<i64> = collect(plan, ctx.task_ctx())
+                        .await
+                        .expect("a scan that opens file 4 alone")
+                        .iter()
+                        .flat_map(|batch| {
+                            batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<arrow::array::Int64Array>()
+                                .expect("an Int64 id")
+                                .values()
+                                .to_vec()
+                        })
+                        .collect();
+                    ids
+                };
+                assert_eq!(
+                    scan_of_file_4().await,
+                    ids_of_4,
+                    "{case}: a scan of `n >= 400` shows the rows of file 4"
+                );
+                provider.take_delete_scan_files();
+                let plan = provider
+                    .delete_from(&ctx.state(), vec![of_file_4.clone()])
+                    .await
+                    .expect("plan the delete");
+                let deleted = collect(plan, ctx.task_ctx())
+                    .await
+                    .expect("a delete that opens file 4 alone");
+                assert_eq!(
+                    update_count(&deleted),
+                    ids_of_4.len() as u64,
+                    "{case}: the delete counts the rows of file 4"
+                );
+                assert_eq!(
+                    provider.take_delete_scan_files(),
+                    (1, 1),
+                    "{case}: the delete reads file 4 and skips file 2"
+                );
+                assert!(
+                    scan_of_file_4().await.is_empty(),
+                    "{case}: the delete removes the rows of file 4"
+                );
+                let file_2_name = file_2.location.filename().expect("a file name");
+                let delete_files = catalog
+                    .get_table_delete_files(&provider.table_metadata.table_id)
+                    .await
+                    .expect("delete files");
+                assert!(
+                    delete_files.iter().all(|delete_file| !delete_file
+                        .source_data_file_path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with(file_2_name))),
+                    "{case}: the delete records no deleted row of file 2: {delete_files:?}"
+                );
+                let error = match provider.scan(&ctx.state(), None, &[], None).await {
+                    Ok(plan) => collect(plan, ctx.task_ctx()).await,
+                    Err(error) => Err(error),
+                }
+                .expect_err("a scan that opens the changed file is still refused")
+                .to_string();
+                assert!(
+                    error.contains(REFUSED) && error.contains(file_2_name),
+                    "{case}: {error}"
+                );
             } else {
                 assert_eq!(
                     update_count(&deleted.expect("deleted")),

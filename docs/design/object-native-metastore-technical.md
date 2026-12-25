@@ -1736,15 +1736,18 @@ hint (`statistics_to_inexact`).
   whose per-file statistics cannot rule the filter out, and a file it does not
   read gets no deletion vector from it. The statistics are the recorded ones of
   the files in the delete's captured state, so skipping a file opens nothing. A
-  file skipped in error would keep rows the delete should have removed, so a
-  file is skipped only on what its footer proves: the recorded min, max, null
-  count and row count describe every row the file was written with, which the
-  rows left after earlier deletes are among. A min or max cut from a long
-  string still lies outside every value. A file with no recorded statistics,
-  or recorded under another schema than the delete's (before a column was
-  added or widened), is read. A table that lists its files takes the same
-  bounds from each footer, and there reads a file that stores a filtered column
-  as another type than the table's.
+  statement does not verify a file it skips: the `If-Match` check belongs to a
+  read, so a file changed outside the table is found by the first read that
+  opens it, for a delete as for a scan that prunes the file. A file skipped in
+  error would keep rows the delete should have removed, so a file is skipped
+  only on what its footer proves: the recorded min, max, null count and row
+  count describe every row the file was written with, which the rows left
+  after earlier deletes are among. A min or max cut from a long string still
+  lies outside every value. A file with no recorded statistics, or recorded
+  under another schema than the delete's (before a column was added or
+  widened), is read. A table that lists its files takes the same bounds from
+  each footer, and there reads a file that stores a filtered column as another
+  type than the table's.
 - **Where it is going.** A scan should apply position deletes from its own
   captured snapshot rather than a live cache, so that a compaction committing
   between a scan's capture and its plan cannot change its answer; and a table's
