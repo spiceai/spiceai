@@ -870,6 +870,21 @@ impl ObjectNativeCatalog {
         ))
     }
 
+    /// The commit of the state a read of `table_id` is served now
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]), when
+    /// every one of `snapshot_ids` is live in it; `None` when one is not.
+    pub(crate) async fn commit_if_live(
+        &self,
+        table_id: &str,
+        snapshot_ids: &[String],
+    ) -> CatalogResult<Option<u64>> {
+        let reader = self.for_table(table_id).read().await?;
+        Ok(snapshot_ids
+            .iter()
+            .all(|snapshot_id| reader.is_live_snapshot(table_id, snapshot_id))
+            .then_some(reader.commit))
+    }
+
     /// Whether a transaction across datasets is prepared, and not yet resolved,
     /// with `table_id` in its footprint: its commit would add the files its
     /// `Prepare` names, so nothing may reclaim them meanwhile.

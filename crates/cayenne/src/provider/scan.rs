@@ -211,6 +211,42 @@ pub(crate) struct SnapshotScanRefs {
     /// Each live guard, by the order the guards were taken in.
     pins: std::collections::BTreeMap<u64, ScanPin>,
     next_pin: u64,
+    /// The scan captures in progress ([`ScanCapture`]), by the order they
+    /// began in.
+    captures: std::collections::BTreeSet<u64>,
+    next_capture: u64,
+}
+
+/// Held by a scan capture from before it chooses the listings it reads until
+/// its [`SnapshotScanRef`] is registered: until then its listings hold
+/// nothing, so a cache release waits for the captures that began before it
+/// could tell no new capture lists a retired file
+/// ([`SnapshotScanRefs::capture_tickets`]).
+pub(crate) struct ScanCapture {
+    refs: Arc<Mutex<SnapshotScanRefs>>,
+    ticket: u64,
+}
+
+impl ScanCapture {
+    pub(crate) fn begin(refs: &Arc<Mutex<SnapshotScanRefs>>) -> Self {
+        let ticket = {
+            let mut map = refs.lock();
+            let ticket = map.next_capture;
+            map.next_capture += 1;
+            map.captures.insert(ticket);
+            ticket
+        };
+        Self {
+            refs: Arc::clone(refs),
+            ticket,
+        }
+    }
+}
+
+impl Drop for ScanCapture {
+    fn drop(&mut self) {
+        self.refs.lock().captures.remove(&self.ticket);
+    }
 }
 
 /// What a live [`SnapshotScanRef`] read its files from.
@@ -235,6 +271,12 @@ impl SnapshotScanRefs {
         self.pins
             .iter()
             .map(|(pin, held)| (*pin, held.snapshot_ids.as_slice()))
+    }
+
+    /// The ticket the next scan capture will take, and the oldest ticket of a
+    /// capture still in progress ([`ScanCapture`]).
+    pub(crate) fn capture_tickets(&self) -> (u64, Option<u64>) {
+        (self.next_capture, self.captures.first().copied())
     }
 
     /// The lowest catalog commit a live guard's files were listed at, `0`

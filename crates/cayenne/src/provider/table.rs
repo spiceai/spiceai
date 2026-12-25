@@ -5913,6 +5913,11 @@ struct RetiredRelease {
     /// them from: only scan pins listed below it can read them (see
     /// [`CayenneTableProvider::release_after_stale_scans`]).
     at_commit: Option<u64>,
+    /// For a release with `at_commit`, the ticket of the next scan capture once
+    /// no capture starting then could list below it
+    /// ([`CayenneTableProvider::capture_floor`]): only captures that began
+    /// before it may still list the files. Cleared while a capture could again.
+    capture_floor: Option<u64>,
     /// Without `at_commit`, the place of the next scan pin taken once the
     /// retirement was in effect (see [`super::scan::SnapshotScanRefs::pins`]):
     /// only pins taken before it can read the files. See
@@ -15442,6 +15447,7 @@ impl CayenneTableProvider {
                 deadline,
                 queued_at: Instant::now(),
                 at_commit,
+                capture_floor: None,
                 first_later_pin: None,
                 snapshot_dir,
             });
@@ -15501,7 +15507,12 @@ impl CayenneTableProvider {
                         fence
                     }
                 };
-                let due = table.take_due_releases(fence.is_some());
+                let capture_floor = if table.releases_wait_on_commits() {
+                    table.capture_floor().await
+                } else {
+                    None
+                };
+                let due = table.take_due_releases(fence.is_some(), capture_floor);
                 drop(fence);
                 let Some(due) = due else {
                     task.cleared = true;
@@ -15538,9 +15549,16 @@ impl CayenneTableProvider {
     /// task.
     ///
     /// A release with a commit holds while a live pin was listed below it
-    /// (see [`Self::release_after_stale_scans`]). A release without one holds
-    /// while a pin taken before its boundary names a snapshot that is neither
-    /// current nor protected now ([`Self::oldest_stale_scan_pin`]).
+    /// (see [`Self::release_after_stale_scans`]), and while a scan capture
+    /// could still list below it: `capture_floor`
+    /// ([`Self::capture_floor`]), read just before this check, is below it, or
+    /// a capture that began before the first check that found it not below is
+    /// still in progress. Between a commit and its in-memory publish, the next
+    /// capture can still reuse the listing cached before the commit, or list a
+    /// snapshot the commit replaced; once the publish has run, no new capture
+    /// can. A release without a commit holds while a pin taken before its
+    /// boundary names a snapshot that is neither current nor protected now
+    /// ([`Self::oldest_stale_scan_pin`]).
     ///
     /// That boundary is fixed at a later check than the one
     /// that finds it queued, at least [`Self::OLD_SCAN_POLL`] after it was
@@ -15556,7 +15574,11 @@ impl CayenneTableProvider {
     /// reload that applied it, under `write_lock`, so its releases have no
     /// such window. A check without the fence fixes them at a later check
     /// (see [`Self::pin_boundary_wanted`]); the deadline applies either way.
-    fn take_due_releases(&self, fence_held: bool) -> Option<HashSet<ObjectStorePath>> {
+    fn take_due_releases(
+        &self,
+        fence_held: bool,
+        capture_floor: Option<u64>,
+    ) -> Option<HashSet<ObjectStorePath>> {
         let mut releases = self.retired_releases.lock();
         if releases.waiting.is_empty() {
             releases.draining = false;
@@ -15566,7 +15588,19 @@ impl CayenneTableProvider {
         // Judged under the queue's lock, so no entry queued after the check is
         // released by it.
         let (next_pin, oldest_stale_pin) = self.oldest_stale_scan_pin();
-        let oldest_listed = self.snapshot_scan_refs.lock().oldest_listed_at();
+        let (oldest_listed, (next_capture, oldest_capture)) = {
+            let refs = self.snapshot_scan_refs.lock();
+            (refs.oldest_listed_at(), refs.capture_tickets())
+        };
+        for waiting in &mut releases.waiting {
+            if let Some(at_commit) = waiting.at_commit {
+                if capture_floor.is_some_and(|floor| floor >= at_commit) {
+                    waiting.capture_floor.get_or_insert(next_capture);
+                } else {
+                    waiting.capture_floor = None;
+                }
+            }
+        }
         if fence_held {
             for waiting in &mut releases.waiting {
                 if waiting.at_commit.is_none()
@@ -15582,7 +15616,12 @@ impl CayenneTableProvider {
         let mut due = HashSet::new();
         releases.waiting.retain_mut(|waiting| {
             let held = match (waiting.at_commit, waiting.first_later_pin) {
-                (Some(at_commit), _) => oldest_listed.is_some_and(|oldest| oldest < at_commit),
+                (Some(at_commit), _) => {
+                    waiting
+                        .capture_floor
+                        .is_none_or(|floor| oldest_capture.is_some_and(|oldest| oldest < floor))
+                        || oldest_listed.is_some_and(|oldest| oldest < at_commit)
+                }
                 (None, None) => true,
                 (None, Some(first_later_pin)) => {
                     oldest_stale_pin.is_some_and(|oldest| oldest < first_later_pin)
@@ -15646,6 +15685,66 @@ impl CayenneTableProvider {
             releases.fence_wait_backoff = backoff;
             releases.next_fence_wait = Some(Instant::now() + backoff);
         }
+    }
+
+    /// Whether a queued release waits on the commits scans listed at (see
+    /// [`Self::release_after_stale_scans`]).
+    fn releases_wait_on_commits(&self) -> bool {
+        self.retired_releases
+            .lock()
+            .waiting
+            .iter()
+            .any(|waiting| waiting.at_commit.is_some())
+    }
+
+    /// The lowest catalog commit a scan capture starting now could list its
+    /// warm files at ([`super::scan::SnapshotScanRefs::oldest_listed_at`]):
+    /// the commit of the state it reads, or of the cached listing it would
+    /// reuse if lower, and `0` when it would list a snapshot that state does
+    /// not hold live, as the in-memory state names one between a commit that
+    /// replaced it and its publish, or when that state cannot be read. `None`
+    /// outside the object-native metastore.
+    ///
+    /// The snapshots are read before the catalog state: one published in
+    /// memory in between only makes this lower.
+    async fn capture_floor(&self) -> Option<u64> {
+        let native = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?;
+        let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
+        let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
+        let current = self.get_current_snapshot_id();
+        let mut snapshot_ids = vec![current.clone()];
+        snapshot_ids.extend(self.protected_snapshots.load().keys().cloned());
+        let table_id = self.table_metadata.table_id.as_str();
+        // A replica's capture may read the state it adopted rather than the one
+        // its log has followed to: the lower of the two.
+        let mut commit = native
+            .commit_if_live(table_id, &snapshot_ids)
+            .await
+            .ok()
+            .flatten();
+        if let Some(view) = self.replica_catalog_view.load_full() {
+            let in_view = view
+                .scope(native.commit_if_live(table_id, &snapshot_ids))
+                .await
+                .ok()
+                .flatten();
+            commit = commit.zip(in_view).map(|(log, adopted)| log.min(adopted));
+        }
+        let Some(commit) = commit else {
+            return Some(0);
+        };
+        let cached = self
+            .unexpired_snapshot_listing()
+            .filter(|cached| {
+                cached.snapshot_id == current
+                    && cached.dir_generation == dir_generation
+                    && cached.listing_epoch == listing_epoch
+            })
+            .map(|cached| cached.listed_at.unwrap_or(0));
+        Some(cached.map_or(commit, |cached| cached.min(commit)))
     }
 
     /// The place the next scan pin will take, and the place of the oldest
@@ -53239,6 +53338,9 @@ impl CayenneTableProvider {
         // is correct, only slower.
         self.warm_cold_manifest_cache().await;
 
+        // Until this capture's pin is registered, a cache release waits for it:
+        // the listings it is about to choose hold nothing before then.
+        let _capture = super::scan::ScanCapture::begin(&self.snapshot_scan_refs);
         // Hold listing_fence.read() for the capture so the deletion snapshot, the
         // protected_snapshots set, and the current snapshot's file listing are all
         // captured atomically against a concurrent writer barrier. A staged CDC
