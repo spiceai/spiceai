@@ -4803,6 +4803,39 @@ mod tests {
         .expect("read the replica")
     }
 
+    const AGAIN_VALUE: &[u8] = b"created-again";
+
+    /// Drop the log of [`replica_ready_to_take_over_on`], its leases under it
+    /// included, and create it again holding [`AGAIN_VALUE`].
+    async fn create_log_again(store: &Arc<dyn ObjectStore>) {
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+
+        let prefix = Path::from("catalog");
+        let objects: Vec<_> = store
+            .list(Some(&prefix))
+            .try_collect()
+            .await
+            .expect("list the log");
+        for object in objects {
+            store.delete(&object.location).await.expect("drop the log");
+        }
+        Domain::create_with_config(
+            Arc::clone(store),
+            prefix,
+            NativeCatalogConfig::default(),
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log again")
+        .set_sidecar_value(KEY, Some(AGAIN_VALUE.to_vec()))
+        .await
+        .expect("commit to the new log");
+    }
+
     /// What `step` gives, which must come within a bound, so that a schedule
     /// that goes wrong fails at the step it missed instead of hanging.
     async fn soon<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
@@ -4924,35 +4957,9 @@ mod tests {
     /// rather than being refused at every attempt.
     #[tokio::test]
     async fn a_replica_takes_over_a_log_created_again_since_it_last_read() {
-        use futures::TryStreamExt;
-        use object_store::ObjectStoreExt;
-
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
-        let prefix = Path::from("catalog");
-        let objects: Vec<_> = store
-            .list(Some(&prefix))
-            .try_collect()
-            .await
-            .expect("list the log");
-        for object in objects {
-            store.delete(&object.location).await.expect("drop the log");
-        }
-        let again = Domain::create_with_config(
-            Arc::clone(&store),
-            prefix,
-            NativeCatalogConfig::default(),
-            true,
-            None,
-            "orders",
-            None,
-        )
-        .await
-        .expect("create the log again");
-        again
-            .set_sidecar_value(KEY, Some(b"created-again".to_vec()))
-            .await
-            .expect("commit to the new log");
+        create_log_again(&store).await;
 
         instances
             .replica
@@ -4961,7 +4968,58 @@ mod tests {
             .expect("take the new log over");
         assert_eq!(
             read_promptly(&instances.replica, "after the takeover").await,
-            Some(b"created-again".to_vec())
+            Some(AGAIN_VALUE.to_vec())
+        );
+    }
+
+    /// The generations of a log created again start over: its writer lease went
+    /// with the dropped log. A replica that followed the dropped one at a higher
+    /// generation is still behind the new one, so its first takeover goes ahead.
+    #[tokio::test]
+    async fn a_replica_takes_over_a_log_created_again_at_a_lower_generation() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        let replica = &instances.replica;
+        let old = Domain::open_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the old log");
+        old.take_over_at(20).await.expect("raise its generation");
+        old.set_sidecar_value(KEY, Some(b"generation-20".to_vec()))
+            .await
+            .expect("commit to the old log");
+        assert_eq!(
+            read_promptly(replica, "for the old log").await,
+            Some(b"generation-20".to_vec()),
+            "precondition: the replica followed the old log at generation 20"
+        );
+
+        create_log_again(&store).await;
+        let generation =
+            object_store_occ::headlog::head_generation(store.as_ref(), &Path::from("catalog"))
+                .await
+                .expect("read the new head")
+                .expect("the new log has a head")
+                + 1;
+        assert!(generation < 20, "precondition: generations started over");
+        assert!(
+            replica
+                .take_over_at(generation)
+                .await
+                .expect("take the new log over"),
+            "this instance did not write the log before"
+        );
+        assert_eq!(replica.writer_generation().await, Some(generation));
+        assert_eq!(
+            read_promptly(replica, "after the takeover").await,
+            Some(AGAIN_VALUE.to_vec())
         );
     }
 
@@ -4972,12 +5030,8 @@ mod tests {
     /// is on the dropped log, and reads must not go back to it.
     #[tokio::test]
     async fn a_takeover_never_takes_back_a_log_created_again_its_replica_served() {
-        use futures::TryStreamExt;
-        use object_store::ObjectStoreExt;
         use object_store_sim::Op;
         use object_store_sim::fault::{Fault, FaultStore};
-
-        const AGAIN_VALUE: &[u8] = b"created-again";
 
         // Requests made to it directly pass the faults: the reads held below are
         // then only the replica's, and none of a checkpoint's collection.
@@ -5067,31 +5121,7 @@ mod tests {
             async move { replica.sidecar_value(KEY).await }
         });
         soon("the replica reads the log again", faults.wait_gated(1)).await;
-        let objects: Vec<_> = storage
-            .list(Some(&prefix))
-            .try_collect()
-            .await
-            .expect("list the log");
-        for object in objects {
-            storage
-                .delete(&object.location)
-                .await
-                .expect("drop the log");
-        }
-        Domain::create_with_config(
-            Arc::clone(&storage),
-            prefix,
-            NativeCatalogConfig::default(),
-            true,
-            None,
-            "orders",
-            None,
-        )
-        .await
-        .expect("create the log again")
-        .set_sidecar_value(KEY, Some(AGAIN_VALUE.to_vec()))
-        .await
-        .expect("commit to the new log");
+        create_log_again(&storage).await;
         faults.open_reads();
         assert_eq!(
             soon("the read ends", reading)
