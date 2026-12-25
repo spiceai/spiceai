@@ -12,11 +12,15 @@ version.workspace = true
 [dependencies]
 async-openai.workspace = true
 async-trait.workspace = true
+chat-api = { path = "../chat-api" }
+chunking = { path = "../chunking" }
 futures.workspace = true
 llms = { path = "../llms", default-features = false }
 model-capabilities = { path = "../model-capabilities" }
+opentelemetry.workspace = true
 rand.workspace = true
 spicepod = { path = "../spicepod" }
+telemetry = { path = "../telemetry" }
 tokio.workspace = true
 tracing.workspace = true
 

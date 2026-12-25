@@ -40,14 +40,17 @@ fn worker_details(worker: &Arc<dyn Worker>) -> WorkerInfo {
     WorkerInfo {
         name: worker.name().to_string(),
         description: worker.description().map(|d| d.to_string()),
-        is_llm: Arc::clone(worker).as_model().is_some(),
+        is_llm: matches!(
+            worker.schedule_parameters(),
+            Some(runtime::worker::WorkerScheduleParameters::Prompt { .. })
+        ),
         status: None,
     }
 }
 
 /// List Workers
 ///
-/// Returns a list of all registered workers in the runtime. Workers are configurable processing units that can perform tasks like load balancing between models or implementing fallback strategies.
+/// Lists workers that run SQL or send prompts to chat models and routes.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/workers",
@@ -61,23 +64,23 @@ fn worker_details(worker: &Arc<dyn Worker>) -> WorkerInfo {
                 "object": "list",
                 "data": [
                     {
-                        "name": "round-robin",
-                        "description": "Distributes requests between foo and bar models in a round-robin fashion.\n",
+                        "name": "daily-report",
+                        "description": "Send a daily prompt to the chat model.",
                         "is_llm": true
                     },
                     {
-                        "name": "fallback",
-                        "description": "Attempts bar first, then foo, then baz if previous models fail.\n",
-                        "is_llm": true
+                        "name": "refresh-sales",
+                        "description": "Run a SQL query.",
+                        "is_llm": false
                     }
                 ]
             })
         ), (
             String = "text/csv",
             example = "
-name,description,type,is_llm
-round-robin,\"Distributes requests between foo and bar models in a round-robin fashion.\",load_balance,true
-fallback,\"Attempts bar first, then foo, then baz if previous models fail.\",load_balance,true
+name,description,is_llm,status
+daily-report,Send a daily prompt to the chat model.,true,
+refresh-sales,Run a SQL query.,false,
 "
         ))),
         (status = 500, description = "Internal server error occurred while processing workers", content((
@@ -120,9 +123,42 @@ pub(crate) async fn get(
 
 fn convert_details_to_csv(workers: &[WorkerInfo]) -> Result<String, Box<dyn std::error::Error>> {
     let mut w = Writer::from_writer(vec![]);
+    w.write_record(["name", "description", "is_llm", "status"])?;
     for worker in workers {
-        let _ = w.serialize(worker);
+        w.serialize((
+            &worker.name,
+            &worker.description,
+            worker.is_llm,
+            &worker.status,
+        ))?;
     }
     w.flush()?;
     Ok(String::from_utf8(w.into_inner()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkerInfo, convert_details_to_csv};
+
+    #[test]
+    fn csv_keeps_sql_and_prompt_workers_with_different_optional_fields() {
+        let rows = [
+            WorkerInfo {
+                name: "daily".into(),
+                description: Some("Daily report".into()),
+                is_llm: true,
+                status: None,
+            },
+            WorkerInfo {
+                name: "sync".into(),
+                description: None,
+                is_llm: false,
+                status: None,
+            },
+        ];
+        assert_eq!(
+            convert_details_to_csv(&rows).expect("worker CSV"),
+            "name,description,is_llm,status\ndaily,Daily report,true,\nsync,,false,\n"
+        );
+    }
 }

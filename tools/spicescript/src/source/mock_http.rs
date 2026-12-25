@@ -26,6 +26,7 @@ limitations under the License.
 //! method: GET              # any when unset
 //! query: page=2            # the exact query string, when set
 //! headers-match: { authorization: Bearer t0k }   # all must be present
+//! body-contains: '"stream":true'                  # the request body contains this text
 //! status: 200
 //! headers: { content-type: application/json }
 //! body: '[{"id": 1}]'
@@ -71,6 +72,8 @@ struct Route {
     query: Option<String>,
     #[serde(default)]
     headers_match: BTreeMap<String, String>,
+    #[serde(default)]
+    body_contains: Option<String>,
     #[serde(default = "ok")]
     status: u16,
     #[serde(default)]
@@ -256,6 +259,10 @@ async fn answer(
                         .and_then(|v| v.to_str().ok())
                         == Some(value.as_str())
                 })
+                && route
+                    .body_contains
+                    .as_deref()
+                    .is_none_or(|text| request.body.contains(text))
                 && route.times.is_none_or(|times| *served < times)
         });
         found.map(|(route, served)| {
@@ -438,6 +445,35 @@ impl Source for MockHttp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route with `body-contains` answers only the requests whose body contains its text, so
+    /// one path can answer a streamed request and a request that is not streamed differently.
+    #[tokio::test]
+    async fn a_route_with_body_contains_answers_only_the_requests_that_contain_it() {
+        let mock = MockHttp::start().await.expect("mock server starts");
+        mock.exec("ns", "{ path: /p, body: plain }")
+            .await
+            .expect("route is added");
+        mock.exec(
+            "ns",
+            r#"{ path: /p, body-contains: '"stream":true', body: streamed }"#,
+        )
+        .await
+        .expect("route is added");
+        let answer = async |body: &str| {
+            reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{}/ns/p", mock.port))
+                .body(body.to_string())
+                .send()
+                .await
+                .expect("request reaches the mock")
+                .text()
+                .await
+                .expect("a body")
+        };
+        assert_eq!(answer(r#"{"model":"m","stream":true}"#).await, "streamed");
+        assert_eq!(answer(r#"{"model":"m"}"#).await, "plain");
+    }
 
     /// A `json` query whose pointer is not a JSON Pointer is a script error,
     /// whatever its first character, and never a panic or a silent miss.
