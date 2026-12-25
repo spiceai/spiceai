@@ -560,6 +560,9 @@
           "description": "Turns adaptive tuning on or off for the whole runtime. `disabled` (default) derives\nCayenne's knobs statically; `enabled` also runs its closed-loop controller.",
           "$ref": "#/$defs/AdaptiveTuning"
         },
+        "zero_data_retention": {
+          "$ref": "#/$defs/ZeroDataRetention"
+        },
         "task_history": {
           "$ref": "#/$defs/TaskHistory"
         },
@@ -1218,6 +1221,14 @@
           "type": "string",
           "const": "enabled"
         }
+      ]
+    },
+    "ZeroDataRetention": {
+      "description": "Whether to prevent the runtime from keeping request content after a response ends.\n\n`disabled` (the default) keeps what task history, traces, logs and caches are\nconfigured to keep. `enabled` keeps no prompts, completions, embedding inputs, tool\narguments or results, search queries, or SQL text: task history and traces keep\nmetadata only, logs stop at INFO, the search and embeddings caches are off, and\na setting that would keep content fails the Spicepod load.\n\nOnly the exact values `disabled` and `enabled` are accepted.",
+      "type": "string",
+      "enum": [
+        "disabled",
+        "enabled"
       ]
     },
     "TaskHistory": {

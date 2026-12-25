@@ -76,6 +76,9 @@ pub struct Spiced {
     extra_args: Vec<String>,
     /// The datasets the spicepod of the latest start declares.
     declared_datasets: Vec<String>,
+    /// For an executor, which reads no Spicepod: the scheduler Spicepod's
+    /// `runtime.zero_data_retention`, passed as an override, as the operator passes it.
+    executor_data_retention: Option<String>,
     /// Flight SQL clients kept by session name, for statements that share one.
     sessions: std::collections::HashMap<
         String,
@@ -207,6 +210,7 @@ impl Spiced {
             child: None,
             flight_client: None,
             declared_datasets: Vec::new(),
+            executor_data_retention: None,
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()?,
@@ -403,6 +407,19 @@ impl Spiced {
         Ok(())
     }
 
+    /// For an executor: start it with the scheduler Spicepod's `runtime.zero_data_retention`, as the
+    /// operator does. An executor reads no Spicepod, and must run with its scheduler's mode.
+    pub fn set_executor_data_retention(&mut self, scheduler_spicepod_yaml: &str) {
+        self.executor_data_retention = yaml::from_str::<serde_json::Value>(scheduler_spicepod_yaml)
+            .ok()
+            .and_then(|spicepod| {
+                spicepod
+                    .pointer("/runtime/zero_data_retention")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|mode| format!("zero_data_retention={mode}"))
+            });
+    }
+
     /// Writes the spicepod and starts `spiced`; does not wait for readiness.
     pub fn start(&mut self, spicepod_yaml: &str) -> Result<()> {
         if self.is_running() {
@@ -455,6 +472,11 @@ impl Spiced {
             .args(["--flight", &format!("{host}:{}", self.flight)])
             .args(["--metrics", &format!("{host}:{}", self.metrics)])
             .args(["--open_telemetry", &format!("{host}:{}", self.otel)])
+            .args(
+                self.executor_data_retention
+                    .iter()
+                    .flat_map(|value| ["--set-runtime", value.as_str()]),
+            )
             .args(&self.extra_args)
             .stdout(log.try_clone()?)
             .stderr(log)

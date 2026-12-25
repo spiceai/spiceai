@@ -207,6 +207,14 @@ impl ToolUsingChat {
         }
     }
 
+    /// Keep no tool step for a later turn, as zero retention requires: the client receives only
+    /// the final answer, so a later turn does not show the model the earlier tool steps.
+    #[must_use]
+    pub fn keeping_no_tool_steps(mut self) -> Self {
+        self.traces = Arc::new(ToolTraceStore::keeping_nothing());
+        self
+    }
+
     /// The model for the round after this one: one round fewer left, and the same tools and
     /// trace store.
     fn next_round(&self) -> Self {
