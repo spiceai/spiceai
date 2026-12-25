@@ -372,7 +372,7 @@ impl ModelPlacer {
 
     async fn size(&mut self, model: &Model) -> Result<Option<GgufFootprint>, llms::chat::Error> {
         let hub_key = matches!(model.get_source(), Some(ModelSource::HuggingFace))
-            .then(|| (model.from.clone(), model.gguf_selectors()));
+            .then(|| (model.from.clone(), model.hf_weight_selectors()));
         if let Some(key) = &hub_key
             && let Some(size) = self.hub_sizes.get(key)
         {
