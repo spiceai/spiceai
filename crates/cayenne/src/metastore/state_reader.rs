@@ -787,6 +787,7 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
         min_sequence: f.min_seq,
         max_sequence: f.max_seq,
         digest: f.digest.clone(),
+        e_tag: f.e_tag.clone(),
         recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
             rows: f.rows,
             blob: recorded.blob.clone(),
