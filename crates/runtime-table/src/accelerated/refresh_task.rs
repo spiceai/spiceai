@@ -27,12 +27,12 @@ use crate::filter_converter::TimestampFilterConvert;
 use crate::filter_converter::create_timestamp_filter_convert;
 use arrow::compute::filter_record_batch;
 use arrow::{
-    array::{Array, ArrayRef, RecordBatch, TimestampNanosecondArray},
+    array::{Array, ArrayRef, AsArray, RecordBatch, TimestampNanosecondArray},
     datatypes::DataType,
     error::ArrowError,
     row::{RowConverter, Rows, SortField},
 };
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 use arrow_tools::record_batch::{slice_memory_size, try_cast_to};
 use arrow_tools::schema::schema_meta_get_computed_columns;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
@@ -52,7 +52,7 @@ use datafusion::execution::context::{SessionContext, SessionState};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_planner::ExtensionPlanner;
 use datafusion::{
-    common::{Column, TableReference},
+    common::{Column, DFSchema, TableReference},
     dataframe::DataFrame,
     datasource::TableProvider,
     error::DataFusionError,
@@ -781,6 +781,27 @@ impl StoredRowsFrom {
             Self::AtOrAfter(mark) => Some(converter.convert_at_or_after_mark(mark)),
         }
     }
+}
+
+/// What one read of the stored rows says about where a time-filtered append
+/// resumes ([`RefreshTask::newest_stored`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NewestStored {
+    /// `max(time_column) − refresh_append_overlap`, in nanoseconds since 1970.
+    mark: i128,
+    /// What the newest stored row says about `time_partition_column` at `mark`.
+    /// `None` when that row does not answer: the read did not ask it, or the row
+    /// is after the mark, and [`RefreshTask::partition_mark`] finds the row that
+    /// is not.
+    partition: Option<PartitionMark>,
+}
+
+/// Whether the read of the newest stored time also reads what that row says about
+/// `time_partition_column`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionOfNewestRow {
+    NotRead,
+    Read,
 }
 
 /// Where a time-filtered append resumes reading its source.
@@ -1954,11 +1975,12 @@ impl RefreshTask {
         source: Option<Arc<dyn TableProvider>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         match self
-            .timestamp_nanos_for_append_query(refresh)
+            .newest_stored(refresh, PartitionOfNewestRow::Read)
             .await
             .map_err(RetryError::permanent)
         {
-            Ok(timestamp) => {
+            Ok(newest) => {
+                let timestamp = newest.as_ref().map(|newest| newest.mark);
                 tracing::debug!(
                     "Found max timestamp for {} {}: {:?}",
                     self.component_type(),
@@ -1966,10 +1988,13 @@ impl RefreshTask {
                     timestamp
                 );
 
-                let mark = match timestamp {
-                    Some(time) => Some(AppendMark {
-                        time,
-                        partition: self.partition_mark_or_unbounded(refresh, time).await,
+                let mark = match newest {
+                    Some(NewestStored { mark, partition }) => Some(AppendMark {
+                        time: mark,
+                        partition: match partition {
+                            Some(partition) => partition,
+                            None => self.partition_mark_or_unbounded(refresh, mark).await,
+                        },
                     }),
                     None => None,
                 };
@@ -3302,21 +3327,8 @@ impl RefreshTask {
     /// no partition column, no stored row at or before the mark, a NULL partition
     /// value, or one that is not a time Spice can compare.
     async fn partition_mark(&self, refresh: &Refresh, mark: i128) -> super::Result<PartitionMark> {
-        let (Some(time_column), Some(partition_column)) = (
-            refresh.time_column.as_deref(),
-            refresh.time_partition_column.as_deref(),
-        ) else {
-            return Ok(PartitionMark::Unbounded);
-        };
-        if self
-            .accelerator
-            .schema()
-            .column_with_name(partition_column)
-            .is_none()
-        {
-            return Ok(PartitionMark::Unbounded);
-        }
-        let Some(converter) = self.get_accelerator_filter_converter(refresh) else {
+        let Some((time_column, partition_column, converter)) = self.partition_mark_source(refresh)
+        else {
             return Ok(PartitionMark::Unbounded);
         };
 
@@ -3355,20 +3367,73 @@ impl RefreshTask {
             return Ok(PartitionMark::Unbounded);
         };
 
-        match self.stored_value_as_nanos(
-            newest.column(1).as_ref(),
-            partition_column,
-            refresh.time_partition_format,
-        ) {
-            Ok(Some(nanos)) => Ok(PartitionMark::At(nanos)),
-            Ok(None) => Ok(PartitionMark::Unbounded),
+        Ok(self.partition_mark_of(newest.column(1).as_ref(), partition_column, refresh))
+    }
+
+    /// The time column and the partition column a [`PartitionMark`] is read from,
+    /// and the converter that selects the stored rows at or before a mark. `None`
+    /// when no stored row can give a bound: the refresh has no partition column,
+    /// the acceleration does not hold it, or its time column cannot be compared.
+    fn partition_mark_source<'a>(
+        &self,
+        refresh: &'a Refresh,
+    ) -> Option<(&'a str, &'a str, TimestampFilterConvert)> {
+        let time_column = refresh.time_column.as_deref()?;
+        let partition_column = refresh.time_partition_column.as_deref()?;
+        self.accelerator
+            .schema()
+            .column_with_name(partition_column)?;
+        let converter = self.get_accelerator_filter_converter(refresh)?;
+        Some((time_column, partition_column, converter))
+    }
+
+    /// What a stored row's value of `partition_column` says: the time it names, or
+    /// no bound for a NULL value and for one that is not a time Spice can compare.
+    fn partition_mark_of(
+        &self,
+        value: &dyn Array,
+        partition_column: &str,
+        refresh: &Refresh,
+    ) -> PartitionMark {
+        match self.stored_value_as_nanos(value, partition_column, refresh.time_partition_format) {
+            Ok(Some(nanos)) => PartitionMark::At(nanos),
+            Ok(None) => PartitionMark::Unbounded,
             Err(e) => {
                 tracing::debug!(
                     "The refresh of {} {} reads its source without a bound on partition column '{partition_column}': {e}",
                     self.component_type(),
                     self.dataset_name,
                 );
-                Ok(PartitionMark::Unbounded)
+                PartitionMark::Unbounded
+            }
+        }
+    }
+
+    /// What the newest stored row says about `partition_column` at the mark read
+    /// from it. `newest` holds that row's time, then its partition value.
+    ///
+    /// `None` when the row is after the mark, or cannot be compared with it: the
+    /// row a [`PartitionMark`] is read from is then another one.
+    fn partition_mark_of_newest_row(
+        &self,
+        ctx: &SessionContext,
+        refresh: &Refresh,
+        at_or_before_mark: Expr,
+        (time_column, partition_column): (&str, &str),
+        newest: &RecordBatch,
+    ) -> Option<PartitionMark> {
+        match stored_value_passes(ctx, at_or_before_mark, time_column, newest.column(0)) {
+            Ok(true) => {
+                Some(self.partition_mark_of(newest.column(1).as_ref(), partition_column, refresh))
+            }
+            Ok(false) => None,
+            Err(e) => {
+                tracing::debug!(
+                    "The refresh of {} {} looks for the stored row that bounds partition column '{partition_column}', because its newest stored row could not be compared with the mark read from it: {e}",
+                    self.component_type(),
+                    self.dataset_name,
+                );
+                None
             }
         }
     }
@@ -3377,6 +3442,32 @@ impl RefreshTask {
         &self,
         refresh: &Refresh,
     ) -> super::Result<Option<i128>> {
+        Ok(self
+            .newest_stored(refresh, PartitionOfNewestRow::NotRead)
+            .await?
+            .map(|newest| newest.mark))
+    }
+
+    /// The newest stored time less `refresh_append_overlap`, and with
+    /// [`PartitionOfNewestRow::Read`] what the row it is read from says about
+    /// `time_partition_column`.
+    ///
+    /// A [`PartitionMark`] is read from the newest stored row at or before the mark
+    /// ([`Self::partition_mark`]). Without an overlap the mark is the newest stored
+    /// time, so the row that gives the mark is that row and one read answers both:
+    /// it returns the partition column beside the time, the lowest partition value
+    /// first among rows at one time. That the row is at or before the mark is asked
+    /// of the row, with the filter that selects such rows, and not assumed: a float
+    /// unix time is after the whole unit its mark is rounded down to. A row after
+    /// the mark and a refresh with an overlap leave the partition to
+    /// [`Self::partition_mark`].
+    ///
+    /// A refresh without a partition column to read reads the time column alone.
+    async fn newest_stored(
+        &self,
+        refresh: &Refresh,
+        partition: PartitionOfNewestRow,
+    ) -> super::Result<Option<NewestStored>> {
         let federated = self.source_provider().await;
         let ctx = Self::create_refresh_df_context(
             federated,
@@ -3403,9 +3494,23 @@ impl RefreshTask {
                 "Failed to get the latest timestamp. The `time_column` parameter must be specified.",
         })?;
 
-        let df = max_timestamp_df(&Arc::clone(&self.accelerator), ctx, &column)
-            .map_err(find_datafusion_root)
-            .context(super::UnableToScanTableProviderSnafu)?;
+        // The overlap can move the mark before 1970, where it is negative.
+        let overlap = refresh.append_overlap.map_or(0, |overlap| {
+            i128::try_from(overlap.as_nanos()).unwrap_or(i128::MAX)
+        });
+        let partition_source = match partition {
+            PartitionOfNewestRow::Read if overlap == 0 => self.partition_mark_source(refresh),
+            PartitionOfNewestRow::Read | PartitionOfNewestRow::NotRead => None,
+        };
+
+        let df = match &partition_source {
+            Some((_, partition_column, _)) => {
+                newest_row_df(&self.accelerator, &ctx, &column, partition_column)
+            }
+            None => max_timestamp_df(&Arc::clone(&self.accelerator), ctx.clone(), &column),
+        }
+        .map_err(find_datafusion_root)
+        .context(super::UnableToScanTableProviderSnafu)?;
         let result = &df
             .collect()
             .await
@@ -3426,11 +3531,17 @@ impl RefreshTask {
             return Ok(None);
         };
 
-        // The overlap can move the mark before 1970, where it is negative.
-        let overlap = refresh.append_overlap.map_or(0, |overlap| {
-            i128::try_from(overlap.as_nanos()).unwrap_or(i128::MAX)
+        let mark = value.saturating_sub(overlap);
+        let partition = partition_source.and_then(|(time_column, partition_column, converter)| {
+            self.partition_mark_of_newest_row(
+                &ctx,
+                refresh,
+                converter.convert_at_or_before_mark(mark),
+                (time_column, partition_column),
+                result,
+            )
         });
-        Ok(Some(value.saturating_sub(overlap)))
+        Ok(Some(NewestStored { mark, partition }))
     }
 
     /// The first value of `col_array`, read from the stored column `column`, as
@@ -4112,6 +4223,53 @@ pub fn max_timestamp_df(
         .select(vec![ident(column).alias("a")])?
         .sort(vec![col("a").sort(false, false)])?
         .limit(0, Some(1))
+}
+
+/// [`max_timestamp_df`] with the partition column beside the time: the newest stored
+/// row, and among rows at one time the one with the lowest partition value, which is
+/// the safe bound.
+///
+/// Sorted on the raw columns, as `max_timestamp_df` sorts its own.
+fn newest_row_df(
+    accelerator: &Arc<dyn TableProvider>,
+    ctx: &SessionContext,
+    time_column: &str,
+    partition_column: &str,
+) -> Result<DataFrame, DataFusionError> {
+    accelerator_df(accelerator, ctx)?
+        .select(vec![
+            ident(time_column).alias("a"),
+            ident(partition_column).alias("p"),
+        ])?
+        .sort(vec![
+            col("a").sort(false, false),
+            col("p").sort(true, false),
+        ])?
+        .limit(0, Some(1))
+}
+
+/// Whether `value`, one stored value of `column`, passes `filter`, which reads no
+/// other column. A filter that is NULL for the value is not passed.
+fn stored_value_passes(
+    ctx: &SessionContext,
+    filter: Expr,
+    column: &str,
+    value: &ArrayRef,
+) -> Result<bool, DataFusionError> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        column,
+        value.data_type().clone(),
+        true,
+    )]));
+    let row = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(value)])?;
+    let filter = ctx.create_physical_expr(filter, &DFSchema::try_from(schema)?)?;
+    let passes = filter.evaluate(&row)?.into_array(row.num_rows())?;
+    let passes = passes.as_boolean_opt().ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "The filter on stored column '{column}' is not a boolean"
+        ))
+    })?;
+    Ok(passes.len() == 1 && passes.is_valid(0) && passes.value(0))
 }
 
 /// The whole number of units at or below a float unix time, so a high-water mark read
@@ -8118,6 +8276,514 @@ mod tests {
         assert_eq!(
             total_rows, 1,
             "one copy is already stored, so exactly one of the two must be appended"
+        );
+    }
+
+    /// What a scan of a table asked for.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ScanAsked {
+        columns: Vec<String>,
+        filters: Vec<String>,
+        limit: Option<usize>,
+    }
+
+    impl ScanAsked {
+        fn of(columns: &[&str], filters: &[&str]) -> Self {
+            Self {
+                columns: columns.iter().map(ToString::to_string).collect(),
+                filters: filters.iter().map(ToString::to_string).collect(),
+                limit: None,
+            }
+        }
+    }
+
+    /// A table that keeps what each scan of it asked for.
+    #[derive(Debug)]
+    struct ScansKept {
+        table: Arc<dyn TableProvider>,
+        asked: parking_lot::Mutex<Vec<ScanAsked>>,
+    }
+
+    impl ScansKept {
+        fn over(rows: RecordBatch) -> Arc<Self> {
+            Arc::new(Self {
+                table: event_memory(rows),
+                asked: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// The scans asked since the last call.
+        fn take(&self) -> Vec<ScanAsked> {
+            std::mem::take(&mut self.asked.lock())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for ScansKept {
+        fn schema(&self) -> SchemaRef {
+            self.table.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            self.table.table_type()
+        }
+
+        /// Each filter reaches `scan`, and the plan above it still applies it.
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>>
+        {
+            Ok(vec![
+                datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
+                filters.len()
+            ])
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let schema = self.table.schema();
+            let columns = match projection {
+                Some(projection) => projection
+                    .iter()
+                    .map(|column| schema.field(*column).name().clone())
+                    .collect(),
+                None => schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect(),
+            };
+            let mut filters: Vec<String> = filters.iter().map(ToString::to_string).collect();
+            filters.sort();
+            self.asked.lock().push(ScanAsked {
+                columns,
+                filters,
+                limit,
+            });
+            self.table.scan(state, projection, &[], limit).await
+        }
+
+        async fn insert_into(
+            &self,
+            state: &dyn Session,
+            input: Arc<dyn ExecutionPlan>,
+            op: InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            self.table.insert_into(state, input, op).await
+        }
+    }
+
+    /// Rows of an id, a time `ts` and the partition value `part` of that time, or
+    /// no partition value.
+    fn partitioned_rows(ts: ArrayRef, part: ArrayRef, ids: &[i64]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("ts", ts.data_type().clone(), false),
+                Field::new("part", part.data_type().clone(), true),
+            ])),
+            vec![Arc::new(Int64Array::from(ids.to_vec())), ts, part],
+        )
+        .expect("rows")
+    }
+
+    /// Rows of an id, a unix time in seconds and a partition value in seconds.
+    fn rows_in_seconds(rows: &[(i64, i64, Option<i64>)]) -> RecordBatch {
+        partitioned_rows(
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.2))),
+            &rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        )
+    }
+
+    /// An append on `ts`, with `part` as its partition column, both in seconds.
+    fn partitioned_append() -> Refresh {
+        Refresh::new(RefreshMode::Append)
+            .time_column("ts".to_string())
+            .time_format(TimeFormat::UnixSeconds)
+            .time_partition_column("part".to_string())
+            .time_partition_format(TimeFormat::UnixSeconds)
+    }
+
+    /// What one append refresh did.
+    #[derive(Debug, PartialEq, Eq)]
+    struct AppendSeen {
+        /// The filters the source was read with.
+        source_filters: Vec<String>,
+        /// The ids stored after the refresh.
+        stored_ids: Vec<i64>,
+        /// The scans of the stored rows that read the time and partition columns
+        /// alone: the scans a refresh finds its mark with. The plan applies a
+        /// lookup's filter above its scan, so a lookup is a scan of both columns.
+        mark_scans: Vec<ScanAsked>,
+    }
+
+    /// One append refresh of `stored` from `source`.
+    async fn append_once(source: RecordBatch, stored: RecordBatch, refresh: Refresh) -> AppendSeen {
+        let source = ScansKept::over(source);
+        let stored = ScansKept::over(stored);
+        let task = event_task(
+            &(Arc::clone(&source) as Arc<dyn TableProvider>),
+            &(Arc::clone(&stored) as Arc<dyn TableProvider>),
+        );
+        task.run(refresh).await.expect("the refresh");
+
+        let mark_scans = stored
+            .take()
+            .into_iter()
+            .filter(|scan| {
+                !scan.columns.is_empty()
+                    && scan
+                        .columns
+                        .iter()
+                        .all(|column| column == "ts" || column == "part")
+            })
+            .collect();
+        let source_scans = source.take();
+        assert_eq!(
+            source_scans.len(),
+            1,
+            "the source is read once: {source_scans:?}"
+        );
+        let ctx = SessionContext::new();
+        let plan = stored
+            .table
+            .scan(&ctx.state(), Some(&vec![0]), &[], None)
+            .await
+            .expect("scan of the stored ids");
+        let mut stored_ids: Vec<i64> = collect(plan, ctx.task_ctx())
+            .await
+            .expect("the stored ids")
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        stored_ids.sort_unstable();
+        AppendSeen {
+            source_filters: source_scans[0].filters.clone(),
+            stored_ids,
+            mark_scans,
+        }
+    }
+
+    /// An append with no `refresh_append_overlap` reads the partition bound from the
+    /// row its mark comes from: one scan of the stored rows gives both.
+    ///
+    /// The newest stored row is id 2, at 7,500 s in partition 7,200 s.
+    #[tokio::test]
+    async fn an_append_reads_its_partition_bound_with_the_newest_stored_time() {
+        let stored = [(1, 3_700, Some(3_600)), (2, 7_500, Some(7_200))];
+        let mut source = stored.to_vec();
+        source.extend([(3, 7_600, Some(7_200)), (4, 11_000, Some(10_800))]);
+
+        let seen = append_once(
+            rows_in_seconds(&source),
+            rows_in_seconds(&stored),
+            partitioned_append(),
+        )
+        .await;
+
+        assert_eq!(
+            seen.source_filters,
+            ["part >= Int64(7200) OR part IS NULL", "ts > Int64(7500)"]
+        );
+        assert_eq!(seen.stored_ids, [1, 2, 3, 4]);
+        assert_eq!(seen.mark_scans, [ScanAsked::of(&["ts", "part"], &[])]);
+    }
+
+    /// Among stored rows at the newest time, the lowest partition value bounds the
+    /// append, whichever of them the table returns first. A row after the mark in
+    /// that partition is loaded: id 3, in partition 3,600 s.
+    #[tokio::test]
+    async fn an_append_is_bounded_by_the_lowest_partition_at_the_newest_stored_time() {
+        for stored in [
+            [(1, 7_500, Some(7_200)), (2, 7_500, Some(3_600))],
+            [(2, 7_500, Some(3_600)), (1, 7_500, Some(7_200))],
+        ] {
+            let mut source = stored.to_vec();
+            source.extend([(3, 7_600, Some(3_600)), (4, 7_700, Some(7_200))]);
+
+            let seen = append_once(
+                rows_in_seconds(&source),
+                rows_in_seconds(&stored),
+                partitioned_append(),
+            )
+            .await;
+
+            assert_eq!(
+                seen.source_filters,
+                ["part >= Int64(3600) OR part IS NULL", "ts > Int64(7500)"],
+                "stored {stored:?}"
+            );
+            assert_eq!(seen.stored_ids, [1, 2, 3, 4], "stored {stored:?}");
+            assert_eq!(
+                seen.mark_scans,
+                [ScanAsked::of(&["ts", "part"], &[])],
+                "stored {stored:?}"
+            );
+        }
+    }
+
+    /// A newest stored row with no partition value gives no bound, and an older
+    /// row's partition is not taken in its place: id 3, after the mark in a lower
+    /// partition than id 1, is loaded. Beside a row at the same time that has a
+    /// partition value, that value is the bound.
+    #[tokio::test]
+    async fn an_append_has_no_partition_bound_when_the_newest_stored_row_has_no_partition() {
+        let stored = [(1, 7_400, Some(7_200)), (2, 7_500, None)];
+        let mut source = stored.to_vec();
+        source.push((3, 7_600, Some(3_600)));
+        let seen = append_once(
+            rows_in_seconds(&source),
+            rows_in_seconds(&stored),
+            partitioned_append(),
+        )
+        .await;
+        assert_eq!(seen.source_filters, ["ts > Int64(7500)"]);
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(seen.mark_scans, [ScanAsked::of(&["ts", "part"], &[])]);
+
+        for stored in [
+            [(1, 7_500, None), (2, 7_500, Some(3_600))],
+            [(2, 7_500, Some(3_600)), (1, 7_500, None)],
+        ] {
+            let mut source = stored.to_vec();
+            source.push((3, 7_600, Some(3_600)));
+            let seen = append_once(
+                rows_in_seconds(&source),
+                rows_in_seconds(&stored),
+                partitioned_append(),
+            )
+            .await;
+            assert_eq!(
+                seen.source_filters,
+                ["part >= Int64(3600) OR part IS NULL", "ts > Int64(7500)"],
+                "stored {stored:?}"
+            );
+            assert_eq!(seen.stored_ids, [1, 2, 3], "stored {stored:?}");
+            assert_eq!(
+                seen.mark_scans,
+                [ScanAsked::of(&["ts", "part"], &[])],
+                "stored {stored:?}"
+            );
+        }
+    }
+
+    /// A newest stored row whose partition value is not a time gives no bound: id 3,
+    /// after the mark in an earlier partition than id 1, is loaded.
+    #[tokio::test]
+    async fn an_append_has_no_partition_bound_when_the_newest_partition_value_is_not_a_time() {
+        let rows = |rows: &[(i64, i64, &str)]| {
+            partitioned_rows(
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+                &rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )
+        };
+        let stored = [(1, 7_400, "1970-01-01T02:00:00Z"), (2, 7_500, "not a time")];
+        let mut source = stored.to_vec();
+        source.push((3, 7_600, "1970-01-01T01:00:00Z"));
+
+        let seen = append_once(
+            rows(&source),
+            rows(&stored),
+            Refresh::new(RefreshMode::Append)
+                .time_column("ts".to_string())
+                .time_format(TimeFormat::UnixSeconds)
+                .time_partition_column("part".to_string())
+                .time_partition_format(TimeFormat::ISO8601),
+        )
+        .await;
+
+        assert_eq!(seen.source_filters, ["ts > Int64(7500)"]);
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(seen.mark_scans, [ScanAsked::of(&["ts", "part"], &[])]);
+    }
+
+    /// A float unix time is after the whole second its mark is rounded down to, so
+    /// the newest stored row does not bound the partition: the newest row at or
+    /// before the mark does, and it is looked for. Id 3, after the mark in a
+    /// partition between the two stored rows', is loaded.
+    #[tokio::test]
+    async fn an_append_looks_for_its_partition_bound_when_the_newest_row_is_after_the_mark() {
+        let rows = |rows: &[(i64, f64, i64)]| {
+            partitioned_rows(
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+                &rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )
+        };
+        let stored = [(1, 99.0, 60), (2, 100.75, 90)];
+        let mut source = stored.to_vec();
+        source.push((3, 100.5, 75));
+
+        let seen = append_once(rows(&source), rows(&stored), partitioned_append()).await;
+
+        assert_eq!(
+            seen.source_filters,
+            ["part >= Int64(60) OR part IS NULL", "ts > Float64(100)"]
+        );
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(
+            seen.mark_scans,
+            [
+                ScanAsked::of(&["ts", "part"], &[]),
+                ScanAsked::of(&["ts", "part"], &[]),
+            ]
+        );
+    }
+
+    /// With a `refresh_append_overlap` the mark is before the newest stored time,
+    /// so the row that bounds the partition is looked for, and the newest time is
+    /// read alone. The mark is 7,400 s; the newest row at or before it is id 1.
+    #[tokio::test]
+    async fn an_append_with_an_overlap_looks_for_its_partition_bound() {
+        let stored = [(1, 3_700, Some(3_600)), (2, 7_500, Some(7_200))];
+        let mut source = stored.to_vec();
+        source.push((3, 7_450, Some(7_200)));
+
+        let seen = append_once(
+            rows_in_seconds(&source),
+            rows_in_seconds(&stored),
+            partitioned_append().append_overlap(Duration::from_secs(100)),
+        )
+        .await;
+
+        assert_eq!(
+            seen.source_filters,
+            ["part >= Int64(3600) OR part IS NULL", "ts > Int64(7400)"]
+        );
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(
+            seen.mark_scans,
+            [
+                ScanAsked::of(&["ts"], &[]),
+                ScanAsked::of(&["ts", "part"], &[]),
+            ]
+        );
+    }
+
+    /// An append with no partition column finds its mark as [`max_timestamp_df`]
+    /// does: one scan of the stored rows, of the time column alone.
+    #[tokio::test]
+    async fn an_append_with_no_partition_column_reads_the_time_column_alone() {
+        let stored = [(1, 3_700, Some(3_600)), (2, 7_500, Some(7_200))];
+        let mut source = stored.to_vec();
+        source.push((3, 7_600, Some(3_600)));
+
+        let seen = append_once(
+            rows_in_seconds(&source),
+            rows_in_seconds(&stored),
+            Refresh::new(RefreshMode::Append)
+                .time_column("ts".to_string())
+                .time_format(TimeFormat::UnixSeconds),
+        )
+        .await;
+
+        let newest_time = ScansKept::over(rows_in_seconds(&stored));
+        max_timestamp_df(
+            &(Arc::clone(&newest_time) as Arc<dyn TableProvider>),
+            SessionContext::new(),
+            "ts",
+        )
+        .expect("the newest time query")
+        .collect()
+        .await
+        .expect("the newest time");
+        let newest_time = newest_time.take();
+
+        assert_eq!(seen.source_filters, ["ts > Int64(7500)"]);
+        assert_eq!(seen.stored_ids, [1, 2, 3]);
+        assert_eq!(newest_time, [ScanAsked::of(&["ts"], &[])]);
+        assert_eq!(seen.mark_scans, newest_time);
+    }
+
+    /// The partition bound read with the newest stored time is the one the lookup of
+    /// the stored rows at or before the mark finds, and the one the rows give: the
+    /// lowest partition value among the rows at the newest time, or none when they
+    /// have no partition value.
+    ///
+    /// Each case stores 1 to 12 rows whose times are drawn from four values, so rows
+    /// share a time, and one partition value in two is NULL.
+    #[tokio::test]
+    async fn the_partition_bound_read_with_the_newest_time_is_the_one_a_lookup_finds() {
+        fn next(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        let seed = 0x0001_7896_u64;
+        eprintln!("seed {seed:#x}");
+        let mut state = seed;
+        let (mut bounded, mut unbounded) = (0, 0);
+        for case in 0..200 {
+            let count = 1 + next(&mut state) % 12;
+            let rows: Vec<(i64, i64, Option<i64>)> = (0..count)
+                .map(|id| {
+                    let ts = 7_000 + 100 * i64::try_from(next(&mut state) % 4).expect("a time");
+                    let part = (next(&mut state) % 2 == 0)
+                        .then(|| 600 * i64::try_from(next(&mut state) % 8).expect("a partition"));
+                    (i64::try_from(id).expect("an id"), ts, part)
+                })
+                .collect();
+            let newest_time = rows.iter().map(|row| row.1).max().expect("a row");
+            let expected = rows
+                .iter()
+                .filter(|row| row.1 == newest_time)
+                .filter_map(|row| row.2)
+                .min()
+                .map_or(PartitionMark::Unbounded, |part| {
+                    PartitionMark::At(i128::from(part) * 1_000_000_000)
+                });
+
+            let stored = event_memory(rows_in_seconds(&rows));
+            let task = event_task(&event_memory(rows_in_seconds(&[])), &stored);
+            let refresh = partitioned_append();
+            let newest = task
+                .newest_stored(&refresh, PartitionOfNewestRow::Read)
+                .await
+                .expect("the stored rows are read")
+                .expect("a stored time");
+
+            assert_eq!(
+                newest,
+                NewestStored {
+                    mark: i128::from(newest_time) * 1_000_000_000,
+                    partition: Some(expected),
+                },
+                "case {case}: rows {rows:?}"
+            );
+            assert_eq!(
+                task.partition_mark(&refresh, newest.mark)
+                    .await
+                    .expect("the lookup"),
+                expected,
+                "case {case}: the lookup, rows {rows:?}"
+            );
+            match expected {
+                PartitionMark::At(_) => bounded += 1,
+                PartitionMark::Unbounded => unbounded += 1,
+            }
+        }
+        assert!(
+            bounded >= 20 && unbounded >= 20,
+            "{bounded} cases with a bound and {unbounded} without"
         );
     }
 
