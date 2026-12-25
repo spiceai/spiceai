@@ -2120,7 +2120,12 @@ their own (decision D2). The sweeps run in the writer's process.
   records what it listed, and a replica's reload of a table holds unstamped
   from before it reads the catalog until it has published what it read, as
   does a writer's recovery of a commit whose in-memory publication was cut
-  short. The release is due once no holder is below c. Scans and
+  short. That recovery publishes what it read only if memory's protected
+  snapshots have not changed since it read them, and otherwise reads them
+  again. Otherwise a merge that committed and published in between would
+  have the snapshots it retired put back in memory, and scans would read
+  them after their files are deleted at T.
+  The release is due once no holder is below c. Scans and
   views listed at c or later never hold the release, so a steady query load
   does not defer it. A release with no commit, of a retired snapshot directory
   on local disk, keeps the pin order: it fixes a boundary, the next pin

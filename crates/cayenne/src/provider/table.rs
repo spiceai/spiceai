@@ -49738,46 +49738,68 @@ impl CayenneTableProvider {
         // reads them, so it holds every cache release that carries a commit,
         // unstamped, from before its first read until it has published.
         let _recovering = super::scan::ScanCapture::begin(&self.snapshot_scan_refs);
-        let fresh_strategy = Self::load_deletion_vectors_all(
-            &self.table_metadata.table_id,
-            snapshot_id,
-            Arc::clone(&self.catalog),
-            self.pk_deletion_strategy.strategy(),
-            self.table_metadata.vortex_config.cold_tier_enabled(),
-            self.dataset_storage.as_ref(),
-        )
-        .await
-        .map_err(|source| Error::Catalog { source })?;
-        let fresh_protected_snapshots = Self::load_protected_snapshots(
-            Arc::clone(&self.catalog),
-            &self.table_metadata.table_id,
-            &fresh_strategy,
-            self.table_metadata.primary_key.is_empty(),
-        )
-        .await
-        .map_err(|source| Error::Catalog { source })?;
-        #[cfg(test)]
-        {
-            let hook = self.test_recovery_before_publish_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
+        // A merge may commit and publish between the catalog read and the
+        // publish below. Storing the read then would bring back the snapshots
+        // the merge retired, whose files the sweep deletes, so the read is
+        // taken again whenever memory's protected snapshots changed after it.
+        let (
+            fresh_strategy,
+            fresh_protected_snapshots,
+            recovered_inline_tombstone_ids,
+            prepared,
+            _fence,
+        ) = loop {
+            let read_against = self.protected_snapshots.load_full();
+            let fresh_strategy = Self::load_deletion_vectors_all(
+                &self.table_metadata.table_id,
+                snapshot_id,
+                Arc::clone(&self.catalog),
+                self.pk_deletion_strategy.strategy(),
+                self.table_metadata.vortex_config.cold_tier_enabled(),
+                self.dataset_storage.as_ref(),
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+            let fresh_protected_snapshots = Self::load_protected_snapshots(
+                Arc::clone(&self.catalog),
+                &self.table_metadata.table_id,
+                &fresh_strategy,
+                self.table_metadata.primary_key.is_empty(),
+            )
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+            #[cfg(test)]
+            {
+                let hook = self.test_recovery_before_publish_hook.lock().take();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
             }
-        }
-        let recovered_inline_tombstone_ids = if fresh_strategy.is_position_based() {
-            Vec::new()
-        } else {
-            self.catalog
-                .get_unpublished_inlined_delete_ids(&self.table_metadata.table_id)
-                .await
-                .map_err(|source| Error::Catalog { source })?
-        };
-        let prepared = if replaces_current {
-            Some(self.prepare_append_snapshot_publish(snapshot_id)?)
-        } else {
-            None
-        };
+            let recovered_inline_tombstone_ids = if fresh_strategy.is_position_based() {
+                Vec::new()
+            } else {
+                self.catalog
+                    .get_unpublished_inlined_delete_ids(&self.table_metadata.table_id)
+                    .await
+                    .map_err(|source| Error::Catalog { source })?
+            };
+            let prepared = if replaces_current {
+                Some(self.prepare_append_snapshot_publish(snapshot_id)?)
+            } else {
+                None
+            };
 
-        let _fence = self.listing_fence.write().await;
+            let fence = self.listing_fence.write().await;
+            if Arc::ptr_eq(&read_against, &*self.protected_snapshots.load()) {
+                break (
+                    fresh_strategy,
+                    fresh_protected_snapshots,
+                    recovered_inline_tombstone_ids,
+                    prepared,
+                    fence,
+                );
+            }
+        };
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
         self.record_reloaded_tombstones(&fresh_strategy);
