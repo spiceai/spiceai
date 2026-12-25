@@ -1161,6 +1161,13 @@ impl CayenneCdcWrite {
             // cancelled caller would drop the prepared deletes the buffered
             // record names.
             let record_seq = table.sequence_high_water().await;
+            let held = table.hold_unpublished(
+                scope,
+                UnpublishedKind::Staged {
+                    staging: publish.prepared_append.staging_snapshot_id().to_string(),
+                    tombstone: prepared.inlined_delete_id.is_some(),
+                },
+            );
             // Buffered; the scope's owner commits it.
             if let Err(source) = commit_one_record(
                 catalog.as_ref(),
@@ -1183,13 +1190,7 @@ impl CayenneCdcWrite {
                 table.record_file_pk_keys(&publish.validated_file_keys, record_seq);
             }
             publish.held = Some((
-                table.hold_unpublished(
-                    scope,
-                    UnpublishedKind::Staged {
-                        staging: publish.prepared_append.staging_snapshot_id().to_string(),
-                        tombstone: prepared.inlined_delete_id.is_some(),
-                    },
-                ),
+                held,
                 table.hold_unpublished_key_deletes(UnpublishedKeyDeletes::superseded(
                     &prepared.deleted_pk_i64,
                     &prepared.deleted_row_keys,
@@ -1236,6 +1237,7 @@ impl CayenneCdcWrite {
         let table_name = table.table_name().to_string();
         tokio::spawn(async move {
             let _permit = permit;
+            let unpublished = table.hold_until_published();
             let commit_start = Instant::now();
             let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, &full_text_runs, &lookup_runs)
                 .await
@@ -1257,6 +1259,7 @@ impl CayenneCdcWrite {
                     Ok(()) => {}
                     Err(failure) => {
                         table.clear_cached_pk_keyset();
+                        drop(unpublished);
                         if !failure.keep_files {
                             // It did not commit: its deletion vectors go with
                             // `prepared`, its data files here.
@@ -1275,6 +1278,7 @@ impl CayenneCdcWrite {
             }
             record_cayenne_write_phase(table.table_name(), "publish_commit", commit_start);
             publish.run(prepared).await;
+            drop(unpublished);
             Ok(rows)
         })
         .await
@@ -2714,6 +2718,9 @@ type ReplicaCatalogView = crate::metastore::object_native::ReplicaCatalogView;
 struct ReplicaHeadRead {
     sent_at: Instant,
     boot_ns: Option<u64>,
+    /// The table served its own writes then, so it holds nothing another
+    /// instance has written since.
+    own_state: bool,
 }
 
 impl ReplicaHeadRead {
@@ -2721,6 +2728,7 @@ impl ReplicaHeadRead {
         Self {
             sent_at: Instant::now(),
             boot_ns: crate::boot_clock::now_ns(),
+            own_state: false,
         }
     }
 }
@@ -2735,6 +2743,10 @@ struct ReplicaIndexLoad {
 enum HeadConfirmation {
     Current,
     Loading(tokio::sync::watch::Receiver<bool>),
+    /// The table has to reload, and a commit of its own has not published or
+    /// ran beside the reload: take the lock from
+    /// [`CayenneTableProvider::write_lock_for_follow`] again, which waits for it.
+    Retry,
 }
 
 /// A completed, cached scan view plus its identity and ordering metadata. Held by
@@ -4123,6 +4135,9 @@ pub struct CayenneTableProvider {
     /// One-shot pause while holding the statistics publication mutex.
     #[cfg(test)]
     pub(crate) test_statistics_publish_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// One-shot pause between a statistics record's commit and its publish.
+    #[cfg(test)]
+    pub(crate) test_statistics_committed_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
     /// One-shot pause after footer serialization, before per-file publication.
     #[cfg(test)]
     pub(crate) test_file_statistics_publish_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
@@ -4752,6 +4767,9 @@ pub struct CayenneTableProvider {
     ///
     /// Shared across writer clones.
     held_publishes: Arc<tokio::sync::watch::Sender<UnpublishedScopes>>,
+    /// Commits outside a same-record scope that hold no `write_lock` from the
+    /// commit to its publish ([`Self::hold_until_published`]).
+    unpublished_commits: Arc<tokio::sync::watch::Sender<UnpublishedCommits>>,
     /// The order inline writes publish in: the order they were made. Readers
     /// see a write's new rows once `published_inlined_seq` passes them, and
     /// the entries it replaced until its own publish, so a write publishing
@@ -18266,6 +18284,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_statistics_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_statistics_committed_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_file_statistics_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_cold_manifest_fetch_hook: Arc::new(ParkingMutex::new(None)),
@@ -18511,6 +18531,9 @@ impl CayenneTableProvider {
             inlined_tombstones_awaiting_publish: Arc::new(ParkingMutex::new(HashSet::new())),
             inlined_entries_awaiting_publish: Arc::new(ParkingMutex::new(HashMap::new())),
             held_publishes: Arc::new(tokio::sync::watch::Sender::new(UnpublishedScopes::default())),
+            unpublished_commits: Arc::new(tokio::sync::watch::Sender::new(
+                UnpublishedCommits::default(),
+            )),
             publish_order: Arc::new(PublishOrder::default()),
             unpublished_key_deletes: Arc::new(ParkingMutex::new(Vec::new())),
             pending_durable_tombstone_flips: Arc::new(ParkingMutex::new(Vec::new())),
@@ -21466,6 +21489,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_statistics_publish_hook: Arc::clone(&self.test_statistics_publish_hook),
             #[cfg(test)]
+            test_statistics_committed_hook: Arc::clone(&self.test_statistics_committed_hook),
+            #[cfg(test)]
             test_file_statistics_publish_hook: Arc::clone(&self.test_file_statistics_publish_hook),
             #[cfg(test)]
             test_cold_manifest_fetch_hook: Arc::clone(&self.test_cold_manifest_fetch_hook),
@@ -21633,6 +21658,7 @@ impl CayenneTableProvider {
             ),
             inlined_entries_awaiting_publish: Arc::clone(&self.inlined_entries_awaiting_publish),
             held_publishes: Arc::clone(&self.held_publishes),
+            unpublished_commits: Arc::clone(&self.unpublished_commits),
             publish_order: Arc::clone(&self.publish_order),
             unpublished_key_deletes: Arc::clone(&self.unpublished_key_deletes),
             pending_durable_tombstone_flips: Arc::clone(&self.pending_durable_tombstone_flips),
@@ -32943,6 +32969,7 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|row| row.delete_file_id.clone())
                 .collect();
+            let unpublished = self.hold_until_published();
             let committed = if !retired_ids.is_empty() || !subset_deletes.relinked.is_empty() {
                 self.catalog
                     .commit_compaction_fenced(
@@ -32973,6 +33000,7 @@ impl CayenneTableProvider {
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
                 outcome.disarm();
+                drop(unpublished);
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
@@ -32998,6 +33026,9 @@ impl CayenneTableProvider {
                 }
                 return Err(Error::Catalog { source: e });
             }
+
+            #[cfg(test)]
+            self.run_test_pre_publish_hook().await;
 
             // A pass that built merged states dropped no row, so when it wrote one
             // file it wrote exactly the picked files' rows into it, and their merged
@@ -33030,6 +33061,7 @@ impl CayenneTableProvider {
                     (!flat).then_some((source_snapshot_id, new_snapshot_id.as_str())),
                 );
             }
+            drop(unpublished);
             // As for a subset merge of protected snapshots: key tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
@@ -39726,6 +39758,7 @@ impl CayenneTableProvider {
             }
             let cold_cap = self.cold_tombstone_prune_cap().await;
             let outcome = CommitOutcomeGuard::arm(self);
+            let unpublished = self.hold_until_published();
             if let Err(e) = self
                 .commit_snapshot_rewrite(
                     &snapshot_id_before,
@@ -39739,6 +39772,7 @@ impl CayenneTableProvider {
                 && !self.compaction_commit_landed(&new_snapshot_id, &e).await?
             {
                 outcome.disarm();
+                drop(unpublished);
                 drop(listing_guard);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
@@ -39912,6 +39946,7 @@ impl CayenneTableProvider {
             let covered_files = manifest_listed
                 .as_ref()
                 .map_or_default(|files| files.iter().map(|(key, _)| key.clone()).collect());
+            drop(unpublished);
             let statistics = self.begin_rewrite_statistics(input_epoch).await;
             // The survivors' files are read with the fence released, so scans
             // are not held behind the read.
@@ -42957,6 +42992,7 @@ impl CayenneTableProvider {
         let full_text_runs = self
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
+        let unpublished = self.hold_until_published();
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -42976,6 +43012,7 @@ impl CayenneTableProvider {
         {
             Ok(swapped) => swapped,
             Err(e) => {
+                drop(unpublished);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
                 return Err(Error::Catalog { source: e });
@@ -42991,6 +43028,7 @@ impl CayenneTableProvider {
                 table = self.table_metadata.table_name.as_str(),
                 "Protected-snapshot subset swap aborted (inputs no longer active); discarding output"
             );
+            drop(unpublished);
             self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                 .await;
             maintenance_metrics::track_compaction(
@@ -43051,6 +43089,7 @@ impl CayenneTableProvider {
                 Arc::new(new_map)
             });
         }
+        drop(unpublished);
         // Published, from a plan that held nothing back beside no claim or
         // reservation. A merge merges one size tier, so another tier the delete
         // held back may still qualify: while the merge note is set and enough runs
@@ -43989,6 +44028,7 @@ impl CayenneTableProvider {
         let full_text_runs = self
             .stage_compaction_full_text_runs(&new_snapshot_id)
             .await?;
+        let unpublished = self.hold_until_published();
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -44008,6 +44048,7 @@ impl CayenneTableProvider {
         {
             Ok(swapped) => swapped,
             Err(e) => {
+                drop(unpublished);
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
                 return Err(Error::Catalog { source: e });
@@ -44019,6 +44060,7 @@ impl CayenneTableProvider {
                 table = self.table_metadata.table_name.as_str(),
                 "Seq-prefix bake swap aborted (inputs no longer active); discarding output"
             );
+            drop(unpublished);
             self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                 .await;
             maintenance_metrics::track_compaction(
@@ -44116,6 +44158,7 @@ impl CayenneTableProvider {
                 Arc::new(new_map)
             });
         }
+        drop(unpublished);
         if clean_prefix_holds {
             // Capped at the delete fence: every tombstone at or below it was applied,
             // by this merge or by an earlier prune, so it hides no row of the merged
@@ -47863,12 +47906,12 @@ impl CayenneTableProvider {
         // On a copy the follower switches versions, not this table's read, so an
         // earlier confirmation does not cover the version published since. The
         // comparison below sends no request there.
+        let served_read = *self.replica_served_read.lock();
         if !reload_incomplete
             && !self.follows_late_arrival()
-            && self
-                .replica_served_read
-                .lock()
-                .is_some_and(fresh_for_caller)
+            && served_read.is_some_and(|read| {
+                fresh_for_caller(read) && !(read.own_state && self.may_have_been_taken_over())
+            })
         {
             return Ok(HeadConfirmation::Current);
         }
@@ -47893,8 +47936,12 @@ impl CayenneTableProvider {
             .and_then(|_| self.replica_index_load.lock().take());
         if let Some(load) = ready_for_caller {
             let runs = load.runs.lock().take();
-            self.adopt_followed(Some(&load.target), load.target.followed, runs)
-                .await?;
+            if !self
+                .adopt_followed(Some(&load.target), load.target.followed, runs)
+                .await?
+            {
+                return Ok(HeadConfirmation::Retry);
+            }
             self.note_replica_current(load.read);
             return Ok(HeadConfirmation::Current);
         }
@@ -47935,6 +47982,18 @@ impl CayenneTableProvider {
         } else {
             self.follow_head_within_deadline(previous).await?
         };
+        if !self.may_have_been_taken_over() {
+            // Its caches, not the state this table opened from, are current.
+            self.replica_catalog_view.store(None);
+            self.note_replica_current(ReplicaHeadRead {
+                own_state: true,
+                ..read
+            });
+            return Ok(HeadConfirmation::Current);
+        }
+        if self.has_unpublished_commits() {
+            return Ok(HeadConfirmation::Retry);
+        }
         let revision = followed.revision;
         if loaded == revision && !reload_incomplete {
             self.note_replica_current(read);
@@ -47953,8 +48012,12 @@ impl CayenneTableProvider {
         let pending = self.replica_index_load.lock().take();
         if let Some(load) = pending {
             let runs = load.runs.lock().take();
-            self.adopt_followed(Some(&load.target), load.target.followed, runs)
-                .await?;
+            if !self
+                .adopt_followed(Some(&load.target), load.target.followed, runs)
+                .await?
+            {
+                return Ok(HeadConfirmation::Retry);
+            }
             if load.target.followed.revision == revision {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);
@@ -47991,9 +48054,25 @@ impl CayenneTableProvider {
                 return Ok(HeadConfirmation::Loading(completion));
             }
         }
-        self.adopt_followed(view.as_ref(), followed, None).await?;
+        if !self.adopt_followed(view.as_ref(), followed, None).await? {
+            return Ok(HeadConfirmation::Retry);
+        }
         self.note_replica_current(read);
         Ok(HeadConfirmation::Current)
+    }
+
+    /// Whether another instance, or the table a reload replaced this one with,
+    /// may have written the dataset since this table opened. Until then, also
+    /// while the renewal of this instance's lease is late, every commit the
+    /// head names is this table's own, and the table publishes each itself. A
+    /// reload would race with those publishes: some hold no lock a reload could
+    /// take, and it would put the state from before their commit back.
+    ///
+    /// Current as of the last head read: that read closes the gate for good when
+    /// it finds another writer.
+    fn may_have_been_taken_over(&self) -> bool {
+        self.table_writes.after_suspension() == crate::catalog::AfterSuspension::Ended
+            || self.write_admission.is_replaced()
     }
 
     fn replica_lag_baseline(&self, loaded: u64) -> u64 {
@@ -48059,12 +48138,19 @@ impl CayenneTableProvider {
         completion
     }
 
+    /// Reload the table from the followed state. `false` when a commit of this
+    /// table ran beside the reload, which may then hold it in part: the reload
+    /// stays incomplete, and the caller starts it over.
     async fn adopt_followed(
         &self,
         view: Option<&ReplicaCatalogView>,
         followed: crate::catalog::FollowedCommits,
         runs: Option<super::lookup_index::PreparedFollowedRuns>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let commits_begun = self.unpublished_commits.borrow().begun;
+        if self.has_unpublished_commits() {
+            return Ok(false);
+        }
         let _structural_guard = self.structural_version.begin_mutation();
         // Cancellation or I/O failure can interrupt the reload after a
         // cache swap. Until a reload completes, don't capture a mixed view.
@@ -48094,6 +48180,9 @@ impl CayenneTableProvider {
                     "Could not publish the followed secondary index; uncovered files can be scanned");
             }
         }
+        if self.unpublished_commits.borrow().begun != commits_begun {
+            return Ok(false);
+        }
         if let Some(view) = view {
             self.replica_catalog_view
                 .store(Some(Arc::new(view.clone())));
@@ -48112,7 +48201,7 @@ impl CayenneTableProvider {
         self.loaded_revision.store(revision, Ordering::Release);
         self.replica_catalog_reload_incomplete
             .store(false, Ordering::Release);
-        Ok(())
+        Ok(true)
     }
 
     async fn read_late_arrival_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
@@ -48127,19 +48216,22 @@ impl CayenneTableProvider {
         Some(publication.read_owned().await)
     }
 
-    /// `write_lock`, for a follow of the dataset head, once no inline write to
-    /// this table is buffered or committed and not yet published. Such a write
-    /// no longer holds the lock. The follow sets the inline watermark and the
-    /// row counters from the catalog, so a write published after or during it
-    /// could lie below that watermark, count twice or not count: its rows
-    /// would stay hidden.
+    /// `write_lock`, for a follow of the dataset head. Once another instance may
+    /// write the dataset ([`Self::may_have_been_taken_over`]), the follow can
+    /// reload the table, and the lock is held only when nothing this table has
+    /// buffered or committed is still to publish. A write no longer holds the
+    /// lock then, and maintenance never does. The reload takes the whole state
+    /// from the catalog, so a publish during or after it would apply to a state
+    /// that already has it, or a later one: rows would stay hidden or count
+    /// twice, and a merge's output would be served beside what the other
+    /// instance has merged it into.
     ///
     /// A scope that has not sealed takes the lock again before its record
     /// commits, so the lock is given up while one holds a write.
     ///
     /// # Errors
     ///
-    /// *Location unreachable* when a write has not published after waits of
+    /// *Location unreachable* when a commit has not published after waits of
     /// [`crate::metastore_layout::HEAD_CONFIRM_DEADLINE`] in all, not counting
     /// the time in the queue for the lock. A query that arrived at
     /// `requested_at`, before another gave up under the lock, fails with it, so
@@ -48147,23 +48239,11 @@ impl CayenneTableProvider {
     /// in turn. Failing serves no rows, so sharing a failure can never serve a
     /// stale view.
     ///
-    /// An internal error when the current task's own scope holds such a write.
+    /// An internal error when the current task's own scope holds such a change.
     async fn write_lock_for_follow(
         &self,
         requested_at: Option<Instant>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        {
-            let scopes = self.held_publishes.borrow();
-            let scope = crate::catalog::same_record_scope_id();
-            if scopes.publishes > scopes.publishes_of_others(scope) {
-                return Err(Error::Internal {
-                    table: self.table_metadata.table_name.clone(),
-                    message: "An earlier write to the table has not committed, so the table \
-                              could not read the dataset's latest state; retry the query"
-                        .to_string(),
-                });
-            }
-        }
         let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
         let mut left = deadline;
         loop {
@@ -48176,17 +48256,28 @@ impl CayenneTableProvider {
                     source: error.clone(),
                 });
             }
+            if !self.may_have_been_taken_over() {
+                return Ok(guard);
+            }
+            if self.scope_has_unpublished_changes() {
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "An earlier write to the table has not committed, so the table \
+                              could not read the dataset's latest state; retry the query"
+                        .to_string(),
+                });
+            }
             let since = tokio::time::Instant::now();
-            let published = tokio::time::timeout(left, self.sealed_inline_writes_published()).await;
+            let published = tokio::time::timeout(left, self.commits_published()).await;
             if published == Ok(true) {
                 return Ok(guard);
             }
             left = left.saturating_sub(since.elapsed());
-            // `Ok(false)`: a scope that has not sealed holds a write.
+            // `Ok(false)`: a scope that has not sealed holds a change.
             if published.is_ok() && !left.is_zero() {
                 drop(guard);
                 let since = tokio::time::Instant::now();
-                self.wait_for_unsealed_inline_writes(left).await;
+                self.wait_for_unsealed_scopes(left).await;
                 left = left.saturating_sub(since.elapsed());
                 continue;
             }
@@ -48223,10 +48314,12 @@ impl CayenneTableProvider {
                 let _late_arrival_view = self.read_late_arrival_publication().await;
                 self.confirm_head(requested_at).await?
             };
-            if strict && let HeadConfirmation::Loading(completion) = confirmed {
-                Self::wait_replica_index(completion).await;
-            } else {
-                break;
+            match confirmed {
+                HeadConfirmation::Loading(completion) if strict => {
+                    Self::wait_replica_index(completion).await;
+                }
+                HeadConfirmation::Retry => {}
+                HeadConfirmation::Current | HeadConfirmation::Loading(_) => break,
             }
         }
         Ok(self.loaded_revision.load(Ordering::Acquire))
@@ -49115,7 +49208,7 @@ impl CayenneTableProvider {
                 && self.table_statistics.read().count_exact,
             ..existing
         };
-        if let Err(error) = self.catalog.upsert_table_statistics(&record).await {
+        if let Err(error) = self.commit_table_statistics(record).await {
             tracing::debug!(
                 table = %self.table_metadata.table_name,
                 %error,
@@ -49123,7 +49216,6 @@ impl CayenneTableProvider {
             );
             return false;
         }
-        self.table_stats_recorded(record);
         true
     }
 
@@ -49589,7 +49681,7 @@ impl CayenneTableProvider {
             sketched_files: Vec::new(),
             ..baseline
         };
-        if let Err(e) = self.catalog.upsert_table_statistics(&stats).await {
+        if let Err(e) = self.commit_table_statistics(stats).await {
             tracing::warn!(
                 "Failed to persist the amended maintained row count for {}: {e}",
                 self.table_metadata.table_name
@@ -49600,9 +49692,6 @@ impl CayenneTableProvider {
 
         // The durable bit now matches what is served, so nothing is owed.
         self.row_count_taint_pending.store(false, Ordering::Release);
-        // `num_rows` feeds the derived `Statistics`, so both cached views are
-        // rebuilt rather than only flipping `count_exact`.
-        self.store_cached_table_statistics(stats);
     }
 
     /// Record that the durable exactness bit over-claims and could not be corrected:
@@ -49791,12 +49880,11 @@ impl CayenneTableProvider {
                 hook().await;
             }
         }
-        if let Err(e) = self.catalog.upsert_table_statistics(&stats).await {
+        if let Err(e) = self.commit_table_statistics(stats).await {
             return self.abandon_table_stats_update(&format!(
                 "the statistics record could not be written: {e}"
             ));
         }
-        self.table_stats_recorded(stats);
         self.counted_unsketched_files
             .lock()
             .extend(accumulator.counted_unsketched_files());
@@ -50138,14 +50226,27 @@ impl CayenneTableProvider {
         };
         stats.ndv_sketches = carried.sketches.serialize();
         stats.sketched_files = carried.files;
-        if let Err(e) = self.catalog.upsert_table_statistics(&stats).await {
+        if let Err(e) = self.commit_table_statistics(stats).await {
             tracing::debug!(
                 "Could not publish the NDV sketches carried for {}: {e}",
                 self.table_metadata.table_name
             );
-            return;
+        }
+    }
+
+    /// Commit a statistics record to the metastore and publish it.
+    async fn commit_table_statistics(&self, stats: TableStatistics) -> CatalogResult<()> {
+        let _unpublished = self.hold_until_published();
+        self.catalog.upsert_table_statistics(&stats).await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_statistics_committed_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
         }
         self.table_stats_recorded(stats);
+        Ok(())
     }
 
     /// Publish a statistics record that has been committed to the metastore.
@@ -50261,6 +50362,46 @@ impl CayenneTableProvider {
             .await;
     }
 
+    /// Without the write lock, wait for at most `limit` until every scope with
+    /// a change that has not published has sealed.
+    async fn wait_for_unsealed_scopes(&self, limit: Duration) {
+        let mut scopes = self.held_publishes.subscribe();
+        let _ = tokio::time::timeout(limit, scopes.wait_for(UnpublishedScopes::all_sealed)).await;
+    }
+
+    /// Under the write lock, wait until everything this table has buffered or
+    /// committed has published. `false` at once when a scope that has not
+    /// sealed holds a change: it may need the write lock before its commit.
+    async fn commits_published(&self) -> bool {
+        let mut scopes = self.held_publishes.subscribe();
+        let none_held = scopes
+            .wait_for(|scopes| scopes.by_scope.is_empty() || !scopes.all_sealed())
+            .await
+            .is_ok_and(|scopes| scopes.by_scope.is_empty());
+        let mut commits = self.unpublished_commits.subscribe();
+        none_held
+            && commits
+                .wait_for(|commits| commits.running == 0)
+                .await
+                .is_ok()
+    }
+
+    /// Whether anything this table has buffered or committed has not published.
+    fn has_unpublished_commits(&self) -> bool {
+        self.any_scope_has_unpublished_changes() || self.unpublished_commits.borrow().running > 0
+    }
+
+    /// Hold from before a commit that runs without `write_lock` until its
+    /// publish, so that a reload of the table, which reads that commit, does
+    /// not come between the two. The holder must not wait for `write_lock`.
+    pub(crate) fn hold_until_published(&self) -> UnpublishedCommit {
+        self.unpublished_commits.send_modify(|commits| {
+            commits.running += 1;
+            commits.begun += 1;
+        });
+        UnpublishedCommit(Arc::clone(&self.unpublished_commits))
+    }
+
     /// Whether the inline cache could take a pure append's entry at its
     /// publish ([`Self::inline_cache_extension_point`]): the table has no
     /// primary key, and a scan or a flush has filled the cache for the
@@ -50366,6 +50507,8 @@ impl CayenneTableProvider {
     pub(crate) fn hold_unpublished(&self, scope: u64, kind: UnpublishedKind) -> HeldPublish {
         self.held_publishes
             .send_modify(|scopes| scopes.add(scope, &kind));
+        self.unpublished_commits
+            .send_modify(|commits| commits.begun += 1);
         HeldPublish {
             scopes: Arc::clone(&self.held_publishes),
             scope,
@@ -53480,7 +53623,21 @@ impl CayenneTableProvider {
         &self,
         reuse: ScanViewReuse,
     ) -> datafusion_common::Result<Arc<ScanView>> {
-        self.scan_view_confirming_head(reuse, false, false).await
+        self.scan_view_confirming_head(reuse, false, false)
+            .await?
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Table {} may be written by another Spice instance now and has not reloaded its state",
+                    self.table_metadata.table_name
+                ))
+            })
+    }
+
+    /// Whether a reload of the table began and did not complete: until one does,
+    /// the table's caches can hold the followed state in part.
+    fn reload_incomplete(&self) -> bool {
+        self.replica_catalog_reload_incomplete
+            .load(Ordering::Acquire)
     }
 
     /// The view a query on `state` reads, given what [`Self::prepare_scan`]
@@ -53492,7 +53649,7 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         reuse: ScanViewReuse,
-        confirm_head: bool,
+        mut confirm_head: bool,
     ) -> datafusion_common::Result<Arc<ScanView>> {
         let part_of_the_batch = PART_OF_A_BATCH
             .try_with(|cache| Arc::ptr_eq(cache, &self.scan_view_cache))
@@ -53509,8 +53666,15 @@ impl CayenneTableProvider {
                 .config()
                 .get_extension::<CapturePartOfABatch>()
                 .is_none();
-        self.scan_view_confirming_head(reuse, confirm_head, whole_batches)
-            .await
+        loop {
+            let view = self
+                .scan_view_confirming_head(reuse, confirm_head, whole_batches)
+                .await?;
+            if let Some(view) = view {
+                return Ok(view);
+            }
+            confirm_head = true;
+        }
     }
 
     /// Wait until no change batch is partly visible, and keep the next one from
@@ -53697,7 +53861,9 @@ impl CayenneTableProvider {
     /// finds the location unreachable fails the queries that arrived before
     /// it gave up. Only the query path and the
     /// replica's background refresh confirm: maintenance does not run on a
-    /// replica, and may hold `write_lock`, which a reload takes.
+    /// replica, and may hold `write_lock`, which a reload takes. `None` when a
+    /// reload did not complete and `confirm_head` is not set, so this scan
+    /// cannot complete it.
     ///
     /// With `whole_batches`, the view holds no change batch in part (see
     /// [`BatchVisibility`]).
@@ -53706,7 +53872,7 @@ impl CayenneTableProvider {
         reuse: ScanViewReuse,
         confirm_head: bool,
         whole_batches: bool,
-    ) -> datafusion_common::Result<Arc<ScanView>> {
+    ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         let requested_at = Instant::now();
         // A write that holds this table's `write_lock` and reads the table (an
         // UPDATE rereads its rows under the lock) may not write it now: refuse
@@ -53724,11 +53890,13 @@ impl CayenneTableProvider {
         // current scan-input version: a table that wrote the dataset until its
         // gate lapsed holds views from before its own acknowledged commits.
         if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
-            return Ok(view);
+            return Ok(Some(view));
         }
         // While a batch is partly visible, a view that was fresh enough when
-        // the table was last whole still is, unless another write moved it.
+        // the table was last whole still is, unless another write moved it or
+        // another instance may have written the dataset.
         if whole_batches
+            && !confirm_head
             && let Some(partly_visible) = self.scan_view_cache.batches.partly_visible()
             && partly_visible.write_turnover == self.write_admission.turnover()
             && let Some(view) = self.try_reuse_scan_view(
@@ -53737,7 +53905,7 @@ impl CayenneTableProvider {
                 requested_at.min(partly_visible.whole_at),
             )
         {
-            return Ok(view);
+            return Ok(Some(view));
         }
 
         #[cfg(test)]
@@ -53759,17 +53927,20 @@ impl CayenneTableProvider {
                 .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts, from)
                 .await?
             {
-                return Ok(view);
+                return Ok(Some(view));
+            }
+            if !confirm_head && self.reload_incomplete() {
+                return Ok(None);
             }
             retry = true;
             self.structural_version.wait_until_stable().await;
         }
     }
 
-    /// Returns `None` to retry after a replica index load, a structural
-    /// mutation, or a capture that holds part of a change batch it must not. A
-    /// writer may need build admission, so the caller waits for structural
-    /// stability outside this scope.
+    /// Returns `None` to retry after a replica index load, a reload of the table
+    /// that did not complete, a structural mutation, or a capture that holds
+    /// part of a change batch it must not. A writer may need build admission, so
+    /// the caller waits for structural stability outside this scope.
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
@@ -53798,6 +53969,9 @@ impl CayenneTableProvider {
         let build_permit = Arc::clone(&self.scan_view_cache.build_lock)
             .lock_owned()
             .await;
+        if !confirm_head && self.reload_incomplete() {
+            return Ok(None);
+        }
         let whole_table = matches!(from, CaptureFrom::WholeTable);
         let (mut between_batches, before) = match from {
             CaptureFrom::Table | CaptureFrom::WholeTable => (None, None),
@@ -53805,7 +53979,10 @@ impl CayenneTableProvider {
             CaptureFrom::BeforeBatch(before) => (None, Some(before)),
         };
         let fresh_at = match &before {
-            Some(before) if before.write_turnover == self.write_admission.turnover() => {
+            // It cannot vouch for another instance's commits since.
+            Some(before)
+                if !confirm_head && before.write_turnover == self.write_admission.turnover() =>
+            {
                 requested_at.min(before.captured_at)
             }
             _ => requested_at,
@@ -53837,12 +54014,16 @@ impl CayenneTableProvider {
             let confirmed =
                 confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
-            if strict && let HeadConfirmation::Loading(completion) = confirmed {
-                drop(late_arrival_view.take());
-                drop(between_batches.take());
-                drop(build_permit);
-                Self::wait_replica_index(completion).await;
-                return Ok(None);
+            match confirmed {
+                HeadConfirmation::Loading(completion) if strict => {
+                    drop(late_arrival_view.take());
+                    drop(between_batches.take());
+                    drop(build_permit);
+                    Self::wait_replica_index(completion).await;
+                    return Ok(None);
+                }
+                HeadConfirmation::Retry => return Ok(None),
+                HeadConfirmation::Current | HeadConfirmation::Loading(_) => {}
             }
             // A scan served during a load keeps the prior version's
             // confirmation for both view reuse and file retention.
@@ -53903,7 +54084,14 @@ impl CayenneTableProvider {
                     })
                     .await
             };
-            let (structural_version, raw) = match capture.await {
+            let captured = capture.await;
+            // Another instance took the dataset over since the head was
+            // confirmed: the capture can hold this table's own state in part
+            // and that instance's commits in part.
+            if confirmed_at.is_some_and(|read| read.own_state) && self.may_have_been_taken_over() {
+                return Ok(None);
+            }
+            let (structural_version, raw) = match captured {
                 Some((v0, Ok(raw))) => (v0, raw),
                 Some((_v0, Err(error))) => return Err(error),
                 None => {
@@ -67092,6 +67280,25 @@ impl HeldPublish {
 impl Drop for HeldPublish {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// The commits [`CayenneTableProvider::hold_until_published`] counts.
+#[derive(Default)]
+struct UnpublishedCommits {
+    running: usize,
+    /// Every one so far, and every change a same-record scope has buffered, so
+    /// a reload can tell that one ran beside it.
+    begun: u64,
+}
+
+/// One commit counted in `unpublished_commits` until it publishes or fails.
+#[must_use = "a reload waits for the publish only while this is held"]
+pub(crate) struct UnpublishedCommit(Arc<tokio::sync::watch::Sender<UnpublishedCommits>>);
+
+impl Drop for UnpublishedCommit {
+    fn drop(&mut self) {
+        self.0.send_modify(|commits| commits.running -= 1);
     }
 }
 
@@ -117956,6 +118163,7 @@ mod tests {
     mod layered_upsert_state;
     mod ndv_publish;
     mod object_native_append_during_compaction;
+    mod object_native_follow_during_maintenance;
     mod object_native_index_run_reload;
     mod object_native_listing_statistics;
     mod object_native_publish_after_follow;

@@ -851,7 +851,7 @@ impl DataWriteGate {
     /// state: still suspended, resumed by a renewal, or ended because the
     /// instance stopped writing after the table opened (another instance took
     /// the dataset over, or this one lost its lease), whether or not it writes
-    /// again since, at a new generation.
+    /// again since, at a new generation, and is late to renew then.
     #[must_use]
     pub fn after_suspension(&self) -> AfterSuspension {
         use std::sync::atomic::Ordering;
@@ -860,9 +860,6 @@ impl DataWriteGate {
         // read after it: `set` raises it before it publishes the phase, and
         // it only grows, so a superseded table never writes again.
         let phase = self.state.phase.load(Ordering::Acquire);
-        if phase == GATE_SUSPENDED {
-            return AfterSuspension::Suspended;
-        }
         #[cfg(test)]
         gate_tests::run_read_hook();
         let superseded = self
@@ -873,9 +870,11 @@ impl DataWriteGate {
         }
         // Open, but past the deadline a renewal would have moved: the gate
         // refuses writes as a suspension does, and is about to suspend.
-        if crate::boot_clock::now_ns()
-            .is_none_or(|now| now >= self.state.valid_until_ns.load(Ordering::Acquire))
-        {
+        let past_deadline = || {
+            crate::boot_clock::now_ns()
+                .is_none_or(|now| now >= self.state.valid_until_ns.load(Ordering::Acquire))
+        };
+        if phase == GATE_SUSPENDED || past_deadline() {
             return AfterSuspension::Suspended;
         }
         AfterSuspension::Resumed

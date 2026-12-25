@@ -618,7 +618,10 @@ same way; see
   statement's reads always do, so a write never reads a view older than a
   commit acknowledged before it started. A replica reuses a view only at its
   own current state, so an instance whose writer lease lapsed still serves its
-  own acknowledged writes. A confirmation is a conditional GET
+  own acknowledged writes. Until a head read finds another writer, it reloads
+  nothing from the catalog: every commit is its own, and a reload would race
+  with the publishes of those commits. The reload that follows such a read
+  waits until they have published. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
   writer never polls its own datasets. On a replicated copy, only the
