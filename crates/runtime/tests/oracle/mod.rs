@@ -194,6 +194,20 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
         client.execute(statement, &[])?;
     }
 
+    // Values with a time zone region name, which Oracle stores as the region and not as an offset.
+    for statement in [
+        "BEGIN EXECUTE IMMEDIATE 'DROP TABLE REGION_TIMES'; EXCEPTION WHEN OTHERS THEN \
+         IF SQLCODE != -942 THEN RAISE; END IF; END;",
+        "CREATE TABLE REGION_TIMES (ID NUMBER(18) PRIMARY KEY, AT TIMESTAMP(6) WITH TIME ZONE, AT_SECONDS TIMESTAMP(0) WITH TIME ZONE)",
+        "INSERT INTO REGION_TIMES VALUES (1, TIMESTAMP '2026-03-26 21:17:00.123456 UTC', TIMESTAMP '2026-03-26 21:17:00 UTC')",
+        "INSERT INTO REGION_TIMES VALUES (2, TIMESTAMP '2024-06-27 10:00:00 America/Chicago', TIMESTAMP '2024-06-27 10:00:00 America/Chicago')",
+        "INSERT INTO REGION_TIMES VALUES (3, TIMESTAMP '2024-01-27 10:00:00 America/Chicago', TIMESTAMP '2024-01-27 10:00:00 America/Chicago')",
+        "INSERT INTO REGION_TIMES VALUES (4, TIMESTAMP '2024-06-27 10:00:00 +05:30', TIMESTAMP '2024-06-27 10:00:00 +05:30')",
+        "INSERT INTO REGION_TIMES VALUES (5, NULL, NULL)",
+    ] {
+        client.execute(statement, &[])?;
+    }
+
     // Commit
     client.execute("COMMIT", &[])?;
 
@@ -240,6 +254,7 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
                 .with_dataset(make_oracle_dataset("\"test_table\"", "lower_case_table", port))
                 .with_dataset(make_oracle_dataset("\"CASE_COLUMNS\"", "case_columns", port))
                 .with_dataset(make_oracle_dataset("\"NUMBERS\"", "numbers", port))
+                .with_dataset(make_oracle_dataset("\"REGION_TIMES\"", "region_times", port))
                 .build();
 
             configure_test_datafusion();
@@ -327,6 +342,7 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
 
             let mut failures = name_case_failures(&rt).await;
             failures.extend(number_failures(&rt).await);
+            failures.extend(region_time_failures(&rt).await);
 
             running_container.cleanup().await;
 
@@ -406,6 +422,46 @@ async fn name_case_failures(rt: &Runtime) -> Vec<String> {
     failures
 }
 
+/// Reads `TIMESTAMP WITH TIME ZONE` values stored with a region name, and returns every query whose
+/// rows are not the inserted instants in UTC. Chicago is at UTC-5 in June and at UTC-6 in January.
+async fn region_time_failures(rt: &Runtime) -> Vec<String> {
+    failures_of(
+        rt,
+        &[
+            (
+                r#"select "ID" as id, "AT"::VARCHAR as t from region_times order by "ID""#,
+                &[
+                    "1 2026-03-26T21:17:00.123456Z",
+                    "2 2024-06-27T15:00:00Z",
+                    "3 2024-01-27T16:00:00Z",
+                    "4 2024-06-27T04:30:00Z",
+                    "5 NULL",
+                ],
+            ),
+            (
+                r#"select "ID" as id, "AT_SECONDS"::VARCHAR as t from region_times order by "ID""#,
+                &[
+                    "1 2026-03-26T21:17:00Z",
+                    "2 2024-06-27T15:00:00Z",
+                    "3 2024-01-27T16:00:00Z",
+                    "4 2024-06-27T04:30:00Z",
+                    "5 NULL",
+                ],
+            ),
+            // Oracle sorts these rows itself.
+            (
+                r#"select "ID" as id, "AT"::VARCHAR as t from region_times order by "AT" desc nulls last limit 3"#,
+                &[
+                    "1 2026-03-26T21:17:00.123456Z",
+                    "2 2024-06-27T15:00:00Z",
+                    "4 2024-06-27T04:30:00Z",
+                ],
+            ),
+        ],
+    )
+    .await
+}
+
 /// Reads `NUMBER` columns, and returns every query whose rows are not the values `init_oracle_db`
 /// inserted. 2/3 has more digits than the scale of 20, and rounds as Oracle's own `CAST` does.
 async fn number_failures(rt: &Runtime) -> Vec<String> {
@@ -444,10 +500,15 @@ async fn number_failures(rt: &Runtime) -> Vec<String> {
         ),
     ];
 
+    failures_of(rt, &cases).await
+}
+
+/// Runs queries with two columns, and returns every one that failed or gave other rows.
+async fn failures_of(rt: &Runtime, cases: &[(&str, &[&str])]) -> Vec<String> {
     let mut failures = Vec::new();
     for (query, expected) in cases {
         match id_and_value(rt, query).await {
-            Ok(actual) if actual == expected => {}
+            Ok(actual) if actual == *expected => {}
             Ok(actual) => {
                 failures.push(format!(
                     "{query}\nexpected {expected:?}\ngot      {actual:?}"
