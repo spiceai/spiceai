@@ -1,6 +1,6 @@
 # Regression test for #16069.
 name: cdc-embedding-refused
-duration: 60s
+duration: 39s
 tags: [long]
 description: >
   A refresh_mode: changes dataset with an embedding column does not lose a
