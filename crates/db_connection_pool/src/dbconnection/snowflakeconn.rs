@@ -847,10 +847,10 @@ mod tests {
     }
 
     /// A connection whose one query is answered with `result` (merged into the fields every
-    /// answer carries), and whose result chunks are served from `chunks`.
+    /// answer carries), and whose result chunks are `chunks`: URL path, row count and body.
     fn connection_answering(
         result: &serde_json::Value,
-        chunks: Vec<(&'static str, Vec<u8>)>,
+        chunks: Vec<(&'static str, i32, Vec<u8>)>,
     ) -> SnowflakeConnection {
         let login = serde_json::json!({
             "code": null,
@@ -874,9 +874,9 @@ mod tests {
             "version": 1,
             "chunks": chunks
                 .iter()
-                .map(|(path, body)| serde_json::json!({
+                .map(|(path, rows, body)| serde_json::json!({
                     "url": format!("https://chunks.example.com{path}"),
-                    "rowCount": 1,
+                    "rowCount": rows,
                     "uncompressedSize": body.len()
                 }))
                 .collect::<Vec<_>>()
@@ -891,7 +891,10 @@ mod tests {
             "data": data
         });
 
-        let mut responses: HashMap<_, _> = chunks.into_iter().collect();
+        let mut responses: HashMap<_, _> = chunks
+            .into_iter()
+            .map(|(path, _, body)| (path, body))
+            .collect();
         responses.insert("/session/v1/login-request", login.to_string().into_bytes());
         responses.insert("/queries/v1/query-request", query.to_string().into_bytes());
 
@@ -934,9 +937,10 @@ mod tests {
             vec![
                 (
                     "/0",
+                    2,
                     br#"["2026-01-01", "ChunkA1"], ["2026-01-01", "ChunkA2"]"#.to_vec(),
                 ),
-                ("/1", br#"["2026-01-01", "ChunkB1"]"#.to_vec()),
+                ("/1", 1, br#"["2026-01-01", "ChunkB1"]"#.to_vec()),
             ],
         );
 
@@ -972,7 +976,7 @@ mod tests {
                 "total": 5,
                 "returned": 5
             }),
-            vec![("/0", ipc(vec![3, 4])), ("/1", ipc(vec![5]))],
+            vec![("/0", 2, ipc(vec![3, 4])), ("/1", 1, ipc(vec![5]))],
         );
 
         let batches: Vec<RecordBatch> = connection
