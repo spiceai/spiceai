@@ -38,7 +38,7 @@ pub enum Error {
 
     /// The time column's data type is not supported for retention filtering.
     #[snafu(display(
-        "Unsupported data type '{data_type}' for time-based retention on column '{time_column}'. Expected Timestamp, Date, string (ISO 8601), or an integer column with a unix `time_format`"
+        "Unsupported data type '{data_type}' for time-based retention on column '{time_column}'. Expected Timestamp, Date, string (ISO 8601), or a number column with a unix `time_format` (`unix_seconds`, `unix_millis`, `unix_nanos`)"
     ))]
     UnsupportedDataType {
         /// Name of the column with the unsupported type.
@@ -144,14 +144,12 @@ impl TimeRetentionFilterBuilder {
             .or(datafusion::logical_expr::ident(&self.column_name).is_null())
     }
 
-    /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`.
-    #[expect(clippy::cast_sign_loss)]
-    fn cutoff_nanos(&self) -> u128 {
+    /// Compute the cutoff timestamp in nanoseconds: `now() - retention_seconds`,
+    /// negative when the retention period reaches before 1970.
+    fn cutoff_nanos(&self) -> i128 {
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-        let retention_nanos = i64::try_from(self.retention_seconds)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000_000);
-        now_nanos.saturating_sub(retention_nanos) as u128
+        let retention_nanos = i128::from(self.retention_seconds).saturating_mul(1_000_000_000);
+        i128::from(now_nanos).saturating_sub(retention_nanos)
     }
 }
 

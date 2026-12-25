@@ -17,9 +17,7 @@ limitations under the License.
 use std::{sync::LazyLock, time::Duration};
 
 use async_openai::types::chat::{
-    ChatCompletionNamedToolChoice, ChatCompletionNamedToolChoiceCustom,
-    ChatCompletionToolChoiceOption, CreateChatCompletionRequest, CustomName, FunctionName,
-    ToolChoiceOptions,
+    ChatCompletionToolChoiceOption, CreateChatCompletionRequest, ToolChoiceOptions,
 };
 use async_openai::types::responses::CreateResponse;
 use opentelemetry::{
@@ -81,31 +79,12 @@ pub(crate) fn request_labels(req: &CreateChatCompletionRequest) -> Vec<KeyValue>
             ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None) => "none".into(),
             ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Required) => "required".into(),
             ChatCompletionToolChoiceOption::AllowedTools(_) => "allowed_tools".into(),
-            ChatCompletionToolChoiceOption::Function(ChatCompletionNamedToolChoice {
-                function: FunctionName { name, .. },
-            })
-            | ChatCompletionToolChoiceOption::Custom(ChatCompletionNamedToolChoiceCustom {
-                custom: CustomName { name },
-            }) => format!("function:{name}").into(),
+            ChatCompletionToolChoiceOption::Function(_)
+            | ChatCompletionToolChoiceOption::Custom(_) => "function".into(),
         };
         labels.push(KeyValue::new(
             Key::new("tool_choice"),
             Value::String(choice_str),
-        ));
-    }
-
-    #[expect(deprecated)]
-    if let Some(ref user) = req.user {
-        labels.push(KeyValue::new(
-            Key::new("user"),
-            Value::String(user.clone().into()),
-        ));
-    }
-
-    if let Some(ref metadata) = req.metadata {
-        labels.push(KeyValue::new(
-            Key::new("metadata"),
-            Value::String(format!("{metadata:?}").into()),
         ));
     }
 
@@ -114,7 +93,7 @@ pub(crate) fn request_labels(req: &CreateChatCompletionRequest) -> Vec<KeyValue>
 
 pub(crate) fn request_labels_responses(req: &CreateResponse) -> Vec<KeyValue> {
     #[expect(clippy::cast_possible_wrap)]
-    let mut labels = vec![
+    let labels = vec![
         KeyValue::new(
             Key::new("stream"),
             Value::Bool(req.stream.unwrap_or_default()),
@@ -129,21 +108,6 @@ pub(crate) fn request_labels_responses(req: &CreateResponse) -> Vec<KeyValue> {
         ),
         KeyValue::new(Key::new("responses_api"), Value::Bool(true)),
     ];
-
-    if let Some(ref metadata) = req.metadata {
-        labels.push(KeyValue::new(
-            Key::new("metadata"),
-            Value::String(format!("{metadata:?}").into()),
-        ));
-    }
-
-    if let Some(ref instructions) = req.instructions {
-        labels.push(KeyValue::new(
-            Key::new("instructions"),
-            Value::String(instructions.clone().into()),
-        ));
-    }
-
     labels
 }
 
@@ -183,4 +147,63 @@ pub(crate) fn handle_token_metrics(
 ) {
     LLM_PROMPT_TOKENS.add(u64::from(prompt_tokens), labels);
     LLM_COMPLETION_TOKENS.add(u64::from(completion_tokens), labels);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label_keys(labels: &[KeyValue]) -> Vec<&str> {
+        labels.iter().map(|kv| kv.key.as_str()).collect()
+    }
+
+    #[test]
+    fn chat_labels_omit_request_content() -> Result<(), serde_json::Error> {
+        let req: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user": "alice@example.com",
+            "metadata": {"ticket": "4711"},
+        }))?;
+
+        assert_eq!(
+            label_keys(&request_labels(&req)),
+            ["stream", "request_level_tools", "model"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_labels_omit_named_tool() -> Result<(), serde_json::Error> {
+        let req: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "customer_4711"}}],
+            "tool_choice": {"type": "function", "function": {"name": "customer_4711"}},
+        }))?;
+
+        let labels = request_labels(&req);
+        let tool_choice = labels
+            .iter()
+            .find(|kv| kv.key.as_str() == "tool_choice")
+            .map(|kv| kv.value.as_str());
+        assert_eq!(tool_choice.as_deref(), Some("function"));
+        Ok(())
+    }
+
+    #[test]
+    fn responses_labels_omit_request_content() -> Result<(), serde_json::Error> {
+        let req: CreateResponse = serde_json::from_value(serde_json::json!({
+            "model": "gpt",
+            "input": "hi",
+            "instructions": "You are the support agent for account 4711.",
+            "metadata": {"ticket": "4711"},
+        }))?;
+
+        assert_eq!(
+            label_keys(&request_labels_responses(&req)),
+            ["stream", "request_level_tools", "model", "responses_api"]
+        );
+        Ok(())
+    }
 }

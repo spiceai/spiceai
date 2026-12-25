@@ -32,6 +32,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 runtime = { path = "../../runtime" }
+wiremock = "0.6"
 
 [lints]
 workspace = true

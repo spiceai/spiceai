@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP receiver shared by OTLP/HTTP (`POST /v1/metrics` (#15060), `POST /v1/logs` and
-//! `POST /v1/traces`, routed by the `runtime-http` crate) and the OTLP gRPC services on the
-//! Flight port.
+//! OTLP receiver shared by OTLP/HTTP (`POST /v1/metrics` (#15060), `POST /v1/logs`,
+//! `POST /v1/traces` and `POST /v1development/profiles`, routed by the `runtime-http` crate)
+//! and the OTLP gRPC services on the Flight port.
 //!
 //! Accepts `application/x-protobuf` and `application/json` bodies, optionally
 //! `Content-Encoding: gzip`, and hands the decoded export to the same handler as the gRPC
@@ -41,6 +41,10 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
     metrics_service_server::MetricsService,
 };
+use opentelemetry_proto::tonic::collector::profiles::v1development::{
+    ExportProfilesServiceRequest, ExportProfilesServiceResponse,
+    profiles_service_server::ProfilesService,
+};
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse, trace_service_server::TraceService,
 };
@@ -50,6 +54,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::opentelemetry::Service as MetricsIngestService;
 use crate::opentelemetry_logs::LogsIngestService;
+use crate::opentelemetry_profiles::ProfilesIngestService;
 use crate::opentelemetry_traces::TracesIngestService;
 
 /// The OTLP/HTTP metrics route.
@@ -58,10 +63,13 @@ pub const METRICS_PATH: &str = "/v1/metrics";
 pub const LOGS_PATH: &str = "/v1/logs";
 /// The OTLP/HTTP traces route.
 pub const TRACES_PATH: &str = "/v1/traces";
+/// The OTLP/HTTP profiles route. OTLP keeps the signal under `v1development` while its
+/// schema can still change incompatibly.
+pub const PROFILES_PATH: &str = "/v1development/profiles";
 
 /// Whether `path` is one of the OTLP/HTTP routes.
 fn is_otlp_path(path: &str) -> bool {
-    path == METRICS_PATH || path == LOGS_PATH || path == TRACES_PATH
+    path == METRICS_PATH || path == LOGS_PATH || path == TRACES_PATH || path == PROFILES_PATH
 }
 
 /// An OTLP signal the HTTP receiver accepts, implemented by the service that ingests it.
@@ -74,6 +82,14 @@ pub trait Signal: Send + Sync + 'static {
     const GRPC_SERVICE: &'static str;
     /// The path of the gRPC service's `Export` method.
     const GRPC_EXPORT_PATH: &'static str;
+
+    /// Refuses an export for what its request headers (gRPC metadata) declare, before any of
+    /// its body is read: the message of an `INVALID_ARGUMENT` (400) refusal. Only profiles
+    /// declare something, the development version of their format.
+    #[must_use]
+    fn refusal(_headers: &HeaderMap) -> Option<String> {
+        None
+    }
 
     /// Decodes an OTLP protobuf export of this signal, refusing a body of more than
     /// `max_values` protobuf values (see [`MAX_PROTOBUF_VALUES`]). Runs on the blocking pool.
@@ -202,6 +218,47 @@ impl Signal for TracesIngestService {
 
     async fn export(&self, request: Self::Request) -> Result<Self::Response, tonic::Status> {
         TraceService::export(self, tonic::Request::new(request))
+            .await
+            .map(tonic::Response::into_inner)
+    }
+}
+
+impl Signal for ProfilesIngestService {
+    type Request = ExportProfilesServiceRequest;
+    type Response = ExportProfilesServiceResponse;
+    const NAME: &'static str = "profiles";
+    const GRPC_SERVICE: &'static str =
+        opentelemetry_proto::tonic::collector::profiles::v1development::profiles_service_server::SERVICE_NAME;
+    const GRPC_EXPORT_PATH: &'static str =
+        "/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export";
+
+    fn refusal(headers: &HeaderMap) -> Option<String> {
+        crate::opentelemetry_profiles::development_version_refusal(headers)
+    }
+
+    /// Decoded by [`otlp_profiles::json`]: the JSON mapping `opentelemetry-proto` generates
+    /// for profiles reads neither a 64-bit integer written as a string, an id written in
+    /// hexadecimal, nor a message that leaves out a field holding its default, which is how
+    /// senders write all three.
+    fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
+        check_json_value_count(body, MAX_JSON_VALUES)?;
+        otlp_profiles::json::decode(body).map_err(|e| format!("Invalid OTLP JSON body: {e}"))
+    }
+
+    fn response_json(response: &Self::Response) -> serde_json::Value {
+        match &response.partial_success {
+            Some(partial) => serde_json::json!({
+                "partialSuccess": {
+                    "rejectedProfiles": partial.rejected_profiles.to_string(),
+                    "errorMessage": partial.error_message,
+                }
+            }),
+            None => serde_json::json!({}),
+        }
+    }
+
+    async fn export(&self, request: Self::Request) -> Result<Self::Response, tonic::Status> {
+        ProfilesService::export(self, tonic::Request::new(request))
             .await
             .map(tonic::Response::into_inner)
     }
@@ -401,13 +458,16 @@ pub fn decompress(headers: &HeaderMap, body: Bytes) -> Result<Bytes, (StatusCode
 
 /// Inflates a gzip body into `decoded`, and fails if it inflates to more than `limit` bytes. It
 /// reads at most `limit + 1` bytes, and the buffer never grows past that.
+///
+/// A gzip body is one or more members (RFC 1952), and every member is inflated: a decoder
+/// that stops at the end of the first would store part of an export and answer 200.
 fn inflate_gzip(
     body: &[u8],
     limit: usize,
     decoded: &mut Vec<u8>,
 ) -> Result<(), (StatusCode, String)> {
     let max_read = limit.saturating_add(1);
-    let mut gzip = flate2::read::GzDecoder::new(body);
+    let mut gzip = flate2::read::MultiGzDecoder::new(body);
     let mut chunk = vec![0; INFLATE_CHUNK_BYTES];
     loop {
         let want = chunk.len().min(max_read.saturating_sub(decoded.len()));
@@ -886,11 +946,33 @@ impl Buf for BoundedReads<'_> {
     }
 }
 
+/// Most bytes of a decode error a sender is answered with. A decoder quotes the value it
+/// refuses, which is as long as the sender made it, and an answer must not grow with it.
+const MAX_DECODE_ERROR_BYTES: usize = 1024;
+
+/// `message` in at most [`MAX_DECODE_ERROR_BYTES`]: one that is longer is cut at a
+/// character boundary and ends with an ellipsis, which counts.
+fn bounded_decode_error(mut message: String) -> String {
+    const ELLIPSIS: char = '…';
+    if message.len() > MAX_DECODE_ERROR_BYTES {
+        let mut end = MAX_DECODE_ERROR_BYTES - ELLIPSIS.len_utf8();
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push(ELLIPSIS);
+        // The answer keeps its own bytes, not the memory of the whole message.
+        message.shrink_to_fit();
+    }
+    message
+}
+
 pub fn decode<S: Signal>(encoding_kind: Encoding, body: &[u8]) -> Result<S::Request, String> {
     match encoding_kind {
         Encoding::Protobuf => S::decode_protobuf(body, MAX_PROTOBUF_VALUES),
         Encoding::Json => S::decode_json(body),
     }
+    .map_err(bounded_decode_error)
 }
 
 fn encode_response<S: Signal>(encoding_kind: Encoding, response: &S::Response) -> Response {
@@ -937,6 +1019,24 @@ where
     .map_err(|e| e.to_string())
 }
 
+/// Runs `work` on the blocking pool with `permit` held, and hands the permit back with
+/// what `work` returned. The blocking task holds the permit from the moment it is handed
+/// over until `work` returns, also when the caller is dropped first: work that goes on
+/// after its caller is gone is still counted.
+fn spawn_blocking_holding<T, F>(
+    permit: SemaphorePermit<'static>,
+    work: F,
+) -> tokio::task::JoinHandle<(SemaphorePermit<'static>, T)>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let returned = work();
+        (permit, returned)
+    })
+}
+
 /// Decompresses and decodes an export, as [`decompress`] and [`decode`] do, on the blocking
 /// pool with at most [`MAX_CONCURRENT_DECODES`] at once: a gzip body can inflate to
 /// [`MAX_DECOMPRESSED_BODY_BYTES`], and inflating and decoding that much would hold an HTTP
@@ -968,6 +1068,14 @@ pub async fn handle<S: Signal>(service: &S, headers: &HeaderMap, body: Bytes) ->
     };
     // From here the request's encoding is known, so errors are `google.rpc.Status` bodies.
     // An unsupported Content-Type above has no encoding to answer in and stays plain text.
+    if let Some(message) = S::refusal(headers) {
+        return status_error(
+            encoding_kind,
+            StatusCode::BAD_REQUEST,
+            tonic::Code::InvalidArgument,
+            message,
+        );
+    }
     let request = match decode_body::<S>(encoding_kind, headers, body).await {
         Ok(request) => request,
         Err((status, message)) => {
@@ -1001,10 +1109,56 @@ fn is_one_grpc_frame(body: &[u8]) -> bool {
         .is_ok_and(|len| body.len().checked_sub(GRPC_FRAME_HEADER_BYTES) == Some(len))
 }
 
+/// The `grpc-encoding` of a request whose compressed messages are gzip.
+const GRPC_ENCODING: &str = "grpc-encoding";
+
+/// Whether `frame`, one gRPC frame, holds a gzip message: its compression flag is set and the
+/// request's `grpc-encoding` is gzip.
+fn is_gzip_frame(headers: &HeaderMap, frame: &[u8]) -> bool {
+    frame.first() == Some(&1)
+        && headers
+            .get(GRPC_ENCODING)
+            .is_some_and(|encoding| encoding.as_bytes() == b"gzip")
+}
+
+/// The uncompressed gRPC frame of the gzip message `frame` holds, which may inflate to
+/// `limit` bytes.
+///
+/// tonic inflates a message with a decoder that stops at the end of the first gzip member,
+/// on the runtime thread. A message of several members is one export (RFC 1952), so tonic
+/// would store part of it and answer `OK`. Every member is inflated here instead, as for an
+/// OTLP/HTTP body, and the statuses are tonic's: `RESOURCE_EXHAUSTED` past the limit, and
+/// `INTERNAL` for a message that is not gzip.
+fn inflate_grpc_frame(frame: &[u8], limit: usize, signal: &str) -> Result<Bytes, tonic::Status> {
+    let too_large = || {
+        tonic::Status::resource_exhausted(format!(
+            "The OTLP {signal} export decompresses to more than the {limit} byte limit"
+        ))
+    };
+    let compressed = frame.get(GRPC_FRAME_HEADER_BYTES..).unwrap_or_default();
+    // The frame's header comes first, so the message is inflated in place behind it.
+    let mut inflated = vec![0; GRPC_FRAME_HEADER_BYTES];
+    inflate_gzip(
+        compressed,
+        limit.saturating_add(GRPC_FRAME_HEADER_BYTES),
+        &mut inflated,
+    )
+    .map_err(|(status, message)| match status {
+        StatusCode::PAYLOAD_TOO_LARGE => too_large(),
+        _ => tonic::Status::internal(format!(
+            "Failed to decompress the OTLP {signal} export: {message}"
+        )),
+    })?;
+    let length =
+        u32::try_from(inflated.len() - GRPC_FRAME_HEADER_BYTES).map_err(|_| too_large())?;
+    inflated[1..GRPC_FRAME_HEADER_BYTES].copy_from_slice(&length.to_be_bytes());
+    Ok(Bytes::from(inflated))
+}
+
 /// The OTLP gRPC receiver of signal `S` on the Flight port. It reads the whole request body and
-/// then waits for a decode permit, under which tonic decompresses the message and
-/// [`GrpcExport`] decodes it, as the HTTP receiver does. A client that is slow to send holds no
-/// permit, and an export that waits holds only the bytes it sent.
+/// then waits for a decode permit, under which the message is inflated and [`GrpcExport`]
+/// decodes it, both on the blocking pool, as the HTTP receiver does. A client that is slow to
+/// send holds no permit, and an export that waits holds only the bytes it sent.
 pub struct GrpcService<S> {
     inner: Arc<S>,
     max_decoding_message_size: usize,
@@ -1063,7 +1217,16 @@ where
             if request.uri().path() != S::GRPC_EXPORT_PATH {
                 return Ok(tonic::Status::unimplemented("").into_http());
             }
-            let (parts, body) = request.into_parts();
+            // A caller without write access is refused before anything of its request is
+            // read, as the write-access layer of the HTTP routes refuses it first: what it
+            // sent is not judged, buffered or decoded.
+            if let Err(status) = crate::auth::write_access::ensure_otlp_grpc_write_access().await {
+                return Ok(status.into_http());
+            }
+            if let Some(message) = S::refusal(request.headers()) {
+                return Ok(tonic::Status::invalid_argument(message).into_http());
+            }
+            let (mut parts, body) = request.into_parts();
             let limited = http_body_util::Limited::new(body, limit + GRPC_FRAME_HEADER_BYTES);
             let body = match http_body_util::BodyExt::collect(limited).await {
                 Ok(body) => body.to_bytes(),
@@ -1086,6 +1249,32 @@ where
             let permit = match permits.acquire().await {
                 Ok(permit) => permit,
                 Err(e) => return Ok(tonic::Status::internal(e.to_string()).into_http()),
+            };
+            let (permit, body) = if is_gzip_frame(&parts.headers, &body) {
+                // The blocking task holds the permit and hands it back: a call that is
+                // cancelled while its message inflates keeps its permit until that ends,
+                // so the inflating that goes on is still counted.
+                let inflated = spawn_blocking_holding(permit, move || {
+                    inflate_grpc_frame(&body, limit, S::NAME)
+                })
+                .await;
+                match inflated {
+                    Ok((permit, Ok(frame))) => {
+                        // What tonic is handed is not compressed.
+                        parts.headers.remove(GRPC_ENCODING);
+                        (permit, frame)
+                    }
+                    Ok((_, Err(status))) => return Ok(status.into_http()),
+                    Err(e) => {
+                        return Ok(tonic::Status::internal(format!(
+                            "Failed to decompress the OTLP {} export: {e}",
+                            S::NAME
+                        ))
+                        .into_http());
+                    }
+                }
+            } else {
+                (permit, body)
             };
             let export = GrpcExport {
                 inner,
@@ -1186,6 +1375,7 @@ impl tonic::codec::Decoder for GrpcDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opentelemetry_traces::tests::local_operator;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -1405,6 +1595,49 @@ mod tests {
         let mut decoded = Vec::new();
         let (status, message) =
             inflate_gzip(b"not gzip", LIMIT, &mut decoded).expect_err("not a gzip body");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            message.starts_with("Failed to decompress gzip body:"),
+            "{message}"
+        );
+    }
+
+    /// "A gzip file consists of a series of members" (RFC 1952, section 2.2), and what the
+    /// file holds is what its members inflate to, one after the other. A body of several
+    /// members is one export: reading only the first would answer 200 and store part of it.
+    #[test]
+    fn a_gzip_body_of_several_members_is_inflated_whole() {
+        let mut body = gzip(b"first,");
+        body.extend(gzip(b"second,"));
+        body.extend(gzip(b""));
+        body.extend(gzip(b"third"));
+        let decoded = decompress(
+            &headers(PROTOBUF_CONTENT_TYPE, Some("gzip")),
+            Bytes::from(body),
+        )
+        .expect("every member inflates");
+        assert_eq!(decoded.as_ref(), b"first,second,third");
+
+        // The limit is on what the members inflate to together.
+        let mut members = gzip(&[7; 600]);
+        members.extend(gzip(&[7; 500]));
+        let mut decoded = Vec::new();
+        inflate_gzip(&members, 1100, &mut decoded).expect("members that fill the limit");
+        assert_eq!(decoded, vec![7; 1100]);
+        let mut decoded = Vec::new();
+        let (status, message) = inflate_gzip(&members, 1099, &mut decoded)
+            .expect_err("members one byte over the limit together");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(message, "Decompressed body exceeds the 1099 byte limit.");
+        assert_eq!(decoded.len(), 1100);
+
+        // Bytes after a member that are not a member are not part of a gzip body: the
+        // export is refused, not stored without them.
+        let mut trailing = gzip(b"first");
+        trailing.extend(b"not a member");
+        let mut decoded = Vec::new();
+        let (status, message) =
+            inflate_gzip(&trailing, 1100, &mut decoded).expect_err("bytes that are not gzip");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
             message.starts_with("Failed to decompress gzip body:"),
@@ -1757,7 +1990,10 @@ mod tests {
     async fn grpc_send<S: Signal>(service: &mut GrpcService<S>, body: Vec<u8>) -> Option<i32> {
         use tonic::codegen::Service as _;
         let request = grpc_request(http_body_util::Full::new(Bytes::from(body)));
-        let response = service.call(request).await.expect("infallible");
+        let response = local_operator()
+            .scope(service.call(request))
+            .await
+            .expect("infallible");
         response
             .headers()
             .get("grpc-status")
@@ -1863,6 +2099,99 @@ mod tests {
         );
     }
 
+    /// A gRPC caller without write access is refused before its request is read, as the
+    /// write-access layer of the HTTP routes refuses it first: it is not told what the
+    /// receiver makes of its export, and the export is neither buffered nor decoded.
+    #[tokio::test]
+    async fn a_grpc_caller_without_write_access_is_refused_before_its_request_is_read() {
+        use runtime_auth::AuthRequestContext as _;
+        use runtime_request_context::{Protocol, RequestContextBuilder};
+        use tonic::codegen::Service as _;
+        // A request that reached the port without credentials, and is not the local
+        // operator's.
+        let without_write_access =
+            || Arc::new(RequestContextBuilder::new(Protocol::Flight).build());
+        let denied = Some((
+            tonic::Code::PermissionDenied,
+            runtime_auth::anonymous::write_route_refusal(),
+        ));
+        let status = |response: &tonic::codegen::http::Response<tonic::body::Body>| {
+            tonic::Status::from_header_map(response.headers())
+                .map(|status| (status.code(), status.message().to_string()))
+        };
+        // One message, in a body that records that it was read.
+        let read = Arc::new(AtomicBool::new(false));
+        let body = |message: &[u8]| {
+            let read = Arc::clone(&read);
+            let frame = Bytes::from(grpc_frame(message));
+            http_body_util::StreamBody::new(futures::stream::once(async move {
+                read.store(true, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(http_body::Frame::data(frame))
+            }))
+        };
+
+        let mut logs = GrpcService::new(CountedLogs::default(), None);
+        let response = without_write_access()
+            .scope(logs.call(grpc_request(body(&empty_entries(1)))))
+            .await
+            .expect("infallible");
+        assert_eq!(status(&response), denied);
+        assert!(!read.load(Ordering::SeqCst), "the request is not read");
+        assert_eq!(logs.inner.0.load(Ordering::SeqCst), 0);
+
+        // So is a caller that is known and has no write access: a read-only API key.
+        let read_only = Arc::new(RequestContextBuilder::new(Protocol::Flight).build());
+        read_only
+            .set_auth_principal(
+                Arc::new(app::spicepod::component::runtime::ApiKey::ReadOnly {
+                    key: "read-only".to_string(),
+                }) as runtime_auth::AuthPrincipalRef,
+            )
+            .expect("auth principal should be set");
+        let response = read_only
+            .scope(logs.call(grpc_request(body(&empty_entries(1)))))
+            .await
+            .expect("infallible");
+        assert_eq!(
+            status(&response),
+            Some((
+                tonic::Code::PermissionDenied,
+                "API key does not allow write access".to_string()
+            ))
+        );
+        assert!(!read.load(Ordering::SeqCst), "the request is not read");
+        assert_eq!(logs.inner.0.load(Ordering::SeqCst), 0);
+
+        // An export the receiver refuses for what it declares is answered the same.
+        let mut profiles = GrpcService::new(CountedProfiles::default(), None);
+        let request = tonic::codegen::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "http://localhost{}",
+                CountedProfiles::GRPC_EXPORT_PATH
+            ))
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header("te", "trailers")
+            .header("otlp-profiles-development-version", "2")
+            .body(body(&[]))
+            .expect("request");
+        let response = without_write_access()
+            .scope(profiles.call(request))
+            .await
+            .expect("infallible");
+        assert_eq!(status(&response), denied);
+        assert!(!read.load(Ordering::SeqCst), "the request is not read");
+
+        // The local operator's export is read and ingested.
+        let response = local_operator()
+            .scope(logs.call(grpc_request(body(&empty_entries(1)))))
+            .await
+            .expect("infallible");
+        assert_eq!(status(&response), None);
+        assert!(read.load(Ordering::SeqCst));
+        assert_eq!(logs.inner.0.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn a_grpc_export_holds_no_decode_permit_before_its_message_arrives() {
         use futures::StreamExt;
@@ -1878,7 +2207,8 @@ mod tests {
             ))])
             .chain(futures::stream::pending()),
         );
-        let stalled = tokio::spawn(service.clone().call(grpc_request(body)));
+        let stalled =
+            tokio::spawn(local_operator().scope(service.clone().call(grpc_request(body))));
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -1909,7 +2239,7 @@ mod tests {
             .insert("grpc-encoding", HeaderValue::from_static("gzip"));
 
         let held = PERMITS.acquire().await.expect("a permit");
-        let call = tokio::spawn(service.call(request));
+        let call = tokio::spawn(local_operator().scope(service.call(request)));
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -1924,6 +2254,270 @@ mod tests {
         );
         assert_eq!(PERMITS.available_permits(), 1);
         assert_eq!(service.inner.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// A logs signal that counts the resource entries of the exports it ingests.
+    #[derive(Default)]
+    struct CountedResources(AtomicUsize);
+
+    impl Signal for CountedResources {
+        type Request = ExportLogsServiceRequest;
+        type Response = ExportLogsServiceResponse;
+        const NAME: &'static str = "logs";
+        const GRPC_SERVICE: &'static str = LogsIngestService::GRPC_SERVICE;
+        const GRPC_EXPORT_PATH: &'static str = LogsIngestService::GRPC_EXPORT_PATH;
+
+        fn decode_json(_body: &[u8]) -> Result<Self::Request, String> {
+            unreachable!("gRPC only")
+        }
+
+        fn response_json(_response: &Self::Response) -> serde_json::Value {
+            unreachable!("gRPC only")
+        }
+
+        fn export(
+            &self,
+            request: Self::Request,
+        ) -> impl Future<Output = Result<Self::Response, tonic::Status>> + Send {
+            self.0
+                .fetch_add(request.resource_logs.len(), Ordering::SeqCst);
+            std::future::ready(Ok(ExportLogsServiceResponse::default()))
+        }
+    }
+
+    /// Sends `message` as one compressed gRPC frame of a request whose `grpc-encoding` is
+    /// gzip, and returns the `grpc-status` and `grpc-message` headers of an error response.
+    async fn grpc_send_gzip<S: Signal>(
+        service: &mut GrpcService<S>,
+        message: &[u8],
+    ) -> Option<(i32, String)> {
+        use tonic::codegen::Service as _;
+        let mut frame = vec![1];
+        frame.extend(u32::try_from(message.len()).expect("fits").to_be_bytes());
+        frame.extend(message);
+        let mut request = grpc_request(http_body_util::Full::new(Bytes::from(frame)));
+        request
+            .headers_mut()
+            .insert("grpc-encoding", HeaderValue::from_static("gzip"));
+        let response = local_operator()
+            .scope(service.call(request))
+            .await
+            .expect("infallible");
+        // The `grpc-message` header is percent-encoded on the wire; a status reads it back.
+        tonic::Status::from_header_map(response.headers())
+            .map(|status| (i32::from(status.code()), status.message().to_string()))
+    }
+
+    /// A gRPC message compressed as several gzip members is one export, as an OTLP/HTTP
+    /// body of several members is: a decoder that stops at the end of the first member
+    /// would store three of these five resource entries and answer `OK`.
+    #[tokio::test]
+    async fn a_grpc_message_of_several_gzip_members_is_inflated_whole() {
+        let mut service = GrpcService::new(CountedResources::default(), Some(1024));
+        let mut members = gzip(&empty_entries(3));
+        members.extend(gzip(&empty_entries(2)));
+        assert_eq!(grpc_send_gzip(&mut service, &members).await, None);
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 5);
+
+        // One member, and a message that is not compressed under the same encoding.
+        assert_eq!(
+            grpc_send_gzip(&mut service, &gzip(&empty_entries(4))).await,
+            None
+        );
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 9);
+        let mut request = grpc_request(http_body_util::Full::new(Bytes::from(grpc_frame(
+            &empty_entries(1),
+        ))));
+        request
+            .headers_mut()
+            .insert("grpc-encoding", HeaderValue::from_static("gzip"));
+        {
+            use tonic::codegen::Service as _;
+            let response = local_operator()
+                .scope(service.call(request))
+                .await
+                .expect("infallible");
+            assert_eq!(response.headers().get("grpc-status"), None);
+        }
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 10);
+
+        // The limit is on what the members inflate to together: 512 entries are 1,024
+        // bytes, and one more entry is past it.
+        let mut at_the_limit = gzip(&empty_entries(500));
+        at_the_limit.extend(gzip(&empty_entries(12)));
+        assert_eq!(grpc_send_gzip(&mut service, &at_the_limit).await, None);
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 522);
+        let mut past_the_limit = gzip(&empty_entries(500));
+        past_the_limit.extend(gzip(&empty_entries(13)));
+        assert_eq!(
+            grpc_send_gzip(&mut service, &past_the_limit).await,
+            Some((
+                i32::from(tonic::Code::ResourceExhausted),
+                "The OTLP logs export decompresses to more than the 1024 byte limit".to_string()
+            ))
+        );
+
+        // Bytes after a member that are not a member, and a message that is not gzip, are
+        // refused, and nothing of them is stored.
+        let mut trailing = gzip(&empty_entries(3));
+        trailing.extend(b"not a member");
+        for message in [trailing, b"not gzip".to_vec()] {
+            let (code, text) = grpc_send_gzip(&mut service, &message)
+                .await
+                .expect("an error");
+            assert_eq!(code, i32::from(tonic::Code::Internal));
+            assert!(
+                text.starts_with("Failed to decompress the OTLP logs export: "),
+                "{text}"
+            );
+        }
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 522);
+    }
+
+    /// A decoder quotes the value it refuses, and a sender can make that megabytes: the
+    /// answer repeats its start.
+    #[test]
+    fn a_decode_error_is_bounded() {
+        let body = format!(r#"{{"resourceLogs":"xx{}"}}"#, "é".repeat(1_000_000));
+        let error =
+            decode::<LogsIngestService>(Encoding::Json, body.as_bytes()).expect_err("no export");
+        // 48 bytes come before the two-byte characters and 3 are the ellipsis, which leaves
+        // 973: the bound falls inside the 487th character, and the cut is before it.
+        let start = "Invalid OTLP JSON body: invalid type: string \"xx";
+        assert_eq!(start.len(), 48);
+        assert_eq!(error, format!("{start}{}…", "é".repeat(486)));
+        assert_eq!(error.len(), MAX_DECODE_ERROR_BYTES - 1);
+        // A short error is not changed.
+        assert_eq!(
+            bounded_decode_error("Invalid OTLP JSON body: x".to_string()),
+            "Invalid OTLP JSON body: x"
+        );
+        assert_eq!(
+            bounded_decode_error("x".repeat(MAX_DECODE_ERROR_BYTES)),
+            "x".repeat(MAX_DECODE_ERROR_BYTES)
+        );
+        // A longer one is cut to the bound, its ellipsis included, and keeps no more
+        // memory than that.
+        let mut long = String::with_capacity(1 << 20);
+        long.push_str(&"x".repeat(MAX_DECODE_ERROR_BYTES + 1));
+        let cut = bounded_decode_error(long);
+        assert_eq!(
+            cut,
+            format!("{}…", "x".repeat(MAX_DECODE_ERROR_BYTES - '…'.len_utf8()))
+        );
+        assert_eq!(cut.len(), MAX_DECODE_ERROR_BYTES);
+        assert!(
+            cut.capacity() < 2 * MAX_DECODE_ERROR_BYTES,
+            "{}",
+            cut.capacity()
+        );
+    }
+
+    /// Work handed to the blocking pool with a permit holds the permit while it runs and
+    /// until it returns, with its caller gone: the work itself sees no free permit, and
+    /// the permit is free once the work has returned.
+    #[test]
+    fn work_on_the_blocking_pool_holds_its_permit_until_it_returns() {
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let permit = PERMITS.acquire().await.expect("a permit");
+            let (started, start) = tokio::sync::oneshot::channel();
+            let (finish, finished) = std::sync::mpsc::channel::<()>();
+            let (report, free_permits) = std::sync::mpsc::channel();
+            let work = spawn_blocking_holding(permit, move || {
+                report
+                    .send(PERMITS.available_permits())
+                    .expect("the test reads");
+                started.send(()).expect("the test waits");
+                finished.recv().expect("the test lets the work end");
+                report
+                    .send(PERMITS.available_permits())
+                    .expect("the test reads");
+            });
+            start.await.expect("the work runs");
+            // The caller goes away while the work runs.
+            drop(work);
+            assert_eq!(PERMITS.available_permits(), 0);
+            finish.send(()).expect("the work waits");
+            drop(
+                tokio::time::timeout(std::time::Duration::from_secs(60), PERMITS.acquire())
+                    .await
+                    .expect("the work returns")
+                    .expect("a permit"),
+            );
+            // What the work saw as it began and as it ended.
+            assert_eq!(free_permits.try_iter().collect::<Vec<_>>(), [0, 0]);
+        });
+    }
+
+    /// A call that is cancelled once its message is handed to the blocking pool keeps its
+    /// decode permit until the inflating ends: the blocking task goes on after the call is
+    /// dropped, and a permit released at the drop would let more messages inflate at once
+    /// than the bound.
+    #[test]
+    fn a_cancelled_grpc_call_keeps_its_decode_permit_while_its_message_inflates() {
+        use tonic::codegen::Service as _;
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        // One blocking thread, which this test holds: the inflating a call starts waits for
+        // the thread, and runs when the test lets the thread go.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (holding, held) = tokio::sync::oneshot::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                holding.send(()).expect("the test waits");
+                released.recv().expect("the test lets go");
+            });
+            held.await.expect("the blocking thread is held");
+
+            let mut service = GrpcService::new(CountedResources::default(), Some(1024));
+            service.permits = &PERMITS;
+            let message = gzip(&empty_entries(3));
+            let mut frame = vec![1];
+            frame.extend(u32::try_from(message.len()).expect("fits").to_be_bytes());
+            frame.extend(&message);
+            let mut request = grpc_request(http_body_util::Full::new(Bytes::from(frame)));
+            request
+                .headers_mut()
+                .insert("grpc-encoding", HeaderValue::from_static("gzip"));
+
+            // One poll takes the permit and hands the message to the blocking pool.
+            let mut call = Box::pin(local_operator().scope(service.call(request)));
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(PERMITS.available_permits(), 0);
+            drop(call);
+            assert_eq!(
+                PERMITS.available_permits(),
+                0,
+                "the inflating that is still to run holds the permit"
+            );
+            // The permit comes back when the inflating ends.
+            release.send(()).expect("the holder waits");
+            holder.await.expect("the holder ends");
+            drop(
+                tokio::time::timeout(std::time::Duration::from_secs(60), PERMITS.acquire())
+                    .await
+                    .expect("the inflating ends")
+                    .expect("a permit"),
+            );
+            assert_eq!(
+                service.inner.0.load(Ordering::SeqCst),
+                0,
+                "nothing is ingested"
+            );
+
+            // The same message in a call that is not cancelled is ingested.
+            assert_eq!(grpc_send_gzip(&mut service, &message).await, None);
+            assert_eq!(service.inner.0.load(Ordering::SeqCst), 3);
+        });
     }
 
     #[tokio::test]
@@ -2000,6 +2594,10 @@ mod tests {
             .route(LOGS_PATH, axum::routing::post(|| async { StatusCode::OK }))
             .route(
                 TRACES_PATH,
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .route(
+                PROFILES_PATH,
                 axum::routing::post(|| async { StatusCode::OK }),
             )
             .route(
@@ -2332,5 +2930,347 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
             serde_json::json!({ "code": 16, "message": "Missing or invalid API key" })
         );
+    }
+
+    /// OTLP's names for the profiles signal while it is in development (OTLP specification,
+    /// *OTLP/HTTP Request* and *Profiles Development Version*).
+    #[test]
+    fn profiles_are_received_at_the_paths_otlp_gives_the_development_signal() {
+        assert_eq!(PROFILES_PATH, "/v1development/profiles");
+        assert_eq!(
+            ProfilesIngestService::GRPC_SERVICE,
+            "opentelemetry.proto.collector.profiles.v1development.ProfilesService"
+        );
+        assert_eq!(
+            ProfilesIngestService::GRPC_EXPORT_PATH,
+            "/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export"
+        );
+        assert_eq!(ProfilesIngestService::NAME, "profiles");
+        assert!(is_otlp_path(PROFILES_PATH));
+    }
+
+    /// A profiles export as a sender writes it: 64-bit integers as strings, ids in
+    /// hexadecimal, and no field that holds its default.
+    fn profiles_json_body() -> &'static str {
+        r#"{"resourceProfiles":[{"resource":{"attributes":[{"keyStrindex":3,"value":{"stringValueStrindex":4}}]},
+        "scopeProfiles":[{"profiles":[{"sampleType":{"typeStrindex":1,"unitStrindex":2},
+        "samples":[{"stackIndex":1,"linkIndex":1,"values":["9007199254740993"],"timestampsUnixNano":["1700000000000000001"]}],
+        "timeUnixNano":"1700000000000000000","profileId":"0102030405060708090a0b0c0d0e0f10"}]}]}],
+        "dictionary":{"mappingTable":[{}],"locationTable":[{},{"address":"4301552"}],"functionTable":[{}],
+        "linkTable":[{},{"traceId":"5B8EFFF798038103D269B633813FC60C","spanId":"eee19b7ec3c1b174"}],
+        "stringTable":["","cpu","nanoseconds","service.name","checkout"],"attributeTable":[{}],
+        "stackTable":[{},{"locationIndices":[1]}]}}"#
+    }
+
+    #[test]
+    fn profiles_json_body_decodes_hex_ids_string_int64s_and_omitted_fields() {
+        let request =
+            ProfilesIngestService::decode_json(profiles_json_body().as_bytes()).expect("decodes");
+        let dictionary = request.dictionary.as_ref().expect("a dictionary");
+        assert_eq!(
+            dictionary.link_table[1].trace_id,
+            vec![
+                0x5b, 0x8e, 0xff, 0xf7, 0x98, 0x03, 0x81, 0x03, 0xd2, 0x69, 0xb6, 0x33, 0x81, 0x3f,
+                0xc6, 0x0c
+            ]
+        );
+        assert_eq!(dictionary.location_table[1].address, 4_301_552);
+        assert_eq!(dictionary.stack_table[1].location_indices, vec![1]);
+        let resource = request.resource_profiles[0]
+            .resource
+            .as_ref()
+            .expect("a resource");
+        assert_eq!(resource.attributes[0].key_strindex, 3);
+        let profile = &request.resource_profiles[0].scope_profiles[0].profiles[0];
+        assert_eq!(profile.time_unix_nano, 1_700_000_000_000_000_000);
+        assert_eq!(profile.profile_id, (1..=16).collect::<Vec<u8>>());
+        assert_eq!(profile.samples[0].values, vec![9_007_199_254_740_993]);
+        assert_eq!(
+            profile.samples[0].timestamps_unix_nano,
+            vec![1_700_000_000_000_000_001]
+        );
+        assert_eq!(profile.samples[0].attribute_indices, Vec::<i32>::new());
+
+        let error = ProfilesIngestService::decode_json(b"{\"resourceProfiles\":7}")
+            .expect_err("not an export");
+        assert!(error.starts_with("Invalid OTLP JSON body: "), "{error}");
+    }
+
+    /// The export of [`profiles_json_body`] as protobuf: built field by field with the
+    /// official Python OTLP bindings (opentelemetry-proto 1.46.2) and serialized by them.
+    const PROFILES_PROTOBUF_BODY_HEX: &str = concat!(
+        "0a490a080a06120240041803123d123b0a0408011002121808011801220881808080808080102a0801002a36fe9c9717",
+        "1900002a36fe9c97173a100102030405060708090a0b0c0d0e0f1012620a001200120510f0c586021a002200221c0a10",
+        "5b8efff798038103d269b633813fc60c1208eee19b7ec3c1b1742a002a036370752a0b6e616e6f7365636f6e64732a0c",
+        "736572766963652e6e616d652a08636865636b6f757432003a003a030a0101",
+    );
+
+    fn profiles_protobuf_body() -> Vec<u8> {
+        let digits = PROFILES_PROTOBUF_BODY_HEX.as_bytes();
+        digits
+            .chunks(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).expect("ascii");
+                u8::from_str_radix(pair, 16).expect("a hexadecimal byte")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn profiles_protobuf_and_json_decode_to_the_same_request() {
+        let from_json =
+            ProfilesIngestService::decode_json(profiles_json_body().as_bytes()).expect("json");
+        let protobuf = profiles_protobuf_body();
+        assert_eq!(protobuf.len(), 175);
+        let from_protobuf =
+            decode::<ProfilesIngestService>(Encoding::Protobuf, &protobuf).expect("protobuf");
+        assert_eq!(from_json, from_protobuf);
+        assert_eq!(
+            from_protobuf.resource_profiles[0].scope_profiles[0].profiles[0].samples[0].values,
+            vec![9_007_199_254_740_993],
+            "the export is not empty"
+        );
+    }
+
+    /// The cap on JSON values holds for profiles too: a body of many short values would
+    /// decode to far more memory than it is bytes.
+    #[test]
+    fn a_profiles_json_body_over_the_value_cap_is_rejected() {
+        let entries = vec!["{}"; MAX_JSON_VALUES].join(",");
+        let body = format!("{{\"dictionary\":{{\"stackTable\":[{entries}]}}}}");
+        let error = ProfilesIngestService::decode_json(body.as_bytes()).expect_err("over the cap");
+        assert!(
+            error.contains(&format!("more than {MAX_JSON_VALUES} JSON values")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn profiles_json_partial_success_uses_the_otlp_json_mapping() {
+        let json = ProfilesIngestService::response_json(&ExportProfilesServiceResponse {
+            partial_success: Some(
+                opentelemetry_proto::tonic::collector::profiles::v1development::ExportProfilesPartialSuccess {
+                    rejected_profiles: 3,
+                    error_message: "rejected".to_string(),
+                },
+            ),
+        });
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "partialSuccess": { "rejectedProfiles": "3", "errorMessage": "rejected" }
+            })
+        );
+        assert_eq!(
+            ProfilesIngestService::response_json(&ExportProfilesServiceResponse::default()),
+            serde_json::json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn profiles_layer_errors_are_rpc_status_in_the_request_encoding() {
+        let response = send(rejecting_router(), PROFILES_PATH, JSON_CONTENT_TYPE).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            HeaderValue::from_static(JSON_CONTENT_TYPE)
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
+            serde_json::json!({ "code": 16, "message": "Missing or invalid API key" })
+        );
+    }
+
+    /// The profiles receiver with its decode and its export counted, to show what an export
+    /// reaches. It refuses as the real receiver does.
+    #[derive(Default)]
+    struct CountedProfiles {
+        exports: AtomicUsize,
+    }
+
+    static PROFILE_DECODES: AtomicUsize = AtomicUsize::new(0);
+
+    impl Signal for CountedProfiles {
+        type Request = ExportProfilesServiceRequest;
+        type Response = ExportProfilesServiceResponse;
+        const NAME: &'static str = ProfilesIngestService::NAME;
+        const GRPC_SERVICE: &'static str = ProfilesIngestService::GRPC_SERVICE;
+        const GRPC_EXPORT_PATH: &'static str = ProfilesIngestService::GRPC_EXPORT_PATH;
+
+        fn refusal(headers: &HeaderMap) -> Option<String> {
+            ProfilesIngestService::refusal(headers)
+        }
+
+        fn decode_protobuf(body: &[u8], max_values: usize) -> Result<Self::Request, String> {
+            PROFILE_DECODES.fetch_add(1, Ordering::SeqCst);
+            decode_protobuf(body, max_values)
+        }
+
+        fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
+            PROFILE_DECODES.fetch_add(1, Ordering::SeqCst);
+            ProfilesIngestService::decode_json(body)
+        }
+
+        fn response_json(response: &Self::Response) -> serde_json::Value {
+            ProfilesIngestService::response_json(response)
+        }
+
+        fn export(
+            &self,
+            _request: Self::Request,
+        ) -> impl Future<Output = Result<Self::Response, tonic::Status>> + Send {
+            self.exports.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(ExportProfilesServiceResponse::default()))
+        }
+    }
+
+    const VERSION_2_REFUSAL: &str = "This export declares OTLP Profiles development version 2, and this version of Spice reads version 1, so the export was not stored. Upgrade Spice, or send version 1. See: https://spiceai.org/docs/components/data-connectors/otlp";
+
+    /// OTLP: a server "MUST reject the request before deserializing it" when the declared
+    /// development version is unsupported, malformed or repeated, with `HTTP 400 Bad Request`
+    /// or `INVALID_ARGUMENT`; an export that declares none is version 1. One test drives both
+    /// transports, since they count decodes in one place.
+    #[tokio::test]
+    async fn a_profiles_export_of_another_development_version_is_refused_before_it_is_decoded() {
+        use tonic::codegen::Service as _;
+
+        let service = CountedProfiles::default();
+        let export = ProfilesIngestService::decode_json(profiles_json_body().as_bytes())
+            .expect("decodes")
+            .encode_to_vec();
+        let http_headers = |versions: &[&str], content_type: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            for version in versions {
+                headers.append(
+                    "OTLP-Profiles-Development-Version",
+                    HeaderValue::from_str(version).expect("a header value"),
+                );
+            }
+            headers
+        };
+
+        // OTLP/HTTP: refused with 400 and a `google.rpc.Status` in the request's encoding.
+        for versions in [&["2"][..], &["1", "1"], &["01"], &[""]] {
+            let response = handle(
+                &service,
+                &http_headers(versions, PROTOBUF_CONTENT_TYPE),
+                Bytes::from(export.clone()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{versions:?}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let status = RpcStatus::decode(body.as_ref()).expect("google.rpc.Status");
+            assert_eq!(status.code, i32::from(tonic::Code::InvalidArgument));
+            if versions == ["2"] {
+                assert_eq!(status.message, VERSION_2_REFUSAL);
+            }
+        }
+        let response = handle(
+            &service,
+            &http_headers(&["2"], JSON_CONTENT_TYPE),
+            Bytes::from_static(profiles_json_body().as_bytes()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).expect("JSON"),
+            serde_json::json!({ "code": 3, "message": VERSION_2_REFUSAL })
+        );
+        // A refused export is not decoded even when its body is not an export at all.
+        let response = handle(
+            &service,
+            &http_headers(&["2"], PROTOBUF_CONTENT_TYPE),
+            Bytes::from_static(b"\xff\xff\xff"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            PROFILE_DECODES.load(Ordering::SeqCst),
+            0,
+            "nothing was decoded"
+        );
+        assert_eq!(
+            service.exports.load(Ordering::SeqCst),
+            0,
+            "nothing was stored"
+        );
+
+        // OTLP/gRPC: the same refusal as `INVALID_ARGUMENT`, from the request's metadata.
+        let grpc_request = |versions: &[&str]| {
+            let mut request = tonic::codegen::http::Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "http://localhost{}",
+                    CountedProfiles::GRPC_EXPORT_PATH
+                ))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header("te", "trailers");
+            for version in versions {
+                request = request.header("otlp-profiles-development-version", *version);
+            }
+            request
+                .body(http_body_util::Full::new(Bytes::from(grpc_frame(&export))))
+                .expect("request")
+        };
+        let mut grpc = GrpcService::new(CountedProfiles::default(), None);
+        for versions in [&["2"][..], &["1", "1"], &["v1"]] {
+            let response = local_operator()
+                .scope(grpc.call(grpc_request(versions)))
+                .await
+                .expect("infallible");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("grpc-status")
+                    .map(HeaderValue::as_bytes),
+                Some(&b"3"[..]),
+                "{versions:?}"
+            );
+            if versions == ["2"] {
+                let message = response.headers().get("grpc-message").expect("a message");
+                let message = percent_encoding::percent_decode(message.as_bytes())
+                    .decode_utf8()
+                    .expect("UTF-8");
+                assert_eq!(message, VERSION_2_REFUSAL);
+            }
+        }
+        assert_eq!(
+            PROFILE_DECODES.load(Ordering::SeqCst),
+            0,
+            "nothing was decoded"
+        );
+        assert_eq!(
+            grpc.inner.exports.load(Ordering::SeqCst),
+            0,
+            "nothing was stored"
+        );
+
+        // Version 1, declared or not, is decoded and stored, over both transports.
+        for versions in [&[][..], &["1"]] {
+            let response = handle(
+                &service,
+                &http_headers(versions, PROTOBUF_CONTENT_TYPE),
+                Bytes::from(export.clone()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{versions:?}");
+            let response = local_operator()
+                .scope(grpc.call(grpc_request(versions)))
+                .await
+                .expect("infallible");
+            assert_eq!(response.headers().get("grpc-status"), None, "{versions:?}");
+        }
+        assert_eq!(PROFILE_DECODES.load(Ordering::SeqCst), 4);
+        assert_eq!(service.exports.load(Ordering::SeqCst), 2);
+        assert_eq!(grpc.inner.exports.load(Ordering::SeqCst), 2);
     }
 }

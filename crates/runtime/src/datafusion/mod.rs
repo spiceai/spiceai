@@ -969,6 +969,24 @@ fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
     )
 }
 
+/// The catalog, schema and table `name` reads as, with the defaults for the parts it leaves
+/// out, as [`resolve_table_reference`] fills them in. Nothing is allocated, so a check made
+/// for every export can compare each table that takes writes this way.
+fn resolved_parts(name: &TableReference) -> (&str, &str, &str) {
+    (
+        name.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+        name.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+        name.table(),
+    )
+}
+
+/// Ends the write access of the table `table` names, under every form of its name: `t`,
+/// `public.t` and `spice.public.t` name one table.
+fn withdraw_write_access(writers: &mut HashSet<TableReference>, table: &TableReference) {
+    let resolved = resolve_table_reference(table.clone());
+    writers.retain(|name| resolve_table_reference(name.clone()) != resolved);
+}
+
 /// The least `on_schema_change` policy that would apply the change from `current` to
 /// `incoming` in place where `policy` does not, so the refusal to rebuild a shared copy can
 /// name a recovery that keeps the copy. `None` when no policy evolves the change in place
@@ -2497,6 +2515,20 @@ impl DataFusion {
             }
         };
 
+        // A dataset that stores profiles counts the samples written to it from here, at 0:
+        // its table is registered and takes writes, and none is written yet. A dataset
+        // that failed to load has no count. This is the lookup an export finds it by; what
+        // the table stores is read first, so a dataset that stores no profiles is not
+        // looked for among the tables that take writes.
+        if self
+            .get_table_sync(&dataset_table_ref)
+            .and_then(|provider| crate::otlp_datasets::connector_store(&provider))
+            .is_some_and(|store| store.signal == crate::otlp_datasets::OtlpSignal::Profiles)
+            && self.is_writable(&dataset_table_ref)
+        {
+            crate::opentelemetry_profiles::publish_no_samples_written(&dataset_table_ref);
+        }
+
         Ok(is_ready)
     }
 
@@ -2534,13 +2566,16 @@ impl DataFusion {
         Ok(())
     }
 
+    /// Whether the table `table_reference` names takes writes. Names are compared once each
+    /// is resolved against the default catalog and schema, so `t`, `public.t` and
+    /// `spice.public.t` name one table and `audit.t` names another: a table is never
+    /// writable because one of the same name in another schema is.
     #[must_use]
     pub fn is_writable(&self, table_reference: &TableReference) -> bool {
-        if let Ok(writers) = self.data_writers.read() {
-            writers.iter().any(|s| s.resolved_eq(table_reference))
-        } else {
-            false
-        }
+        let asked = resolved_parts(table_reference);
+        self.data_writers
+            .read()
+            .is_ok_and(|writers| writers.iter().any(|name| resolved_parts(name) == asked))
     }
 
     #[must_use]
@@ -4377,10 +4412,13 @@ impl DataFusion {
         }
 
         let resolved = resolve_table_reference(dataset_name.clone());
-        self.data_writers
-            .write()
-            .map_err(|_| Error::UnableToLockDataWriters {})?
-            .retain(|name| resolve_table_reference(name.clone()) != resolved);
+        withdraw_write_access(
+            &mut *self
+                .data_writers
+                .write()
+                .map_err(|_| Error::UnableToLockDataWriters {})?,
+            dataset_name,
+        );
         self.accelerated_tables
             .write()
             .await
@@ -7096,16 +7134,20 @@ impl DataFusion {
         };
         let mut accelerated_tables = self.accelerated_tables.write().await;
         let read_replica_of = prepared.table().read_replica_of().cloned();
-        let mut writers =
-            if read_replica_of.is_some() || (source.is_some() && dataset.access().allows_write()) {
-                Some(
-                    self.data_writers
-                        .write()
-                        .map_err(|_| Error::UnableToLockDataWriters {})?,
-                )
-            } else {
-                None
-            };
+        // The write access the installed definition gives is the table's write access:
+        // a definition that takes no writes ends the access the one it replaces had.
+        let takes_writes =
+            read_replica_of.is_none() && source.is_some() && dataset.access().allows_write();
+        let ends_writes = read_replica_of.is_some() || !dataset.access().allows_write();
+        let mut writers = if takes_writes || ends_writes {
+            Some(
+                self.data_writers
+                    .write()
+                    .map_err(|_| Error::UnableToLockDataWriters {})?,
+            )
+        } else {
+            None
+        };
         let caching_ready = dataset.acceleration.as_ref().is_some_and(|acceleration| {
             source.as_ref().is_some_and(|source| {
                 source.resolve_refresh_mode(acceleration.refresh_mode) == RefreshMode::Caching
@@ -7147,18 +7189,20 @@ impl DataFusion {
                 name = dataset.name,
             );
         }
-        if let Some(recorded_address) = read_replica_of {
-            if let Some(writers) = &mut writers {
-                writers.remove(&dataset.name);
+        if let Some(writers) = &mut writers {
+            if takes_writes {
+                tracing::warn!(
+                    "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
+                    dataset.name,
+                );
+                writers.insert(dataset.name.clone());
+            } else {
+                withdraw_write_access(writers, &dataset.name);
             }
+        }
+        if let Some(recorded_address) = read_replica_of {
             self.runtime_status
                 .set_dataset_read_replica(&dataset.name, recorded_address, None);
-        } else if let Some(writers) = &mut writers {
-            tracing::warn!(
-                "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
-                dataset.name,
-            );
-            writers.insert(dataset.name.clone());
         }
         accelerated_tables.insert(dataset.name.clone());
         if caching_ready || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
@@ -10712,6 +10756,86 @@ mod tests {
         assert!(buffer.push(&streaming_broadcast_test_batch(999)));
         assert!(buffer.batches().is_none());
         assert!(!buffer.push(&streaming_broadcast_test_batch(1000)));
+    }
+
+    /// A table takes writes under its own name, however that name is written, and never
+    /// because a table of the same name in another schema or catalog takes them.
+    #[tokio::test]
+    async fn a_table_is_writable_only_under_its_own_name() {
+        let runtime = RuntimeBuilder::new().build().await;
+        let df = DataFusion::builder(
+            status::RuntimeStatus::new(),
+            runtime.accelerator_engine_registry(),
+            Handle::current(),
+        )
+        .build();
+        df.mark_dataset_writable(&TableReference::bare("p"))
+            .expect("table should be marked writable");
+        df.mark_dataset_writable(&TableReference::partial("audit", "q"))
+            .expect("table should be marked writable");
+        let writable = |name: &str| df.is_writable(&TableReference::parse_str(name));
+        // `p` is `spice.public.p`.
+        assert_eq!(
+            [
+                "p",
+                "public.p",
+                "spice.public.p",
+                "audit.p",
+                "spice.audit.p",
+                "other.public.p"
+            ]
+            .map(writable),
+            [true, true, true, false, false, false]
+        );
+        // `audit.q` is `spice.audit.q`.
+        assert_eq!(
+            ["audit.q", "spice.audit.q", "q", "public.q", "other.audit.q"].map(writable),
+            [true, true, false, false, false]
+        );
+    }
+
+    /// Write access is withdrawn from the table named, under every form of its name, and
+    /// from no table of the same name in another schema or catalog.
+    #[test]
+    fn write_access_is_withdrawn_from_the_table_named_and_no_other() {
+        let all = || -> HashSet<TableReference> {
+            [
+                "p",
+                "public.p",
+                "spice.public.p",
+                "audit.p",
+                "other.public.p",
+                "q",
+            ]
+            .into_iter()
+            .map(TableReference::parse_str)
+            .collect()
+        };
+        let left = |withdrawn: &str| {
+            let mut writers = all();
+            withdraw_write_access(&mut writers, &TableReference::parse_str(withdrawn));
+            let mut left: Vec<String> = writers.iter().map(ToString::to_string).collect();
+            left.sort();
+            left
+        };
+        for name in ["p", "public.p", "spice.public.p"] {
+            assert_eq!(left(name), ["audit.p", "other.public.p", "q"], "{name}");
+        }
+        assert_eq!(
+            left("audit.p"),
+            ["other.public.p", "p", "public.p", "q", "spice.public.p"]
+        );
+        assert_eq!(
+            left("r"),
+            [
+                "audit.p",
+                "other.public.p",
+                "p",
+                "public.p",
+                "q",
+                "spice.public.p"
+            ]
+        );
     }
 
     /// A write of one OpenTelemetry signal's records goes only into a table shown to store

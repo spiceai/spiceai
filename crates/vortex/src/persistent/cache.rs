@@ -124,12 +124,8 @@ impl FileMetadata for CachedVortexMetadata {
     }
 }
 
-/// The `ObjectMeta` for files whose consumers list from recorded metadata (a
-/// catalog / metastore) rather than the object store: the recorded file size
-/// plus the Unix-epoch mtime. [`CachedFileMetadataEntry::is_valid_for`]
-/// compares size and mtime *exactly*, so a writer caching an entry at write
-/// time and a reader listing from recorded metadata must both build their
-/// metas through this constructor for the entry to ever hit.
+/// Manifest readers and writers must use the same epoch mtime and set the
+/// same recorded `e_tag` for the cached footer to validate.
 #[must_use]
 pub fn synthetic_object_meta(location: Path, size: u64) -> ObjectMeta {
     ObjectMeta {

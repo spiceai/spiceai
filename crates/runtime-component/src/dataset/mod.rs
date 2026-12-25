@@ -192,7 +192,7 @@ pub enum TimeFormat {
 
 impl TimeFormat {
     /// The divisor that turns nanoseconds into this format's unit, for the
-    /// unix-epoch integer formats. `None` for every other format.
+    /// unix-epoch number formats. `None` for every other format.
     #[must_use]
     pub const fn unix_timestamp_scale(self) -> Option<u128> {
         match self {

@@ -16,7 +16,7 @@ limitations under the License.
 
 use std::{pin::Pin, sync::Arc};
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use arrow_tools::{
     schema_evolution::is_widening_cast,
     type_rewrite::{TypeRewriteRules, normalize_for_comparison, rewrite_data_type},
@@ -93,17 +93,25 @@ fn narrowing_schema_cast_changes(
     let target = normalize_for_comparison(target_schema);
 
     let mut changes = SchemaCastChanges::default();
-    for input_field in input.fields() {
+    // The normalization keeps the fields one to one and in order, so a field's own type,
+    // as the schema declares it, is at the same position.
+    for (declared_input, input_field) in input_schema.fields().iter().zip(input.fields()) {
         // `Fields::find` rather than `Schema::field_with_name`: the miss is an ordinary
         // outcome here (a dropped column), and `field_with_name` builds a `Vec` of every
         // field name plus a formatted error to report it.
-        let Some((_, target_field)) = target.fields().find(input_field.name()) else {
+        let Some((target_index, target_field)) = target.fields().find(input_field.name()) else {
             changes.dropped.push(input_field.name().clone());
             continue;
         };
         let from = input_field.data_type();
         let to = target_field.data_type();
-        if from == to || is_widening_cast(from, to) {
+        if from == to
+            || is_widening_cast(from, to)
+            || is_expanded_view(
+                declared_input.data_type(),
+                target_schema.field(target_index).data_type(),
+            )
+        {
             continue;
         }
         let description = format!("{}: {from} -> {to}", input_field.name());
@@ -116,6 +124,19 @@ fn narrowing_schema_cast_changes(
         }
     }
     changes
+}
+
+/// Whether `input` is the type a query's output gives a column stored as `stored`:
+/// `DataFusion` expands a view column to the large type of its family there
+/// (`optimizer.expand_views_at_output`), and only a column that is itself a view, not one
+/// nested in a list or a struct or behind a dictionary. A load reads its source through a
+/// query, so the rows of a view column arrive as that large type, and the write stores
+/// them in the view column again, each value as it is: a value read from a view fits one.
+fn is_expanded_view(input: &DataType, stored: &DataType) -> bool {
+    matches!(
+        (input, stored),
+        (DataType::LargeUtf8, DataType::Utf8View) | (DataType::LargeBinary, DataType::BinaryView)
+    )
 }
 
 /// Plan-level check (once per insert, not per batch) for silent narrowing through
@@ -878,6 +899,75 @@ mod tests {
 
         let changes = narrowing_schema_cast_changes(&input, &target, &[]);
         assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    /// A load reads its source through a query, whose output gives a view column as the
+    /// large type of its family; writing that back into the view column narrows nothing.
+    /// Only that pair is exempt: the other way, another family, a view inside a list, and
+    /// a dictionary on either side are not what a query's output makes of a view, and are
+    /// reported as before.
+    #[test]
+    fn narrowing_cast_ignores_a_view_column_given_as_its_large_type() {
+        let list = |element: DataType| DataType::List(Arc::new(Field::new("item", element, true)));
+        let input = schema(vec![
+            Field::new("text", DataType::LargeUtf8, true),
+            Field::new("bytes", DataType::LargeBinary, true),
+            Field::new("small_text", DataType::Utf8, true),
+            Field::new("small_bytes", DataType::Binary, true),
+        ]);
+        let target = schema(vec![
+            Field::new("text", DataType::Utf8View, true),
+            Field::new("bytes", DataType::BinaryView, true),
+            Field::new("small_text", DataType::Utf8View, true),
+            Field::new("small_bytes", DataType::BinaryView, true),
+        ]);
+
+        let changes = narrowing_schema_cast_changes(&input, &target, &[]);
+        assert_eq!(changes.narrowed, [] as [String; 0]);
+        assert_eq!(changes.dropped, [] as [String; 0]);
+        assert_eq!(changes.engine_normalized, [] as [String; 0]);
+
+        let input = schema(vec![
+            Field::new("to_small", DataType::Utf8View, true),
+            Field::new("to_bytes", DataType::LargeUtf8, true),
+            Field::new("to_text", DataType::LargeBinary, true),
+            Field::new("to_large", DataType::Utf8View, true),
+            Field::new("listed", list(DataType::LargeUtf8), true),
+            Field::new(
+                "keyed",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::LargeUtf8)),
+                true,
+            ),
+            Field::new("to_keyed", DataType::LargeUtf8, true),
+        ]);
+        let target = schema(vec![
+            Field::new("to_small", DataType::Utf8, true),
+            Field::new("to_bytes", DataType::BinaryView, true),
+            Field::new("to_text", DataType::Utf8View, true),
+            Field::new("to_large", DataType::LargeUtf8, true),
+            Field::new("listed", list(DataType::Utf8View), true),
+            Field::new("keyed", DataType::Utf8View, true),
+            Field::new(
+                "to_keyed",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+                true,
+            ),
+        ]);
+        let changes = narrowing_schema_cast_changes(&input, &target, &[]);
+        assert_eq!(
+            changes.narrowed,
+            [
+                "to_small: Utf8View -> Utf8".to_string(),
+                "to_bytes: LargeUtf8 -> BinaryView".to_string(),
+                "to_text: LargeBinary -> Utf8View".to_string(),
+                "to_large: Utf8View -> LargeUtf8".to_string(),
+                "listed: List(LargeUtf8) -> List(Utf8View)".to_string(),
+                "keyed: LargeUtf8 -> Utf8View".to_string(),
+                "to_keyed: LargeUtf8 -> Utf8View".to_string(),
+            ]
+        );
+        assert_eq!(changes.dropped, [] as [String; 0]);
+        assert_eq!(changes.engine_normalized, [] as [String; 0]);
     }
 
     /// Regression test for #13549, insert-plan leg. The Arrow map layout forbids a nullable

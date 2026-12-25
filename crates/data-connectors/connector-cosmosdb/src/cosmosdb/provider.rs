@@ -34,7 +34,7 @@ limitations under the License.
 //!   the module-level documentation.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -61,6 +61,7 @@ use snafu::ResultExt;
 use azure_core::http::headers::{HeaderName, HeaderValue};
 use azure_data_cosmos::clients::ContainerClient;
 use azure_data_cosmos::{FeedPager, PartitionKey, Query, QueryOptions};
+use data_connector_api::declared_types::with_declared_types;
 
 use super::filter::{Parameters, Translator, property};
 use super::resilience::{
@@ -88,6 +89,8 @@ pub struct CosmosDBTableProviderConfig {
     /// all-null samples that Arrow's JSON inference returns as
     /// [`DataType::Null`]). Defaults to [`UnsupportedTypeAction::Warn`].
     pub unsupported_type_action: UnsupportedTypeAction,
+    /// The types the dataset declares for its columns, applied to the inferred schema.
+    pub declared_types: Option<SchemaRef>,
     pub resilience: CosmosResilienceConfig,
 }
 
@@ -104,6 +107,7 @@ impl CosmosDBTableProviderConfig {
             query: query.into(),
             schema_infer_max_records: DEFAULT_SCHEMA_INFER_MAX_RECORDS,
             unsupported_type_action: UnsupportedTypeAction::Warn,
+            declared_types: None,
             resilience: CosmosResilienceConfig::default(),
         }
     }
@@ -117,6 +121,12 @@ impl CosmosDBTableProviderConfig {
     #[must_use]
     pub fn with_resilience(mut self, resilience: CosmosResilienceConfig) -> Self {
         self.resilience = resilience;
+        self
+    }
+
+    #[must_use]
+    pub fn with_declared_types(mut self, declared_types: Option<SchemaRef>) -> Self {
+        self.declared_types = declared_types;
         self
     }
 
@@ -180,7 +190,8 @@ impl CosmosDBTableProvider {
             .fail();
         }
 
-        let inferred = infer_schema(&samples)?;
+        let inferred =
+            with_declared_types(infer_schema(&samples)?, config.declared_types.as_deref());
         let schema = apply_unsupported_type_action(
             &inferred,
             config.unsupported_type_action,
@@ -569,26 +580,6 @@ impl ExecutionPlan for CosmosDBExec {
                 }));
             }
 
-            // Permit + inflight guard are held as `_`-bindings so they release
-            // automatically when the async block returns — including on
-            // cancellation or receiver-drop mid-stream.
-            let _permit = match &config.resilience.semaphore {
-                Some(s) => Some(
-                    Arc::<tokio::sync::Semaphore>::clone(s)
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| {
-                            to_df_error(Error::ConnectorDisabled {
-                                endpoint: endpoint.to_string(),
-                            })
-                        })?,
-                ),
-                None => None,
-            };
-            let _inflight = crate::cosmosdb::resilience::InflightGuard::enter(
-                Arc::<AtomicU64>::clone(&config.resilience.inflight),
-            );
-
             let query_failed = |err: azure_core::Error| -> DataFusionError {
                 to_df_error(Error::QueryFailed {
                     database: config.database.clone(),
@@ -603,10 +594,8 @@ impl ExecutionPlan for CosmosDBExec {
                     .with_parameter(name.clone(), value)
                     .map_err(query_failed)?;
             }
-            // Where the failed page starts, and how often it was retried.
-            let mut resume_at: Option<String> = None;
-            let mut attempt = 0_u32;
-            let mut pager = query_from(&container_client, &request, None).map_err(query_failed)?;
+            // Where the next page starts; `None` is the first.
+            let mut next_page: Option<String> = None;
 
             let to_batch = |docs: &[Value]| match &decode {
                 Decode::Projected => decode_batch(docs, &projected_schema, None),
@@ -618,47 +607,39 @@ impl ExecutionPlan for CosmosDBExec {
             let mut read = 0_usize;
 
             while read < limit {
-                let Some(item) = pager.next().await else {
-                    break;
-                };
-                let doc = match item {
-                    Ok(doc) => doc,
-                    Err(err) => {
-                        // A page yields its documents only once all of it has
-                        // arrived, so none of the failed page's were read, and
-                        // reading resumes at that page without repeating a row.
-                        let failed_at = pager
-                            .into_continuation_token()
-                            .or_else(|| resume_at.clone());
-                        // Each page has its own retries. A page can be empty, so
-                        // a new position, not a document, shows progress.
-                        if failed_at != resume_at {
-                            attempt = 0;
+                let (docs, continuation) = fetch_page(
+                    &container_client,
+                    &request,
+                    next_page.as_deref(),
+                    &config.resilience,
+                    &endpoint,
+                )
+                .await
+                .map_err(|e| match e {
+                    ResilienceError::Disabled => to_df_error(Error::ConnectorDisabled {
+                        endpoint: endpoint.to_string(),
+                    }),
+                    ResilienceError::Request(err) => query_failed(err),
+                })?;
+
+                for doc in docs.into_iter().take(limit - read) {
+                    buffer.push(strip_system_fields(doc));
+                    read += 1;
+
+                    if buffer.len() >= batch_size {
+                        let batch = to_batch(&buffer).map_err(to_df_error)?;
+                        buffer.clear();
+                        if tx.send(Ok(batch)).await.is_err() {
+                            // Receiver dropped; stop scanning.
+                            return Ok(());
                         }
-                        let Some(delay) = retry_delay(&config.resilience, &endpoint, attempt, &err)
-                        else {
-                            return Err(query_failed(err));
-                        };
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                        pager = query_from(&container_client, &request, failed_at.as_deref())
-                            .map_err(query_failed)?;
-                        resume_at = failed_at;
-                        continue;
-                    }
-                };
-
-                buffer.push(strip_system_fields(doc));
-                read += 1;
-
-                if buffer.len() >= batch_size {
-                    let batch = to_batch(&buffer).map_err(to_df_error)?;
-                    buffer.clear();
-                    if tx.send(Ok(batch)).await.is_err() {
-                        // Receiver dropped; stop scanning.
-                        return Ok(());
                     }
                 }
+
+                if continuation.is_none() {
+                    break;
+                }
+                next_page = continuation;
             }
 
             if !buffer.is_empty() {
@@ -670,6 +651,42 @@ impl ExecutionPlan for CosmosDBExec {
         });
 
         Ok(builder.build())
+    }
+}
+
+/// The documents of one page of `query`, and where the next page starts.
+///
+/// The page has its own retries and its own slot among the account's concurrent
+/// requests, given back before the caller hands the documents on. A page yields
+/// its documents only once all of it has arrived, so a retry repeats no row.
+async fn fetch_page(
+    container_client: &ContainerClient,
+    query: &Query,
+    continuation: Option<&str>,
+    resilience: &CosmosResilienceConfig,
+    endpoint: &str,
+) -> Result<(Vec<Value>, Option<String>), ResilienceError> {
+    let _slot = resilience.request_slot().await?;
+    let mut attempt = 0_u32;
+    loop {
+        let page = match query_from(container_client, query, continuation) {
+            Ok(pager) => pager.into_pages().next().await,
+            Err(err) => return Err(ResilienceError::Request(err)),
+        };
+        match page {
+            Some(Ok(page)) => {
+                let (docs, next_page, _headers) = page.deconstruct();
+                return Ok((docs, next_page));
+            }
+            Some(Err(err)) => {
+                let Some(delay) = retry_delay(resilience, endpoint, attempt, &err) else {
+                    return Err(ResilienceError::Request(err));
+                };
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            None => return Ok((Vec::new(), None)),
+        }
     }
 }
 
@@ -899,5 +916,122 @@ mod tests {
             apply_unsupported_type_action(&schema, UnsupportedTypeAction::Error, "db", "container")
                 .expect("Error action on clean schema should succeed");
         assert!(Arc::ptr_eq(&schema, &projected));
+    }
+
+    /// More documents than a scan buffers for a consumer that is yet to read.
+    const DOCUMENTS: usize = STREAM_BATCH_SIZE * 8;
+
+    /// An account whose containers all hold `DOCUMENTS` documents, in pages of
+    /// one batch.
+    async fn account() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        let location = json!([{"name": "local", "databaseAccountEndpoint": server.uri()}]);
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "_self": "", "id": "mock", "_rid": "mock", "media": "//media/",
+                "addresses": "//addresses/", "_dbs": "//dbs/",
+                "writableLocations": location, "readableLocations": location,
+                "enableMultipleWriteLocations": false,
+                "userConsistencyPolicy": {"defaultConsistencyLevel": "Session"},
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let start: usize = request
+                    .headers
+                    .get("x-ms-continuation")
+                    .and_then(|token| token.to_str().ok()?.parse().ok())
+                    .unwrap_or(0);
+                let end = (start + STREAM_BATCH_SIZE).min(DOCUMENTS);
+                let documents: Vec<Value> = (start..end)
+                    .map(|i| json!({"id": i.to_string(), "count": i}))
+                    .collect();
+                let page = wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"_rid": "r", "Documents": documents}));
+                if end < DOCUMENTS {
+                    page.insert_header("x-ms-continuation", end.to_string().as_str())
+                } else {
+                    page
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn scan(
+        server: &wiremock::MockServer,
+        container: &str,
+        resilience: &CosmosResilienceConfig,
+    ) -> SendableRecordBatchStream {
+        let (client, endpoint) = crate::cosmosdb::build_container_client(
+            crate::cosmosdb::CosmosDBCredential::Key {
+                endpoint: server.uri(),
+                key: "c3BpY2U=".to_string(),
+            },
+            "db",
+            container,
+        )
+        .expect("the client should build");
+        let config =
+            CosmosDBTableProviderConfig::new("db", container, crate::cosmosdb::DEFAULT_QUERY)
+                .with_resilience(resilience.clone());
+        let provider = CosmosDBTableProvider::try_new(client, endpoint, config)
+            .await
+            .expect("the schema should be inferred");
+        let session = datafusion::prelude::SessionContext::new();
+        provider
+            .scan(&session.state(), None, &[], None)
+            .await
+            .expect("the scan should plan")
+            .execute(0, session.task_ctx())
+            .expect("the scan should start")
+    }
+
+    /// The ids a scan returns, in order.
+    async fn ids(mut stream: SendableRecordBatchStream) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.expect("the scan should succeed");
+            let column = batch
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .expect("id should be a string column");
+            ids.extend(column.iter().flatten().map(str::to_string));
+        }
+        ids
+    }
+
+    /// A join reads one table to its end before the other. When the scan it
+    /// reads second takes the account's only slot first, the first scan must
+    /// still finish, and neither may miss or repeat a document.
+    #[tokio::test]
+    async fn an_unread_scan_does_not_block_another() {
+        let server = account().await;
+        let resilience = CosmosResilienceConfig {
+            semaphore: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+            ..CosmosResilienceConfig::default()
+        };
+        let expected: Vec<String> = (0..DOCUMENTS).map(|i| i.to_string()).collect();
+
+        let mut unread = scan(&server, "unread", &resilience).await;
+        // Its first batch shows that it has run ahead of the second scan.
+        let first = unread
+            .next()
+            .await
+            .expect("the scan should return rows")
+            .expect("the first batch should decode");
+        assert_eq!(first.num_rows(), STREAM_BATCH_SIZE);
+
+        let read = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            ids(scan(&server, "read", &resilience).await).await
+        })
+        .await
+        .expect("a scan nobody reads should not hold the account's only slot");
+        assert_eq!(read, expected);
+
+        assert_eq!(ids(unread).await, expected[STREAM_BATCH_SIZE..]);
+        assert_eq!(resilience.inflight.load(Ordering::Relaxed), 0);
     }
 }

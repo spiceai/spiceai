@@ -164,6 +164,14 @@ pub trait AccelerationSource: Send + Sync {
     /// answered `None` would leave its full-text column with no index at all.
     fn native_full_text_column(&self) -> Option<&str>;
 
+    /// The divisor that turns nanoseconds into the unit of a numeric
+    /// `time_column` (`1_000_000_000` for seconds, `1_000_000` for milliseconds,
+    /// `1` for nanoseconds). `None` when the column does not hold unix-epoch numbers.
+    ///
+    /// Deliberately has NO default implementation: a source that silently
+    /// answered `None` would have time-based retention refuse its epoch column.
+    fn unix_timestamp_scale(&self) -> Option<u128>;
+
     /// Returns a reference to `Any` for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
 

@@ -214,6 +214,15 @@ pub struct ScenarioArgs {
     #[arg(long, env = "RUN_ID", default_value = "local")]
     pub run_id: String,
 
+    /// Scenario name for the `test_scenario` and `scenario` labels on every OTLP
+    /// metric, so dashboards can tell apart scenarios that run this tool.
+    #[arg(
+        long,
+        env = "SCENARIO_TEST_SCENARIO",
+        default_value = "log-ingest-query"
+    )]
+    pub test_scenario: String,
+
     /// Scenario configuration name (e.g. `recommended`, `baseline`).
     #[arg(long, env = "SCENARIO_CONFIG", default_value = "recommended")]
     pub config: String,
@@ -1471,7 +1480,7 @@ struct MetricsState {
     has_soak_tb: bool,
     soak_cancelled: bool,
     query_ok: PhaseCounters,
-    query_err: PhaseCounters,
+    query_err: ErrorCounts,
     query_cache: PhaseCounters,
     query_dropped: PhaseCounters,
     cross_tenant_leaks: PhaseCounters,
@@ -1506,6 +1515,43 @@ impl PhaseCounters {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MetricErrorKind {
+    Timeout,
+    Error,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ErrorCounts {
+    total: PhaseCounters,
+    timeouts: PhaseCounters,
+}
+
+impl ErrorCounts {
+    fn record(&mut self, phase: &str, kind: MetricErrorKind) {
+        self.total.add(phase, 1);
+        if matches!(kind, MetricErrorKind::Timeout) {
+            self.timeouts.add(phase, 1);
+        }
+    }
+
+    fn total(self) -> u64 {
+        self.total.total()
+    }
+
+    fn series(self, attrs: &[KeyValue]) -> [(Vec<KeyValue>, PhaseCounters); 2] {
+        let errors = PhaseCounters {
+            ramp: self.total.ramp - self.timeouts.ramp,
+            soak: self.total.soak - self.timeouts.soak,
+        };
+        [("timeout", self.timeouts), ("error", errors)].map(|(kind, counts)| {
+            let mut labels = attrs.to_vec();
+            labels.push(kv_str("kind", kind));
+            (labels, counts)
+        })
+    }
+}
+
 struct EndpointIngest {
     endpoint: String,
     counts: Mutex<IngestCounts>,
@@ -1518,7 +1564,7 @@ struct IngestCounts {
     raw_bytes: PhaseCounters,
     rows: PhaseCounters,
     ok: PhaseCounters,
-    err: PhaseCounters,
+    err: ErrorCounts,
 }
 
 impl EndpointIngest {
@@ -1679,7 +1725,7 @@ impl MetricsRegistry {
                 has_soak_tb: false,
                 soak_cancelled: false,
                 query_ok: PhaseCounters::default(),
-                query_err: PhaseCounters::default(),
+                query_err: ErrorCounts::default(),
                 query_cache: PhaseCounters::default(),
                 query_dropped: PhaseCounters::default(),
                 cross_tenant_leaks: PhaseCounters::default(),
@@ -1756,17 +1802,17 @@ impl MetricsRegistry {
         rows: u64,
         raw_bytes: u64,
         dur_ms: f64,
-        ok: bool,
+        error: Option<MetricErrorKind>,
     ) {
         let ep = &self.ingest[endpoint];
         {
             let mut c = lock_unpoisoned(&ep.counts);
-            if ok {
+            if let Some(kind) = error {
+                c.err.record(phase, kind);
+            } else {
                 c.ok.add(phase, 1);
                 c.rows.add(phase, rows);
                 c.raw_bytes.add(phase, raw_bytes);
-            } else {
-                c.err.add(phase, 1);
             }
         }
         if phase == "soak" {
@@ -1785,8 +1831,8 @@ impl MetricsRegistry {
             if res.cross_tenant_leaks > 0 {
                 st.cross_tenant_leaks.add(phase, res.cross_tenant_leaks);
             }
-            if res.err.is_some() {
-                st.query_err.add(phase, 1);
+            if let Some(err) = &res.err {
+                st.query_err.record(phase, err.metric_kind);
                 return;
             }
             st.query_ok.add(phase, 1);
@@ -1934,13 +1980,16 @@ impl MetricsRegistry {
             ),
             sum_phase_series_metric(
                 "log_ingest_query_ingest_errors_total",
-                &in_series(|c| c.err),
+                &in_counts
+                    .iter()
+                    .flat_map(|(attrs, c)| c.err.series(attrs))
+                    .collect::<Vec<_>>(),
                 self.start_time_ns,
                 now_ns,
             ),
-            sum_phase_metric(
+            sum_phase_series_metric(
                 "log_ingest_query_query_errors_total",
-                q_err,
+                &q_err.series(&[]),
                 self.start_time_ns,
                 now_ns,
             ),
@@ -2577,6 +2626,7 @@ struct QueryResult {
 }
 
 struct ScenarioError {
+    metric_kind: MetricErrorKind,
     /// Grouping key for the error summary: the error class and its root cause, digits folded.
     kind: String,
     message: String,
@@ -2584,7 +2634,9 @@ struct ScenarioError {
 
 impl ScenarioError {
     fn from_reqwest(err: &reqwest::Error) -> Self {
-        let class = if err.is_timeout() {
+        let root = root_cause(err);
+        let timeout = err.is_timeout();
+        let class = if timeout {
             "timeout"
         } else if err.is_connect() {
             "connect"
@@ -2598,31 +2650,45 @@ impl ScenarioError {
             "other"
         };
         Self {
-            kind: format!("{class}: {}", error_kind_text(&root_cause(err))),
+            // reqwest also reports OS socket timeouts as is_timeout().
+            metric_kind: if timeout && !root.is::<std::io::Error>() {
+                MetricErrorKind::Timeout
+            } else {
+                MetricErrorKind::Error
+            },
+            kind: format!("{class}: {}", error_kind_text(&root.to_string())),
             message: error_chain(err),
         }
     }
 
     fn from_status(status: &tonic::Status) -> Self {
         let code = status.code();
-        let root = std::error::Error::source(status)
-            .map_or_else(|| status.message().to_string(), root_cause);
+        let root = root_cause(status);
         let mut message = format!("{code:?}: {}", status.message());
-        if let Some(source) = std::error::Error::source(status) {
+        let cause = if let Some(source) = std::error::Error::source(status) {
             let chain = error_chain(source);
             if !message.contains(&chain) {
                 message.push_str(": ");
                 message.push_str(&chain);
             }
-        }
+            root.to_string()
+        } else {
+            status.message().to_string()
+        };
         Self {
-            kind: format!("{code:?}: {}", error_kind_text(&root)),
+            metric_kind: if root.is::<tonic::TimeoutExpired>() {
+                MetricErrorKind::Timeout
+            } else {
+                MetricErrorKind::Error
+            },
+            kind: format!("{code:?}: {}", error_kind_text(&cause)),
             message,
         }
     }
 
     fn http_status(code: u16, body: &str) -> Self {
         Self {
+            metric_kind: MetricErrorKind::Error,
             kind: format!("HTTP {code}: {}", error_kind_text(body)),
             message: format!("HTTP {code}: {body}"),
         }
@@ -2630,6 +2696,7 @@ impl ScenarioError {
 
     fn other(kind: &str, message: String) -> Self {
         Self {
+            metric_kind: MetricErrorKind::Error,
             kind: kind.to_string(),
             message,
         }
@@ -2652,12 +2719,14 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
-fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
+fn root_cause<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> &'a (dyn std::error::Error + 'static) {
     let mut cur = err;
     while let Some(next) = cur.source() {
         cur = next;
     }
-    cur.to_string()
+    cur
 }
 
 /// Folds each number, and each word of hex digits that contains a digit (such as each part of a
@@ -2900,24 +2969,7 @@ async fn run_benchmark(
     };
     let row_ledger = row_verify.as_ref().map(|(_, _, ledger)| Arc::clone(ledger));
 
-    let mut res_attrs = BTreeMap::new();
-    res_attrs.insert("test_scenario".to_string(), "log-ingest-query".to_string());
-    res_attrs.insert("scenario".to_string(), "log-ingest-query".to_string());
-    res_attrs.insert("service.name".to_string(), "otlp-logs-bench".to_string());
-    res_attrs.insert("config".to_string(), cfg.args.config.clone());
-    res_attrs.insert("run_id".to_string(), cfg.args.run_id.clone());
-    res_attrs.insert("profile".to_string(), cfg.args.profile.clone());
-    res_attrs.insert("github_run_id".to_string(), cfg.args.github_run_id.clone());
-    res_attrs.insert(
-        "github_run_attempt".to_string(),
-        cfg.args.github_run_attempt.clone(),
-    );
-    res_attrs.insert("github_ref".to_string(), cfg.args.github_ref.clone());
-    res_attrs.insert("git_sha".to_string(), cfg.args.git_sha.clone());
-    res_attrs.insert("version".to_string(), cfg.args.version.clone());
-    res_attrs.insert("variant".to_string(), cfg.args.variant.clone());
-    res_attrs.insert("trigger".to_string(), cfg.args.trigger.clone());
-    res_attrs.insert("units".to_string(), format_units(cfg.args.units));
+    let res_attrs = resource_attributes(&cfg.args);
 
     let search_probe_endpoints = if search_probes_enabled(&cfg.args) {
         search_endpoints(&cfg.args)
@@ -3793,10 +3845,10 @@ impl IngestPool {
                     return;
                 }
                 let phase = metrics.phase();
-                let ok = match res {
+                let error = match res {
                     Ok(_) => {
                         total_ack_bytes.fetch_add(frame.raw_bytes, Ordering::Relaxed);
-                        true
+                        None
                     }
                     Err(status) => {
                         let err = ScenarioError::from_status(&status);
@@ -3807,13 +3859,13 @@ impl IngestPool {
                                 err.message
                             );
                         }
-                        false
+                        Some(err.metric_kind)
                     }
                 };
-                metrics.record_ingest(endpoint_idx, phase, frame.rows, frame.raw_bytes, dur_ms, ok);
+                metrics.record_ingest(endpoint_idx, phase, frame.rows, frame.raw_bytes, dur_ms, error);
                 windows
                     .current()
-                    .record_ingest(frame.rows, frame.raw_bytes, dur_ms, ok);
+                    .record_ingest(frame.rows, frame.raw_bytes, dur_ms, error.is_none());
             }
         });
     }
@@ -5632,6 +5684,29 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+/// The OTLP resource attributes every metric of a run carries.
+fn resource_attributes(args: &ScenarioArgs) -> BTreeMap<String, String> {
+    let mut res_attrs = BTreeMap::new();
+    res_attrs.insert("test_scenario".to_string(), args.test_scenario.clone());
+    res_attrs.insert("scenario".to_string(), args.test_scenario.clone());
+    res_attrs.insert("service.name".to_string(), "otlp-logs-bench".to_string());
+    res_attrs.insert("config".to_string(), args.config.clone());
+    res_attrs.insert("run_id".to_string(), args.run_id.clone());
+    res_attrs.insert("profile".to_string(), args.profile.clone());
+    res_attrs.insert("github_run_id".to_string(), args.github_run_id.clone());
+    res_attrs.insert(
+        "github_run_attempt".to_string(),
+        args.github_run_attempt.clone(),
+    );
+    res_attrs.insert("github_ref".to_string(), args.github_ref.clone());
+    res_attrs.insert("git_sha".to_string(), args.git_sha.clone());
+    res_attrs.insert("version".to_string(), args.version.clone());
+    res_attrs.insert("variant".to_string(), args.variant.clone());
+    res_attrs.insert("trigger".to_string(), args.trigger.clone());
+    res_attrs.insert("units".to_string(), format_units(args.units));
+    res_attrs
+}
+
 fn format_units(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 {
         format!("{v:.0}")
@@ -6180,6 +6255,7 @@ mod tests {
             http_endpoint: http_ep.clone(),
             otel_metrics_endpoint: format!("{http_ep}/v1/metrics"),
             run_id: "unit-test-run".to_string(),
+            test_scenario: "log-ingest-query".to_string(),
             config: "recommended".to_string(),
             profile: "smoke".to_string(),
             github_run_id: "1".to_string(),
@@ -7331,12 +7407,19 @@ mod tests {
                 })
                 .collect();
             points.sort();
-            let mut want: Vec<Vec<(&str, &str)>> = sinks
-                .iter()
-                .flat_map(|(ep, _, _)| {
-                    ["ramp", "soak"].map(|phase| vec![("endpoint", ep.as_str()), ("phase", phase)])
-                })
-                .collect();
+            let mut want = Vec::new();
+            for (ep, _, _) in &sinks {
+                let endpoint = ("endpoint", ep.as_str());
+                for phase in [("phase", "ramp"), ("phase", "soak")] {
+                    if name == "log_ingest_query_ingest_errors_total" {
+                        for kind in ["timeout", "error"] {
+                            want.push(vec![endpoint, ("kind", kind), phase]);
+                        }
+                    } else {
+                        want.push(vec![endpoint, phase]);
+                    }
+                }
+            }
             want.sort();
             assert_eq!(points, want, "data point attributes on {name}");
         }
@@ -7669,6 +7752,49 @@ mod tests {
         Ok(())
     }
 
+    fn check_error_metric(
+        registry: &MetricsRegistry,
+        name: &str,
+        phase: &str,
+        total: i64,
+        timeouts: i64,
+    ) -> Result<()> {
+        let request = registry.build_otlp_request(now_unix_nanos());
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        let metric = metrics
+            .iter()
+            .find(|m| m.name == name)
+            .context("error counter")?;
+        let Some(metric::Data::Sum(sum)) = &metric.data else {
+            anyhow::bail!("{name} is not a sum");
+        };
+        assert_eq!(sum.data_points.len(), 4, "{name}");
+        for p in ["ramp", "soak"] {
+            let count = |kind| -> Result<i64> {
+                let point = sum
+                    .data_points
+                    .iter()
+                    .find(|dp| {
+                        dp.attributes.contains(&kv_str("phase", p))
+                            && dp.attributes.contains(&kv_str("kind", kind))
+                    })
+                    .with_context(|| format!("{name} {p} {kind}"))?;
+                let Some(number_data_point::Value::AsInt(n)) = point.value else {
+                    anyhow::bail!("{name} is not an integer counter");
+                };
+                Ok(n)
+            };
+            let timeout = count("timeout")?;
+            assert_eq!(timeout, if p == phase { timeouts } else { 0 }, "{name} {p}");
+            assert_eq!(
+                timeout + count("error")?,
+                if p == phase { total } else { 0 },
+                "{name} {p}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn query_errors_keep_their_root_cause() -> Result<()> {
         let app = Router::new()
@@ -7704,10 +7830,12 @@ mod tests {
             }
         });
         let client = reqwest::Client::new();
+        let registry = MetricsRegistry::new(BTreeMap::new(), 1.0, 1.0, false, &[], &[]);
         let run = |endpoint: String| {
             let client = client.clone();
+            let metrics = &registry;
             async move {
-                execute_sql(
+                let res = execute_sql(
                     &client,
                     &endpoint,
                     "",
@@ -7715,13 +7843,15 @@ mod tests {
                     Duration::from_millis(200),
                     None,
                 )
-                .await
-                .err
-                .context("query must fail")
+                .await;
+                metrics.record_query("soak", "count", &res);
+                res.err.context("query must fail")
             }
         };
 
+        let name = "log_ingest_query_query_errors_total";
         let timeout = run(format!("http://{http_addr}/slow")).await?;
+        check_error_metric(&registry, name, "soak", 1, 1)?;
         assert_eq!(timeout.kind, "timeout: operation timed out");
         assert!(
             timeout.message.ends_with(": operation timed out"),
@@ -7746,9 +7876,7 @@ mod tests {
             "HTTP 500: Resources exhausted: Failed to allocate 10485760 bytes"
         );
 
-        let deadline =
-            ScenarioError::from_status(&Status::from_error(Box::new(tonic::TimeoutExpired(()))));
-        assert_eq!(deadline.kind, "Cancelled: Timeout expired");
+        check_error_metric(&registry, name, "soak", 3, 1)?;
 
         let kinds = ErrorKinds::new(Instant::now());
         for i in 0..(MAX_ERROR_KINDS + 3) {
@@ -7765,6 +7893,27 @@ mod tests {
         http.abort();
         close_server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn ingest_error_metric_counts_only_client_deadlines_as_timeouts() -> Result<()> {
+        let registry =
+            MetricsRegistry::new(BTreeMap::new(), 1.0, 1.0, false, &["sink".into()], &[]);
+        let deadline =
+            ScenarioError::from_status(&Status::from_error(Box::new(tonic::TimeoutExpired(()))));
+        assert_eq!(deadline.kind, "Cancelled: Timeout expired");
+        let name = "log_ingest_query_ingest_errors_total";
+        registry.record_ingest(0, "ramp", 0, 0, 0.0, Some(deadline.metric_kind));
+        check_error_metric(&registry, name, "ramp", 1, 1)?;
+
+        for status in [
+            Status::from_error(Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut))),
+            Status::cancelled("Timeout expired"),
+        ] {
+            let err = ScenarioError::from_status(&status);
+            registry.record_ingest(0, "ramp", 0, 0, 0.0, Some(err.metric_kind));
+        }
+        check_error_metric(&registry, name, "ramp", 3, 1)
     }
 
     fn production_gate_args() -> ScenarioArgs {
@@ -8026,6 +8175,23 @@ mod tests {
                 .all(|r| r["duration_seconds"].as_f64() >= Some(1.0))
         );
         assert!(rows[1]["start_offset_seconds"].as_f64() >= rows[0]["duration_seconds"].as_f64());
+        Ok(())
+    }
+
+    #[test]
+    fn the_scenario_label_defaults_to_log_ingest_query_and_can_be_set() -> Result<()> {
+        let labels = |extra: &[&str]| -> Result<(String, String)> {
+            let args = ScenarioArgs::try_parse_from(["scenario"].iter().chain(extra))?;
+            let attrs = resource_attributes(&args);
+            Ok((attrs["test_scenario"].clone(), attrs["scenario"].clone()))
+        };
+        let default = "log-ingest-query".to_string();
+        assert_eq!(labels(&[])?, (default.clone(), default));
+        let other = "search-freshness".to_string();
+        assert_eq!(
+            labels(&["--test-scenario", "search-freshness"])?,
+            (other.clone(), other)
+        );
         Ok(())
     }
 

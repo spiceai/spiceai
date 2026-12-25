@@ -1,0 +1,63 @@
+name: zero-data-retention-cluster
+duration: 20s
+description: >
+  A cluster whose Spicepod sets `runtime.zero_data_retention: enabled` starts its
+  executor with the same mode, and the executor joins the scheduler. A query
+  answers, and its SQL text, which carries a canary, reaches neither
+  runtime.task_history nor the scheduler log at `-vv`. The async queries API
+  refuses a query: a job keeps its SQL text, error and results in the state
+  location, and Ballista logs the job's plan and the row values of a failed
+  task. No job reaches the state location. `/metrics` reports the mode.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: zero-data-retention-cluster
+  runtime:
+    zero_data_retention: enabled
+  datasets:
+    - from: 'file://${sources.lake.path}/nums/'
+      name: nums
+      params: { file_format: parquet }
+
+defaults:
+  cluster: { executors: 1 }
+  spiced-args: [-vv]
+
+steps:
+  - generate:
+      lake:
+        table: nums
+        rows: 5000
+        seed: 21
+        primary-key: id
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+  - start: {}
+  - wait-metric: { name: data_retention_info, labels: { mode: zero }, above: 0, timeout: 30s }
+
+  - query: SELECT count(*) AS n FROM nums WHERE id > 0 OR 'zdr-canary-cluster' = 'never'
+    expect: { rows: [['5000']] }
+  - query: SELECT count(*) > 0 AS recorded FROM runtime.task_history WHERE task = 'sql_query'
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: SELECT count(*) AS kept FROM runtime.task_history WHERE strpos(input, 'zdr-canary') > 0
+    expect: { rows: [['0']] }
+  - assert-log:
+      lacks: ['zdr-canary']
+
+  - http:
+      method: POST
+      path: /v1/queries
+      headers: { content-type: application/json }
+      body: '{"sql": "SELECT concat(''zdr-canary-job-'', CAST(id AS VARCHAR)) AS v FROM nums"}'
+    expect:
+      status: 400
+      body-contains: 'runtime.zero_data_retention is enabled, and an async query keeps its SQL text and results'
+  - assert-files: { lacks: ['^state/cluster/jobs/', '^state/cluster/scheduler/graph/'] }
+  - assert-log:
+      lacks: ['zdr-canary']

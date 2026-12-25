@@ -34,6 +34,7 @@ use futures::future::join_all;
 use huggingface_hub::Requester;
 use snafu::ResultExt;
 use tei_backend::{Backend, DType, ModelType, Pool};
+use tei_backend_core::BackendError;
 use tei_core::{
     TextEmbeddingsError,
     infer::{Infer, PooledEmbeddingsInferResponse},
@@ -41,10 +42,11 @@ use tei_core::{
     tokenization::EncodingInput,
 };
 use tokenizers::{Tokenizer, TruncationDirection};
+use tokio::sync::Semaphore;
 
 use super::util::{
-    LoadedTokenization, PoolConfig, download_hf_artifacts, inputs_from_openai, load_tokenization,
-    pool_from_str,
+    LoadedTokenization, MAX_BATCH_TOKENS, PoolConfig, check_input, download_hf_artifacts,
+    inputs_from_openai, load_tokenization, needs_check, pool_from_str,
 };
 use crate::hf::HubParams;
 
@@ -65,6 +67,10 @@ pub struct TeiEmbed {
     // When `Some`, inputs longer than the model's maximum sequence length are
     // truncated in that direction instead of failing the embedding call.
     truncation: Option<TruncationDirection>,
+    // The longest input, in tokens. Set for `Encoder::Tei`, whose inputs are checked against it.
+    max_input_length: usize,
+    // Allows one input check at a time, as each can hold a large text and its tokens.
+    check_permit: Arc<Semaphore>,
 
     // Shared embeddings cache
     cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
@@ -98,10 +104,11 @@ impl TeiEmbed {
         .into_iter()
         .collect();
 
+        // Holds the links until the model has loaded.
         let model_root = link_files_into_tmp_dir_blocking(files).await?;
         tracing::trace!(
             "Embedding model has files linked at location={:?}",
-            model_root
+            model_root.path()
         );
 
         // Only error if the user-provided value is incorrect; `from_dir` picks the default.
@@ -113,7 +120,13 @@ impl TeiEmbed {
             })
             .transpose()?;
 
-        Self::from_dir(&model_root, pool, max_seq_length_overwrite, truncation).await
+        Self::from_dir(
+            model_root.path(),
+            pool,
+            max_seq_length_overwrite,
+            truncation,
+        )
+        .await
     }
 
     /// Downloads the model `model_id` (`org/name`) at `revision` from the Hugging Face Hub
@@ -166,13 +179,14 @@ impl TeiEmbed {
     ) -> Result<Self> {
         // Reads config.json / the sentence-transformers config and parses
         // tokenizer.json on a blocking thread (see `load_tokenization`).
-        let (tokenizer, config, token) =
+        let (tokenizer, config, token, max_input_length) =
             match load_tokenization(root, max_seq_length_overwrite).await? {
                 LoadedTokenization::Tei {
                     tokenizer,
                     config,
                     tokenization,
-                } => (tokenizer, config, tokenization),
+                    max_input_length,
+                } => (tokenizer, config, tokenization, max_input_length),
                 LoadedTokenization::Gemma {
                     tokenizer,
                     config,
@@ -192,6 +206,8 @@ impl TeiEmbed {
                         model_size,
                         tok: Arc::new(tokenizer),
                         truncation,
+                        max_input_length: max_tokens,
+                        check_permit: Arc::new(Semaphore::new(1)),
                         cache: None,
                         cache_model_id: None,
                     });
@@ -232,11 +248,10 @@ impl TeiEmbed {
         // TODO: handle user args
         // See https://github.com/huggingface/text-embeddings-inference/blob/main/router/src/main.rs#L65-L74
         let max_concurrent_requests = 512;
-        let max_batch_tokens = 16384;
 
         let queue = Queue::new(
             backend.padded_model,
-            max_batch_tokens,
+            MAX_BATCH_TOKENS,
             None,
             max_concurrent_requests,
         );
@@ -248,6 +263,8 @@ impl TeiEmbed {
             model_size: config.hidden_size,
             tok: Arc::new(tokenizer),
             truncation,
+            max_input_length,
+            check_permit: Arc::new(Semaphore::new(1)),
             cache: None,
             cache_model_id: None,
         })
@@ -285,12 +302,35 @@ impl TeiEmbed {
         let batch_size = inputs.len();
         tracing::trace!("Embedding {batch_size} batches");
 
+        let (max_input_length, truncation) = (self.max_input_length, self.truncation);
+        let mut checked = Vec::with_capacity(batch_size);
+        for input in inputs {
+            if !needs_check(&input, &self.tok, max_input_length) {
+                checked.push(input);
+                continue;
+            }
+            // Taken for each input, so that requests take turns, and one that is cancelled stops.
+            let permit = Arc::clone(&self.check_permit)
+                .acquire_owned()
+                .await
+                .map_err(|_| BackendError::Unhealthy)?;
+            let tokenizer = Arc::clone(&self.tok);
+            let input = tokio::task::spawn_blocking(move || {
+                // Held to the end, as the check goes on when its request is cancelled.
+                let _permit = permit;
+                check_input(input, &tokenizer, max_input_length, truncation)
+            })
+            .await
+            .map_err(|_| BackendError::Unhealthy)??;
+            checked.push(input);
+        }
+
         // `embed_pooled` wants `truncate: bool` and `truncation_direction` as separate
         // arguments; the direction is meaningless when not truncating, so default it.
         let truncate = self.truncation.is_some();
         let truncation_direction = self.truncation.unwrap_or_default();
         let mut futures = Vec::with_capacity(batch_size);
-        for input in inputs {
+        for input in checked {
             let local_infer = infer.clone();
             futures.push(async move {
                 let permit = local_infer.acquire_permit().await;

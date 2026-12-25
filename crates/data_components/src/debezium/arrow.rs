@@ -18,14 +18,14 @@ use super::change_event::Field as ChangeEventField;
 use crate::arrow::struct_builder::StructBuilder;
 use arrow::{
     array::{
-        ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder, Float32Builder,
-        Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder, PrimitiveBuilder,
-        RecordBatch, StringBuilder, StructArray, Time64MicrosecondBuilder,
+        ArrayBuilder, BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder,
+        Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
+        PrimitiveBuilder, RecordBatch, StringBuilder, StructArray, Time64MicrosecondBuilder,
     },
     datatypes::{
-        ArrowPrimitiveType, ArrowTimestampType, DataType, Date32Type, Field, Fields, Int16Type,
-        Int32Type, Int64Type, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
-        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+        ArrowPrimitiveType, ArrowTimestampType, DataType, Field, Fields, Schema, TimeUnit,
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
     },
 };
 use arrow_tools::decimal;
@@ -33,6 +33,7 @@ use base64::prelude::*;
 use chrono::{DateTime, NaiveTime, Timelike, Utc};
 use serde_json::Value as Json;
 use snafu::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -93,11 +94,33 @@ pub enum Error {
     #[snafu(display("Decimal value is not 16 bytes. Got: {} bytes", value.len()))]
     Decimal128BytesNot16Bytes { value: Vec<u8> },
 
-    #[snafu(display("Failed to convert Debezium value to i64 integer"))]
-    UnableToConvertToI64,
+    /// A value its column cannot hold. Carries the kind of the value and never
+    /// the value itself, so the message is safe to log.
+    #[snafu(display("{}", column_type_mismatch_message(column, data_type, *found, *in_array)))]
+    ColumnTypeMismatch {
+        column: String,
+        /// The column's declared type: for a value inside an array, the type
+        /// of the whole column.
+        data_type: DataType,
+        found: UnexpectedValue,
+        /// Whether the value is an element of the column's array.
+        in_array: bool,
+    },
 
-    #[snafu(display("Failed to convert Debezium value to f64 floating point"))]
-    UnableToConvertToF64,
+    #[snafu(display(
+        "column '{column}' is declared not nullable, but a change event carries null for it. \
+        Send a value for the column, or declare the column nullable. \
+        See: {INGEST_DOCS}"
+    ))]
+    NullInRequiredColumn { column: String },
+
+    /// A delete that is applied by primary key does not carry the key.
+    #[snafu(display(
+        "column '{column}' is a primary key column, but a delete event carries no value for it in `before`. \
+        A delete is applied by its primary key, so send every primary key column in `before`. \
+        See: {INGEST_DOCS}"
+    ))]
+    DeleteKeyNotCarried { column: String },
 
     #[snafu(display(
         "Failed to ingest a change event: the value {value} of column '{column}' is outside the range of its type Timestamp({unit:?}). \
@@ -229,8 +252,9 @@ impl Error {
             Self::InvalidChangeEventSchema { .. } => "invalid_change_event_schema",
             Self::UnableToDecodeBase64 { .. } => "unable_to_decode_base64",
             Self::Decimal128BytesNot16Bytes { .. } => "decimal128_bytes_not_16_bytes",
-            Self::UnableToConvertToI64 => "unable_to_convert_to_i64",
-            Self::UnableToConvertToF64 => "unable_to_convert_to_f64",
+            Self::ColumnTypeMismatch { .. } => "column_type_mismatch",
+            Self::NullInRequiredColumn { .. } => "null_in_required_column",
+            Self::DeleteKeyNotCarried { .. } => "delete_key_not_carried",
             Self::TimestampOutOfRange { .. } => "timestamp_out_of_range",
             Self::InvalidTimestampValue { .. } => "invalid_timestamp_value",
             Self::NotATimestamp { .. } => "not_a_timestamp",
@@ -254,6 +278,145 @@ impl Error {
             Self::DecimalPrecisionExceeded { .. } => "decimal_precision_exceeded",
         }
     }
+
+    /// What to log as the cause when a change event is skipped: the
+    /// [`kind`](Self::kind), followed for a value its column cannot hold by the
+    /// column, its declared type and the kind of value received. Like the kind,
+    /// it shows nothing of the row.
+    #[must_use]
+    pub fn skip_cause(&self) -> Cow<'static, str> {
+        match self {
+            Self::ColumnTypeMismatch {
+                column,
+                data_type,
+                found,
+                in_array,
+            } => Cow::Owned(format!(
+                "{}: {}",
+                self.kind(),
+                column_type_mismatch_cause(column, data_type, *found, *in_array)
+            )),
+            Self::NullInRequiredColumn { column } => Cow::Owned(format!(
+                "{}: column '{column}' is declared not nullable, but a change event carries null for it",
+                self.kind()
+            )),
+            Self::DeleteKeyNotCarried { column } => Cow::Owned(format!(
+                "{}: column '{column}' is a primary key column, but a delete event carries no value for it in `before`",
+                self.kind()
+            )),
+            _ => Cow::Borrowed(self.kind()),
+        }
+    }
+}
+
+/// Where the JSON form each column type is read from is documented.
+const INGEST_DOCS: &str = "https://spiceai.org/docs/features/cdc/debezium-ingest";
+
+/// What a change event carried where its column expects something else: the
+/// kind of the value, never the value itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnexpectedValue {
+    /// A value of a JSON type the column's type is not read from, named as it
+    /// reads in a message: `a string`, `an integer`, `a non-integer number`.
+    JsonType(&'static str),
+    /// An integer outside the range of the column's integer type.
+    IntegerOutOfRange,
+    /// An integer that the column's floating-point type cannot hold exactly,
+    /// and that is not the digits a float of that type prints as.
+    InexactInteger,
+    /// A number whose magnitude is beyond the column's floating-point type.
+    NumberOutOfRange,
+}
+
+/// A column type as `columns[].type` accepts it and `DESCRIBE` prints it.
+fn declared_type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::List(item) => format!("List<{}>", declared_type_name(item.data_type())),
+        DataType::Time64(unit) => format!("Time64({unit:?})"),
+        other => other.to_string(),
+    }
+}
+
+/// The type a mismatched value was read as: the column's, or its array's
+/// element type for a value inside the array.
+fn value_type(data_type: &DataType, in_array: bool) -> &DataType {
+    match data_type {
+        DataType::List(item) if in_array => item.data_type(),
+        other => other,
+    }
+}
+
+/// The JSON forms a value of `data_type` is read from.
+fn expected_json(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Utf8 => "a JSON string".to_string(),
+        DataType::Int16 | DataType::Int32 | DataType::Int64 => format!(
+            "a JSON integer within the range of `{}`",
+            declared_type_name(data_type)
+        ),
+        DataType::Float32 | DataType::Float64 => "a JSON number".to_string(),
+        DataType::Boolean => "`true` or `false`".to_string(),
+        DataType::Decimal128(..) => {
+            "a JSON number, or a decimal as Debezium encodes it (a base64 string, or an object with `scale` and `value`)"
+                .to_string()
+        }
+        DataType::Time64(_) => {
+            "a JSON integer of microseconds since midnight, or a time string such as `02:12:51.219026Z`"
+                .to_string()
+        }
+        DataType::Date32 => "a JSON integer of days since 1970-01-01".to_string(),
+        DataType::Binary => "a base64-encoded JSON string".to_string(),
+        DataType::List(_) => "a JSON array".to_string(),
+        other => format!("a value of type `{}`", declared_type_name(other)),
+    }
+}
+
+/// The cause clause of [`Error::ColumnTypeMismatch`]: the column, its declared
+/// type and the kind of value received.
+fn column_type_mismatch_cause(
+    column: &str,
+    data_type: &DataType,
+    found: UnexpectedValue,
+    in_array: bool,
+) -> String {
+    let declared = declared_type_name(data_type);
+    let read_as = declared_type_name(value_type(data_type, in_array));
+    let carried = match found {
+        UnexpectedValue::JsonType(kind) => kind.to_string(),
+        UnexpectedValue::IntegerOutOfRange => {
+            format!("an integer outside the range of `{read_as}`")
+        }
+        UnexpectedValue::InexactInteger => {
+            format!("an integer that `{read_as}` cannot hold exactly")
+        }
+        UnexpectedValue::NumberOutOfRange => {
+            format!("a number outside the range of `{read_as}`")
+        }
+    };
+    let place = if in_array { "in its array" } else { "for it" };
+    format!(
+        "column '{column}' is declared `{declared}`, but a change event carries {carried} {place}"
+    )
+}
+
+/// The message of [`Error::ColumnTypeMismatch`]: the cause, then what to send
+/// instead. It follows the dataset name in the response to a push.
+fn column_type_mismatch_message(
+    column: &str,
+    data_type: &DataType,
+    found: UnexpectedValue,
+    in_array: bool,
+) -> String {
+    let cause = column_type_mismatch_cause(column, data_type, found, in_array);
+    let expected = expected_json(value_type(data_type, in_array));
+    let place = if in_array {
+        " in every element of the array"
+    } else {
+        ""
+    };
+    format!(
+        "{cause}. Send {expected}{place}, or declare the column with the type of the values the source sends. See: {INGEST_DOCS}"
+    )
 }
 
 pub fn convert_fields_to_arrow_schema(fields: Vec<&ChangeEventField>) -> Result<Schema> {
@@ -279,38 +442,112 @@ pub fn to_struct_array(values: Vec<serde_json::Value>, schema: &Schema) -> Resul
     Ok(struct_builder.finish())
 }
 
-/// The Debezium semantic type of each timestamp column in `fields`, looked up by
-/// name in an event's row schema; `None` for other columns. Debezium lists the
-/// row's fields in table order, so the same position is tried first.
-pub(crate) fn timestamp_semantic_types<'a>(
+/// What an event's row schema says about the source field of each column in
+/// `fields` whose reading depends on it, looked up by name; `None` for every
+/// other column and for a column the schema does not describe. Debezium lists
+/// the row's fields in table order, so the same position is tried first.
+///
+/// - A timestamp column: the Debezium semantic type of its source field in
+///   `row_fields`, the schema's `after` struct.
+/// - A float column, or a list of floats: the Connect type of a source field
+///   that is known to carry no float for it ([`source_type_that_is_no_float`]),
+///   so [`append_float`] reads no string of it. A float is read from either
+///   image of an event, so the field is looked up in `row_fields` and in
+///   `before_fields`, the schema's `before` struct, and either one saying so
+///   is enough.
+pub(crate) fn column_source_types<'a>(
     fields: &Fields,
     row_fields: Option<&'a [ChangeEventField]>,
+    before_fields: Option<&'a [ChangeEventField]>,
 ) -> Vec<Option<&'a str>> {
-    let Some(row_fields) = row_fields else {
+    if row_fields.is_none() && before_fields.is_none() {
         return Vec::new();
+    }
+    let source_field = |image: &'a [ChangeEventField], idx: usize, field: &Field| {
+        let name = Some(field.name().as_str());
+        image
+            .get(idx)
+            .filter(|f| f.field.as_deref() == name)
+            .or_else(|| image.iter().find(|f| f.field.as_deref() == name))
     };
     fields
         .iter()
         .enumerate()
-        .map(|(idx, field)| {
-            if !matches!(field.data_type(), DataType::Timestamp(..)) {
-                return None;
+        .map(|(idx, field)| match field.data_type() {
+            DataType::Timestamp(..) => source_field(row_fields?, idx, field)?.name.as_deref(),
+            data_type => {
+                let of_elements = reads_floats(data_type)?;
+                [row_fields, before_fields]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|image| {
+                        let source = source_field(image, idx, field)?;
+                        source_type_that_is_no_float(source, of_elements)
+                    })
             }
-            let name = Some(field.name().as_str());
-            row_fields
-                .get(idx)
-                .filter(|f| f.field.as_deref() == name)
-                .or_else(|| row_fields.iter().find(|f| f.field.as_deref() == name))?
-                .name
-                .as_deref()
         })
         .collect()
 }
 
+/// Whether a column of `data_type` reads floats: `Some(false)` for a float
+/// column, `Some(true)` for a list whose elements are floats.
+fn reads_floats(data_type: &DataType) -> Option<bool> {
+    match data_type {
+        DataType::Float32 | DataType::Float64 => Some(false),
+        DataType::List(item)
+            if matches!(item.data_type(), DataType::Float32 | DataType::Float64) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// The Connect type of `source` when a schema that gives a field that type
+/// says the field carries no float for a float column or, with `of_elements`,
+/// no floats for a list of them.
+///
+/// A list reads the elements of a source array, so the type of the elements
+/// is what counts, and an array that does not describe them says nothing. A
+/// source field of any other Connect type, `float` and `double` included, is
+/// no array and has no elements.
+fn source_type_that_is_no_float(source: &ChangeEventField, of_elements: bool) -> Option<&str> {
+    if !of_elements {
+        return connect_type_that_is_no_float(source);
+    }
+    match source.field_type.as_str() {
+        "array" => connect_type_that_is_no_float(source.items.as_deref()?),
+        scalar @ ("float" | "double") => Some(scalar),
+        _ => connect_type_that_is_no_float(source),
+    }
+}
+
+/// The Connect type of `source` when it is one of the types Kafka Connect has
+/// besides `float` and `double`. A type spelled any other way says nothing
+/// here: the column is then read as it is from an event without a schema.
+fn connect_type_that_is_no_float(source: &ChangeEventField) -> Option<&str> {
+    let connect_type = source.field_type.as_str();
+    matches!(
+        connect_type,
+        "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "boolean"
+            | "string"
+            | "bytes"
+            | "array"
+            | "map"
+            | "struct"
+    )
+    .then_some(connect_type)
+}
+
 /// The value each column takes in a change event that does not carry it, by
-/// column name: the default Debezium declares for the column in the table's
-/// event schema.
-pub type ColumnDefaults = HashMap<String, serde_json::Value>;
+/// column name: the source field of the table's event schema that declares a
+/// default for the column. The field is kept with its default because a
+/// default is read as a value of that field (see [`column_source_types`]).
+pub type ColumnDefaults = HashMap<String, ChangeEventField>;
 
 /// The declared non-null defaults of `fields`, a table's row schema.
 ///
@@ -323,15 +560,15 @@ pub fn column_defaults(fields: &[ChangeEventField]) -> ColumnDefaults {
     fields
         .iter()
         .filter_map(|field| {
-            let default = field.default.as_ref().filter(|d| !d.is_null())?;
-            Some((field.field.clone()?, default.clone()))
+            field.default.as_ref().filter(|d| !d.is_null())?;
+            Some((field.field.clone()?, field.clone()))
         })
         .collect()
 }
 
-/// Appends one row to `builder`. `semantic_types` holds the Debezium semantic
-/// type of each builder field (see [`timestamp_semantic_types`]); it is empty
-/// for an event without a schema.
+/// Appends one row to `builder`. `semantic_types` holds what the event's schema
+/// says about the source field of each builder field (see
+/// [`column_source_types`]); it is empty for an event without a schema.
 pub fn append_value_to_struct_builder(
     value: serde_json::Value,
     builder: &mut StructBuilder,
@@ -355,26 +592,38 @@ pub fn append_value_to_struct_builder_with_defaults(
 ) -> Result<()> {
     builder.append(true);
     let null_value = serde_json::Value::Null;
+    let mut columns = RowColumns::new(&value);
 
     for (idx, field) in builder.fields().iter().enumerate() {
         // A column missing from the message predates it (schema evolution):
         // a nullable one is null, and a required one takes its declared default.
-        let field_value = match value.get(field.name()) {
+        let mut declared_by = None;
+        let field_value = match columns.get(field.name()) {
             Some(v) => v,
             None if field.is_nullable() => &null_value,
-            None => match defaults.get(field.name()) {
-                Some(default) => default,
-                None => {
-                    return MissingFieldInValueSnafu {
-                        field_name: field.name().clone(),
-                        value,
+            None => {
+                declared_by = defaults.get(field.name());
+                match declared_by.and_then(|source| source.default.as_ref()) {
+                    Some(default) => default,
+                    None => {
+                        return MissingFieldInValueSnafu {
+                            field_name: field.name().clone(),
+                            value,
+                        }
+                        .fail();
                     }
-                    .fail();
                 }
-            },
+            }
         };
 
-        let semantic_type = semantic_types.get(idx).copied().flatten();
+        // A default is a value of the field that declares it, so that field
+        // says whether a float's name in it is a float, as the event's schema
+        // does for a value the event carries.
+        let semantic_type = declared_by
+            .and_then(|source| {
+                source_type_that_is_no_float(source, reads_floats(field.data_type())?)
+            })
+            .or_else(|| semantic_types.get(idx).copied().flatten());
         let field_builder = builder.field_builder_array(idx);
 
         append_field_value_to_builder(field_value, field, field_builder, semantic_type)?;
@@ -383,40 +632,134 @@ pub fn append_value_to_struct_builder_with_defaults(
     Ok(())
 }
 
-#[expect(clippy::cast_possible_truncation)]
+/// Finds the columns of a row by name, for names asked for in the table's
+/// column order.
+///
+/// A change event carries its columns in the order of the table, so the column
+/// asked for is usually the next one the row has not given yet, which one
+/// comparison of names confirms. A column in any other place, and one the row
+/// does not carry, is found as [`serde_json::Value::get`] finds it, so every
+/// lookup returns what that would.
+struct RowColumns<'a> {
+    row: &'a Json,
+    /// The entries of the row that no lookup has passed yet.
+    unread: Option<serde_json::map::Iter<'a>>,
+}
+
+impl<'a> RowColumns<'a> {
+    fn new(row: &'a Json) -> Self {
+        Self {
+            row,
+            unread: row.as_object().map(serde_json::Map::iter),
+        }
+    }
+
+    fn get(&mut self, name: &str) -> Option<&'a Json> {
+        if let Some(unread) = &mut self.unread {
+            for (key, value) in unread {
+                if key == name {
+                    return Some(value);
+                }
+            }
+            // Every entry has been passed, so the rest are found by name.
+            self.unread = None;
+        }
+        self.row.get(name)
+    }
+}
+
+/// Checks that `before`, the image of a delete applied by primary key, gives
+/// every column of `primary_key` a value. The key is what the delete acts on,
+/// so it is never a NULL: that names no row.
+///
+/// The value is the one `before` carries. A required column that `before`
+/// does not carry takes its declared default, as it does in every other
+/// event (see [`append_value_to_struct_builder_with_defaults`]): an event from
+/// before the column was added to the table carries no value for it, and the
+/// rows of that time hold the default.
+pub(crate) fn ensure_delete_has_its_key(
+    before: &serde_json::Value,
+    columns: &Fields,
+    primary_key: &[String],
+    defaults: &ColumnDefaults,
+) -> Result<()> {
+    for key in primary_key {
+        let takes_its_default = || {
+            defaults.contains_key(key)
+                && columns
+                    .iter()
+                    .any(|column| column.name() == key && !column.is_nullable())
+        };
+        let has_a_value = match before.get(key) {
+            Some(value) => !value.is_null(),
+            None => takes_its_default(),
+        };
+        ensure!(has_a_value, DeleteKeyNotCarriedSnafu { column: key });
+    }
+    Ok(())
+}
+
+/// Appends one column value, refusing a value the column cannot hold.
+///
+/// Each column type is read from the JSON forms Debezium writes it in and from
+/// nothing else: a value of another JSON type is an error, never a NULL, since
+/// a NULL stored in its place is indistinguishable from one the source sent. A
+/// JSON `null` is a NULL, which only a nullable column takes.
 fn append_field_value_to_builder(
     field_value: &serde_json::Value,
     field: &Arc<Field>,
     builder: &mut dyn ArrayBuilder,
     semantic_type: Option<&str>,
 ) -> Result<()> {
+    ensure!(
+        field.is_nullable() || !field_value.is_null(),
+        NullInRequiredColumnSnafu {
+            column: field.name().as_str()
+        }
+    );
+    let mismatch = |found| column_mismatch(field, found, false);
+
     match field.data_type() {
         DataType::Utf8 => {
-            let str_builder = downcast_builder::<StringBuilder>(builder)?;
-            str_builder.append_option(field_value.as_str());
+            append_string(downcast_builder::<StringBuilder>(builder)?, field_value)
+                .map_err(mismatch)?;
         }
         DataType::Int16 => {
-            append_i64_to_builder::<i16, Int16Type>(field_value, builder)?;
+            let int_builder = downcast_builder::<Int16Builder>(builder)?;
+            append_number(int_builder, field_value, integer_value::<i16>).map_err(mismatch)?;
         }
         DataType::Int32 => {
-            append_i64_to_builder::<i32, Int32Type>(field_value, builder)?;
+            let int_builder = downcast_builder::<Int32Builder>(builder)?;
+            append_number(int_builder, field_value, integer_value::<i32>).map_err(mismatch)?;
         }
         DataType::Int64 => {
-            append_i64_to_builder::<i64, Int64Type>(field_value, builder)?;
+            let int_builder = downcast_builder::<Int64Builder>(builder)?;
+            append_number(int_builder, field_value, integer_value::<i64>).map_err(mismatch)?;
         }
         DataType::Float32 => {
             let float_builder = downcast_builder::<Float32Builder>(builder)?;
-            float_builder.append_option(field_value.as_f64().map(|f| f as f32));
+            append_float(float_builder, field_value, f32_value, semantic_type).map_err(mismatch)?;
         }
         DataType::Float64 => {
             let float_builder = downcast_builder::<Float64Builder>(builder)?;
-            float_builder.append_option(field_value.as_f64());
+            append_float(float_builder, field_value, f64_value, semantic_type).map_err(mismatch)?;
         }
         DataType::Boolean => {
-            let bool_builder = downcast_builder::<BooleanBuilder>(builder)?;
-            bool_builder.append_option(field_value.as_bool());
+            append_boolean(downcast_builder::<BooleanBuilder>(builder)?, field_value)
+                .map_err(mismatch)?;
         }
         DataType::Decimal128(precision, scale) => {
+            // A decimal is read from a number, a base64 string or a `{scale,
+            // value}` object; the decimal parser reports a malformed one.
+            ensure!(
+                !matches!(field_value, Json::Bool(_) | Json::Array(_)),
+                ColumnTypeMismatchSnafu {
+                    column: field.name().as_str(),
+                    data_type: field.data_type().clone(),
+                    found: UnexpectedValue::JsonType(json_kind(field_value)),
+                    in_array: false,
+                }
+            );
             let decimal_builder = downcast_builder::<Decimal128Builder>(builder)?;
             match convert_json_to_decimal(field_value, *precision, *scale)? {
                 Some(val) => decimal_builder.append_value(val),
@@ -453,97 +796,106 @@ fn append_field_value_to_builder(
             }
         }
         DataType::Time64(TimeUnit::Microsecond) => {
-            if field_value.is_string() {
-                let time_builder = downcast_builder::<Time64MicrosecondBuilder>(builder)?;
-                let time_micros = field_value
-                    .as_str()
-                    .map(|ts| {
-                        // ts is in the format "02:12:51.219026Z"
-                        let parsed_time: NaiveTime = NaiveTime::parse_from_str(ts, "%H:%M:%S%.fZ")
-                            .context(UnableToParseTimestampSnafu)?;
-                        let microseconds: i64 = i64::from(parsed_time.num_seconds_from_midnight())
-                            * 1_000_000
-                            + i64::from(parsed_time.nanosecond() / 1_000);
-                        Ok(microseconds)
-                    })
-                    .transpose()?;
-                time_builder.append_option(time_micros);
+            let time_builder = downcast_builder::<Time64MicrosecondBuilder>(builder)?;
+            if let Json::String(ts) = field_value {
+                // ts is in the format "02:12:51.219026Z"
+                let parsed_time: NaiveTime = NaiveTime::parse_from_str(ts, "%H:%M:%S%.fZ")
+                    .context(UnableToParseTimestampSnafu)?;
+                let microseconds: i64 = i64::from(parsed_time.num_seconds_from_midnight())
+                    * 1_000_000
+                    + i64::from(parsed_time.nanosecond() / 1_000);
+                time_builder.append_value(microseconds);
             } else {
-                append_i64_to_builder::<i64, Time64MicrosecondType>(field_value, builder)?;
+                append_number(time_builder, field_value, integer_value::<i64>).map_err(mismatch)?;
             }
         }
         DataType::Date32 => {
-            append_i64_to_builder::<i32, Date32Type>(field_value, builder)?;
+            let date_builder = downcast_builder::<Date32Builder>(builder)?;
+            append_number(date_builder, field_value, integer_value::<i32>).map_err(mismatch)?;
         }
-        DataType::List(field) => {
-            let field_array: Option<&Vec<serde_json::Value>> = field_value.as_array();
-            match field.data_type() {
+        DataType::List(item) => {
+            let elements = match field_value {
+                Json::Array(elements) => Some(elements),
+                Json::Null => None,
+                other => return Err(mismatch(UnexpectedValue::JsonType(json_kind(other)))),
+            };
+            match item.data_type() {
                 DataType::Utf8 => {
                     append_array_value_to_list_builder::<StringBuilder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |str_builder, field_value| {
-                            str_builder.append_option(field_value.as_str());
-                        },
+                        append_string,
                     )?;
                 }
                 DataType::Boolean => {
                     append_array_value_to_list_builder::<BooleanBuilder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |bool_builder, field_value| {
-                            bool_builder.append_option(field_value.as_bool());
-                        },
+                        append_boolean,
                     )?;
                 }
                 DataType::Int16 => {
                     append_array_value_to_list_builder::<Int16Builder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |ts_builder, field_value| {
-                            ts_builder.append_option(field_value.as_i64().map(|i| i as i16));
+                        |int_builder, element| {
+                            append_number(int_builder, element, integer_value::<i16>)
                         },
                     )?;
                 }
                 DataType::Int32 => {
                     append_array_value_to_list_builder::<Int32Builder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |ts_builder, field_value| {
-                            ts_builder.append_option(field_value.as_i64().map(|i| i as i32));
+                        |int_builder, element| {
+                            append_number(int_builder, element, integer_value::<i32>)
                         },
                     )?;
                 }
                 DataType::Int64 => {
                     append_array_value_to_list_builder::<Int64Builder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |ts_builder, field_value| {
-                            ts_builder.append_option(field_value.as_i64());
+                        |int_builder, element| {
+                            append_number(int_builder, element, integer_value::<i64>)
                         },
                     )?;
                 }
                 DataType::Float32 => {
                     append_array_value_to_list_builder::<Float32Builder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |float_builder, field_value| {
-                            float_builder.append_option(field_value.as_f64().map(|f| f as f32));
+                        |float_builder, element| {
+                            append_float(float_builder, element, f32_value, semantic_type)
                         },
                     )?;
                 }
                 DataType::Float64 => {
                     append_array_value_to_list_builder::<Float64Builder>(
-                        field_array,
+                        elements,
+                        field,
+                        item,
                         builder,
-                        |float_builder, field_value| {
-                            float_builder.append_option(field_value.as_f64());
+                        |float_builder, element| {
+                            append_float(float_builder, element, f64_value, semantic_type)
                         },
                     )?;
                 }
                 _ => {
                     ListDataTypeNotSupportedSnafu {
-                        data_type: field.data_type().clone(),
+                        data_type: item.data_type().clone(),
                     }
                     .fail()?;
                 }
@@ -551,12 +903,15 @@ fn append_field_value_to_builder(
         }
         DataType::Binary => {
             let binary_builder = downcast_builder::<BinaryBuilder>(builder)?;
-            let base64_decoded = field_value
-                .as_str()
-                .map(|v| BASE64_STANDARD.decode(v))
-                .transpose()
-                .context(UnableToDecodeBase64Snafu)?;
-            binary_builder.append_option(base64_decoded);
+            match field_value {
+                Json::String(encoded) => binary_builder.append_value(
+                    BASE64_STANDARD
+                        .decode(encoded)
+                        .context(UnableToDecodeBase64Snafu)?,
+                ),
+                Json::Null => binary_builder.append_null(),
+                other => return Err(mismatch(UnexpectedValue::JsonType(json_kind(other)))),
+            }
         }
         _ => {
             DataTypeNotSupportedSnafu {
@@ -569,21 +924,217 @@ fn append_field_value_to_builder(
     Ok(())
 }
 
+/// The error for a value `field` cannot hold; `in_array` when the value is an
+/// element of the column's array.
+#[cold]
+pub(crate) fn column_mismatch(field: &Field, found: UnexpectedValue, in_array: bool) -> Error {
+    Error::ColumnTypeMismatch {
+        column: field.name().clone(),
+        data_type: field.data_type().clone(),
+        found,
+        in_array,
+    }
+}
+
+/// Appends a JSON string, or a NULL for a JSON `null`.
+fn append_string(builder: &mut StringBuilder, value: &Json) -> Result<(), UnexpectedValue> {
+    match value {
+        Json::String(text) => builder.append_value(text),
+        Json::Null => builder.append_null(),
+        other => return Err(UnexpectedValue::JsonType(json_kind(other))),
+    }
+    Ok(())
+}
+
+/// Appends a JSON boolean, or a NULL for a JSON `null`.
+fn append_boolean(builder: &mut BooleanBuilder, value: &Json) -> Result<(), UnexpectedValue> {
+    match value {
+        Json::Bool(flag) => builder.append_value(*flag),
+        Json::Null => builder.append_null(),
+        other => return Err(UnexpectedValue::JsonType(json_kind(other))),
+    }
+    Ok(())
+}
+
+/// Appends a JSON number as `convert` reads it, or a NULL for a JSON `null`.
+fn append_number<T: ArrowPrimitiveType>(
+    builder: &mut PrimitiveBuilder<T>,
+    value: &Json,
+    convert: impl Fn(&serde_json::Number) -> Result<T::Native, UnexpectedValue>,
+) -> Result<(), UnexpectedValue> {
+    match value {
+        Json::Number(number) => builder.append_value(convert(number)?),
+        Json::Null => builder.append_null(),
+        other => return Err(UnexpectedValue::JsonType(json_kind(other))),
+    }
+    Ok(())
+}
+
+/// The floats that JSON has no number for, each with the string that names it.
+///
+/// Kafka Connect's JSON converter, which writes Debezium's change events,
+/// writes a `float` or `double` that is not finite as one of these strings, and
+/// the Avro path names an Avro `float` or `double` the same way
+/// ([`non_finite_float_name`]). A float column, or an array of floats, reads
+/// exactly these spellings as the value they name. This is the only string a
+/// number column reads: every other one is refused like any other mismatch.
+const NON_FINITE_FLOATS: [(&str, f32); 3] = [
+    ("NaN", f32::NAN),
+    ("Infinity", f32::INFINITY),
+    ("-Infinity", f32::NEG_INFINITY),
+];
+
+/// The float `text` names, when it is one of [`NON_FINITE_FLOATS`].
+pub(crate) fn non_finite_float(text: &str) -> Option<f32> {
+    NON_FINITE_FLOATS
+        .iter()
+        .find(|(name, _)| *name == text)
+        .map(|(_, value)| *value)
+}
+
+/// The string of [`NON_FINITE_FLOATS`] that names `value`, when `value` is not
+/// finite.
+pub(crate) fn non_finite_float_name(value: f64) -> Option<&'static str> {
+    NON_FINITE_FLOATS
+        .iter()
+        .find(|(_, named)| {
+            let named = f64::from(*named);
+            named.to_bits() == value.to_bits() || (named.is_nan() && value.is_nan())
+        })
+        .map(|(name, _)| *name)
+}
+
+/// Appends a JSON number as `convert` reads it, one of [`NON_FINITE_FLOATS`] as
+/// the float it names, or a NULL for a JSON `null`.
+///
+/// `not_a_float` is the Connect type the event's schema gives the source field
+/// when that is not a float (see [`column_source_types`]). A string from such
+/// a field is text or encoded bytes that only spell a float's name, so it is
+/// refused like every other string.
+fn append_float<T>(
+    builder: &mut PrimitiveBuilder<T>,
+    value: &Json,
+    convert: impl Fn(&serde_json::Number) -> Result<T::Native, UnexpectedValue>,
+    not_a_float: Option<&str>,
+) -> Result<(), UnexpectedValue>
+where
+    T: ArrowPrimitiveType,
+    T::Native: From<f32>,
+{
+    match value {
+        Json::Number(number) => builder.append_value(convert(number)?),
+        Json::Null => builder.append_null(),
+        Json::String(text) => match non_finite_float(text).filter(|_| not_a_float.is_none()) {
+            Some(non_finite) => builder.append_value(non_finite.into()),
+            None => return Err(UnexpectedValue::JsonType(json_kind(value))),
+        },
+        other => return Err(UnexpectedValue::JsonType(json_kind(other))),
+    }
+    Ok(())
+}
+
+/// `number` as the integer type `I`. A number with a fraction or an exponent
+/// is not an integer, whatever its value.
+fn integer_value<I: TryFrom<i64>>(number: &serde_json::Number) -> Result<I, UnexpectedValue> {
+    match number.as_i64() {
+        Some(integer) => I::try_from(integer).map_err(|_| UnexpectedValue::IntegerOutOfRange),
+        // An integer above `i64::MAX`, which no integer column holds.
+        None if number.is_u64() => Err(UnexpectedValue::IntegerOutOfRange),
+        None => Err(UnexpectedValue::JsonType(number_kind(number))),
+    }
+}
+
+/// The significant bits of `magnitude`: the span from its highest set bit to
+/// its lowest. A float holds an integer exactly when this fits its mantissa.
+const fn significant_bits(magnitude: u64) -> u32 {
+    if magnitude == 0 {
+        0
+    } else {
+        magnitude.bit_width() - magnitude.trailing_zeros()
+    }
+}
+
+/// The magnitude of `number` when it is written as an integer.
+fn integer_magnitude(number: &serde_json::Number) -> Option<u64> {
+    number
+        .as_i64()
+        .map(i64::unsigned_abs)
+        .or_else(|| number.as_u64())
+}
+
+/// `number` as an `f64`. A number written with a fraction or an exponent is
+/// the decimal rendering of a float and takes the nearest `f64`. An integer
+/// converts when an `f64` holds it exactly, so the stored value equals the one
+/// sent, or when it is the digits that `f64` prints as: JSON writers print a
+/// large float as its shortest digits padded with zeros, `1234567890123456800`
+/// for 1.2345678901234568e18, and those digits name that float. Any other
+/// integer would be stored as a different number, and is refused.
+fn f64_value(number: &serde_json::Number) -> Result<f64, UnexpectedValue> {
+    let value = number.as_f64().ok_or(UnexpectedValue::NumberOutOfRange)?;
+    if let Some(magnitude) = integer_magnitude(number)
+        && significant_bits(magnitude) > f64::MANTISSA_DIGITS
+        && value.to_string() != number.to_string()
+    {
+        return Err(UnexpectedValue::InexactInteger);
+    }
+    Ok(value)
+}
+
+/// `number` as an `f32`, by the rules of [`f64_value`] for an `f32`. The
+/// digits an `f32` prints as when it is widened to an `f64` name it too: a
+/// writer that holds every number as an `f64` prints the `f32` 1e18 as
+/// `999999984306749400`. A number whose magnitude is beyond the largest `f32`
+/// is refused.
+fn f32_value(number: &serde_json::Number) -> Result<f32, UnexpectedValue> {
+    let wide = number.as_f64().ok_or(UnexpectedValue::NumberOutOfRange)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rounding to the nearest f32 is the conversion; overflow is checked below"
+    )]
+    let narrow = wide as f32;
+    if !narrow.is_finite() {
+        return Err(UnexpectedValue::NumberOutOfRange);
+    }
+    if let Some(magnitude) = integer_magnitude(number)
+        && significant_bits(magnitude) > f32::MANTISSA_DIGITS
+    {
+        let digits = number.to_string();
+        let widened = f64::from(narrow);
+        let printed_widened = widened.to_bits() == wide.to_bits() && wide.to_string() == digits;
+        if narrow.to_string() != digits && !printed_widened {
+            return Err(UnexpectedValue::InexactInteger);
+        }
+    }
+    Ok(narrow)
+}
+
+/// Appends one array to the list column `field`, each element through
+/// `append`, or a NULL when `elements` is `None`. A `null` element is a NULL
+/// only when `item`, the array's element field, is nullable.
 fn append_array_value_to_list_builder<T: ArrayBuilder>(
-    field_array: Option<&Vec<serde_json::Value>>,
+    elements: Option<&Vec<serde_json::Value>>,
+    field: &Field,
+    item: &Field,
     builder: &mut dyn ArrayBuilder,
-    append: impl Fn(&mut T, &serde_json::Value),
+    append: impl Fn(&mut T, &serde_json::Value) -> Result<(), UnexpectedValue>,
 ) -> Result<()> {
     let list_builder = downcast_builder::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
-    let Some(field_array) = field_array else {
+    let Some(elements) = elements else {
         list_builder.append_null();
         return Ok(());
     };
 
     let val_builder = downcast_builder::<T>(list_builder.values())?;
 
-    for field_value in field_array {
-        append(val_builder, field_value);
+    for element in elements {
+        if element.is_null() && !item.is_nullable() {
+            return Err(column_mismatch(
+                field,
+                UnexpectedValue::JsonType(json_kind(element)),
+                true,
+            ));
+        }
+        append(val_builder, element).map_err(|found| column_mismatch(field, found, true))?;
     }
 
     list_builder.append(true);
@@ -658,15 +1209,24 @@ fn append_timestamp<T: ArrowTimestampType>(
 }
 
 /// The kind of a JSON value, for errors that must not show the value itself.
-fn json_kind(value: &Json) -> &'static str {
+pub(crate) fn json_kind(value: &Json) -> &'static str {
     match value {
         Json::Null => "null",
         Json::Bool(_) => "a boolean",
-        Json::Number(n) if n.is_f64() => "a non-integer number",
-        Json::Number(_) => "an integer",
+        Json::Number(n) => number_kind(n),
         Json::String(_) => "a string",
         Json::Array(_) => "an array",
         Json::Object(_) => "an object",
+    }
+}
+
+/// The kind of a JSON number: one written with a fraction or an exponent is
+/// not an integer.
+fn number_kind(number: &serde_json::Number) -> &'static str {
+    if number.is_f64() {
+        "a non-integer number"
+    } else {
+        "an integer"
     }
 }
 
@@ -699,24 +1259,6 @@ fn convert_time_unit(value: i64, from: TimeUnit, to: TimeUnit) -> Option<i64> {
     } else {
         Some(value.div_euclid(10_i64.pow(from - to)))
     }
-}
-
-fn append_i64_to_builder<CastTo, T: ArrowPrimitiveType<Native = CastTo>>(
-    field_value: &serde_json::Value,
-    builder: &mut dyn ArrayBuilder,
-) -> Result<()>
-where
-    CastTo: TryFrom<i64> + Copy,
-{
-    let ts_builder = downcast_builder::<PrimitiveBuilder<T>>(builder)?;
-    ts_builder.append_option(
-        field_value
-            .as_i64()
-            .map(CastTo::try_from)
-            .transpose()
-            .map_err(|_| Error::UnableToConvertToI64)?,
-    );
-    Ok(())
 }
 
 pub(crate) fn downcast_builder<T: ArrayBuilder>(builder: &mut dyn ArrayBuilder) -> Result<&mut T> {
@@ -1038,6 +1580,7 @@ mod tests {
     ) -> Result<Option<i64>> {
         use crate::arrow::struct_builder::StructBuilder;
         use arrow::array::{Array, AsArray};
+        use arrow::datatypes::Int64Type;
 
         let data_type = DataType::Timestamp(unit, time_zone.map(Into::into));
         let schema = Schema::new(vec![Field::new("at", data_type.clone(), true)]);
@@ -1370,6 +1913,1119 @@ mod tests {
             );
         }
         assert!(err.to_string().contains("column 'at'"), "{err}");
+    }
+
+    /// Decodes `value` into a single column named `Amount` of `data_type`.
+    fn decode_column(data_type: &DataType, nullable: bool, value: &Json) -> Result<RecordBatch> {
+        use crate::arrow::struct_builder::StructBuilder;
+
+        let schema = Schema::new(vec![Field::new("Amount", data_type.clone(), nullable)]);
+        let mut builder = StructBuilder::from_fields(schema.fields().clone(), 1);
+        append_value_to_struct_builder(json!({ "Amount": value }), &mut builder, &[])?;
+        Ok(builder.finish().into())
+    }
+
+    /// The mismatch `err` reports: the column, its declared type, what the
+    /// event carried, and whether that was inside the column's array.
+    fn mismatch_of(err: &Error) -> Option<(&str, &DataType, UnexpectedValue, bool)> {
+        match err {
+            Error::ColumnTypeMismatch {
+                column,
+                data_type,
+                found,
+                in_array,
+            } => Some((column.as_str(), data_type, *found, *in_array)),
+            _ => None,
+        }
+    }
+
+    fn list_of(item: DataType) -> DataType {
+        DataType::List(Arc::new(Field::new("item", item, true)))
+    }
+
+    /// Regression test for #17751: a value whose JSON type the column is not
+    /// read from was stored as NULL, so an update could erase a stored value.
+    /// Every such value is an error that names the column, its declared type
+    /// and the kind of value received.
+    #[test]
+    fn a_value_of_the_wrong_json_type_is_refused() {
+        use UnexpectedValue::JsonType;
+
+        let time = DataType::Time64(TimeUnit::Microsecond);
+        let decimal = DataType::Decimal128(10, 2);
+        let int_list = list_of(DataType::Int32);
+        let cases = [
+            (DataType::Float64, json!("75.25"), "a string"),
+            (DataType::Float64, json!(true), "a boolean"),
+            (DataType::Float64, json!([1.5]), "an array"),
+            (DataType::Float64, json!({"v": 1.5}), "an object"),
+            (DataType::Float32, json!("1.5"), "a string"),
+            (DataType::Float32, json!(false), "a boolean"),
+            (DataType::Int64, json!("7"), "a string"),
+            (DataType::Int64, json!(7.5), "a non-integer number"),
+            (DataType::Int64, json!(7.0), "a non-integer number"),
+            (DataType::Int64, json!(true), "a boolean"),
+            (DataType::Int32, json!("7"), "a string"),
+            (DataType::Int32, json!(1e3), "a non-integer number"),
+            (DataType::Int16, json!(1.5), "a non-integer number"),
+            (DataType::Int16, json!([1]), "an array"),
+            (DataType::Utf8, json!(7), "an integer"),
+            (DataType::Utf8, json!(7.5), "a non-integer number"),
+            (DataType::Utf8, json!(false), "a boolean"),
+            (DataType::Utf8, json!({"a": 1}), "an object"),
+            (DataType::Utf8, json!(["a"]), "an array"),
+            (DataType::Boolean, json!(1), "an integer"),
+            (DataType::Boolean, json!("true"), "a string"),
+            (DataType::Date32, json!("2026-12-23"), "a string"),
+            (DataType::Date32, json!(1.5), "a non-integer number"),
+            (time.clone(), json!(true), "a boolean"),
+            (time, json!(1.5), "a non-integer number"),
+            (DataType::Binary, json!(7), "an integer"),
+            (DataType::Binary, json!({"b": "AA=="}), "an object"),
+            (decimal.clone(), json!(true), "a boolean"),
+            (decimal, json!([1]), "an array"),
+            (int_list.clone(), json!("1,2"), "a string"),
+            (int_list.clone(), json!(7), "an integer"),
+            (int_list, json!({"0": 1}), "an object"),
+        ];
+        for (data_type, value, found) in cases {
+            let err = decode_column(&data_type, true, &value)
+                .expect_err("a value of the wrong JSON type must not decode");
+            assert_eq!(
+                mismatch_of(&err),
+                Some(("Amount", &data_type, JsonType(found), false)),
+                "{value} into {data_type}: {err:?}"
+            );
+            assert_eq!(err.kind(), "column_type_mismatch");
+        }
+    }
+
+    /// A number its column cannot hold is refused instead of being wrapped,
+    /// rounded or stored as NULL: an integer outside the column's range, an
+    /// integer a float column cannot hold exactly, and a number beyond `Float32`.
+    #[test]
+    fn a_number_its_column_cannot_hold_is_refused() {
+        use UnexpectedValue::{InexactInteger, IntegerOutOfRange, NumberOutOfRange};
+
+        let time = DataType::Time64(TimeUnit::Microsecond);
+        let cases = [
+            (DataType::Int16, json!(32_768), IntegerOutOfRange),
+            (DataType::Int16, json!(-32_769), IntegerOutOfRange),
+            (DataType::Int32, json!(2_147_483_648_i64), IntegerOutOfRange),
+            (
+                DataType::Int32,
+                json!(-2_147_483_649_i64),
+                IntegerOutOfRange,
+            ),
+            (
+                DataType::Int64,
+                json!(9_223_372_036_854_775_808_u64),
+                IntegerOutOfRange,
+            ),
+            (
+                DataType::Date32,
+                json!(2_147_483_648_i64),
+                IntegerOutOfRange,
+            ),
+            (
+                time,
+                json!(9_223_372_036_854_775_808_u64),
+                IntegerOutOfRange,
+            ),
+            // 2^53 + 1 and its negation: the first integers an `f64` skips.
+            (
+                DataType::Float64,
+                json!(9_007_199_254_740_993_i64),
+                InexactInteger,
+            ),
+            (
+                DataType::Float64,
+                json!(-9_007_199_254_740_993_i64),
+                InexactInteger,
+            ),
+            (DataType::Float64, json!(i64::MAX), InexactInteger),
+            (DataType::Float64, json!(u64::MAX), InexactInteger),
+            // 2^24 + 1: the first integer an `f32` skips.
+            (DataType::Float32, json!(16_777_217), InexactInteger),
+            (DataType::Float32, json!(-16_777_217), InexactInteger),
+            (DataType::Float32, json!(1e39), NumberOutOfRange),
+            (DataType::Float32, json!(-1e39), NumberOutOfRange),
+        ];
+        for (data_type, value, found) in &cases {
+            let err = decode_column(data_type, true, value)
+                .expect_err("a number the column cannot hold must not decode");
+            assert_eq!(
+                mismatch_of(&err),
+                Some(("Amount", data_type, *found, false)),
+                "{value} into {data_type}: {err:?}"
+            );
+        }
+    }
+
+    /// An array element is held to its array's element type like a column
+    /// value: no element is stored as NULL, and an integer outside the element
+    /// type's range is not wrapped into it (70000 as an `Int16` is 4464).
+    #[test]
+    fn an_array_element_of_the_wrong_type_is_refused() {
+        use UnexpectedValue::{InexactInteger, IntegerOutOfRange, JsonType};
+
+        let cases = [
+            (DataType::Utf8, json!(["a", 7]), JsonType("an integer")),
+            (DataType::Boolean, json!([true, 0]), JsonType("an integer")),
+            (DataType::Int16, json!([1, 70_000]), IntegerOutOfRange),
+            (DataType::Int16, json!([1, "2"]), JsonType("a string")),
+            (
+                DataType::Int32,
+                json!([1, 2_147_483_648_i64]),
+                IntegerOutOfRange,
+            ),
+            (DataType::Int32, json!([[1]]), JsonType("an array")),
+            (
+                DataType::Int64,
+                json!([1.5]),
+                JsonType("a non-integer number"),
+            ),
+            (DataType::Float32, json!(["x"]), JsonType("a string")),
+            (DataType::Float32, json!([16_777_217]), InexactInteger),
+            (DataType::Float64, json!([1.5, true]), JsonType("a boolean")),
+        ];
+        for (item, value, found) in cases {
+            let data_type = list_of(item);
+            let err = decode_column(&data_type, true, &value)
+                .expect_err("an element of the wrong type must not decode");
+            assert_eq!(
+                mismatch_of(&err),
+                Some(("Amount", &data_type, found, true)),
+                "{value} into {data_type}: {err:?}"
+            );
+        }
+    }
+
+    /// Decodes `value`, which its column holds, into a nullable column and
+    /// requires that it was stored: an expected `0`, `false` or empty string
+    /// is then not met by a NULL.
+    fn decode_value(data_type: &DataType, value: &Json) -> RecordBatch {
+        use arrow::array::Array;
+
+        let batch = decode_column(data_type, true, value)
+            .unwrap_or_else(|err| panic!("{value} into {data_type}: {err}"));
+        assert_eq!(batch.num_rows(), 1, "{value} into {data_type}");
+        assert!(
+            batch.column(0).is_valid(0),
+            "{value} into {data_type} was stored as NULL"
+        );
+        batch
+    }
+
+    /// Values of the declared type decode to exactly the value sent. An
+    /// integer is a valid value for a float column when the float holds it
+    /// exactly, up to 2^53 for `Float64` and 2^24 for `Float32`.
+    #[test]
+    fn values_of_the_declared_type_decode_exactly() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{
+            Date32Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type,
+            Time64MicrosecondType,
+        };
+
+        let doubles = [
+            (json!(75.25), 75.25_f64),
+            (json!(75), 75.0),
+            (json!(0), 0.0),
+            (json!(-0.5), -0.5),
+            (json!(9_007_199_254_740_992_i64), 9_007_199_254_740_992.0),
+            (json!(-9_007_199_254_740_992_i64), -9_007_199_254_740_992.0),
+            (json!(i64::MIN), -9_223_372_036_854_775_808.0),
+            (json!(1_u64 << 63), 9_223_372_036_854_775_808.0),
+            (json!(1e300), 1e300),
+        ];
+        for (value, expected) in &doubles {
+            let batch = decode_value(&DataType::Float64, value);
+            let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+            assert_eq!(
+                stored.to_bits(),
+                expected.to_bits(),
+                "{value} stored {stored}"
+            );
+        }
+
+        let floats = [
+            (json!(1.5), 1.5_f32),
+            (json!(0.1), 0.1),
+            (json!(7), 7.0),
+            (json!(16_777_216), 16_777_216.0),
+            (json!(-16_777_216), -16_777_216.0),
+            (json!(3.402_823_5e38), f32::MAX),
+        ];
+        for (value, expected) in &floats {
+            let batch = decode_value(&DataType::Float32, value);
+            let stored = batch.column(0).as_primitive::<Float32Type>().value(0);
+            assert_eq!(
+                stored.to_bits(),
+                expected.to_bits(),
+                "{value} stored {stored}"
+            );
+        }
+
+        for bound in [i64::MIN, -1, 0, i64::MAX] {
+            let batch = decode_value(&DataType::Int64, &json!(bound));
+            assert_eq!(batch.column(0).as_primitive::<Int64Type>().value(0), bound);
+        }
+        for bound in [i32::MIN, 0, i32::MAX] {
+            let batch = decode_value(&DataType::Int32, &json!(bound));
+            assert_eq!(batch.column(0).as_primitive::<Int32Type>().value(0), bound);
+            let batch = decode_value(&DataType::Date32, &json!(bound));
+            assert_eq!(batch.column(0).as_primitive::<Date32Type>().value(0), bound);
+        }
+        for bound in [i16::MIN, 0, i16::MAX] {
+            let batch = decode_value(&DataType::Int16, &json!(bound));
+            assert_eq!(batch.column(0).as_primitive::<Int16Type>().value(0), bound);
+        }
+
+        for text in ["75.25", ""] {
+            let batch = decode_value(&DataType::Utf8, &json!(text));
+            assert_eq!(batch.column(0).as_string::<i32>().value(0), text);
+        }
+        for flag in [true, false] {
+            let batch = decode_value(&DataType::Boolean, &json!(flag));
+            assert_eq!(batch.column(0).as_boolean().value(0), flag);
+        }
+        let batch = decode_value(&DataType::Binary, &json!("AAEC"));
+        assert_eq!(batch.column(0).as_binary::<i32>().value(0), [0_u8, 1, 2]);
+
+        let time = DataType::Time64(TimeUnit::Microsecond);
+        for value in [json!(7_971_219_026_i64), json!("02:12:51.219026Z")] {
+            let batch = decode_value(&time, &value);
+            let stored = batch.column(0).as_primitive::<Time64MicrosecondType>();
+            assert_eq!(stored.value(0), 7_971_219_026, "{value}");
+        }
+
+        let batch = decode_value(&list_of(DataType::Int16), &json!([1, null, -3]));
+        let list = batch.column(0).as_list::<i32>().value(0);
+        let elements = list.as_primitive::<Int16Type>();
+        assert_eq!(
+            elements.iter().collect::<Vec<_>>(),
+            [Some(1), None, Some(-3)]
+        );
+    }
+
+    /// A row's columns are found whatever their order, and whichever of them
+    /// the row carries: every lookup returns the value `Value::get` returns.
+    #[test]
+    fn a_row_gives_each_column_get_would_whatever_the_order() {
+        let rows = [
+            json!({"a": 1, "b": 2, "c": 3, "d": 4}),
+            json!({"d": 4, "c": 3, "b": 2, "a": 1}),
+            json!({"b": 2, "d": 4, "a": 1, "c": 3}),
+            json!({"a": 1, "x": 9, "b": 2, "y": 8, "c": 3, "z": 7, "d": 4}),
+            json!({"a": 1, "c": 3}),
+            json!({"c": 3, "a": 1}),
+            json!({"x": 9}),
+            json!({}),
+            json!(null),
+            json!(5),
+            json!([{"a": 1}]),
+            // A key written twice keeps its last value, in its first place.
+            serde_json::from_str(r#"{"a": 1, "b": 2, "a": 10, "c": 3, "b": 20}"#)
+                .expect("an object with repeated keys"),
+        ];
+        let orders: [&[&str]; 7] = [
+            &["a", "b", "c", "d"],
+            &["d", "c", "b", "a"],
+            &["c", "a", "d", "b"],
+            &["a", "a", "b", "b"],
+            &["q", "a", "r", "d"],
+            &["d"],
+            &[],
+        ];
+        for row in &rows {
+            for order in orders {
+                let mut columns = RowColumns::new(row);
+                for name in order {
+                    let found = columns.get(name);
+                    let expected = row.get(name);
+                    assert_eq!(found, expected, "{name} of {row} asked in {order:?}");
+                    assert_eq!(
+                        found.map(std::ptr::from_ref),
+                        expected.map(std::ptr::from_ref),
+                        "{name} of {row} asked in {order:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The order of an event's columns does not change the row it decodes to,
+    /// and neither does a column the table does not declare.
+    #[test]
+    fn a_row_decodes_the_same_whatever_the_order_of_its_columns() {
+        let fields = Fields::from(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("amount", DataType::Float64, true),
+            Field::new("paid", DataType::Boolean, true),
+        ]);
+        let decode = |text: &str| {
+            let row: Json = serde_json::from_str(text).expect("a JSON row");
+            let mut builder = StructBuilder::from_fields(fields.clone(), 1);
+            append_value_to_struct_builder(row, &mut builder, &[]).expect("the row decodes");
+            RecordBatch::from(builder.finish())
+        };
+        let in_order = decode(r#"{"id": 7, "name": "n", "amount": 1.5, "paid": true}"#);
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(std::slice::from_ref(&in_order))
+                .expect("the row formats")
+                .to_string(),
+            "+----+------+--------+------+\n\
+             | id | name | amount | paid |\n\
+             +----+------+--------+------+\n\
+             | 7  | n    | 1.5    | true |\n\
+             +----+------+--------+------+"
+        );
+        for text in [
+            r#"{"paid": true, "amount": 1.5, "name": "n", "id": 7}"#,
+            r#"{"name": "n", "id": 7, "paid": true, "amount": 1.5}"#,
+            r#"{"extra": [1], "id": 7, "other": null, "name": "n", "amount": 1.5, "last": {}, "paid": true}"#,
+            r#"{"id": 1, "name": "n", "amount": 1.5, "paid": true, "id": 7}"#,
+        ] {
+            assert_eq!(decode(text), in_order, "{text}");
+        }
+        let without_two = decode(r#"{"paid": true, "id": 7}"#);
+        assert_eq!(
+            without_two,
+            decode(r#"{"id": 7, "name": null, "amount": null, "paid": true}"#)
+        );
+        assert_eq!(without_two.column(1).null_count(), 1);
+        assert_eq!(without_two.column(2).null_count(), 1);
+    }
+
+    /// The one string a number column reads: the three that name a float that
+    /// is not finite, as Kafka Connect's JSON converter writes them. Everything
+    /// about that rule is tested here.
+    mod non_finite_floats {
+        use super::*;
+        use arrow::array::{Array, AsArray};
+        use arrow::datatypes::{Float32Type, Float64Type};
+
+        /// The strings, and the bits of the `f64` and `f32` each names. A NaN
+        /// is compared as a NaN, since it has many bit patterns.
+        const NAMED: [(&str, f64, f32); 3] = [
+            ("NaN", f64::NAN, f32::NAN),
+            ("Infinity", f64::INFINITY, f32::INFINITY),
+            ("-Infinity", f64::NEG_INFINITY, f32::NEG_INFINITY),
+        ];
+
+        fn same_f64(stored: f64, expected: f64) -> bool {
+            (stored.is_nan() && expected.is_nan()) || stored.to_bits() == expected.to_bits()
+        }
+
+        fn same_f32(stored: f32, expected: f32) -> bool {
+            (stored.is_nan() && expected.is_nan()) || stored.to_bits() == expected.to_bits()
+        }
+
+        /// Regression test for #17751: a `float8` NaN arrives from a real
+        /// connector as the string `"NaN"`, and the row must be stored with the
+        /// float, never with a NULL and never refused.
+        #[test]
+        fn each_string_is_stored_as_the_float_it_names() {
+            for (name, double, float) in NAMED {
+                let batch = decode_value(&DataType::Float64, &json!(name));
+                let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+                assert!(same_f64(stored, double), "{name} stored {stored}");
+
+                let batch = decode_value(&DataType::Float32, &json!(name));
+                let stored = batch.column(0).as_primitive::<Float32Type>().value(0);
+                assert!(same_f32(stored, float), "{name} stored {stored}");
+            }
+        }
+
+        #[test]
+        fn each_string_is_the_float_it_names_inside_an_array() {
+            let batch = decode_value(
+                &list_of(DataType::Float64),
+                &json!(["NaN", 1.5, "Infinity", null, "-Infinity"]),
+            );
+            let list = batch.column(0).as_list::<i32>().value(0);
+            let stored = list.as_primitive::<Float64Type>();
+            assert_eq!(stored.len(), 5);
+            assert!(stored.value(0).is_nan() && stored.is_valid(0));
+            assert_eq!(stored.value(1).to_bits(), 1.5_f64.to_bits());
+            assert_eq!(stored.value(2).to_bits(), f64::INFINITY.to_bits());
+            assert!(stored.is_null(3));
+            assert_eq!(stored.value(4).to_bits(), f64::NEG_INFINITY.to_bits());
+
+            let batch = decode_value(
+                &list_of(DataType::Float32),
+                &json!(["-Infinity", "NaN", "Infinity"]),
+            );
+            let list = batch.column(0).as_list::<i32>().value(0);
+            let stored = list.as_primitive::<Float32Type>();
+            assert_eq!(stored.value(0).to_bits(), f32::NEG_INFINITY.to_bits());
+            assert!(stored.value(1).is_nan() && stored.is_valid(1));
+            assert_eq!(stored.value(2).to_bits(), f32::INFINITY.to_bits());
+        }
+
+        /// Only the exact spellings are read. Another spelling, a padded one or
+        /// a number in a string is a string, and is refused as one.
+        #[test]
+        fn every_other_string_is_refused() {
+            let refused = [
+                "nan",
+                "NAN",
+                "Nan",
+                "naN",
+                "+NaN",
+                "-NaN",
+                "NaN ",
+                " NaN",
+                "NaN\n",
+                "NaNQ",
+                "inf",
+                "Inf",
+                "INF",
+                "-inf",
+                "+inf",
+                "+Infinity",
+                "infinity",
+                "-infinity",
+                "INFINITY",
+                "-INFINITY",
+                "Infinity ",
+                " Infinity",
+                "- Infinity",
+                "--Infinity",
+                "Infinit",
+                "Infinityy",
+                "∞",
+                "-∞",
+                "",
+                " ",
+                "null",
+                "0",
+                "1.5",
+                "75.25",
+                "1e999",
+                "-1e999",
+                "0x7ff8000000000000",
+            ];
+            for text in refused {
+                for data_type in [DataType::Float64, DataType::Float32] {
+                    let err = decode_column(&data_type, true, &json!(text))
+                        .expect_err("a string that names no float must not decode");
+                    assert_eq!(
+                        mismatch_of(&err),
+                        Some((
+                            "Amount",
+                            &data_type,
+                            UnexpectedValue::JsonType("a string"),
+                            false
+                        )),
+                        "{text:?} into {data_type}: {err:?}"
+                    );
+                    let list = list_of(data_type);
+                    let err = decode_column(&list, true, &json!([1.5, text]))
+                        .expect_err("a string that names no float must not decode in an array");
+                    assert_eq!(
+                        mismatch_of(&err),
+                        Some(("Amount", &list, UnexpectedValue::JsonType("a string"), true)),
+                        "{text:?} into {list}: {err:?}"
+                    );
+                }
+            }
+        }
+
+        /// The strings name a float only where the column is a float. In an
+        /// integer, boolean or date column they are strings; in a string column
+        /// they are the text.
+        #[test]
+        fn the_strings_are_floats_only_in_a_float_column() {
+            for (name, _, _) in NAMED {
+                for data_type in [
+                    DataType::Int16,
+                    DataType::Int32,
+                    DataType::Int64,
+                    DataType::Boolean,
+                    DataType::Date32,
+                    list_of(DataType::Int64),
+                ] {
+                    let in_array = matches!(data_type, DataType::List(_));
+                    let value = if in_array { json!([name]) } else { json!(name) };
+                    let err = decode_column(&data_type, true, &value)
+                        .expect_err("the string must not decode into a column that is not a float");
+                    assert_eq!(
+                        mismatch_of(&err),
+                        Some((
+                            "Amount",
+                            &data_type,
+                            UnexpectedValue::JsonType("a string"),
+                            in_array
+                        )),
+                        "{name} into {data_type}: {err:?}"
+                    );
+                }
+                let batch = decode_value(&DataType::Utf8, &json!(name));
+                assert_eq!(batch.column(0).as_string::<i32>().value(0), name);
+            }
+        }
+
+        /// The column `Amount` decoded from `value` with what `source`, the
+        /// event schema's description of its source field, says about it. The
+        /// row schema is tried with the field in the column's position and
+        /// after another field, where it is found by name.
+        fn decode_described(
+            data_type: &DataType,
+            source: &Json,
+            value: &Json,
+        ) -> Result<RecordBatch> {
+            let other = json!({"field": "Other", "type": "string", "optional": true});
+            let in_place = decode_with_row_schema(data_type, &json!([source]), value);
+            let by_name = decode_with_row_schema(data_type, &json!([other, source]), value);
+            assert_eq!(
+                in_place.as_ref().map_err(ToString::to_string),
+                by_name.as_ref().map_err(ToString::to_string),
+                "{value} from {source}"
+            );
+            in_place
+        }
+
+        fn decode_with_row_schema(
+            data_type: &DataType,
+            row_schema: &Json,
+            value: &Json,
+        ) -> Result<RecordBatch> {
+            use crate::arrow::struct_builder::StructBuilder;
+
+            let row_fields: Vec<ChangeEventField> =
+                serde_json::from_value(row_schema.clone()).expect("a row schema");
+            let schema = Schema::new(vec![Field::new("Amount", data_type.clone(), true)]);
+            let source_types = column_source_types(schema.fields(), Some(&row_fields), None);
+            assert_eq!(
+                source_types,
+                column_source_types(schema.fields(), None, Some(&row_fields)),
+                "a float column is described alike by either image's struct"
+            );
+            let mut builder = StructBuilder::from_fields(schema.fields().clone(), 1);
+            append_value_to_struct_builder(
+                json!({ "Amount": value }),
+                &mut builder,
+                &source_types,
+            )?;
+            Ok(builder.finish().into())
+        }
+
+        /// An event schema that says the source field is a float leaves the
+        /// strings read. One that says it is anything else refuses them: the
+        /// source has text that spells a float's name there, or `Decimal`
+        /// bytes whose base64 form is `Infinity`, and no float.
+        #[test]
+        fn the_strings_are_floats_only_from_a_source_field_that_is_a_float() {
+            let double = json!({"field": "Amount", "type": "double", "optional": true});
+            let float = json!({"field": "Amount", "type": "float", "optional": true});
+            let doubles = json!({"field": "Amount", "type": "array", "optional": true,
+                "items": {"type": "double", "optional": true}});
+            for (name, as_double, as_float) in NAMED {
+                let batch = decode_described(&DataType::Float64, &double, &json!(name))
+                    .expect("a double source field carries the string");
+                let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+                assert!(same_f64(stored, as_double), "{name} stored {stored}");
+
+                let batch = decode_described(&DataType::Float32, &float, &json!(name))
+                    .expect("a float source field carries the string");
+                let stored = batch.column(0).as_primitive::<Float32Type>().value(0);
+                assert!(same_f32(stored, as_float), "{name} stored {stored}");
+
+                let batch = decode_described(&list_of(DataType::Float64), &doubles, &json!([name]))
+                    .expect("an array of doubles carries the string");
+                let list = batch.column(0).as_list::<i32>().value(0);
+                let stored = list.as_primitive::<Float64Type>().value(0);
+                assert!(
+                    same_f64(stored, as_double),
+                    "{name} stored {stored} in an array"
+                );
+            }
+
+            let not_floats = [
+                json!({"type": "int8", "optional": true}),
+                json!({"type": "int16", "optional": true}),
+                json!({"type": "int32", "optional": true}),
+                json!({"type": "boolean", "optional": true}),
+                json!({"type": "map", "optional": true}),
+                json!({"type": "struct", "optional": true}),
+                json!({"type": "string", "optional": true}),
+                json!({"type": "bytes", "optional": true, "version": 1,
+                    "name": "org.apache.kafka.connect.data.Decimal", "parameters": {"scale": "2"}}),
+                json!({"type": "int64", "optional": true}),
+            ];
+            for not_float in &not_floats {
+                let mut source = not_float.clone();
+                source["field"] = json!("Amount");
+                let sources = json!({"field": "Amount", "type": "array", "optional": true,
+                    "items": not_float});
+                for (name, _, _) in NAMED {
+                    for data_type in [DataType::Float64, DataType::Float32] {
+                        let err = decode_described(&data_type, &source, &json!(name))
+                            .expect_err("a source field that is not a float carries no float");
+                        assert_eq!(
+                            mismatch_of(&err),
+                            Some((
+                                "Amount",
+                                &data_type,
+                                UnexpectedValue::JsonType("a string"),
+                                false
+                            )),
+                            "{name} from {not_float} into {data_type}: {err:?}"
+                        );
+
+                        let list = list_of(data_type);
+                        let err = decode_described(&list, &sources, &json!([1.5, name]))
+                            .expect_err("an array of another type carries no float");
+                        assert_eq!(
+                            mismatch_of(&err),
+                            Some(("Amount", &list, UnexpectedValue::JsonType("a string"), true)),
+                            "{name} from an array of {not_float} into {list}: {err:?}"
+                        );
+
+                        // A source field that is no array, whatever it says of
+                        // elements it does not have.
+                        let mut contradictory = source.clone();
+                        contradictory["items"] = json!({"type": "double", "optional": true});
+                        for no_array in [&source, &contradictory] {
+                            let err = decode_described(&list, no_array, &json!([1.5, name]))
+                                .expect_err("a source field that is no array carries no floats");
+                            assert_eq!(
+                                mismatch_of(&err),
+                                Some((
+                                    "Amount",
+                                    &list,
+                                    UnexpectedValue::JsonType("a string"),
+                                    true
+                                )),
+                                "{name} in an array from {no_array} into {list}: {err:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // A scalar float is no array of floats either, whatever elements
+            // it claims to have.
+            for scalar in ["float", "double"] {
+                let source = json!({"field": "Amount", "type": scalar, "optional": true});
+                let mut with_items = source.clone();
+                with_items["items"] = json!({"type": "double", "optional": true});
+                for no_array in [&source, &with_items] {
+                    for data_type in [DataType::Float64, DataType::Float32] {
+                        let list = list_of(data_type);
+                        let err = decode_described(&list, no_array, &json!(["NaN"]))
+                            .expect_err("a scalar source field carries no array of floats");
+                        assert_eq!(
+                            mismatch_of(&err),
+                            Some(("Amount", &list, UnexpectedValue::JsonType("a string"), true)),
+                            "from {no_array} into {list}: {err:?}"
+                        );
+                    }
+                }
+            }
+
+            // An array whose elements the schema does not describe says nothing.
+            let undescribed = json!({"field": "Amount", "type": "array", "optional": true});
+            let list = list_of(DataType::Float64);
+            let batch = decode_described(&list, &undescribed, &json!(["NaN"]))
+                .expect("an array of undescribed elements is read as one without a schema");
+            let stored = batch.column(0).as_list::<i32>().value(0);
+            assert!(stored.as_primitive::<Float64Type>().value(0).is_nan());
+
+            // A number from such a field is read by the rules of a float column.
+            let integer = json!({"field": "Amount", "type": "int64", "optional": true});
+            let batch = decode_described(&DataType::Float64, &integer, &json!(3))
+                .expect("an integer the float holds exactly");
+            let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+            assert_eq!(stored.to_bits(), 3.0_f64.to_bits());
+
+            // Nor does a type Kafka Connect does not have: a producer that
+            // spells its types another way is read as one that sends none.
+            for spelling in ["float64", "float32", "number", "DOUBLE", "ARRAY", ""] {
+                let source = json!({"field": "Amount", "type": spelling, "optional": true});
+                let batch = decode_described(&DataType::Float64, &source, &json!("NaN"))
+                    .expect("a type that is not a Connect type says nothing");
+                let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+                assert!(stored.is_nan(), "{spelling}");
+
+                let list = list_of(DataType::Float64);
+                let batch = decode_described(&list, &source, &json!(["NaN"]))
+                    .expect("a type that is not a Connect type says nothing of a list");
+                let stored = batch.column(0).as_list::<i32>().value(0);
+                assert!(
+                    stored.as_primitive::<Float64Type>().value(0).is_nan(),
+                    "{spelling} for a list"
+                );
+            }
+
+            // A schema that does not describe the column says nothing about it.
+            let other = json!({"field": "Other", "type": "string", "optional": true});
+            let batch = decode_described(&DataType::Float64, &other, &json!("NaN"))
+                .expect("the schema does not describe the column");
+            assert!(
+                batch
+                    .column(0)
+                    .as_primitive::<Float64Type>()
+                    .value(0)
+                    .is_nan()
+            );
+        }
+
+        /// The Avro path writes a float that is not finite as the string a
+        /// float column reads back, and writes no string for a finite one.
+        #[test]
+        fn a_float_is_named_by_the_string_that_reads_back_as_it() {
+            for (name, double, float) in NAMED {
+                assert_eq!(non_finite_float_name(double), Some(name));
+                assert_eq!(non_finite_float_name(f64::from(float)), Some(name));
+                let read_back = non_finite_float(name).expect("a named float");
+                assert!(same_f32(read_back, float), "{name} read back {read_back}");
+            }
+            // A NaN with another sign or payload is still a NaN.
+            assert_eq!(non_finite_float_name(-f64::NAN), Some("NaN"));
+            assert_eq!(
+                non_finite_float_name(f64::from_bits(0x7ff0_0000_0000_0001)),
+                Some("NaN")
+            );
+            for finite in [0.0, -0.0, 1.5, f64::MAX, f64::MIN, f64::MIN_POSITIVE] {
+                assert_eq!(non_finite_float_name(finite), None, "{finite}");
+            }
+        }
+    }
+
+    /// A `null` element is a NULL only in an array whose elements are
+    /// nullable. In an array of required elements it is an error that names
+    /// the column, instead of an array that cannot be built.
+    #[test]
+    fn a_null_element_is_refused_in_an_array_of_required_elements() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int32Type;
+
+        let required = DataType::List(Arc::new(Field::new("item", DataType::Int32, false)));
+        let err = decode_column(&required, true, &json!([1, null]))
+            .expect_err("null must not decode into a required element");
+        assert_eq!(
+            mismatch_of(&err),
+            Some(("Amount", &required, UnexpectedValue::JsonType("null"), true)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "column 'Amount' is declared `List<Int32>`, but a change event carries null in its array. Send a JSON integer within the range of `Int32` in every element of the array, or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+        );
+
+        let batch = decode_value(&required, &json!([1, 2]));
+        let list = batch.column(0).as_list::<i32>().value(0);
+        let elements = list.as_primitive::<Int32Type>();
+        assert_eq!(elements.iter().collect::<Vec<_>>(), [Some(1), Some(2)]);
+    }
+
+    /// An integer that is the digits a float prints as is that float. JSON
+    /// writers such as `JSON.stringify` and Go's `encoding/json` print a large
+    /// float as its shortest digits padded with zeros, which is not the
+    /// float's exact integer value but names no other float. An integer that
+    /// a float would print differently is still refused.
+    #[test]
+    fn an_integer_a_float_prints_as_is_a_value_of_a_float_column() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{Float32Type, Float64Type};
+
+        let doubles = [
+            (
+                json!(1_234_567_890_123_456_800_u64),
+                1.234_567_890_123_456_8e18_f64,
+            ),
+            (
+                json!(-1_234_567_890_123_456_800_i64),
+                -1.234_567_890_123_456_8e18,
+            ),
+            (json!(9_007_199_254_740_994_i64), 9_007_199_254_740_994.0),
+            (json!(1_u64 << 60), 1_152_921_504_606_846_976.0),
+        ];
+        for (value, expected) in &doubles {
+            let batch = decode_value(&DataType::Float64, value);
+            let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+            assert_eq!(
+                stored.to_bits(),
+                expected.to_bits(),
+                "{value} stored {stored}"
+            );
+        }
+        let floats = [
+            (json!(123_456_790), 1.234_567_9e8_f32),
+            (json!(-123_456_790), -1.234_567_9e8),
+            (json!(1_u64 << 40), 1_099_511_627_776.0),
+            // The `f32` 1e18, widened to an `f64` and printed, as
+            // `JSON.stringify(Math.fround(1e18))` prints it.
+            (json!(999_999_984_306_749_400_u64), 1e18),
+            (json!(-999_999_984_306_749_400_i64), -1e18),
+        ];
+        for (value, expected) in &floats {
+            let batch = decode_value(&DataType::Float32, value);
+            let stored = batch.column(0).as_primitive::<Float32Type>().value(0);
+            assert_eq!(
+                stored.to_bits(),
+                expected.to_bits(),
+                "{value} stored {stored}"
+            );
+        }
+
+        // One more than each: the float holds a different number.
+        let refused = [
+            (DataType::Float64, json!(1_234_567_890_123_456_801_u64)),
+            (DataType::Float64, json!(-1_234_567_890_123_456_801_i64)),
+            (DataType::Float32, json!(123_456_791)),
+            (DataType::Float32, json!(-123_456_791)),
+            (DataType::Float32, json!(999_999_984_306_749_401_u64)),
+            (DataType::Float32, json!(999_999_984_306_749_500_u64)),
+        ];
+        for (data_type, value) in &refused {
+            let err = decode_column(data_type, true, value)
+                .expect_err("an integer the float prints differently must not decode");
+            assert_eq!(
+                mismatch_of(&err),
+                Some(("Amount", data_type, UnexpectedValue::InexactInteger, false)),
+                "{value} into {data_type}: {err:?}"
+            );
+        }
+    }
+
+    /// What the exactness rule does not reach: `serde_json` reads an integer
+    /// written beyond the 64-bit range as an `f64`, already rounded, so the
+    /// decoder sees a number like one written with an exponent. An integer
+    /// column refuses it, and a float column stores the nearest float.
+    #[test]
+    fn an_integer_beyond_64_bits_reaches_the_decoder_as_a_float() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Float64Type;
+
+        // 2^64 + 1.
+        let beyond: Json = serde_json::from_str("18446744073709551617").expect("a JSON number");
+        let err = decode_column(&DataType::Int64, true, &beyond)
+            .expect_err("no integer column holds 2^64 + 1");
+        assert_eq!(
+            mismatch_of(&err),
+            Some((
+                "Amount",
+                &DataType::Int64,
+                UnexpectedValue::JsonType("a non-integer number"),
+                false
+            )),
+            "{err:?}"
+        );
+        let batch = decode_value(&DataType::Float64, &beyond);
+        let stored = batch.column(0).as_primitive::<Float64Type>().value(0);
+        assert_eq!(stored.to_bits(), 18_446_744_073_709_551_616.0_f64.to_bits());
+    }
+
+    /// An explicit JSON `null` is a NULL in a nullable column of every type.
+    #[test]
+    fn a_json_null_is_null_in_a_nullable_column() {
+        use arrow::array::Array;
+
+        for data_type in column_types() {
+            let batch = decode_column(&data_type, true, &Json::Null)
+                .unwrap_or_else(|err| panic!("null into nullable {data_type}: {err}"));
+            assert_eq!(batch.num_rows(), 1, "{data_type}");
+            assert!(batch.column(0).is_null(0), "{data_type}");
+        }
+    }
+
+    /// A JSON `null` for a column declared not nullable is an error that names
+    /// the column, for every type, instead of a batch that cannot be built.
+    #[test]
+    fn a_json_null_is_refused_in_a_required_column() {
+        for data_type in column_types() {
+            let err = decode_column(&data_type, false, &Json::Null)
+                .expect_err("null must not decode into a required column");
+            assert!(
+                matches!(&err, Error::NullInRequiredColumn { column } if column == "Amount"),
+                "{data_type}: {err:?}"
+            );
+            assert_eq!(err.kind(), "null_in_required_column");
+        }
+        let err = decode_column(&DataType::Int64, false, &Json::Null).expect_err("null");
+        assert_eq!(
+            err.to_string(),
+            "column 'Amount' is declared not nullable, but a change event carries null for it. Send a value for the column, or declare the column nullable. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+        );
+        assert_eq!(
+            err.skip_cause(),
+            "null_in_required_column: column 'Amount' is declared not nullable, but a change event carries null for it"
+        );
+    }
+
+    /// One of each column type the decoder reads.
+    fn column_types() -> Vec<DataType> {
+        vec![
+            DataType::Utf8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Boolean,
+            DataType::Decimal128(10, 2),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Date32,
+            DataType::Binary,
+            list_of(DataType::Utf8),
+            list_of(DataType::Int64),
+        ]
+    }
+
+    /// The text a user reads when a value does not fit its column: the column,
+    /// its declared type as `columns[].type` accepts it, the kind of value
+    /// received, what to send instead, and where the forms are documented.
+    #[test]
+    fn column_type_mismatch_messages_name_the_column_both_types_and_the_fix() {
+        use UnexpectedValue::{InexactInteger, IntegerOutOfRange, JsonType, NumberOutOfRange};
+
+        const FIX: &str = "or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest";
+        let time = DataType::Time64(TimeUnit::Microsecond);
+        let scores = list_of(DataType::Int16);
+        let cases = [
+            (
+                DataType::Float64,
+                JsonType("a string"),
+                false,
+                "column 'Amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, ",
+            ),
+            (
+                DataType::Float64,
+                InexactInteger,
+                false,
+                "column 'Amount' is declared `Float64`, but a change event carries an integer that `Float64` cannot hold exactly for it. Send a JSON number, ",
+            ),
+            (
+                DataType::Float32,
+                NumberOutOfRange,
+                false,
+                "column 'Amount' is declared `Float32`, but a change event carries a number outside the range of `Float32` for it. Send a JSON number, ",
+            ),
+            (
+                DataType::Int32,
+                IntegerOutOfRange,
+                false,
+                "column 'Amount' is declared `Int32`, but a change event carries an integer outside the range of `Int32` for it. Send a JSON integer within the range of `Int32`, ",
+            ),
+            (
+                DataType::Int64,
+                JsonType("a non-integer number"),
+                false,
+                "column 'Amount' is declared `Int64`, but a change event carries a non-integer number for it. Send a JSON integer within the range of `Int64`, ",
+            ),
+            (
+                DataType::Utf8,
+                JsonType("an integer"),
+                false,
+                "column 'Amount' is declared `Utf8`, but a change event carries an integer for it. Send a JSON string, ",
+            ),
+            (
+                DataType::Boolean,
+                JsonType("an integer"),
+                false,
+                "column 'Amount' is declared `Boolean`, but a change event carries an integer for it. Send `true` or `false`, ",
+            ),
+            (
+                DataType::Date32,
+                JsonType("a string"),
+                false,
+                "column 'Amount' is declared `Date32`, but a change event carries a string for it. Send a JSON integer of days since 1970-01-01, ",
+            ),
+            (
+                time,
+                JsonType("a boolean"),
+                false,
+                "column 'Amount' is declared `Time64(Microsecond)`, but a change event carries a boolean for it. Send a JSON integer of microseconds since midnight, or a time string such as `02:12:51.219026Z`, ",
+            ),
+            (
+                DataType::Binary,
+                JsonType("an integer"),
+                false,
+                "column 'Amount' is declared `Binary`, but a change event carries an integer for it. Send a base64-encoded JSON string, ",
+            ),
+            (
+                DataType::Decimal128(10, 2),
+                JsonType("a boolean"),
+                false,
+                "column 'Amount' is declared `Decimal128(10, 2)`, but a change event carries a boolean for it. Send a JSON number, or a decimal as Debezium encodes it (a base64 string, or an object with `scale` and `value`), ",
+            ),
+            (
+                scores.clone(),
+                JsonType("a string"),
+                false,
+                "column 'Amount' is declared `List<Int16>`, but a change event carries a string for it. Send a JSON array, ",
+            ),
+            (
+                scores.clone(),
+                JsonType("a string"),
+                true,
+                "column 'Amount' is declared `List<Int16>`, but a change event carries a string in its array. Send a JSON integer within the range of `Int16` in every element of the array, ",
+            ),
+            (
+                scores,
+                IntegerOutOfRange,
+                true,
+                "column 'Amount' is declared `List<Int16>`, but a change event carries an integer outside the range of `Int16` in its array. Send a JSON integer within the range of `Int16` in every element of the array, ",
+            ),
+        ];
+        for (data_type, found, in_array, expected) in cases {
+            assert_eq!(
+                column_type_mismatch_message("Amount", &data_type, found, in_array),
+                format!("{expected}{FIX}")
+            );
+        }
+
+        // The decoder's error carries that text, and the cause to log for a
+        // skipped event is its first sentence behind the error kind.
+        let err = decode_column(&DataType::Float64, true, &json!("75.25"))
+            .expect_err("a string is not a Float64");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "column 'Amount' is declared `Float64`, but a change event carries a string for it. Send a JSON number, {FIX}"
+            )
+        );
+        assert_eq!(
+            err.skip_cause(),
+            "column_type_mismatch: column 'Amount' is declared `Float64`, but a change event carries a string for it"
+        );
+    }
+
+    /// A value its column cannot hold never appears in the error: not in the
+    /// message, the debug form, or the cause logged for a skipped event.
+    #[test]
+    fn column_type_mismatch_errors_never_show_the_value() {
+        const FAKE_SECRET: &str = "FAKE-api-key-do-not-log-0000";
+        let cases = [
+            (DataType::Float64, json!(FAKE_SECRET)),
+            (DataType::Int64, json!(FAKE_SECRET)),
+            (DataType::Boolean, json!(FAKE_SECRET)),
+            (DataType::Utf8, json!({ "token": FAKE_SECRET })),
+            (DataType::Utf8, json!([FAKE_SECRET])),
+            (list_of(DataType::Int64), json!([1, FAKE_SECRET])),
+            (list_of(DataType::Utf8), json!([{ "token": FAKE_SECRET }])),
+        ];
+        for (data_type, value) in &cases {
+            let err = decode_column(data_type, true, value)
+                .expect_err("a value of the wrong type must not decode");
+            for rendered in [
+                err.to_string(),
+                format!("{err:?}"),
+                err.skip_cause().into_owned(),
+            ] {
+                assert!(
+                    !rendered.contains(FAKE_SECRET),
+                    "column value leaked: {rendered}"
+                );
+                assert!(rendered.contains("Amount"), "{rendered}");
+            }
+        }
     }
 
     #[test]

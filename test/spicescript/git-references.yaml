@@ -1,0 +1,127 @@
+name: git-references
+duration: 15s
+description: >
+  A Git dataset reads the commit its reference names on the remote now. A branch
+  or tag named with hex digits (a date) is not read as a commit, a tag moved on
+  the remote and a rewritten branch are read at their new commit, and a file
+  whose name is not UTF-8 keeps its row, content and history. A name Spice
+  cannot resolve says so. While the Git server is down, an accelerated dataset
+  keeps its rows, and it refreshes once the server is back.
+
+sources:
+  # A Git server over git://. The image is Debian with git, whose package
+  # includes the daemon.
+  remote:
+    kind: docker
+    image: docker.io/library/buildpack-deps:trixie-scm
+    ports: [9418]
+    env: &identity
+      GIT_AUTHOR_NAME: spicescript
+      GIT_AUTHOR_EMAIL: spicescript@example.com
+      GIT_COMMITTER_NAME: spicescript
+      GIT_COMMITTER_EMAIL: spicescript@example.com
+      GIT_AUTHOR_DATE: '1700000000 +0000'
+      GIT_COMMITTER_DATE: '1700000000 +0000'
+    command:
+      - sh
+      - -c
+      - mkdir -p /srv/git && exec git daemon --reuseaddr --export-all --base-path=/srv/git --port=9418 /srv/git
+    ready: git ls-remote git://127.0.0.1/none.git 2>&1 | grep -q 'not exported\|Could not read'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: git-references
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@20241201', name: date_tag, params: &params { fetch_content: 'true', git_max_retries: '0' } }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@2024', name: year_branch, params: *params }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@stable', name: moving_tag, params: *params }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@dev', name: dev_branch, params: *params }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@latin', name: latin, params: *params }
+    - { from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@20991231', name: missing, params: *params }
+    - from: 'git:git://127.0.0.1:${sources.remote.port.9418}/${sources.remote.namespace}.git@stable'
+      name: accelerated
+      params: *params
+      acceleration: { enabled: true, engine: cayenne }
+
+steps:
+  # `latin` holds caf<E9>.txt and d<E9>p/in.txt, in Latin-1, so its trees are
+  # written with `git mktree`.
+  - source-exec:
+      remote: |
+        set -e
+        git init -q -b main /tmp/${sources.remote.namespace}
+        cd /tmp/${sources.remote.namespace}
+        echo one > a.txt
+        git add -A
+        git commit -q -m one
+        git tag 20241201
+        git tag stable
+        git branch 2024
+        git branch dev
+        blob=$(git rev-parse HEAD:a.txt)
+        inner=$(printf '100644 blob %s\tin.txt\0' "$blob" | git mktree -z)
+        file=$(printf '100644 blob %s\tcaf\351.txt' "$blob")
+        directory=$(printf '040000 tree %s\td\351p' "$inner")
+        root=$(printf '%s\0%s\0' "$file" "$directory" | git mktree -z)
+        git branch latin "$(git commit-tree "$root" -m latin)"
+        git clone -q --bare . /srv/git/${sources.remote.namespace}.git
+  - start: { ready: false }
+  - query: SELECT path, content FROM date_tag
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM year_branch
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM moving_tag
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM dev_branch
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path, content FROM accelerated
+    eventually: 60s
+    expect: { rows: [[a.txt, "one\n"]] }
+  # Git's own listing of the names, then Spice's. U+FFFD stands for each byte that is not UTF-8.
+  - source-query:
+      remote: git -C /srv/git/${sources.remote.namespace}.git ls-tree -r --name-only latin
+    expect: { rows: [['"caf\351.txt"'], ['"d\351p/in.txt"']] }
+  - query: SELECT path, name, content, created_at IS NULL AS undated FROM latin
+    eventually: 60s
+    expect:
+      rows:
+        - ["caf\uFFFD.txt", "caf\uFFFD.txt", "one\n", 'false']
+        - ["d\uFFFDp/in.txt", in.txt, "one\n", 'false']
+  - assert-log:
+      contains: "Could not resolve reference '20991231' to a commit"
+
+  # Rewrite `dev` and move `stable` to a commit that does not descend from the old one.
+  - source-exec:
+      remote: |
+        set -e
+        cd /tmp/${sources.remote.namespace}
+        git checkout -q --orphan rewritten
+        git rm -q -rf .
+        echo two > b.txt
+        git add -A
+        git commit -q -m two
+        git tag -f stable
+        git push -q -f /srv/git/${sources.remote.namespace}.git rewritten:dev stable
+  - query: SELECT path, content FROM dev_branch
+    expect: { rows: [[b.txt, "two\n"]] }
+  - query: SELECT path, content FROM moving_tag
+    expect: { rows: [[b.txt, "two\n"]] }
+
+  # An outage: the acceleration still holds the first commit's rows, and moves on after it.
+  - stop-source: remote
+  - query: SELECT path, content FROM accelerated
+    expect: { rows: [[a.txt, "one\n"]] }
+  - query: SELECT path FROM moving_tag
+    expect-error: 'Failed to access Git repository'
+  - start-source: remote
+  - refresh: accelerated
+  - query: SELECT path, content FROM accelerated
+    expect: { rows: [[b.txt, "two\n"]] }

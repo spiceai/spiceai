@@ -44,6 +44,7 @@ pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
+pub use reader::open_object_meta;
 pub use segment_cache::{
     cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics, segment_cache_hit_bytes,

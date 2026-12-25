@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use azure_core::error::ErrorKind;
 use azure_core::http::headers::{HeaderName, Headers, X_MS_RETRY_AFTER_MS};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Default upper bound on in-flight Cosmos DB requests per account endpoint.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
@@ -120,6 +120,38 @@ impl Default for CosmosResilienceConfig {
             inflight: Arc::new(AtomicU64::new(0)),
             disabled: Arc::new(AtomicBool::new(false)),
         }
+    }
+}
+
+/// A place among the account's concurrent requests, given back when dropped.
+///
+/// Hold one only while a request, or its retries, is under way. A scan that kept
+/// its slot while a consumer was yet to read its rows could hold the slot that
+/// the same consumer waits on, as when a join reads one table before another.
+pub struct RequestSlot {
+    _permit: Option<OwnedSemaphorePermit>,
+    _inflight: InflightGuard,
+}
+
+impl CosmosResilienceConfig {
+    /// Wait for a [`RequestSlot`].
+    ///
+    /// # Errors
+    /// Returns [`ResilienceError::Disabled`] if the semaphore is closed.
+    pub async fn request_slot(&self) -> Result<RequestSlot, ResilienceError> {
+        let permit = match &self.semaphore {
+            Some(s) => Some(
+                Arc::<Semaphore>::clone(s)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ResilienceError::Disabled)?,
+            ),
+            None => None,
+        };
+        Ok(RequestSlot {
+            _permit: permit,
+            _inflight: InflightGuard::enter(Arc::<AtomicU64>::clone(&self.inflight)),
+        })
     }
 }
 
@@ -263,8 +295,7 @@ pub fn backoff_delay(method: BackoffMethod, attempt: u32) -> Duration {
 ///
 /// `operation` is invoked once per attempt to produce a fresh future; it must
 /// therefore be idempotent (or, more precisely, safe to re-issue from scratch).
-/// The semaphore permit and [`InflightGuard`] are held for the lifetime of all
-/// attempts.
+/// One [`RequestSlot`] is held for the lifetime of all attempts.
 ///
 /// # Errors
 /// Returns [`ResilienceError::Disabled`] if the shared disabled flag is set,
@@ -283,17 +314,7 @@ where
         return Err(ResilienceError::Disabled);
     }
 
-    let _permit = match &config.semaphore {
-        Some(s) => Some(
-            Arc::<Semaphore>::clone(s)
-                .acquire_owned()
-                .await
-                .map_err(|_| ResilienceError::Disabled)?,
-        ),
-        None => None,
-    };
-
-    let _inflight = InflightGuard::enter(Arc::<AtomicU64>::clone(&config.inflight));
+    let _slot = config.request_slot().await?;
 
     let mut attempt: u32 = 0;
     loop {

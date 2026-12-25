@@ -1723,6 +1723,9 @@ async fn test_compaction_skips_pending_current_snapshot_finalize_impl(
     let (table, ctx) =
         setup_table_with_aggressive_compaction(&fixture, "pending_current_compact").await;
 
+    // The writes start passes of their own. None runs until the append is pending, so
+    // the four files are still there to merge.
+    let hold = table.hold_compaction().await;
     let batch_rows = 1500_i64;
     for batch_idx in 0..4_i64 {
         let start = 1 + batch_idx * batch_rows;
@@ -1734,10 +1737,22 @@ async fn test_compaction_skips_pending_current_snapshot_finalize_impl(
 
     let pending = begin_staged_append_with_batch(&table, large_batch(10_001, batch_rows)).await?;
     let prepared = pending.prepare().await?;
+    drop(hold);
 
+    // A pass that did not skip would wait 30 s for the append before it gave up.
+    let compacted =
+        tokio::time::timeout(Duration::from_secs(15), table.maybe_compact_small_files())
+            .await
+            .expect("compaction must not wait for a staged append that is pending finalize")?;
     assert!(
-        !table.maybe_compact_small_files().await?,
+        !compacted,
         "compaction must skip while a current-snapshot staged append is pending finalize"
+    );
+
+    assert_eq!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::None,
+        "no pass merged a file while the append was pending"
     );
 
     prepared.apply_under_barrier().await?;
@@ -1746,8 +1761,11 @@ async fn test_compaction_skips_pending_current_snapshot_finalize_impl(
     let total = row_count(&ctx, "pending_current_compact").await;
     assert_eq!(total, usize::try_from(batch_rows * 5)?);
 
-    assert!(
-        table.maybe_compact_small_files().await?,
+    // The pass that the finalize started may have merged the files first.
+    let _ = table.maybe_compact_small_files().await?;
+    assert_ne!(
+        table.last_small_file_compact_path(),
+        cayenne::LastSmallFileCompactPath::None,
         "compaction should run after the pending finalize completes"
     );
     assert_eq!(row_count(&ctx, "pending_current_compact").await, total);

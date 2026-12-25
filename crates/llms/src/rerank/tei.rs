@@ -35,7 +35,7 @@ use tei_core::{infer::Infer, queue::Queue};
 use tokenizers::TruncationDirection;
 
 use crate::embeddings::candle::util::{
-    download_hf_artifacts, link_files_into_tmp_dir, load_tokenization,
+    MAX_BATCH_TOKENS, download_hf_artifacts, link_files_into_tmp_dir_blocking, load_tokenization,
 };
 use crate::hf::HubParams;
 use crate::rerank::{Error, LocalModelLoadFailedSnafu, Rerank, Result};
@@ -125,12 +125,20 @@ impl TeiRerank {
         .into_iter()
         .collect();
 
-        let model_root =
-            link_files_into_tmp_dir(files).map_err(|e| Error::LocalModelLoadFailed {
+        // Holds the links until the model has loaded.
+        let model_root = link_files_into_tmp_dir_blocking(files).await.map_err(|e| {
+            Error::LocalModelLoadFailed {
                 model: name.clone(),
                 source: Box::new(e),
-            })?;
-        Self::from_dir(name, &model_root, max_seq_length_overwrite, truncation).await
+            }
+        })?;
+        Self::from_dir(
+            name,
+            model_root.path(),
+            max_seq_length_overwrite,
+            truncation,
+        )
+        .await
     }
 
     /// Load a reranker model from a directory containing `config.json`,
@@ -184,11 +192,10 @@ impl TeiRerank {
         })?;
 
         let max_concurrent_requests = 512;
-        let max_batch_tokens = 16384;
 
         let queue = Queue::new(
             backend.padded_model,
-            max_batch_tokens,
+            MAX_BATCH_TOKENS,
             None,
             max_concurrent_requests,
         );
