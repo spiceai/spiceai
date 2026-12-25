@@ -15254,7 +15254,9 @@ impl CayenneTableProvider {
         }
         // A writer records the removal where it publishes it. A replica learns of
         // it here, after the reload that applied it took the listing fence: a
-        // scan that captured the earlier file set holds its pin already.
+        // scan that captured the earlier file set holds its pin already. One
+        // that captured the reloaded set just before this counts as earlier
+        // too, which only keeps the segments until it ends.
         if self.serves_from_writer() {
             self.snapshot_scan_refs.lock().note_files_removed();
         }
@@ -15311,10 +15313,13 @@ impl CayenneTableProvider {
     /// out of the current and protected set, or was planned before the
     /// retirement took files out of the current snapshot and left it current,
     /// as a compaction in place and a delete do. So the release waits for the
-    /// stale pins ([`Self::oldest_stale_scan_pin`]) taken before the retirement
-    /// was in effect, and only for those: scans planned later do not hold it,
-    /// so a steady query load, or a long scan planned after it, does not defer
-    /// it.
+    /// stale pins ([`Self::oldest_stale_scan_pin`]) taken before the queue fixed
+    /// its pin boundary, about a poll after the retirement, and only for those:
+    /// scans planned after that do not hold it, so a steady query load does not
+    /// defer it. A scan planned between the retirement and that boundary holds
+    /// it, until the scan ends, only if a later removal makes its pin stale too,
+    /// or, on a replica, if it was planned before the replica observed the
+    /// retirement.
     ///
     /// Which pins came before is fixed after the release was queued (see
     /// [`Self::take_due_releases`]): the writer commits a compaction before it

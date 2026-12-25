@@ -223,8 +223,8 @@ impl SnapshotScanRefs {
     }
 
     /// Record that files left the current snapshot under the same snapshot id.
-    /// The caller holds the listing fence exclusively, or has since the
-    /// removal, so every scan that captured the earlier file set already holds
+    /// The caller holds the listing fence exclusively, or the reload that
+    /// applied the removal held it before this call, so every scan that captured the earlier file set already holds
     /// its guard.
     pub(crate) fn note_files_removed(&mut self) {
         self.files_removed_at = self.next_pin;
