@@ -2470,11 +2470,56 @@ async fn avg_of_wide_decimals_is_exact_or_an_error() {
     );
 }
 
+/// spiceai/datafusion#315. `avg(DISTINCT …)` has a running sum of its own, and so
+/// does a sliding window, which also takes out the values that leave its frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_and_sliding_avg_of_wide_decimals_are_exact_or_an_error() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+
+    // The twelve values d - 1 to d - 12 add up to 2^256 - 70, so a sum that wraps
+    // is left with -70. The second aggregate keeps the distinct sum from being
+    // planned as a GROUP BY.
+    let d = "9649340769776349618630915417390658987772498722136713669954798667326094136662";
+    let distinct = answer(
+        &ctx,
+        &format!(
+            "SELECT avg(DISTINCT CAST('{d}' AS DECIMAL(76, 0)) - v), count(DISTINCT v % 4) \
+             FROM generate_series(1, 12) AS s(v)"
+        ),
+    )
+    .await;
+    let error = distinct.expect_err("the sum does not fit the widest decimal");
+    assert!(
+        error.contains("overflow in avg"),
+        "another error than the overflow: {error}"
+    );
+
+    // Five maximums fit the type and six do not. The frame holds at most five, but
+    // the row that enters it is added before the one that leaves is taken out.
+    let max = "9".repeat(76);
+    assert_eq!(
+        answer(
+            &ctx,
+            &format!(
+                "SELECT avg(CAST('{max}' AS DECIMAL(76, 0))) OVER \
+                 (ORDER BY v ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) \
+                 FROM generate_series(1, 7) AS s(v)"
+            )
+        )
+        .await,
+        Ok(vec![max; 7])
+    );
+}
+
 /// spiceai/datafusion#162. A file that is overwritten keeps its size and
 /// modification time when both writes fall in the store's timestamp granularity,
 /// and only its version or `ETag` says that it changed. Unpatched, the second file
 /// is read with the first one's footer and statistics, so `min` and `max` are the
-/// old file's and the filter prunes every row.
+/// old file's and the filter prunes every row. A local file's `ETag` holds its
+/// inode, on Unix only.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_overwritten_with_the_same_size_and_time_is_read_with_its_own_statistics() {
     use std::fs::File;

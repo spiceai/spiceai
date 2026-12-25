@@ -2341,6 +2341,48 @@ mod tests {
         );
     }
 
+    /// Two relations that answer to one name are read by one `*`, since `x.*, x.*`
+    /// reads each of them twice, and a join of two inputs with no columns still
+    /// writes a `SELECT` list, which `SQLite` requires. Guards the join's own list
+    /// in spiceai/datafusion#264.
+    #[tokio::test]
+    async fn a_join_reads_each_input_once_when_its_inputs_share_a_name_or_have_no_columns() {
+        let (left, right): (&[&str], &[&str]) = (&["1", "2"], &["3", "4"]);
+        let tables = [("s1.x", left), ("s2.x", right)];
+        let ctx = id_session(&tables).await;
+        let [left, right] = ["s1.x", "s2.x"].map(|name| ctx.table(name));
+        let left = left.await.expect("read s1.x").into_unoptimized_plan();
+        let right = right.await.expect("read s2.x").into_unoptimized_plan();
+        let cross_join = |left: LogicalPlan, right: LogicalPlan| {
+            LogicalPlanBuilder::from(left)
+                .cross_join(right)
+                .expect("join")
+                .build()
+                .expect("build")
+        };
+        assert_sqlite_returns_the_plans_rows(
+            "two relations named x",
+            &cross_join(left.clone(), right.clone()),
+            &tables,
+        )
+        .await;
+
+        let without_columns = |plan: LogicalPlan| {
+            LogicalPlanBuilder::from(plan)
+                .project(Vec::<Expr>::new())
+                .expect("empty projection")
+                .build()
+                .expect("build")
+        };
+        let plan = cross_join(without_columns(left), without_columns(right));
+        let sql = unparse_with("sqlite", &SqliteDialect {}, &plan);
+        assert_eq!(
+            sqlite_rows(&tables, &format!("SELECT 'pair' FROM ({sql})")),
+            vec![vec![Some("pair".to_string())]; 4],
+            "one row for each pair, for: {sql}"
+        );
+    }
+
     /// The rows `SQLite` gives for `sql`, sorted.
     fn sorted_sqlite_rows(sql: &str) -> Result<Rows, String> {
         sqlite_rows_over_t_and_u(sql).map(|mut rows| {
@@ -2515,9 +2557,8 @@ mod tests {
         }
     }
 
-    /// A `CASE` whose operand or `ELSE` has no SQL form is refused, so it is
-    /// evaluated locally. Written without that part it is a valid statement with
-    /// another meaning: a searched `CASE`, or one that gives NULL for the rows no
+    /// A `CASE` whose operand or `ELSE` has no SQL form is refused. Written without
+    /// that part it is a valid statement with another meaning: a searched `CASE`, or one that gives NULL for the rows no
     /// `WHEN` takes. Guards the fork's `CASE` fix.
     #[test]
     fn a_case_with_an_operand_or_else_that_has_no_sql_form_is_refused() {
@@ -2529,6 +2570,7 @@ mod tests {
                 DataType::Int64,
             )))
         };
+        let mut written = Vec::new();
         for (part, case) in [
             (
                 "operand",
@@ -2554,16 +2596,20 @@ mod tests {
                 .build()
                 .expect("build");
             for (dialect_name, dialect) in federation_dialects() {
-                let error = match Unparser::new(dialect.as_ref()).plan_to_sql(&plan) {
-                    Ok(sql) => panic!("{dialect_name}: the {part} is lost in: {sql}"),
-                    Err(error) => error.to_string(),
-                };
-                assert!(
-                    error.contains("Unsupported DataType: conversion: Duration"),
-                    "{dialect_name}: the {part} is refused for another reason: {error}"
-                );
+                match Unparser::new(dialect.as_ref()).plan_to_sql(&plan) {
+                    Ok(sql) => {
+                        written.push(format!("{dialect_name}: the {part} is lost in: {sql}"));
+                    }
+                    Err(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("Unsupported DataType: conversion: Duration"),
+                        "{dialect_name}: the {part} is refused for another reason: {error}"
+                    ),
+                }
             }
         }
+        assert!(written.is_empty(), "{}", written.join("\n"));
     }
 
     /// A higher-order function that declares `volatility`. It is planned, never run.
@@ -2608,7 +2654,7 @@ mod tests {
     }
 
     /// A source can run an `EXISTS` subquery again for every outer row, so an
-    /// inner side that computes a volatile value stays local, whichever kind of
+    /// inner side that computes a volatile value is refused, whichever kind of
     /// function computes it. The same join over an immutable function is written
     /// as an `EXISTS`, so the refusal is the volatility's. Guards spiceai/datafusion#271
     /// for functions that are not scalar.
@@ -2703,9 +2749,10 @@ mod tests {
             })
         };
 
+        let mut written = Vec::new();
         for (kind, sql) in unparse_each_kind(Volatility::Volatile) {
             match sql {
-                Ok(sql) => panic!("{kind}: a volatile inner side is written as: {sql}"),
+                Ok(sql) => written.push(format!("{kind}: {sql}")),
                 Err(error) => assert!(
                     error.contains(
                         "Unparsing an EXISTS-style join with a volatile build input requires \
@@ -2715,6 +2762,11 @@ mod tests {
                 ),
             }
         }
+        assert!(
+            written.is_empty(),
+            "a volatile inner side is written as:\n{}",
+            written.join("\n")
+        );
         for (kind, sql) in unparse_each_kind(Volatility::Immutable) {
             let sql = sql.unwrap_or_else(|error| panic!("{kind}: refused if immutable: {error}"));
             assert!(
