@@ -1,0 +1,44 @@
+name: kafka-recreate
+duration: 60s
+tags: [long]
+description: >
+  A Kafka dataset restarted with `acceleration.mode: file_create` loads every
+  message the topic retains (#16802), and two datasets that read one topic
+  each hold every message.
+sources:
+  src: { kind: kafka }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: kafka-recreate
+  datasets:
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: k
+      params: ${sources.src.table_params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: '${sources.src.from_prefix}t${sources.src.from_suffix}'
+      name: other
+      params: ${sources.src.table_params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - source-exec:
+      src: |
+        rpk topic create ${sources.src.namespace}_t -p 3 && for g in $(seq 1 300); do echo "{\"id\": $g}"; done | rpk topic produce ${sources.src.namespace}_t
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d FROM k
+    expect: { rows: [['300', '300']] }
+    eventually: 60s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d FROM other
+    expect: { rows: [['300', '300']] }
+    eventually: 60s
+  - stop: {}
+  - source-exec:
+      src: |
+        for g in $(seq 301 350); do echo "{\"id\": $g}"; done | rpk topic produce ${sources.src.namespace}_t
+  - start: { patch: { datasets: { k: { acceleration: { mode: file_create } } } } }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d FROM k
+    expect: { rows: [['350', '350']] }
+    eventually: 60s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d FROM other
+    expect: { rows: [['350', '350']] }
+    eventually: 60s
