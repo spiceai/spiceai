@@ -2,6 +2,7 @@
 # while it holds a publication lock keeps every other instance from taking its
 # datasets over until it runs again.
 name: object-native-writer-paused-in-publication
+duration: 352s
 description: >
   Two instances share one local-directory state location. The writer is paused
   (SIGSTOP) at three moments of publishing a commit: holding no lock, holding
