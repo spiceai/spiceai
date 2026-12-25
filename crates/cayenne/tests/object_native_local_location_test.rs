@@ -1363,6 +1363,85 @@ async fn text_search_across_a_compaction_in_place(location: &Location) {
     );
 }
 
+/// A full-text search after a full compaction of a table with a primary key
+/// returns exactly the rows that match. Before it publishes its new snapshot,
+/// that compaction reads the snapshot back to checkpoint its keys, when no
+/// manifest row or index run names the snapshot's files yet: a search must read
+/// the files' row counts and runs from the commit that published them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_after_a_full_compaction_of_a_keyed_table_finds_every_matching_row() {
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, true, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+
+    // Row `id` holds `fizz` when `id` is a multiple of 3, `buzz` otherwise.
+    for append in 0..2_i64 {
+        let (first, last) = (append * 20 + 1, append * 20 + 20);
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO notes SELECT value AS id, \
+                 CASE WHEN value % 3 = 0 THEN 'fizz' ELSE 'buzz' END AS body \
+                 FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+        table.drain_in_flight_maintenance().await.expect("drain");
+    }
+    let (before, _) = snapshot_and_files(&catalog, name).await;
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "the full compaction committed"
+    );
+    let (after, _) = snapshot_and_files(&catalog, name).await;
+    assert_ne!(after, before, "a full compaction publishes a new snapshot");
+
+    let fizz: Vec<i64> = (1..=40).filter(|id| id % 3 == 0).collect();
+    assert_eq!(text_match_ids(&ctx, &table, "fizz").await, fizz);
+    let scored = ctx
+        .read_table(
+            table
+                .local_text_search("fizz", None, false)
+                .expect("text search"),
+        )
+        .expect("read provider")
+        .count()
+        .await
+        .expect("run the text search");
+    assert_eq!(scored, fizz.len());
+}
+
 /// A text query that captured its scan view before a compaction committed in
 /// place returns exactly the rows of the files it captured, in a local
 /// directory and in an `s3://` bucket. The compaction keeps the snapshot id and

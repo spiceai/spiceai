@@ -1649,7 +1649,7 @@ pub(crate) struct CapturedSnapshotFiles {
     /// file's statistics before deletes, which are all the shared caches hold.
     /// Held past the live cache only by the cached scan view and running scans.
     positions: Arc<PositionBitmap>,
-    /// Whether `files` is the snapshot's whole file set. Only a whole one may
+    /// Whether `files` is the published snapshot's whole file set. Only it may
     /// become [`CayenneTableProvider::cached_snapshot_listing`], which every
     /// later scan of the snapshot plans from.
     whole_snapshot: bool,
@@ -1678,8 +1678,8 @@ impl CapturedSnapshotFiles {
     }
 
     /// Some of a snapshot's files, such as the ones a compaction picked to
-    /// merge: a scan of them reads only them, and no other scan reuses their
-    /// listing as the snapshot's.
+    /// merge, or the files of a snapshot not published yet: a scan of them reads
+    /// only them, and no other scan reuses their listing as the snapshot's.
     fn subset(
         dir_generation: u64,
         listing_epoch: u64,
@@ -53375,6 +53375,15 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
+        // In the object-native location, the listing of a snapshot whose commit
+        // has not published it names its files from their writer, without the row
+        // counts, sequences, statistics or index runs that commit records. Its
+        // writer may read the files back (a key checkpoint does), but the listing
+        // must not be kept as the snapshot's, or it would answer the scans that
+        // follow the publication. Checked before listing: a snapshot published
+        // meanwhile only costs the next scan a listing.
+        let unpublished =
+            self.data_in_object_native_location() && self.is_unpublished_snapshot(snapshot_id);
         let files = if let Some(cached) = self.unexpired_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
@@ -53386,12 +53395,12 @@ impl CayenneTableProvider {
             self.list_snapshot_dir_files(&ctx.state(), snapshot_id)
                 .await?
         };
-        Ok(CapturedSnapshotFiles::new(
-            dir_generation,
-            listing_epoch,
-            files,
-            positions,
-        ))
+        let capture = if unpublished {
+            CapturedSnapshotFiles::subset
+        } else {
+            CapturedSnapshotFiles::new
+        };
+        Ok(capture(dir_generation, listing_epoch, files, positions))
     }
 
     /// Every protected snapshot's unpruned file set, captured the way
@@ -62918,15 +62927,7 @@ impl CayenneTableProvider {
             // A snapshot this process is still building (a compaction's input or
             // output, never the current or a protected one) is read by its own
             // writer, from the files that writer put there.
-            Ok(mut rows)
-                if committed_only
-                    && self.uncommitted_files.holds_snapshot(request.snapshot_id)
-                    && request.snapshot_id != self.get_current_snapshot_id()
-                    && !self
-                        .protected_snapshots
-                        .load()
-                        .contains_key(request.snapshot_id) =>
-            {
+            Ok(mut rows) if committed_only && self.is_unpublished_snapshot(request.snapshot_id) => {
                 let named: HashSet<String> =
                     rows.iter().map(|file| file.file_path.clone()).collect();
                 for (file_path, size) in self.uncommitted_files.files(request.snapshot_id) {
@@ -62978,6 +62979,15 @@ impl CayenneTableProvider {
             manifest,
             index_runs.as_ref(),
         )))
+    }
+
+    /// Whether `snapshot_id` is a snapshot this process is still building: it
+    /// holds the snapshot's uncommitted files, and the snapshot is neither the
+    /// current one nor a protected one.
+    fn is_unpublished_snapshot(&self, snapshot_id: &str) -> bool {
+        self.uncommitted_files.holds_snapshot(snapshot_id)
+            && snapshot_id != self.get_current_snapshot_id()
+            && !self.protected_snapshots.load().contains_key(snapshot_id)
     }
 
     /// The manifest rows of `snapshot_id` and, in the object-native metastore,
