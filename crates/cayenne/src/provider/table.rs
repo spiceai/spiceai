@@ -48204,6 +48204,24 @@ impl CayenneTableProvider {
         Ok(true)
     }
 
+    /// Let a follow start over, or fail it with *Location unreachable* when it
+    /// has to again [`crate::metastore_layout::HEAD_CONFIRM_DEADLINE`] after it
+    /// first did, at `since`. Every commit that runs beside a reload makes the
+    /// follow start over, also one that the catalog refuses because another
+    /// instance writes the dataset.
+    fn start_follow_over(&self, since: &mut Option<tokio::time::Instant>) -> Result<()> {
+        let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+        let since = since.get_or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() < deadline {
+            return Ok(());
+        }
+        Err(self.replica_location_unreachable(format!(
+            "reading the dataset's latest state kept starting over for {}, because writes or \
+             maintenance of the table ran beside it",
+            crate::metastore_layout::describe_duration(deadline)
+        )))
+    }
+
     async fn read_late_arrival_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
         if !self.follows_late_arrival() {
             return None;
@@ -48307,6 +48325,7 @@ impl CayenneTableProvider {
         let strict =
             self.replica_view_lag().is_zero() || self.replica_catalog_view.load().is_none();
         let requested_at = strict.then(Instant::now);
+        let mut started_over_at = None;
         loop {
             let confirmed = {
                 let _guard = self.write_lock_for_follow(None).await?;
@@ -48318,7 +48337,7 @@ impl CayenneTableProvider {
                 HeadConfirmation::Loading(completion) if strict => {
                     Self::wait_replica_index(completion).await;
                 }
-                HeadConfirmation::Retry => {}
+                HeadConfirmation::Retry => self.start_follow_over(&mut started_over_at)?,
                 HeadConfirmation::Current | HeadConfirmation::Loading(_) => break,
             }
         }
@@ -53916,6 +53935,7 @@ impl CayenneTableProvider {
             }
         }
         let mut attempts = 0;
+        let mut started_over_at = None;
         let mut retry = false;
         loop {
             let from = if whole_batches {
@@ -53924,7 +53944,14 @@ impl CayenneTableProvider {
                 CaptureFrom::Table
             };
             if let Some(view) = self
-                .try_capture_scan_view(reuse, confirm_head, requested_at, &mut attempts, from)
+                .try_capture_scan_view(
+                    reuse,
+                    confirm_head,
+                    requested_at,
+                    &mut attempts,
+                    &mut started_over_at,
+                    from,
+                )
                 .await?
             {
                 return Ok(Some(view));
@@ -53941,12 +53968,14 @@ impl CayenneTableProvider {
     /// that did not complete, a structural mutation, or a capture that holds
     /// part of a change batch it must not. A writer may need build admission, so
     /// the caller waits for structural stability outside this scope.
+    /// `started_over_at` is for [`Self::start_follow_over`].
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
         confirm_head: bool,
         requested_at: Instant,
         attempts: &mut u32,
+        started_over_at: &mut Option<tokio::time::Instant>,
         from: CaptureFrom,
     ) -> datafusion_common::Result<Option<Arc<ScanView>>> {
         // Wait without pinning a raw snapshot. A queued query captures the
@@ -54022,7 +54051,11 @@ impl CayenneTableProvider {
                     Self::wait_replica_index(completion).await;
                     return Ok(None);
                 }
-                HeadConfirmation::Retry => return Ok(None),
+                HeadConfirmation::Retry => {
+                    self.start_follow_over(started_over_at)
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    return Ok(None);
+                }
                 HeadConfirmation::Current | HeadConfirmation::Loading(_) => {}
             }
             // A scan served during a load keeps the prior version's

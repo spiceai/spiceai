@@ -486,6 +486,55 @@ async fn a_rewrite_that_meets_an_unfinished_reload_ends() {
     assert!(error.to_string().contains("not reloaded"), "{error}");
 }
 
+/// A commit that the catalog refuses still counts as one that ran beside the
+/// reload. A query whose reload met one starts over, however long the reload
+/// took. When every reload meets one, it fails rather than never end.
+#[tokio::test(start_paused = true)]
+async fn a_query_whose_reload_keeps_starting_over_ends() {
+    let table = Arc::new(Table::create(false).await);
+    table.insert(&[(1, 100)]).await;
+    let next = table.take_over().await;
+    next.insert(&[(101, 200)]).await;
+    table.provider.table_writes.hold_until_boot_ns(0);
+    record_statistics_in_reloads(&table, 1, Duration::from_secs(15));
+    assert_eq!(table.count("count(id + 0)").await, 200, "one restart");
+
+    next.insert(&[(201, 300)]).await;
+    record_statistics_in_reloads(&table, usize::MAX, Duration::from_secs(1));
+    let query = table.try_count("count(id + 0)");
+    let read = tokio::time::timeout(Duration::from_secs(60), query).await;
+    let error = read.expect("the query ends").expect_err("no whole reload");
+    assert!(error.to_string().contains("kept starting over"), "{error}");
+    TEST_POST_DELETION_ROWS_READ_HOOKS
+        .lock()
+        .remove(table.provider.table_id());
+    assert_eq!(table.count("count(id + 0)").await, 300, "the next query");
+}
+
+/// Make each of the next `reloads` reloads of `table` last for `each`, and meet
+/// a statistics record that the catalog refuses.
+fn record_statistics_in_reloads(table: &Arc<Table>, reloads: usize, each: Duration) {
+    let Some(reloads) = reloads.checked_sub(1) else {
+        return;
+    };
+    let table = Arc::clone(table);
+    TEST_POST_DELETION_ROWS_READ_HOOKS.lock().insert(
+        table.provider.table_id().to_string(),
+        Box::new(move || {
+            Box::pin(async move {
+                let provider = &table.provider;
+                let recorded = provider.load_persisted_table_statistics().await;
+                let recorded = provider
+                    .commit_table_statistics(recorded.expect("a statistics record"))
+                    .await;
+                recorded.expect_err("another instance writes the dataset");
+                tokio::time::sleep(each).await;
+                record_statistics_in_reloads(&table, reloads, each);
+            })
+        }),
+    );
+}
+
 /// Each follow below finds that another instance took the dataset over and
 /// merged what this table had committed and not yet published.
 #[tokio::test(flavor = "multi_thread")]
