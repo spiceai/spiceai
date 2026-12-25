@@ -3773,10 +3773,14 @@ impl CayenneAccelerator {
 
         let retention_seconds = retention_duration.as_secs();
 
-        let builder =
-            cayenne::TimeRetentionFilterBuilder::try_new(time_column, retention_seconds, schema)
-                .boxed()
-                .context(AccelerationCreationFailedSnafu)?;
+        let builder = cayenne::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            time_column,
+            retention_seconds,
+            schema,
+            source.unix_timestamp_scale(),
+        )
+        .boxed()
+        .context(AccelerationCreationFailedSnafu)?;
 
         tracing::debug!(
             dataset = %source.name(),
@@ -4567,8 +4571,8 @@ fn retention_period_never_reclaimed_warning(table_name: &str) -> String {
 const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
     ParameterSpec,
     S3_PARAMS_LEN,
-    65,
-    { S3_PARAMS_LEN + 65 },
+    66,
+    { S3_PARAMS_LEN + 66 },
 >(
     S3_PARAMETERS,
     [
@@ -4602,6 +4606,8 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .description("When 'true' (default), Cayenne advertises and decodes string and binary columns as Arrow view types (Utf8View/BinaryView) on the query/scan path so DataFusion plans joins and aggregates on view arrays, avoiding the i32 2 GiB offset overflow in hash-join build-side batch concatenation at scale. The stored schema keeps Utf8/Binary for writes, CDC, and stats. Set 'false' to opt out.")
             .one_of(&["true", "false"])
             .default("true"),
+        ParameterSpec::component("integrity_checksums")
+            .description("By default, Cayenne checks recorded data file ETags on the original state location and verifies local data file digests. Set 'true' to also verify WAL and data file checksums, or 'false' to disable integrity checks."),
         ParameterSpec::component("datalake_location")
             .description("Object-store URL prefix for the datalake tier, e.g. 's3://bucket/prefix' — the storage-cascade bottom tier. When set, a background tiering loop moves warm local-disk data to read-optimized, Hilbert-clustered Vortex files on this store, and queries span warm + datalake with per-tier pushdown. Unset (default) disables the tier. Requires key-based deletes and a primary key (auto-resolved). Partitioned and position-delete tables are not supported."),
         ParameterSpec::component("cluster_by")
@@ -12786,6 +12792,31 @@ mod tests {
         assert!(
             !config.dynamic_tuning,
             "only `runtime.adaptive_tuning` enables the closed loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn integrity_checksums_is_a_dataset_parameter() {
+        use secrecy::{ExposeSecret, SecretString};
+
+        let params = runtime_parameters::Parameters::try_new(
+            "orders",
+            vec![(
+                "cayenne_integrity_checksums".to_string(),
+                SecretString::from("false"),
+            )],
+            "cayenne",
+            Arc::new(tokio::sync::RwLock::new(runtime_secrets::Secrets::new())),
+            PARAMETERS,
+        )
+        .await
+        .expect("resolve dataset parameters");
+        let resolved = params.get_component_params();
+        assert_eq!(
+            resolved
+                .get("integrity_checksums")
+                .map(ExposeSecret::expose_secret),
+            Some("false")
         );
     }
 

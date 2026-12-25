@@ -91,7 +91,6 @@ impl HeadLogConfig {
             + field(varint_len(INCARNATION_BYTES) + INCARNATION_BYTES)
             + 3 * field(MAX_VARINT_BYTES) // commit, floor, lease
             + field(1 + 32) // floor_checkpoint: a BLAKE3 digest
-            + field(varint_len(super::PAGED_CHECKPOINTS.len()) + super::PAGED_CHECKPOINTS.len())
             + field(varint_len(super::NEWEST_PAYLOAD.len()) + super::NEWEST_PAYLOAD.len());
         // WindowRecord { encoded } inside the head's repeated field 5.
         let inner = 1 + varint_len(self.max_record_bytes) + self.max_record_bytes;
@@ -182,42 +181,58 @@ pub(super) struct Batch {
     pub records: Vec<Vec<u8>>,
 }
 
+/// A checkpoint, the encoding at the end of its object
+/// ([`pack`](super::pack)). Its root is the pages its runs take from the packs
+/// it lists.
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct Checkpoint {
-    #[prost(bytes = "bytes", tag = "1")]
-    pub root: bytes::Bytes,
-    #[prost(bytes = "vec", repeated, tag = "2")]
+    #[prost(bytes = "vec", repeated, tag = "1")]
     pub attempts: Vec<Vec<u8>>,
-    #[prost(bytes = "vec", tag = "3")]
+    #[prost(bytes = "vec", tag = "2")]
     pub incarnation: Vec<u8>,
-    #[prost(uint64, tag = "4")]
+    #[prost(uint64, tag = "3")]
     pub commit: u64,
     /// For each of `attempts`, the store time (Unix milliseconds) of the batch
     /// that ends at the first checkpoint that listed it: no earlier than its
     /// acceptance, since a batch is copied from a published head. Every writer
     /// reads the same time for a given checkpoint, so its bytes are fixed.
-    #[prost(uint64, repeated, tag = "5")]
+    #[prost(uint64, repeated, tag = "4")]
     pub seen_ms: Vec<u64>,
-    /// The root as pages, in order: the root is their concatenation, and
-    /// `root` is then empty. Only a head listing `paged-checkpoints` in its
-    /// features names a checkpoint with pages.
+    /// The checkpoint objects the root's pages are in, by increasing commit;
+    /// the last may be this checkpoint's own.
+    #[prost(message, repeated, tag = "5")]
+    pub packs: Vec<PackRef>,
+    /// The root's pages, in order, as runs over `packs`.
     #[prost(message, repeated, tag = "6")]
-    pub pages: Vec<Page>,
+    pub runs: Vec<Run>,
 }
 
-/// A page of a checkpoint's root, stored at `pages/<at>-<blake3 hex>` by the
-/// checkpoint at `at` that first listed it, and verified by its length and
-/// digest. A later checkpoint lists it again, without writing it, only while
-/// its floor checkpoint lists it: an object merely found present may be one a
-/// collector is deleting.
+/// A checkpoint object whose pages a checkpoint uses: the commit it is named
+/// for, the length and BLAKE3 digest of its index, the length of its pages,
+/// and the positions in its index of the pages used, as a serialized roaring
+/// bitmap.
 #[derive(Clone, PartialEq, Message)]
-pub struct Page {
-    #[prost(bytes = "vec", tag = "1")]
-    pub digest: Vec<u8>,
-    #[prost(uint64, tag = "2")]
-    pub len: u64,
-    #[prost(uint64, tag = "3")]
+pub struct PackRef {
+    #[prost(uint64, tag = "1")]
     pub at: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub index_digest: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub index_len: u64,
+    #[prost(uint64, tag = "4")]
+    pub pages_len: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub live: Vec<u8>,
+}
+
+/// The next `count` pages of the pack at `slot` of a checkpoint's `packs`, in
+/// ascending position among those its bitmap lists.
+#[derive(Clone, PartialEq, Message)]
+pub struct Run {
+    #[prost(uint32, tag = "1")]
+    pub slot: u32,
+    #[prost(uint64, tag = "2")]
+    pub count: u64,
 }
 
 /// A group commit payload containing the original caller payloads in queue order.
@@ -234,10 +249,14 @@ impl Head {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        // A feature changes what a reader must do, and this reader knows
+        // only `newest-payload`: a head that lists another is refused, not
+        // misread.
         if self.format != 1
-            || self.features.iter().any(|feature| {
-                feature != super::PAGED_CHECKPOINTS && feature != super::NEWEST_PAYLOAD
-            })
+            || self
+                .features
+                .iter()
+                .any(|feature| feature != super::NEWEST_PAYLOAD)
         {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),

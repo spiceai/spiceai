@@ -2006,6 +2006,42 @@ async fn an_ordered_parquet_scan_does_not_prune_row_groups_by_its_limit() {
     );
 }
 
+/// spiceai/datafusion#355. `TRY_CAST` returns NULL for the year 2500, which
+/// nanoseconds cannot hold, and the filter drops that row. Limit pruning counted
+/// it as a match, read only the first row group and returned one row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let file = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT arrow_cast(arrow_cast(s, 'Timestamp(Second, None)'), \
+                 'Timestamp(Microsecond, None)') AS ts FROM (VALUES (1, 946684800), \
+                 (2, 16725225600), (3, 978307200), (4, 978393600)) v(i, s) ORDER BY i) \
+                 TO '{}' STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                file.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{}'",
+                file.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT count(TRY_CAST(ts AS TIMESTAMP(9))) FROM (SELECT ts FROM t WHERE \
+             TRY_CAST(ts AS TIMESTAMP(9)) <> TIMESTAMP '1970-01-01 00:00:00.0000001' LIMIT 2)"
+        )
+        .await,
+        Ok(owned(&["2"]))
+    );
+}
+
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in
@@ -2361,4 +2397,383 @@ async fn a_dropped_join_partition_does_not_strand_the_build_it_shares() {
         .await
         .expect("second partition finishes");
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+}
+
+/// spiceai/datafusion#315. `avg` over `Decimal256` near its 76 digits is right or
+/// an error. The running sum has no wider type to grow into, and one that wraps
+/// silently gives twelve copies of a 76-digit value an average below one. The
+/// averages here are worked out by hand, and none depends on the order of the rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn avg_of_wide_decimals_is_exact_or_an_error() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    let max = "9".repeat(76);
+
+    // 12 * d is 2^256 + 8, so a sum that wraps is left with 8.
+    let d = "9649340769776349618630915417390658987772498722136713669954798667326094136662";
+    for sql in [
+        format!("SELECT avg(CAST('{d}' AS DECIMAL(76, 0))) FROM generate_series(1, 12)"),
+        format!(
+            "SELECT avg(CAST('{d}' AS DECIMAL(76, 0))) FROM generate_series(1, 12) AS s(v) \
+             GROUP BY v > 0"
+        ),
+    ] {
+        let error = answer(&ctx, &sql)
+            .await
+            .expect_err("the sum does not fit the widest decimal");
+        assert!(
+            error.contains("overflow in avg"),
+            "another error than the overflow: {error}"
+        );
+    }
+
+    // Six maximums carry the sum past the type and five negated ones bring it
+    // back, so the average is one maximum over eleven rows: (10^76 - 1) / 11.
+    let one_eleventh = "90".repeat(37) + "9";
+    assert_eq!(
+        answer(
+            &ctx,
+            &format!(
+                "SELECT avg(CASE WHEN v <= 6 THEN CAST('{max}' AS DECIMAL(76, 0)) \
+                 ELSE CAST('-{max}' AS DECIMAL(76, 0)) END) FROM generate_series(1, 11) AS s(v)"
+            )
+        )
+        .await,
+        Ok(vec![one_eleventh])
+    );
+
+    // The sum of six fits, but not once it is scaled up by the four digits an
+    // average adds, so the division has to come first.
+    let max = "9".repeat(72);
+    assert_eq!(
+        answer(
+            &ctx,
+            &format!("SELECT avg(CAST('{max}' AS DECIMAL(72, 0))) FROM generate_series(1, 6)")
+        )
+        .await,
+        Ok(vec![format!("{max}.0000")])
+    );
+
+    // The scale stays at 10: four more digits would leave too few for the integer part.
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT avg(d) FROM (VALUES \
+             (CAST('1234567890123456789012345678901234567890123456789012345678901234.5678901234' \
+              AS DECIMAL(76, 10))), (CAST('2.25' AS DECIMAL(76, 10)))) AS s(d)"
+        )
+        .await,
+        Ok(owned(&[
+            "617283945061728394506172839450617283945061728394506172839450618.4089450617"
+        ]))
+    );
+}
+
+/// spiceai/datafusion#315. `avg(DISTINCT …)` adds up its values in code of its own,
+/// and a sliding window also takes out the values that leave its frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_and_sliding_avg_of_wide_decimals_are_exact_or_an_error() {
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+
+    // The twelve values d - 1 to d - 12 add up to 2^256 - 70, so a sum that wraps
+    // is left with -70. The second aggregate keeps the distinct sum from being
+    // planned as a GROUP BY.
+    let d = "9649340769776349618630915417390658987772498722136713669954798667326094136662";
+    let distinct = answer(
+        &ctx,
+        &format!(
+            "SELECT avg(DISTINCT CAST('{d}' AS DECIMAL(76, 0)) - v), count(DISTINCT v % 4) \
+             FROM generate_series(1, 12) AS s(v)"
+        ),
+    )
+    .await;
+    let error = distinct.expect_err("the sum does not fit the widest decimal");
+    assert!(
+        error.contains("overflow in avg"),
+        "another error than the overflow: {error}"
+    );
+
+    // Five maximums fit the type and six do not. The frame holds at most five, but
+    // the row that enters it is added before the one that leaves is taken out.
+    let max = "9".repeat(76);
+    assert_eq!(
+        answer(
+            &ctx,
+            &format!(
+                "SELECT avg(CAST('{max}' AS DECIMAL(76, 0))) OVER \
+                 (ORDER BY v ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) \
+                 FROM generate_series(1, 7) AS s(v)"
+            )
+        )
+        .await,
+        Ok(vec![max; 7])
+    );
+}
+
+/// spiceai/datafusion#162. A file overwritten by one of the same size keeps its
+/// modification time when both writes fall in the store's timestamp granularity,
+/// and only its version or `ETag` says that it changed. Unpatched, the second file
+/// is read with the first one's footer and statistics, so `min` and `max` are the
+/// old file's and the filter prunes every row. A local file's `ETag` holds its
+/// inode, on Unix only.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_overwritten_with_the_same_size_and_time_is_read_with_its_own_statistics() {
+    use std::fs::File;
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|_| {});
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut sizes = Vec::new();
+    for (name, first) in [("old", 1), ("new", 1_000_001)] {
+        let path = dir.path().join(name).with_extension("parquet");
+        run_statements(
+            &ctx,
+            &[&format!(
+                "COPY (SELECT value AS a FROM generate_series({first}, {})) TO '{}' \
+                 STORED AS PARQUET OPTIONS ('format.compression' 'uncompressed')",
+                first + 999,
+                path.display()
+            )],
+        )
+        .await;
+        let file = File::options()
+            .write(true)
+            .open(&path)
+            .expect("the written file opens");
+        file.set_modified(modified)
+            .expect("the modification time is set");
+        sizes.push(file.metadata().expect("file metadata").len());
+    }
+    assert_eq!(sizes[0], sizes[1], "the guard needs two files of one size");
+
+    let path = dir.path().join("old.parquet");
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE overwritten STORED AS PARQUET LOCATION '{}'",
+            path.display()
+        )],
+    )
+    .await;
+    let bounds = "SELECT min(a), max(a) FROM overwritten";
+    let filtered = "SELECT count(*) FROM overwritten WHERE a > 1000500";
+    assert_eq!(answer(&ctx, bounds).await, Ok(owned(&["1,1000"])));
+    assert_eq!(answer(&ctx, filtered).await, Ok(owned(&["0"])));
+
+    // The file moved into place is another inode, which its `ETag` holds.
+    std::fs::rename(dir.path().join("new.parquet"), &path).expect("the file is replaced");
+    assert_eq!(
+        (answer(&ctx, bounds).await, answer(&ctx, filtered).await),
+        (Ok(owned(&["1000001,1001000"])), Ok(owned(&["500"]))),
+        "the values 1000001 to 1001000 that the file holds now"
+    );
+}
+
+/// spiceai/datafusion#162. Where the store gives an object a version, the version
+/// decides whether a cached footer still describes it, whatever the `ETag` says.
+#[test]
+fn a_cached_footer_is_dropped_when_the_objects_version_changes() {
+    use datafusion::common::HashMap;
+    use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadata};
+    use object_store::ObjectMeta;
+    use std::any::Any;
+    use std::sync::Arc;
+
+    struct Footer;
+    impl FileMetadata for Footer {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn memory_size(&self) -> usize {
+            0
+        }
+        fn extra_info(&self) -> HashMap<String, String> {
+            HashMap::new()
+        }
+    }
+
+    let object = |version: &str, e_tag: &str| ObjectMeta {
+        location: "t.parquet".into(),
+        last_modified: chrono::DateTime::UNIX_EPOCH,
+        size: 1,
+        e_tag: Some(e_tag.to_string()),
+        version: Some(version.to_string()),
+    };
+    let cached = CachedFileMetadataEntry::new(object("v1", "e1"), Arc::new(Footer));
+    assert!(cached.is_valid_for(&object("v1", "e1")), "the same object");
+    assert!(cached.is_valid_for(&object("v1", "e2")), "the same version");
+    assert!(!cached.is_valid_for(&object("v2", "e1")), "another version");
+}
+
+/// spiceai/datafusion#160. A sort is pushed through a projection only when its key
+/// has both the name and the position of an output. A key with the position its
+/// column had before the projection names one output and points at another, and
+/// unpatched the scan is asked for the order of that other column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sort_key_with_a_stale_position_is_not_pushed_through_a_projection() {
+    use datafusion::common::config::ConfigOptions;
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_expr::expressions::{Column, col};
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::pushdown_sort::PushdownSort;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("t.parquet");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    write_parquet(
+        &ctx,
+        "SELECT value AS a, 10 - value AS b FROM generate_series(1, 9)",
+        &path,
+    )
+    .await;
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE sorted_scan STORED AS PARQUET LOCATION '{}'",
+            path.display()
+        )],
+    )
+    .await;
+    let scan = ctx
+        .sql("SELECT a, b FROM sorted_scan")
+        .await
+        .expect("the scan plans")
+        .create_physical_plan()
+        .await
+        .expect("the scan has a physical plan");
+    assert!(
+        scan.downcast_ref::<DataSourceExec>().is_some(),
+        "the guard needs a bare scan: {}",
+        displayable(scan.as_ref()).one_line()
+    );
+
+    // `b, a` over a scan of `a, b`: `a` moves from position 0 to position 1.
+    let schema = scan.schema();
+    let swapped = ["b", "a"].map(|name| {
+        let column = col(name, &schema).expect("the scan has the column");
+        (column, name.to_string())
+    });
+    let projection =
+        Arc::new(ProjectionExec::try_new(swapped, scan).expect("the projection builds"));
+    // The plan of a descending sort on `a` at `position`, before and after the rule.
+    let push_down = |position: usize| {
+        let key = PhysicalSortExpr::new_default(Arc::new(Column::new("a", position))).desc();
+        let ordering = LexOrdering::new(vec![key]).expect("one sort key");
+        let sort: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, Arc::clone(&projection) as _));
+        let pushed = PushdownSort::new()
+            .optimize(Arc::clone(&sort), &ConfigOptions::new())
+            .expect("the rule runs");
+        [sort, pushed].map(|plan| displayable(plan.as_ref()).indent(true).to_string())
+    };
+
+    let [before, after] = push_down(1);
+    assert!(
+        !before.contains("sort_order_for_reorder=[a@0 DESC")
+            && after.contains("sort_order_for_reorder=[a@0 DESC"),
+        "a key at its column's position asks the scan for the order of `a`:\n{after}"
+    );
+    let [before, after] = push_down(0);
+    assert_eq!(after, before, "a stale key leaves the plan as it is");
+}
+
+/// `fact` has 100 rows of 1.25 for each `fk` from 0 to 99 and `dim` one name for
+/// each. The filter tells the cost gate of eager aggregation that two groups are
+/// left, so it sums below the join.
+async fn eager_aggregation_session() -> SessionContext {
+    let ctx = spice_session(|config| {
+        let options = config.options_mut();
+        options.execution.target_partitions = 4;
+        options.optimizer.enable_eager_aggregation = true;
+    });
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE fact AS SELECT CAST(value % 100 AS INT) AS fk, \
+             CAST(1.25 AS DECIMAL(6, 2)) AS amount FROM generate_series(1, 10000)",
+            "CREATE TABLE dim AS SELECT CAST(value AS INT) AS dk, concat('n', value) AS name \
+             FROM generate_series(0, 99)",
+        ],
+    )
+    .await;
+    let plan = answer(&ctx, &format!("EXPLAIN {}", eager_sum("d.name")))
+        .await
+        .expect("the query plans")
+        .join("\n");
+    assert!(
+        plan.contains("aggr=[__eager_p0_0]"),
+        "the guard needs a sum that is pushed below the join:\n{plan}"
+    );
+    ctx
+}
+
+fn eager_sum(group_by: &str) -> String {
+    format!(
+        "SELECT d.name, sum(f.amount) FROM fact f JOIN dim d ON f.fk = d.dk \
+         WHERE f.fk IN (1, 2) GROUP BY {group_by}"
+    )
+}
+
+/// Eager aggregation leaves an aggregate with grouping sets alone. The aggregate it
+/// writes above the join has one plain grouping, so the subtotals and the grouping
+/// id are gone, and the query fails or answers without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn eager_aggregation_keeps_the_subtotals_of_grouping_sets() {
+    let ctx = eager_aggregation_session().await;
+    let (groups, total) = (["n1,125.00", "n2,125.00"], "NULL,250.00");
+    let answers = [
+        "ROLLUP (d.name)",
+        "CUBE (d.name)",
+        "GROUPING SETS ((d.name), ())",
+    ];
+    for group_by in answers {
+        assert_eq!(
+            sorted_answer(&ctx, &eager_sum(group_by)).await,
+            Ok(sorted(&[groups[0], groups[1], total])),
+            "each name's sum and the total, for GROUP BY {group_by}"
+        );
+    }
+}
+
+/// spiceai/datafusion#185. The sum of a `DECIMAL(6, 2)` is a `DECIMAL(16, 2)`: ten
+/// more digits. Eager aggregation sums partial sums, and unpatched that adds the
+/// ten digits twice, so the rows have another type than the query's schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn eager_aggregation_keeps_the_type_of_a_decimal_sum() {
+    use arrow::datatypes::DataType;
+
+    let ctx = eager_aggregation_session().await;
+    let batches = ctx
+        .sql(&eager_sum("d.name"))
+        .await
+        .expect("the query plans")
+        .collect()
+        .await
+        .expect("the query runs");
+    let types: Vec<_> = batches
+        .iter()
+        .filter(|batch| batch.num_rows() > 0)
+        .map(|batch| batch.column(1).data_type().clone())
+        .collect();
+    assert!(!types.is_empty(), "the query returns rows");
+    for data_type in types {
+        assert_eq!(data_type, DataType::Decimal128(16, 2));
+    }
+    assert_eq!(
+        sorted_answer(&ctx, &eager_sum("d.name")).await,
+        Ok(owned(&["n1,125.00", "n2,125.00"]))
+    );
 }

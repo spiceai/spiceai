@@ -342,6 +342,7 @@ impl GraphQL {
         .with_auth_header(auth_header)
         .with_egress(egress, on_origin_change)
         .with_source(dataset.name.to_string(), "graphql")
+        .with_declared_types(dataset.schema.clone())
         .build(client, memory_pool)
         .boxed();
 

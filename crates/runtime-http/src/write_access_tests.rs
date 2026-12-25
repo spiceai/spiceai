@@ -51,6 +51,7 @@ fn write_routes() -> Vec<(Method, &'static str, bool)> {
         (Method::POST, "/v1/metrics", false),
         (Method::POST, "/v1/logs", false),
         (Method::POST, "/v1/traces", false),
+        (Method::POST, "/v1development/profiles", false),
         (
             Method::POST,
             "/v1/datasets/missing/acceleration/refresh",
@@ -421,6 +422,48 @@ async fn every_package_generate_response_carries_the_deprecation_headers() {
     }
     // Compared all at once, so a failure lists every request that answered differently.
     assert_eq!(answers, expected);
+}
+
+/// An OTLP export is bounded by the request body limit of the authenticated routes, 128 MiB,
+/// which is the bound the OTLP receiver states for an OTLP/HTTP body. A body extractor
+/// buffers 2 MiB unless a route says otherwise, and an exporter does not retry the 413 it
+/// would get for a larger export.
+#[tokio::test]
+async fn an_otlp_route_takes_an_export_larger_than_a_body_extractor_buffers_by_default() {
+    let routes = routes(true).await;
+    let post = |path: &'static str, body: String| {
+        let routes = routes.clone();
+        async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", READ_WRITE_KEY)
+                .body(Body::from(body))
+                .expect("request");
+            routes.oneshot(request).await.expect("response").status()
+        }
+    };
+    // An export of no records, with 3 MiB in a field no OTLP message has: a reader of
+    // OTLP/JSON ignores it.
+    let padding = "x".repeat(3 * 1024 * 1024);
+    for (path, field) in [
+        ("/v1/metrics", "resourceMetrics"),
+        ("/v1/logs", "resourceLogs"),
+        ("/v1/traces", "resourceSpans"),
+        ("/v1development/profiles", "resourceProfiles"),
+    ] {
+        let small = format!(r#"{{"{field}":[],"padding":"x"}}"#);
+        assert_eq!(post(path, small).await, StatusCode::OK, "{path}");
+        let large = format!(r#"{{"{field}":[],"padding":"{padding}"}}"#);
+        assert_eq!(post(path, large).await, StatusCode::OK, "{path}");
+    }
+    // The limit of the authenticated routes still bounds an export.
+    let over = "x".repeat(128 * 1024 * 1024 + 1);
+    assert_eq!(
+        post("/v1development/profiles", over).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 }
 
 /// An authenticated route reads a body up to the 128 MiB limit, not only up to the 2 MiB axum's

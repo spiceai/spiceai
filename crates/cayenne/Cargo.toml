@@ -83,7 +83,7 @@ flatbuffers = { workspace = true }
 # write-strategy overrides (provider/delta_encoding.rs). The feature is already
 # enabled transitively by vortex-datafusion; naming it here keeps cayenne
 # building if that ever changes.
-vortex = { workspace = true, features = ["files"] }
+vortex = { workspace = true, features = ["files", "tokio"] }
 # `vortex-btrblocks` exposes the BtrBlocks compressor builder and the concrete
 # compression-scheme types (provider/delta_encoding.rs maps encoding levels to
 # scheme subsets). It is pulled transitively by vortex but with no features, so
@@ -129,6 +129,8 @@ result-correctness-duckdb = []
 result-correctness-chdb = ["dep:chdb-rust"]
 
 [dev-dependencies]
+# The `Scheme` estimate types, for a test scheme that counts encoding searches.
+vortex-compressor = { workspace = true }
 # Steps the model's transactions traces for the object-native catalog's replay.
 cayenne-metastore-model = { path = "../cayenne-metastore-model" }
 object_store_sim = { path = "../object_store_sim" }

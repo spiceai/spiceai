@@ -630,4 +630,4 @@ pub(crate) fn create_traces_service(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

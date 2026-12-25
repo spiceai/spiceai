@@ -478,8 +478,8 @@ pub struct NodeCacheStats {
     /// Errors reclaiming space or evicting an object; a failed eviction turns
     /// the cache off for its namespace ([`NodeCache::disabled`]).
     pub evict_errors: u64,
-    /// Reads passed to the object store untouched: HEAD requests, conditional
-    /// reads, paths the `cacheable` predicate rejects, empty or invalid
+    /// Reads passed to the object store untouched: HEAD requests, conditions
+    /// the cache cannot answer, paths the `cacheable` predicate rejects, empty or invalid
     /// ranges, ranges past the object's end, and reads of a namespace the
     /// cache is off for.
     pub bypass_reads: u64,
@@ -1263,14 +1263,17 @@ pub(crate) enum ReadError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Pin {
     pub e_tag: Option<String>,
+    /// An explicit If-Match must survive cache misses and cannot be relaxed on a 412.
+    pub caller_if_match: bool,
     pub version: Option<String>,
     pub size: Option<u64>,
 }
 
 impl Pin {
-    pub(crate) fn of(meta: &ObjectMeta) -> Self {
+    pub(crate) fn of(meta: &ObjectMeta, caller_if_match: bool) -> Self {
         Self {
             e_tag: meta.e_tag.clone(),
+            caller_if_match,
             version: meta.version.clone(),
             size: Some(meta.size),
         }
@@ -1280,6 +1283,7 @@ impl Pin {
     pub(crate) fn of_stored(meta: &StoredMeta) -> Self {
         Self {
             e_tag: meta.e_tag.clone(),
+            caller_if_match: false,
             version: meta.version.clone(),
             size: meta.size,
         }
@@ -1301,7 +1305,10 @@ impl Pin {
             (Some(p), Some(g)) => p == g,
             _ => true,
         };
-        same_size && same(&self.e_tag, e_tag) && same(&self.version, version)
+        same_size
+            && (!self.caller_if_match || e_tag.is_some())
+            && same(&self.e_tag, e_tag)
+            && same(&self.version, version)
     }
 
     /// True when `meta` names the pinned version, which then also pins what
@@ -1344,8 +1351,7 @@ impl Pin {
 pub(crate) struct ReadStamp(Arc<Ticket>);
 
 /// The bytes of a read served through the cache, one `Bytes` per block
-/// touched, the object's metadata as reported by a GET the read made or
-/// awaited (`None` when every block was resident), and
+/// touched, the object's metadata from a GET or a concurrent fill, and
 /// the version every block was checked to be of, as far as it is known.
 pub(crate) struct Served {
     pub parts: Vec<Bytes>,
@@ -1518,7 +1524,9 @@ async fn get_pinned(
     }
     let result = match inner.get_opts(path, options).await {
         Ok(result) => result,
-        Err(object_store::Error::Precondition { .. }) => return Err(ReadError::Changed),
+        Err(object_store::Error::Precondition { .. }) if !pin.caller_if_match => {
+            return Err(ReadError::Changed);
+        }
         Err(e) => return Err(ReadError::Store(e)),
     };
     if !pin.admits(
@@ -2444,7 +2452,8 @@ impl NodeCache {
         self.check_resident(ctx, &mut version)?;
         Ok(Served {
             parts,
-            fetched_meta,
+            // A concurrent fill can satisfy the entire probe without another GET.
+            fetched_meta: fetched_meta.or_else(|| record.map(|info| info.meta)),
             version,
             warm,
         })
