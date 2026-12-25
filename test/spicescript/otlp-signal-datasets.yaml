@@ -1,5 +1,5 @@
 name: otlp-signal-datasets
-duration: 16s
+duration: 17s
 tags: []
 description: >
   `from: otlp:traces` stores OpenTelemetry spans posted to `/v1/traces` as
@@ -33,7 +33,11 @@ description: >
   so the invalid definition holds back no export. An export that no dataset
   can store names the first dataset of its signal that cannot store it: one
   without write access, with the fix, or one whose configuration cannot load,
-  whose error Spice logs, even for datasets whose names display alike.
+  whose error Spice logs, even for datasets whose names display alike. A
+  dataset without write access stores nothing because a dataset of the same
+  table name in another schema has it. A dataset edited to take no writes
+  refuses the next export, also when its table is replaced without being
+  unloaded.
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -214,7 +218,7 @@ steps:
   - assert-status:
       dataset: bad_signal
       status: Error
-      message-contains: '`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics` or `otlp:traces`. See: https://spiceai.org/docs/components/data-connectors/otlp'
+      message-contains: '`from: otlp:spans` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp'
     eventually: 30s
   - assert-status:
       dataset: traces_federated
@@ -643,6 +647,86 @@ steps:
       json:
         - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_read_only' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp" }
     eventually: 30s
+  # A table takes writes under its own name only. The logs dataset `audit.p`
+  # has no write access, and the traces dataset `p`, a table of the same name
+  # in another schema, has it: a logs export is refused as it is above and
+  # stored nowhere, and a traces export is stored in `p`.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { from: 'otlp:traces', name: p, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+          - { from: 'otlp:logs', name: audit.p, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+  # Both datasets are loaded before either export is sent, and each export is
+  # sent once: until then the Spicepod before this edit could take the trace,
+  # and `audit.p` could be refused for not being loaded rather than for having
+  # no write access.
+  - assert-status: { dataset: p, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: audit.p, status: Ready }
+    eventually: 30s
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"53995c3f42cd8ae2","name":"same_table_name","startTimeUnixNano":"1700000011000000000","endTimeUnixNano":"1700000011000000500"}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT span_name FROM p
+    expect: { rows: [[same_table_name]] }
+    eventually: 30s
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000012000000000","body":{"stringValue":"same table name"}}]}]}]}'
+    expect:
+      status: 501
+      json:
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'audit.p' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp" }
+  - query: SELECT count(*) FROM audit.p
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) FROM p
+    expect: { rows: [['1']] }
+  # A dataset edited to take no writes takes none, also when its table is
+  # replaced without being unloaded, as a Cayenne memory acceleration is: the
+  # write access of the definition it replaces ends with it. An export sent
+  # after the edit is refused, naming the fix, and is not answered as stored.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { from: 'otlp:logs', name: logs_edited, access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: append } }
+  - assert-status: { dataset: logs_edited, status: Ready }
+    eventually: 30s
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000013000000000","body":{"stringValue":"before the edit"}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT body FROM logs_edited
+    expect: { rows: [[before the edit]] }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { from: 'otlp:logs', name: logs_edited, access: read, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: append } }
+  # The export is sent until the edit has taken effect: one sent before that is
+  # stored in the table the edit replaces, whose rows end with it, or is
+  # refused as retryable.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000014000000000","body":{"stringValue":"after the edit"}}]}]}]}'
+    expect:
+      status: 501
+      json:
+        - { pointer: /message, equals: "The OpenTelemetry logs dataset 'logs_edited' has no write access, so this export was not stored. Set `access: read_write` on it. See: https://spiceai.org/docs/components/data-connectors/otlp" }
+    eventually: 30s
+  - query: SELECT count(*) FROM logs_edited WHERE body = 'after the edit'
+    expect: { rows: [['0']] }
+  # The table was replaced without being unloaded, which is the case under
+  # test: an unload ends a table's write access by itself.
+  - assert-log: { lacks: ['Unloaded dataset logs_edited'] }
   # The only logs dataset sets `time_column: timestamp` without
   # `time_format: timestamptz`, so the acceleration refuses it, and Spice logs
   # why. A logs export is refused as permanent, and told which dataset to fix
