@@ -911,8 +911,8 @@ mod tests {
     use super::{
         bigquery, bigquery_native_function_names, duckdb, duckdb_builtin_scalar_overrides,
         duckdb_can_evaluate_expression, duckdb_can_translate, duckdb_native_function_names,
-        integer_cast_is_renderable, mysql_can_evaluate_expression, new_duckdb_dialect,
-        postgres_can_evaluate_expression, string_timestamp_cast_is_renderable,
+        integer_cast_is_renderable, mysql_can_evaluate_expression, new_bigquery_dialect,
+        new_duckdb_dialect, postgres_can_evaluate_expression, string_timestamp_cast_is_renderable,
     };
     use crate::function_support::bigquery_can_evaluate_expression;
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -925,7 +925,53 @@ mod tests {
     use datafusion::prelude::{Expr, cast, col, lit, try_cast};
     use datafusion::scalar::ScalarValue;
     use datafusion::sql::unparser::Unparser;
+    use datafusion::sql::unparser::dialect::{Dialect, PostgreSqlDialect};
     use std::sync::Arc;
+
+    /// A literal is sent with its offset in the text. `PostgreSQL` and `DuckDB` ignore an
+    /// offset in a cast to plain `TIMESTAMP`, which moves the instant; `BigQuery` reads one
+    /// only as `TIMESTAMP`, and compares a `DATETIME` column only with a text without one.
+    /// `PostgreSQL` sources use the built-in dialect.
+    #[test]
+    fn a_timestamp_literal_is_cast_to_the_type_that_reads_its_offset() {
+        let second = |zone: Option<&str>| {
+            lit(ScalarValue::TimestampSecond(
+                Some(1_757_934_000),
+                zone.map(Into::into),
+            ))
+        };
+        let postgres: Arc<dyn Dialect> = Arc::new(PostgreSqlDialect {});
+        for (dialect, utc, ahead, naive) in [
+            (
+                postgres,
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
+                "CAST('2025-09-15T12:00:00+01:00' AS TIMESTAMP WITH TIME ZONE)",
+                "CAST('2025-09-15 11:00:00' AS TIMESTAMP)",
+            ),
+            (
+                new_duckdb_dialect(),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)",
+                "CAST('2025-09-15T12:00:00+01:00' AS TIMESTAMP WITH TIME ZONE)",
+                "CAST('2025-09-15 11:00:00' AS TIMESTAMP)",
+            ),
+            (
+                new_bigquery_dialect(),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+                "CAST('2025-09-15T12:00:00+01:00' AS TIMESTAMP)",
+                "CAST('2025-09-15 11:00:00' AS DATETIME)",
+            ),
+        ] {
+            let unparser = Unparser::new(dialect.as_ref());
+            for (zone, text) in [
+                (Some("+00:00"), utc),
+                (Some("+01:00"), ahead),
+                (None, naive),
+            ] {
+                let sql = unparser.expr_to_sql(&second(zone)).expect("unparse");
+                assert_eq!(sql.to_string(), text);
+            }
+        }
+    }
 
     /// `DuckDB` reads `^` as a power and matches `~` against the whole string:
     /// there `5 ^ 3` is 125 and `'xabcx' ~ 'abc'` is false, where `DataFusion`

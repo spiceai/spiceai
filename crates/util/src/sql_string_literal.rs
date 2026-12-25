@@ -181,6 +181,14 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
         self.inner.timestamp_cast_dtype(time_unit, tz)
     }
 
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.inner.timestamp_literal_cast_dtype(time_unit, tz)
+    }
+
     fn decimal_type_to_sql(&self, precision: u64, scale: i64) -> Option<ast::DataType> {
         self.inner.decimal_type_to_sql(precision, scale)
     }
@@ -899,6 +907,17 @@ mod tests {
                 "{input} {input_type:?} {tz}"
             ))))
         }
+
+        fn timestamp_literal_cast_dtype(
+            &self,
+            time_unit: &TimeUnit,
+            tz: &Option<Arc<str>>,
+        ) -> ast::DataType {
+            ast::DataType::Custom(
+                ast::ObjectName::from(vec![ast::Ident::new(format!("{time_unit:?}"))]),
+                tz.iter().map(ToString::to_string).collect(),
+            )
+        }
     }
 
     #[test]
@@ -911,6 +930,25 @@ mod tests {
                 .timestamp_at_time_zone_to_sql_with_input_type(input, Some(&input_type), "UTC")
                 .map(|expr| expr.to_string()),
             Some(format!("'ts {:?} UTC'", Some(&input_type)))
+        );
+    }
+
+    #[test]
+    fn the_wrapper_keeps_its_dialects_timestamp_literal_type() {
+        let wrapped = BackslashEscapedStrings::new(TypedZoneDialect, QuoteEscape::Doubled);
+        let literal = Expr::Literal(
+            datafusion::common::ScalarValue::TimestampSecond(
+                Some(1_757_934_000),
+                Some("+00:00".into()),
+            ),
+            None,
+        );
+        assert_eq!(
+            Unparser::new(&wrapped)
+                .expr_to_sql(&literal)
+                .expect("unparse")
+                .to_string(),
+            "CAST('2025-09-15T11:00:00+00:00' AS Second(+00:00))"
         );
     }
 

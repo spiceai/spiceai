@@ -150,6 +150,14 @@ impl Dialect for ClickHouseDialect {
         self.inner.timestamp_cast_dtype(time_unit, tz)
     }
 
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.inner.timestamp_literal_cast_dtype(time_unit, tz)
+    }
+
     fn decimal_type_to_sql(&self, precision: u64, scale: i64) -> Option<ast::DataType> {
         self.inner.decimal_type_to_sql(precision, scale)
     }
@@ -394,6 +402,29 @@ mod tests {
                 other => panic!("not a string literal: {other:?}"),
             },
             other => panic!("not a literal: {other:?}"),
+        }
+    }
+
+    /// The offset is in the text, and the type names no zone.
+    #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        let dialect = ClickHouseDialect::new();
+        let unparser = Unparser::new(&dialect);
+        for (value, text) in [
+            (
+                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
+            ),
+        ] {
+            let sql = unparser
+                .expr_to_sql(&Expr::Literal(value, None))
+                .expect("unparse")
+                .to_string();
+            assert_eq!(sql, text);
         }
     }
 

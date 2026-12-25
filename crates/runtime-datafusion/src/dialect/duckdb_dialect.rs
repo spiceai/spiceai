@@ -159,6 +159,14 @@ impl Dialect for SpiceDuckDBDialect {
         self.inner.timestamp_cast_dtype(time_unit, tz)
     }
 
+    fn timestamp_literal_cast_dtype(
+        &self,
+        time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        self.inner.timestamp_literal_cast_dtype(time_unit, tz)
+    }
+
     fn decimal_type_to_sql(&self, precision: u64, scale: i64) -> Option<ast::DataType> {
         self.inner.decimal_type_to_sql(precision, scale)
     }

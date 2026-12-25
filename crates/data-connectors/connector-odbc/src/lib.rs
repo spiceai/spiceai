@@ -468,6 +468,33 @@ mod test {
     use datafusion::sql::unparser::Unparser;
 
     #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        use datafusion::{logical_expr::Expr, scalar::ScalarValue};
+
+        let databricks = databricks_dialect();
+        let athena = athena_dialect();
+        let dialects: [&dyn Dialect; 2] = [&databricks, &athena];
+        let literal = |value| Expr::Literal(value, None);
+        for (value, text) in [
+            (
+                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
+            ),
+        ] {
+            for dialect in dialects {
+                let sql = Unparser::new(dialect)
+                    .expr_to_sql(&literal(value.clone()))
+                    .expect("unparse");
+                assert_eq!(sql.to_string(), text);
+            }
+        }
+    }
+
+    #[test]
     fn databricks_string_literals_read_back_as_their_value() {
         use util::sql_string_literal::test_support::{
             UNICODE_QUOTE_LITERALS, assert_string_literals, read_spark,
