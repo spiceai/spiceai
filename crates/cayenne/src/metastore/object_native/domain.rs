@@ -202,6 +202,12 @@ impl Domain {
         }
         self.data_writes.set(false);
         self.name_writer(handoff.recipient().map(Arc::from));
+        if let Err(error) = inner.settle_unresolved().await {
+            tracing::debug!(
+                "{} could not settle a change whose outcome is unknown before handing writing over, so its next writer settles it: {error}",
+                subject(&self.name)
+            );
+        }
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
@@ -849,10 +855,9 @@ impl Domain {
             None
         };
         inner.data_writes = data_writes.clone();
-        inner.retake = if unit.is_some() {
-            super::Retake::ByLease
-        } else {
-            super::Retake::Reopen
+        inner.retake = match &unit {
+            Some(unit) => super::Retake::ByLease(unit.renew_now()),
+            None => super::Retake::Reopen,
         };
         Self {
             opened,
@@ -922,6 +927,18 @@ fn carried_landed(
             false
         }
     }
+}
+
+/// Whether `attempt` could still land after `opened` was read: the head was at
+/// the version the attempt replaces. A history past the attempt's commit, or of
+/// another incarnation, has moved off that version.
+fn may_yet_land(
+    reader: &Reader,
+    opened: &Opened,
+    attempt: &object_store_occ::headlog::PreparedAttempt,
+) -> bool {
+    matches!(reader.attempt_landed_in(opened, attempt), Ok(None))
+        && opened.state.head.floor <= attempt.base_commit()
 }
 
 /// The size a checkpoint page is cut at on average.
@@ -2396,28 +2413,38 @@ impl Inner {
     }
     /// Whether a background task has to bring this log back.
     pub(super) fn needs_recovery(&self) -> bool {
-        !self.recovering && matches!(self.stop, Some(Stop::Unresolved | Stop::Fenced))
+        !self.recovering
+            && match self.stop {
+                Some(Stop::Unresolved) => !self.awaits_takeover,
+                Some(Stop::Fenced) => true,
+                _ => false,
+            }
     }
     /// Bring this log back from [`Stop::Unresolved`] by reopening it, or reload
     /// the committed state of a fenced one.
     pub(super) async fn recover(&mut self) -> CatalogResult<()> {
-        match self.stop {
-            // Under a writer lease, the log follows what committed as a
-            // replica, and its unit takes every member over again at a new
-            // generation at its next renewal.
-            Some(Stop::Unresolved) if self.retake == super::Retake::ByLease => {
-                // The lease's takeover settles the attempt: it moves the head
-                // to a new generation, so a copy of it can no longer land.
-                self.unresolved_attempt = None;
-                self.reload_committed(self.stop_message(Stop::Unresolved))
-                    .await?;
+        match (self.stop, &self.retake) {
+            // Under a writer lease, its unit takes every member over again at
+            // a new generation, at once now that the location answers. Until
+            // then the log serves nothing: a copy of the unknown commit can
+            // still land, so a write that read it absent could be retried and
+            // applied twice. The takeover moves the head, which settles it.
+            (Some(Stop::Unresolved), super::Retake::ByLease(renew_now)) => {
+                object_store_occ::headlog::head_generation(
+                    self.reader.store.as_ref(),
+                    &self.reader.prefix,
+                )
+                .await
+                .map_err(super::read_failure)?;
+                self.awaits_takeover = true;
+                renew_now.notify_one();
                 tracing::info!(
                     "{} read its state back after an unconfirmed change, and resumes writing once its writer lease takes it over again.",
                     subject(&self.dataset)
                 );
                 Ok(())
             }
-            Some(Stop::Unresolved) => {
+            (Some(Stop::Unresolved), super::Retake::Reopen) => {
                 // The generation this writer took the log over at, not the
                 // lease in the state it last read: reading the head records its
                 // state, which may be another writer's, here or in an earlier
@@ -2447,7 +2474,7 @@ impl Inner {
                 match reopened {
                     Ok((mut reopened, _, carried_landed)) => {
                         reopened.data_writes = self.data_writes.clone();
-                        reopened.retake = self.retake;
+                        reopened.retake = self.retake.clone();
                         // This recovery keeps running until it succeeds: a
                         // reopened state that stops again must not start
                         // another one when its lease returns.
@@ -2491,9 +2518,22 @@ impl Inner {
                     Err(error) => Err(error),
                 }
             }
-            Some(Stop::Fenced) => self.reload_committed(fenced_message(&self.dataset)).await,
+            (Some(Stop::Fenced), _) => self.reload_committed(fenced_message(&self.dataset)).await,
             _ => Ok(()),
         }
+    }
+    /// Settle a commit whose outcome is unknown before this process gives its
+    /// writer lease up: no renewal takes the log over here again, and no other
+    /// instance may be there to. The log is reopened as one without a lease is,
+    /// which moves the head only while it is at this writer's generation.
+    async fn settle_unresolved(&mut self) -> CatalogResult<()> {
+        if !matches!(self.stop, Some(Stop::Unresolved)) {
+            return Ok(());
+        }
+        let retake = std::mem::replace(&mut self.retake, super::Retake::Reopen);
+        let settled = self.recover().await;
+        self.retake = retake;
+        settled
     }
     /// Learn from the head whether the commit whose outcome stopped the log
     /// landed: one read of the head once the store answers. `Ok(true)` when it
@@ -2592,16 +2632,16 @@ impl Inner {
     /// over: a fenced log's reads then show only what committed. A scope whose
     /// buffered change is dropped learns it with `message`, unless the commit
     /// that carried it tells it more.
+    ///
+    /// Fails, changing nothing, while a commit whose outcome is unknown could
+    /// still land: a write that read it absent then could be retried and
+    /// applied twice. The instance that takes the log over settles it.
     pub(super) async fn reload_committed(&mut self, message: String) -> CatalogResult<()> {
         // Another instance writes the log: send no further data write, then
         // follow its commits from what is committed now.
         self.data_writes.set(false);
         let carried = self.carried_attempt();
         let carried_landed = self.reread_as_replica(carried.as_ref()).await?;
-        // Unless another writer's takeover fenced it, a commit the history
-        // does not show landed may still land: nothing took the log over here.
-        // Its scopes are told it did not, which changes nothing for them: this
-        // log, now a replica, refuses their acknowledgement points either way.
         self.drop_unconfirmed(message, carried_landed);
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
@@ -2651,7 +2691,7 @@ impl Inner {
         .await?;
         let mut writer = writer;
         writer.data_writes = self.data_writes.clone();
-        writer.retake = self.retake;
+        writer.retake = self.retake.clone();
         writer.revision = self.revision + 1;
         // The takeover moved the head to a new generation, so a commit whose
         // outcome is unknown can no longer land, and the history it replayed
@@ -2946,6 +2986,7 @@ impl Inner {
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
                 recovering: false,
+                awaits_takeover: false,
                 unresolved_attempt: None,
                 unconfirmed: None,
                 retake: super::Retake::Reopen,
@@ -3131,6 +3172,11 @@ impl Inner {
             Reader::open(Arc::clone(&self.reader.store), self.reader.prefix.clone())
                 .await
                 .map_err(super::read_failure)?;
+        if carried.is_some_and(|attempt| may_yet_land(&reader, &opened, attempt)) {
+            return Err(invalid(
+                "a change whose outcome is unknown could still be saved until another instance takes over writing the dataset",
+            ));
+        }
         let landed = carried_landed(&self.dataset, &reader, &opened, carried);
         // The records after the floor carry their commit times. Commits folded
         // into the checkpoint are older, so a lag measured from these is a

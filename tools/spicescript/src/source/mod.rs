@@ -42,6 +42,7 @@ pub mod object_store;
 mod partition_proxy;
 pub mod postgres;
 pub mod sqlite;
+mod store_fault;
 pub mod write;
 
 #[derive(Clone, Debug)]

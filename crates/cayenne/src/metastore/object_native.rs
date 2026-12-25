@@ -244,6 +244,9 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// Whether the log, [`Stop::Unresolved`], asked its writer lease to take
+    /// it over again, which replaces this state.
+    awaits_takeover: bool,
     /// The commit whose outcome left the log [`Stop::Unresolved`], when its
     /// prepared attempt is known: recovery resolves it from the head, which
     /// takes one read once the store answers, before reopening the log.
@@ -468,13 +471,15 @@ pub(crate) const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from
 
 /// How a writer takes its log over again after a commit whose outcome is
 /// unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Retake {
     /// It reopens the log itself, at the head's next generation.
     Reopen,
     /// Its unit's writer lease takes every member over again, at a new lease
-    /// generation; the log follows what committed until then.
-    ByLease,
+    /// generation. Notifying this makes the unit renew, and take over, at once.
+    /// The log keeps reading its state back until then: before the takeover
+    /// moves the head, the unknown commit can still land.
+    ByLease(Arc<tokio::sync::Notify>),
 }
 
 /// Why a log accepts no change.

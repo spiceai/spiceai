@@ -315,6 +315,7 @@ impl Units {
             own_requests: Mutex::new(BTreeSet::new()),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
+            renew_now: Arc::new(tokio::sync::Notify::new()),
             deadline: Mutex::new(None),
             renewal_started_boot_ns: Mutex::new(None),
             lapsed_at_boot_ns: Mutex::new(None),
@@ -793,6 +794,9 @@ pub(super) struct UnitLease {
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
+    /// Makes the keeper renew at once: a member needs to be taken over again
+    /// ([`super::Retake::ByLease`]).
+    renew_now: Arc<tokio::sync::Notify>,
     /// When the members' data writes close unless the lease this process
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
@@ -924,6 +928,12 @@ impl UnitLease {
             .as_deref()
             .filter(|holder| *holder != self.identity())
             .map(Arc::from)
+    }
+
+    /// What a member notifies to be taken over again without waiting for the
+    /// next renewal.
+    pub(super) fn renew_now(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.renew_now)
     }
 
     /// How often the keeper runs.
@@ -1783,10 +1793,14 @@ impl UnitLease {
     /// requests.
     fn keep_while_open(self: &Arc<Self>, first: tokio::time::Instant) {
         let unit = Arc::downgrade(self);
+        let renew_now = self.renew_now();
         tokio::spawn(async move {
             let mut at = first;
             loop {
-                tokio::time::sleep_until(at).await;
+                tokio::select! {
+                    () = tokio::time::sleep_until(at) => {}
+                    () = renew_now.notified() => {}
+                }
                 let Some(unit) = unit.upgrade() else {
                     break;
                 };
