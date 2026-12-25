@@ -68,7 +68,19 @@ fn convert_timestamp_expr(
             // produces correct results without a CAST, which avoids issues with engines
             // (e.g. Vortex/Cayenne) that lack a utf8→timestamp cast kernel.
             let iso_string = nanos_to_iso8601_string(timestamp_in_nanos);
-            binary_expr(ident(time_column), op, lit(iso_string))
+            // Compare the column in its extended spelling, so ISO 8601 basic
+            // (compact) values such as `20251220` order the same way as
+            // `2025-12-20`. Extended values pass through the rewrite unchanged.
+            // Cast the column to `Utf8` before `regexp_replace` so `LargeUtf8`
+            // and `Utf8View` Parquet/Vortex string columns evaluate `regexp_replace`
+            // and compare against the `Utf8` literal without a type mismatch
+            // (and without an outer `CAST` that `ExprSimplifier` unwraps onto the
+            // literal).
+            binary_expr(
+                iso8601_extended_spelling(cast(ident(time_column), DataType::Utf8)),
+                op,
+                lit(iso_string),
+            )
         }
         TimestampFormat::Date | TimestampFormat::Timestamp => binary_expr(
             cast(
@@ -114,6 +126,61 @@ fn convert_timestamp_expr(
             )
         }
     }
+}
+
+/// The string `col` with an ISO 8601 *basic* (compact) spelling rewritten to the
+/// extended spelling, so the timestamp cast parses it.
+///
+/// ISO 8601 writes a calendar date as `YYYY-MM-DD` (extended) or `YYYYMMDD`
+/// (basic), and a date-time as `YYYYMMDDTHHMMSS` with optional fraction and
+/// offset. Arrow's timestamp parser only reads the extended spelling and fails
+/// the whole filter on a basic one (`timestamp must contain at least 10
+/// characters` for `YYYYMMDD`). Each rewrite only fires on a basic spelling:
+/// an extended value has `-` after the year, `:` in its time, or `:` in its
+/// offset, so it passes through unchanged and keeps its current behaviour,
+/// errors included. A basic offset `+HHMM`/`-HHMM` gains its colon.
+fn iso8601_extended_spelling(col: Expr) -> Expr {
+    use datafusion::functions::regex::expr_fn::regexp_replace;
+    let date = regexp_replace(
+        col,
+        lit("^([0-9]{4})([0-9]{2})([0-9]{2})"),
+        lit("${1}-${2}-${3}"),
+        None,
+    );
+    // `THHMM[SS]`: with seconds.
+    let time = regexp_replace(
+        date,
+        lit(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2})(\d{2})(\d{2}(?:\.\d+)?|\.\d+)"),
+        lit("${1}T${2}:${3}:${4}"),
+        None,
+    );
+    // `THHMM` without seconds, followed by the end or a zone.
+    let time = regexp_replace(
+        time,
+        lit(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2})(\d{2})($|[Zz]|[+-])"),
+        lit("${1}T${2}:${3}:00${4}"),
+        None,
+    );
+    // `THH` without minutes, followed by the end or a zone.
+    let time = regexp_replace(
+        time,
+        lit(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2})($|[Zz]|[+-])"),
+        lit("${1}T${2}:00:00${3}"),
+        None,
+    );
+    regexp_replace(time, lit(r"([+-]\d{2})(\d{2})$"), lit("${1}:${2}"), None)
+}
+
+/// Render `expr` with the ISO 8601 basic-to-extended rewrite wrapping of
+/// `columns` removed, so a test can assert the comparison itself.
+#[must_use]
+pub fn without_iso8601_rewrite(expr: &str, columns: &[&str]) -> String {
+    let mut out = expr.to_string();
+    for column in columns {
+        let rewritten = iso8601_extended_spelling(cast(ident(*column), DataType::Utf8)).to_string();
+        out = out.replace(&rewritten, column);
+    }
+    out
 }
 
 /// Whether an Arrow `DataType` can only represent whole days.
@@ -420,7 +487,67 @@ pub fn parse_iso8601_to_nanos(s: &str) -> Option<u128> {
     if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
         return Some(dt.and_utc().timestamp_nanos_opt()? as u128);
     }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_nanos_opt()? as u128);
+    }
+    // ISO 8601 basic (compact) spellings, read as the extended spelling they name.
+    let extended = iso8601_extended_spelling_str(s);
+    if extended != s {
+        return parse_iso8601_to_nanos(&extended);
+    }
     None
+}
+
+/// [`iso8601_extended_spelling`] on one string, for values read outside a query.
+///
+/// Only a value starting with eight digits (`YYYYMMDD`) is rewritten; anything
+/// else is returned as is.
+fn iso8601_extended_spelling_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.len() < 8 || !bytes[..8].iter().all(u8::is_ascii_digit) {
+        return s.to_string();
+    }
+    let mut out = format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..8]);
+    let rest = &s[8..];
+    if rest.is_empty() {
+        return out;
+    }
+    let Some(time) = rest.strip_prefix(['T', 't', ' ']) else {
+        // Not a date-time this rewrite knows; leave the original to fail as before.
+        return s.to_string();
+    };
+    let digits = time.bytes().take_while(u8::is_ascii_digit).count();
+    let (clock, tail) = time.split_at(digits);
+    let clock = match clock.len() {
+        6 => format!("{}:{}:{}", &clock[..2], &clock[2..4], &clock[4..]),
+        4 if tail.is_empty() || tail.starts_with(['Z', 'z', '+', '-']) => {
+            format!("{}:{}:00", &clock[..2], &clock[2..])
+        }
+        2 if tail.is_empty() || tail.starts_with(['Z', 'z', '+', '-']) => {
+            format!("{clock}:00:00")
+        }
+        _ => return s.to_string(),
+    };
+    out.push('T');
+    out.push_str(&clock);
+    // A basic offset `+HHMM`/`-HHMM` at the end gains its colon, also after a
+    // fractional second (`01:00:00.5-0500`).
+    let tail_bytes = tail.as_bytes();
+    if tail_bytes.len() >= 5 {
+        let (prefix, offset) = tail.split_at(tail_bytes.len() - 5);
+        let offset_bytes = offset.as_bytes();
+        if matches!(offset_bytes[0], b'+' | b'-')
+            && offset_bytes[1..].iter().all(u8::is_ascii_digit)
+        {
+            out.push_str(prefix);
+            out.push_str(&offset[..3]);
+            out.push(':');
+            out.push_str(&offset[3..]);
+            return out;
+        }
+    }
+    out.push_str(tail);
+    out
 }
 
 #[cfg(test)]
@@ -443,7 +570,10 @@ mod tests {
             data_type_to_timestamp_format(data_type, unix_scale).expect("format should resolve");
         let converter = TimestampFilterConvert::new("timestamp".to_string(), format, None, None);
         let expr = converter.convert(timestamp, Operator::Gt);
-        assert_eq!(expr.to_string(), expected);
+        assert_eq!(
+            without_iso8601_rewrite(&expr.to_string(), &["timestamp"]),
+            expected
+        );
     }
 
     #[test]
@@ -641,7 +771,10 @@ mod tests {
         let format = data_type_to_timestamp_format(data_type, None).expect("format resolves");
         let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None)
             .with_day_granular_columns(is_day_granular(data_type), false);
-        converter.convert_high_water_mark(TS_NANOS).to_string()
+        without_iso8601_rewrite(
+            &converter.convert_high_water_mark(TS_NANOS).to_string(),
+            &["ts"],
+        )
     }
 
     #[test]
@@ -883,5 +1016,128 @@ mod tests {
         let iso = nanos_to_iso8601_string(original);
         let parsed = parse_iso8601_to_nanos(&iso).expect("roundtrip should succeed");
         assert_eq!(original, parsed);
+    }
+
+    /// Basic (compact) ISO 8601 spellings name the same instant as their extended
+    /// spelling, and the filters select them by that instant.
+    #[test]
+    fn basic_iso8601_spellings_parse_to_the_same_instant_as_extended() {
+        for (basic, extended) in [
+            ("20210503", "2021-05-03"),
+            ("20210503T060000", "2021-05-03T06:00:00"),
+            ("20210503T0600", "2021-05-03T06:00:00"),
+            ("20210503T06", "2021-05-03T06:00:00"),
+            ("20210503T060000.5", "2021-05-03T06:00:00.5"),
+            ("20210503T010000-0500", "2021-05-03T01:00:00-05:00"),
+            ("20210503T010000.5-0500", "2021-05-03T01:00:00.5-05:00"),
+            ("20210503T010000.125+0530", "2021-05-03T01:00:00.125+05:30"),
+            ("20210503T060000Z", "2021-05-03T06:00:00Z"),
+            ("2021-05-03", "2021-05-03"),
+            ("2021-05-03T06:00:00+00:00", "2021-05-03T06:00:00+00:00"),
+        ] {
+            assert_eq!(
+                parse_iso8601_to_nanos(basic),
+                parse_iso8601_to_nanos(extended),
+                "{basic} should parse as {extended}"
+            );
+            assert!(parse_iso8601_to_nanos(basic).is_some(), "{basic} parses");
+        }
+        assert_eq!(parse_iso8601_to_nanos("not-a-date"), None);
+        assert_eq!(parse_iso8601_to_nanos("2021W18"), None);
+    }
+
+    #[test]
+    fn basic_iso8601_dates_compare_like_extended_dates_in_retention_filters() {
+        // Cutoff 2021-05-03T00:00:00Z. Compact dates around it, including the
+        // cutoff's own year, where text order puts `YYYYMMDD` after `YYYY-MM-DD`.
+        let values = [
+            Some("20201231"),
+            Some("20210501"),
+            Some("20210502"),
+            Some("20210503"),
+            Some("20210504"),
+            Some("20211231"),
+            Some("2021-05-02"),
+            Some("2021-05-03"),
+            None,
+        ];
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            for op in [Operator::Gt, Operator::GtEq, Operator::Lt, Operator::LtEq] {
+                let filter = iso_converter(&data_type).convert(TS_NANOS, op);
+                // This branch compares ISO 8601 strings as text, so the
+                // reference is the same filter over the extended spelling.
+                let extended = extended_spellings(&values);
+                let extended: Vec<Option<&str>> = extended.iter().map(|v| v.as_deref()).collect();
+                let exact = surviving_iso_rows(&data_type, &extended, &filter);
+                let actual: Vec<Option<String>> = surviving_iso_rows(&data_type, &values, &filter)
+                    .into_iter()
+                    .map(|v| v.map(|s| iso8601_extended_spelling_str(&s)))
+                    .collect();
+                assert_eq!(
+                    actual, exact,
+                    "{op} on {data_type} should select compact dates like their extended spelling"
+                );
+            }
+        }
+    }
+
+    /// `values` with each basic spelling replaced by its extended spelling.
+    fn extended_spellings(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|v| v.map(iso8601_extended_spelling_str))
+            .collect()
+    }
+
+    fn surviving_iso_rows(
+        data_type: &DataType,
+        values: &[Option<&str>],
+        filter: &Expr,
+    ) -> Vec<Option<String>> {
+        use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
+        use datafusion::arrow::compute::{cast, filter_record_batch};
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::execution_props::ExecutionProps;
+        use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+        use datafusion::physical_expr::create_physical_expr;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", data_type.clone(), true)]));
+        let utf8: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(values.to_vec()));
+        let column = cast(&utf8, data_type).expect("string array casts to the column type");
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch should build");
+        let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema converts");
+        let simplified =
+            crate::expr::simplify_expr(filter.clone(), &schema).expect("filter should simplify");
+        let physical = create_physical_expr(
+            &simplified,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .expect("filter should plan without a type error");
+        let mask = physical
+            .evaluate(&batch)
+            .and_then(|v| v.into_array(batch.num_rows()))
+            .expect("filter should evaluate");
+        let mask = mask
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("filter yields booleans");
+        let kept = filter_record_batch(&batch, mask).expect("filter applies");
+        let kept = cast(kept.column(0), &DataType::Utf8).expect("back to utf8");
+        let kept = kept
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("utf8");
+        (0..kept.len())
+            .map(|i| (!kept.is_null(i)).then(|| kept.value(i).to_string()))
+            .collect()
+    }
+
+    /// The cutoff the ISO tests compare against: 2021-05-03T00:00:00Z.
+    fn iso_converter(data_type: &DataType) -> TimestampFilterConvert {
+        let format = data_type_to_timestamp_format(data_type, None).expect("resolves");
+        TimestampFilterConvert::new("ts".to_string(), format, None, None)
     }
 }
