@@ -375,11 +375,19 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
         .map_err(|err| super::Error::FailedToBuildRecordBatch { source: err })
 }
 
-fn big_decimal_to_i128(decimal: &bigdecimal::BigDecimal, scale: i8) -> Option<i128> {
-    use bigdecimal::{FromPrimitive, ToPrimitive};
+/// The unscaled value of `decimal` at `scale`, or `None` when it does not fit in an `i128`.
+///
+/// The power of ten is applied to the digits, never through a float: `f32` holds powers of ten
+/// exactly only up to 10^10, and Oracle's scales run from -84 to 127. Digits beyond `scale` round
+/// half away from zero, as Oracle's `CAST(x AS NUMBER(p, s))` does. Only a `NUMBER` declared
+/// without a scale can have them.
+fn big_decimal_to_i128(decimal: &BigDecimal, scale: i8) -> Option<i128> {
+    use bigdecimal::{RoundingMode, ToPrimitive};
 
-    bigdecimal::BigDecimal::from_f32(10f32.powi(i32::from(scale)))
-        .and_then(|scale| (decimal * scale).to_i128())
+    let (unscaled, _) = decimal
+        .with_scale_round(i64::from(scale), RoundingMode::HalfUp)
+        .into_bigint_and_exponent();
+    unscaled.to_i128()
 }
 
 /// Convert an Oracle `TIMESTAMP WITH TIME ZONE` value to nanoseconds since epoch (UTC).
@@ -498,6 +506,49 @@ mod tests {
             !matches!(mapped, DataType::Date32 | DataType::Date64),
             "Oracle DATE must not map to a date-only Arrow type: {mapped} discards the time-of-day"
         );
+    }
+
+    /// Expected values are the decimal digits themselves, shifted by the scale.
+    #[test]
+    fn decimals_keep_every_digit_at_every_scale() {
+        for scale in -20_i8..=38 {
+            // 10^20 at scale -20 is 1, and 10^-38 at scale 38 is 1.
+            let one_unit = format!("1E{}", -i32::from(scale));
+            for (text, expected) in [(one_unit.clone(), 1), (format!("-{one_unit}"), -1)] {
+                let decimal = text.parse::<BigDecimal>().expect("a decimal");
+                assert_eq!(
+                    big_decimal_to_i128(&decimal, scale),
+                    Some(expected),
+                    "{text} at scale {scale}"
+                );
+            }
+        }
+
+        for (text, scale, expected) in [
+            ("0", 20, Some(0)),
+            ("1", 11, Some(100_000_000_000)),
+            ("1", 20, Some(100_000_000_000_000_000_000)),
+            ("-123.45", 20, Some(-12_345_000_000_000_000_000_000)),
+            (
+                "123456789012345678",
+                20,
+                Some(12_345_678_901_234_567_800_000_000_000_000_000_000),
+            ),
+            ("12300", -2, Some(123)),
+            // Digits past the scale round half away from zero.
+            ("0.000000000000000000005", 20, Some(1)),
+            ("-0.000000000000000000005", 20, Some(-1)),
+            ("0.0000000000000000000049", 20, Some(0)),
+            // 10^19 at scale 20 needs 39 digits and is over `i128::MAX`.
+            ("10000000000000000000", 20, None),
+        ] {
+            let decimal = text.parse::<BigDecimal>().expect("a decimal");
+            assert_eq!(
+                big_decimal_to_i128(&decimal, scale),
+                expected,
+                "{text} at scale {scale}"
+            );
+        }
     }
 
     #[test]
