@@ -1635,6 +1635,17 @@ pub(crate) struct ManifestCapture {
     pub(crate) index_runs: Arc<[crate::metadata::IndexRunRecord]>,
 }
 
+/// A snapshot's listed files, and whether they were listed while the snapshot
+/// was one this process was still building. Such a listing is the writer's own
+/// view: the files it put there, with placeholder manifest rows (no row count,
+/// no recorded statistics, and the index runs of a read before the commit).
+/// It is never stored as the snapshot's listing, which every scan of the
+/// snapshot would plan from once the commit makes it current or protected.
+struct SnapshotFileListing<F> {
+    files: F,
+    uncommitted: bool,
+}
+
 /// The unpruned warm file set captured with a scan's inline and deletion views.
 /// Listing generations belong to this capture, never to a later live directory.
 #[derive(Clone)]
@@ -1653,6 +1664,10 @@ pub(crate) struct CapturedSnapshotFiles {
     /// become [`CayenneTableProvider::cached_snapshot_listing`], which every
     /// later scan of the snapshot plans from.
     whole_snapshot: bool,
+    /// Whether `files` was listed while its snapshot was one this process was
+    /// still building ([`SnapshotFileListing::uncommitted`]): the writer's own
+    /// view, never [`CayenneTableProvider::cached_snapshot_listing`].
+    uncommitted: bool,
     /// These files with their statistics, built once for every scan that shares
     /// this capture — every scan of one [`ScanView`] — instead of once per scan.
     /// See [`CayenneTableProvider::snapshot_files_with_stats`].
@@ -1673,7 +1688,22 @@ impl CapturedSnapshotFiles {
             files,
             positions,
             whole_snapshot: true,
+            uncommitted: false,
             with_statistics: Arc::default(),
+        }
+    }
+
+    /// The whole file set a listing of a snapshot returned, which is that
+    /// snapshot's committed file set unless the listing says otherwise.
+    fn listed(
+        dir_generation: u64,
+        listing_epoch: u64,
+        listing: SnapshotFileListing<Arc<Vec<PartitionedFile>>>,
+        positions: Arc<PositionBitmap>,
+    ) -> Self {
+        Self {
+            uncommitted: listing.uncommitted,
+            ..Self::new(dir_generation, listing_epoch, listing.files, positions)
         }
     }
 
@@ -53356,21 +53386,23 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let files = if let Some(cached) = self.unexpired_snapshot_listing()
+        let listing = if let Some(cached) = self.unexpired_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
         {
-            Arc::clone(&cached.files)
+            SnapshotFileListing {
+                files: Arc::clone(&cached.files),
+                uncommitted: false,
+            }
         } else {
             let ctx = self.create_session_context();
-            self.list_snapshot_dir_files(&ctx.state(), snapshot_id)
-                .await?
+            self.list_snapshot_dir(&ctx.state(), snapshot_id).await?
         };
-        Ok(CapturedSnapshotFiles::new(
+        Ok(CapturedSnapshotFiles::listed(
             dir_generation,
             listing_epoch,
-            files,
+            listing,
             positions,
         ))
     }
@@ -53392,13 +53424,13 @@ impl CayenneTableProvider {
         let state = ctx.state();
         let mut captured = HashMap::with_capacity(protected.len());
         for snapshot_id in protected.keys() {
-            let files = self.list_snapshot_dir_files(&state, snapshot_id).await?;
+            let listing = self.list_snapshot_dir(&state, snapshot_id).await?;
             captured.insert(
                 snapshot_id.clone(),
-                CapturedSnapshotFiles::new(
+                CapturedSnapshotFiles::listed(
                     dir_generation,
                     listing_epoch,
-                    files,
+                    listing,
                     Arc::clone(&positions),
                 ),
             );
@@ -53426,6 +53458,16 @@ impl CayenneTableProvider {
         state: &dyn Session,
         snapshot_id: &str,
     ) -> datafusion_common::Result<Arc<Vec<PartitionedFile>>> {
+        Ok(self.list_snapshot_dir(state, snapshot_id).await?.files)
+    }
+
+    /// [`Self::list_snapshot_dir_files`], saying whether the files were listed
+    /// while the snapshot was still being built ([`SnapshotFileListing`]).
+    async fn list_snapshot_dir(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+    ) -> datafusion_common::Result<SnapshotFileListing<Arc<Vec<PartitionedFile>>>> {
         let table_url = ListingTableUrl::parse(Self::snapshot_dir_url(
             self.data_root(),
             &self.table_metadata.table_id,
@@ -53449,12 +53491,11 @@ impl CayenneTableProvider {
             captured_files: None,
         };
         let store = state.runtime_env().object_store(&table_url)?;
-        Ok(Arc::new(
-            self.snapshot_file_list(&request, &store)
-                .await?
-                .try_collect()
-                .await?,
-        ))
+        let listing = self.snapshot_file_list(&request, &store).await?;
+        Ok(SnapshotFileListing {
+            files: Arc::new(listing.files.try_collect().await?),
+            uncommitted: listing.uncommitted,
+        })
     }
 
     /// Resolve the cold-tier manifest that belongs to `snapshot_id`, for a caller
@@ -62880,8 +62921,9 @@ impl CayenneTableProvider {
     async fn manifest_partitioned_files(
         &self,
         request: &SnapshotScanListingRequest<'_>,
-    ) -> DataFusionResult<Option<Vec<PartitionedFile>>> {
+    ) -> DataFusionResult<Option<SnapshotFileListing<Vec<PartitionedFile>>>> {
         let mut index_runs = None;
+        let mut uncommitted = false;
         // The manifest carries no partition values; let directory listing own
         // partitioned tables (it derives the values from the object path).
         if !request.options.listing.table_partition_cols.is_empty() {
@@ -62908,6 +62950,7 @@ impl CayenneTableProvider {
                         .load()
                         .contains_key(request.snapshot_id) =>
             {
+                uncommitted = true;
                 let named: HashSet<String> =
                     rows.iter().map(|file| file.file_path.clone()).collect();
                 for (file_path, size) in self.uncommitted_files.files(request.snapshot_id) {
@@ -62954,11 +62997,14 @@ impl CayenneTableProvider {
             return Ok(None);
         }
 
-        Ok(Some(Self::manifest_files_as_captured_partitioned_files(
-            request.table_url.prefix(),
-            manifest,
-            index_runs.as_ref(),
-        )))
+        Ok(Some(SnapshotFileListing {
+            files: Self::manifest_files_as_captured_partitioned_files(
+                request.table_url.prefix(),
+                manifest,
+                index_runs.as_ref(),
+            ),
+            uncommitted,
+        }))
     }
 
     /// The manifest rows of `snapshot_id` and, in the object-native metastore,
@@ -63249,22 +63295,29 @@ impl CayenneTableProvider {
         &'a self,
         request: &SnapshotScanListingRequest<'a>,
         store: &'a Arc<dyn ObjectStore>,
-    ) -> datafusion_common::Result<futures::stream::BoxStream<'a, DataFusionResult<PartitionedFile>>>
-    {
+    ) -> datafusion_common::Result<
+        SnapshotFileListing<futures::stream::BoxStream<'a, DataFusionResult<PartitionedFile>>>,
+    > {
         if self.scans_from_manifest()
-            && let Some(files) = self.manifest_partitioned_files(request).await?
+            && let Some(listing) = self.manifest_partitioned_files(request).await?
         {
-            return Ok(stream::iter(files.into_iter().map(Ok)).boxed());
+            return Ok(SnapshotFileListing {
+                files: stream::iter(listing.files.into_iter().map(Ok)).boxed(),
+                uncommitted: listing.uncommitted,
+            });
         }
-        pruned_partition_list(
-            request.state,
-            store.as_ref(),
-            request.table_url,
-            request.partition_filters,
-            &request.options.listing.file_extension,
-            &request.options.listing.table_partition_cols,
-        )
-        .await
+        Ok(SnapshotFileListing {
+            files: pruned_partition_list(
+                request.state,
+                store.as_ref(),
+                request.table_url,
+                request.partition_filters,
+                &request.options.listing.file_extension,
+                &request.options.listing.table_partition_cols,
+            )
+            .await?,
+            uncommitted: false,
+        })
     }
 
     /// Return the snapshot's files with statistics. Scans that share a captured
@@ -63336,7 +63389,8 @@ impl CayenneTableProvider {
     /// or a build that no generation or epoch change overtook. No build is
     /// stored that lists a [`CapturedSnapshotFiles::subset`], which is not the
     /// snapshot's file set: a scan that planned from it would miss every file
-    /// the subset leaves out.
+    /// the subset leaves out. Nor is one that lists a snapshot still being
+    /// built ([`SnapshotFileListing`]).
     async fn build_snapshot_files_with_stats(
         &self,
         request: &SnapshotScanListingRequest<'_>,
@@ -63426,12 +63480,18 @@ impl CayenneTableProvider {
         });
         let raw_statistics = ParkingMutex::new(HashMap::new());
 
-        let file_list: futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>> =
-            if let Some(captured) = request.captured_files {
-                stream::iter(captured.files.iter().cloned().map(Ok)).boxed()
-            } else {
-                self.snapshot_file_list(request, &store).await?
-            };
+        let (file_list, uncommitted): (
+            futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>>,
+            bool,
+        ) = if let Some(captured) = request.captured_files {
+            (
+                stream::iter(captured.files.iter().cloned().map(Ok)).boxed(),
+                captured.uncommitted,
+            )
+        } else {
+            let listing = self.snapshot_file_list(request, &store).await?;
+            (listing.files, listing.uncommitted)
+        };
 
         let files = file_list
             .map(|part_file| async {
@@ -63504,9 +63564,13 @@ impl CayenneTableProvider {
         if collect_stats && !truncated {
             current = self.current_dir_generation.load(Ordering::Acquire) == dir_generation
                 && self.listing_cache_epoch.load(Ordering::Acquire) == listing_epoch;
-            if request
-                .captured_files
-                .is_none_or(|captured| captured.whole_snapshot)
+            // A listing of a snapshot still being built is never stored: its
+            // placeholder rows would answer every scan of the snapshot once
+            // the commit makes it current or protected.
+            if !uncommitted
+                && request
+                    .captured_files
+                    .is_none_or(|captured| captured.whole_snapshot)
             {
                 let listing = Arc::new(CachedSnapshotListing {
                     statistics_schema: Arc::clone(&request.file_statistics_schema),
@@ -88851,7 +88915,7 @@ mod tests {
             .expect("manifest read")
             .expect("manifest resolver returns Some when the manifest is populated");
         assert_eq!(
-            manifest_only.len(),
+            manifest_only.files.len(),
             listed.len(),
             "manifest resolver must surface exactly the populated file set"
         );
