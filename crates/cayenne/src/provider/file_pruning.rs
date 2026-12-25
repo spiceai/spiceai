@@ -349,7 +349,14 @@ impl UnmatchedFiles {
         filters: &[Expr],
         source: FooterStatistics,
     ) -> Option<Self> {
-        let predicate = build_listing_pruning_predicate(schema, filters)
+        // A conjunct that answers anew each time it is asked says nothing of
+        // a file's rows when it is asked once of the file's statistics.
+        let filters: Vec<Expr> = filters
+            .iter()
+            .flat_map(|filter| datafusion_expr::utils::split_conjunction_owned(filter.clone()))
+            .filter(|conjunct| !super::on_conflict::answers_anew(conjunct))
+            .collect();
+        let predicate = build_listing_pruning_predicate(schema, &filters)
             .ok()
             .flatten()?;
         let predicate = conjuncts_that_cast_no_column(&predicate)?;

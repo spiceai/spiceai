@@ -105250,6 +105250,102 @@ mod tests {
         }
     }
 
+    /// A scalar function that answers by how many rows it is asked for: the
+    /// largest number for ten rows or more, and the smallest for fewer. Asked
+    /// once of the statistics of two files it answers the smallest, and asked
+    /// of a file's rows the largest.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct LargeForManyRows {
+        signature: datafusion_expr::Signature,
+    }
+
+    impl datafusion_expr::ScalarUDFImpl for LargeForManyRows {
+        fn name(&self) -> &'static str {
+            "large_for_many_rows"
+        }
+
+        fn signature(&self) -> &datafusion_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+            let answer = if args.number_rows >= 10 {
+                i64::MAX
+            } else {
+                i64::MIN
+            };
+            Ok(datafusion_expr::ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Int64(Some(answer)),
+            ))
+        }
+    }
+
+    /// A delete skips no file on a filter that answers anew each time it is
+    /// asked. Asked once of a file's statistics, such a filter says nothing of
+    /// what it answers for the file's rows: here it compares with the smallest
+    /// number when asked of the two files' statistics, which rules both files
+    /// out, and with the largest when asked of their 64 rows each, which
+    /// matches every row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_skips_no_file_on_a_filter_that_answers_anew() {
+        use arrow::array::Int64Array;
+        use datafusion_expr::{ScalarUDF, Signature, Volatility, col};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let below_the_answer = col("n").lt(ScalarUDF::from(LargeForManyRows {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        })
+        .call(vec![]));
+        assert!(crate::provider::on_conflict::answers_anew(
+            &below_the_answer
+        ));
+
+        for store in [PrunedDeleteStore::Listed, PrunedDeleteStore::Committed] {
+            for keyed in [false, true] {
+                let case = format!("{store:?} keyed={keyed}");
+                let ctx = SessionContext::new();
+                let name = format!("answers_anew_{}_{keyed}", store as u8);
+                let (provider, _catalog, _dir) =
+                    create_delete_test_table(&name, Arc::clone(&schema), store, keyed, None, &ctx)
+                        .await;
+                for first in [0_i64, 100] {
+                    let ids = Int64Array::from_iter_values(first..first + 64);
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(ids.clone()), Arc::new(ids)],
+                    )
+                    .expect("file");
+                    insert_batch(&provider, batch).await;
+                }
+                assert_eq!(scan_ids(&provider).await.len(), 128, "{case}");
+
+                provider.take_delete_scan_files();
+                let plan = provider
+                    .delete_from(&ctx.state(), vec![below_the_answer.clone()])
+                    .await
+                    .expect("delete plan");
+                let counted = update_count(&collect(plan, ctx.task_ctx()).await.expect("deleted"));
+                assert_eq!(counted, 128, "{case}: the count");
+                assert_eq!(scan_ids(&provider).await, Vec::<i64>::new(), "{case}");
+                assert_eq!(
+                    provider.take_delete_scan_files(),
+                    (2, 0),
+                    "{case}: the files read and skipped"
+                );
+            }
+        }
+    }
+
     /// The rows of data files `files` of a pruned-delete table that has not
     /// been widened, inserted one file each, and the rows together.
     async fn insert_pruned_delete_files(
