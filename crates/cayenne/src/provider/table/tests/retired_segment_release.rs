@@ -1459,8 +1459,16 @@ async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
          snapshots before the merge has not published them"
     );
     // The recovery published the snapshots it read, which the catalog no
-    // longer holds; the next one publishes the merge's, and the release is
-    // made.
+    // longer holds, so a capture may still list them: the release still
+    // waits.
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&paths).await,
+        before,
+        "the retired files' segments stay cached while memory names the snapshots the \
+         recovery read"
+    );
+    // The next recovery publishes the merge's, and the release is made.
     provider
         .publish_recovered_protected_snapshots()
         .await
