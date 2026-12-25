@@ -1583,6 +1583,54 @@ mod tests {
         );
     }
 
+    /// A `CREATE TABLE` gives its acceleration the unit of a unix-epoch
+    /// `dataset.time_format` as the divisor that turns nanoseconds into that unit: a
+    /// second is 1,000,000,000 nanoseconds and a millisecond is 1,000,000. Every other
+    /// format, and no format, gives none. With another divisor, a retention period
+    /// compares the column with a time a thousand or a billion times off.
+    #[test]
+    fn a_create_table_acceleration_takes_the_unit_of_its_unix_time_format() {
+        use crate::component::dataset::TimeFormat;
+
+        let cases: [(Option<&str>, Option<u128>); 8] = [
+            (Some("unix_seconds"), Some(1_000_000_000)),
+            (Some("unix_millis"), Some(1_000_000)),
+            (Some("unix_nanos"), Some(1)),
+            (Some("timestamp"), None),
+            (Some("timestamptz"), None),
+            (Some("iso8601"), None),
+            (Some("date"), None),
+            (None, None),
+        ];
+        for (format, expected) in cases {
+            let options: Vec<(String, String)> = format
+                .map(|format| ("dataset.time_format".to_string(), format.to_string()))
+                .into_iter()
+                .collect();
+            let dataset_options =
+                super::super::acceleration_options::parse_dataset_options(&options)
+                    .expect("the dataset options of the CREATE TABLE");
+            let source = IcebergDdlAccelerationSource::new(
+                "app".to_string(),
+                TableReference::bare("t"),
+                RuntimeAcceleration::default(),
+                Some("event_time".to_string()),
+                dataset_options.time_format.map(TimeFormat::from),
+                None,
+            );
+            assert_eq!(
+                source.unix_timestamp_scale(),
+                expected,
+                "dataset.time_format: {format:?}"
+            );
+            assert_eq!(
+                source.clone_arc().unix_timestamp_scale(),
+                expected,
+                "dataset.time_format: {format:?}, on a clone of the source"
+            );
+        }
+    }
+
     /// The partitions of an existing table are found from its rows, recorded as
     /// the write path records them.
     #[tokio::test]
