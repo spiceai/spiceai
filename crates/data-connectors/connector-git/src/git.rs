@@ -1043,8 +1043,13 @@ impl GitClient {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
-                callbacks.credentials(move |_url, username_from_url, allowed_types| {
-                    Self::resolve_credentials(&creds, username_from_url, allowed_types)
+                let mut offered = false;
+                callbacks.credentials(move |url, username_from_url, allowed_types| {
+                    let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
+                    if is_http_url(url) && std::mem::replace(&mut offered, true) {
+                        return Err(rejected_credentials());
+                    }
+                    Ok(cred)
                 });
                 // Intentionally no `certificate_check` override: libgit2's
                 // default verification is used, which validates TLS
@@ -1760,6 +1765,22 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn is_http_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// The error for an HTTP remote that asks for credentials a second time in one clone or fetch.
+/// libgit2 sends credentials it was given with every later request, so a second challenge means the
+/// server refused them. Left to itself, libgit2 offers them until its replay limit, and then reports
+/// an error that does not say authentication failed.
+fn rejected_credentials() -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::Auth,
+        git2::ErrorClass::Http,
+        "the server rejected the credentials",
+    )
+}
+
 fn classify_remote_error(err: git2::Error, repo_url: &str) -> Error {
     if matches!(err.code(), git2::ErrorCode::Auth) {
         Error::AuthenticationFailed {
@@ -2385,6 +2406,123 @@ mod tests {
 
     fn credtype_bits(kind: CredentialType) -> i64 {
         i64::from(kind.bits())
+    }
+
+    /// Reads one request's head from `stream`. `None` when the client goes away.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+
+        let mut request_bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+            let received = stream.read(&mut chunk).ok()?;
+            if received == 0 {
+                return None;
+            }
+            request_bytes.extend_from_slice(&chunk[..received]);
+        }
+        Some(String::from_utf8_lossy(&request_bytes).to_ascii_lowercase())
+    }
+
+    /// Answers every request with a `401` Basic challenge, whatever it carries. Returns the URL of a
+    /// repository on it, and the number of requests received that carried credentials. The thread
+    /// serves until the test process ends.
+    fn start_rejecting_server() -> (String, Arc<AtomicU64>) {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let addr = listener.local_addr().expect("the server's address");
+        let offers = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&offers);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                while let Some(head) = read_request_head(&mut stream) {
+                    if head.contains("\r\nauthorization:") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let challenge = concat!(
+                        "HTTP/1.1 401 Unauthorized\r\n",
+                        "WWW-Authenticate: Basic realm=\"spice-test\"\r\n",
+                        "Content-Length: 0\r\n\r\n",
+                    );
+                    if stream.write_all(challenge.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}/owner/repo.git"), offers)
+    }
+
+    fn client_with_token(
+        repo_url: &str,
+        cache: &Path,
+        disable_on_permanent_error: bool,
+    ) -> GitClient {
+        GitClient::new(
+            repo_url,
+            None,
+            GitTableConfig {
+                fetch_content: false,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials {
+                    token: Some("wrong".to_string()),
+                    ..GitCredentials::default()
+                },
+                enable_lfs: false,
+                resilience: GitResilienceConfig {
+                    disable_on_permanent_error,
+                    ..GitResilienceConfig::default()
+                },
+            },
+        )
+        .expect("a client")
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_offered_once_and_disables_the_connector() {
+        let (repo_url, offers) = start_rejecting_server();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let client = client_with_token(&repo_url, &cache.path().join("cache"), true);
+
+        let Err(error) = client.get_repository().await else {
+            panic!("the server rejects every token");
+        };
+        assert!(
+            matches!(&error, Error::AuthenticationFailed { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Authentication failed for Git repository {repo_url}: the server rejected the credentials; class=Http (34); code=Auth (-16). Verify the credentials and ensure the host is reachable."
+            )
+        );
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            client.get_repository().await,
+            Err(Error::ConnectorDisabled)
+        ));
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_offered_again_by_the_next_scan_when_disabling_is_off() {
+        let (repo_url, offers) = start_rejecting_server();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let client = client_with_token(&repo_url, &cache.path().join("cache"), false);
+
+        for scan in 1..=2 {
+            assert!(matches!(
+                client.get_repository().await,
+                Err(Error::AuthenticationFailed { .. })
+            ));
+            assert_eq!(offers.load(Ordering::SeqCst), scan);
+        }
     }
 
     /// A local HTTP server that answers every request with a `401` Basic
