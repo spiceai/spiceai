@@ -6439,7 +6439,7 @@ mod tests {
             let plan = provider
                 .scan(
                     &state,
-                    Some(&vec![0]),
+                    Some(&[0]),
                     &[refused, accepted.clone()],
                     Some(5),
                 )
@@ -6460,7 +6460,7 @@ mod tests {
 
             // With nothing refused, the whole scan is the source's.
             let plan = provider
-                .scan(&state, Some(&vec![0]), &[accepted], Some(5))
+                .scan(&state, Some(&[0]), &[accepted], Some(5))
                 .await
                 .expect("plan the scan with an accepted filter");
             assert_eq!(
