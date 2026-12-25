@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     /// A source that holds every row and is the only source reads the whole table with no
-    /// partition filter: every row, including rows of regions it does not list.
+    /// partition filter: every row, including rows of regions it does not list and NULL.
     #[tokio::test]
     async fn an_only_source_reading_unlisted_partitions_reads_unfiltered() {
         use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -1232,9 +1232,12 @@ mod tests {
         .expect("batch");
         let table: Arc<dyn TableProvider> =
             Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch]]).expect("mem table"));
+        // The registered table is empty, so every row comes from the source the
+        // rewrite reads: none would come back if the rewrite did not run.
+        let empty: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("empty table"));
         let ctx = SessionContext::new();
-        ctx.register_table("t", Arc::clone(&table))
-            .expect("register");
+        ctx.register_table("t", empty).expect("register");
         ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
             Arc::new(OnlySource(table)),
             &ctx,
