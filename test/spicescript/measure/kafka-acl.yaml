@@ -1,7 +1,7 @@
 name: kafka-acl
 duration: 120s
 tags: [long]
-description: Measures the Kafka permissions a dataset needs, and two datasets in one consumer group (throwaway).
+description: Measures (round 2) the Kafka permissions a dataset needs, and two datasets in one consumer group (throwaway).
 sources:
   kafka:
     kind: docker
@@ -35,6 +35,14 @@ spicepod:
       params: { <<: *p, kafka_sasl_username: named, kafka_consumer_group_id: spice-named }
       acceleration: *a
     - from: kafka:t
+      name: named_sample
+      params: { <<: *p, kafka_sasl_username: named_sample, kafka_consumer_group_id: spice-sampled }
+      acceleration: *a
+    - from: kafka:t
+      name: generated
+      params: { <<: *p, kafka_sasl_username: generated }
+      acceleration: *a
+    - from: kafka:t
       name: notopic
       params: { <<: *p, kafka_sasl_username: notopic }
       acceleration: *a
@@ -52,24 +60,39 @@ steps:
         set -e
         rpk acl user create admin -p pw123456 --mechanism SCRAM-SHA-256 -X brokers=localhost:9092
         A="--user admin --password pw123456 --sasl-mechanism SCRAM-SHA-256"
-        for u in full nogroup named notopic; do rpk acl user create $u -p pw123456 --mechanism SCRAM-SHA-256 -X brokers=localhost:9092; done
+        for u in full nogroup named named_sample generated notopic; do rpk acl user create $u -p pw123456 --mechanism SCRAM-SHA-256 -X brokers=localhost:9092; done
         rpk topic create t -p 4 $A
-        for u in full nogroup named; do rpk acl create --allow-principal User:$u --operation read --topic t $A; done
+        for u in full nogroup named named_sample generated; do rpk acl create --allow-principal User:$u --operation read --topic t $A; done
         rpk acl create --allow-principal User:full --operation read --group '*' $A
         rpk acl create --allow-principal User:named --operation read --group spice-named $A
+        rpk acl create --allow-principal User:named_sample --operation read --group spice-sampled $A
+        rpk acl create --allow-principal User:named_sample --operation read --group spice-schema-sample- --resource-pattern-type prefixed $A
+        rpk acl create --allow-principal User:generated --operation read --group spice --resource-pattern-type prefixed $A
         for p in 0 1 2 3; do for g in $(seq 1 25); do echo "{\"id\": $((p * 25 + g))}"; done | rpk topic produce t -p $p $A; done
   - start: { ready: false }
-  - sleep: 50s
-  - http: { path: '/v1/datasets?status=true' }
-    expect: { status: 200, body-contains: print }
-  - query: SELECT count(*) AS n FROM "full"
-    expect: { rows: [[print]] }
-  - query: SELECT count(*) AS n FROM named
-    expect: { rows: [[print]] }
-  - query: SELECT count(*) AS n FROM pair_a
-    expect: { rows: [[print]] }
-  - query: SELECT count(*) AS n FROM pair_b
-    expect: { rows: [[print]] }
-  - query: SELECT count(*) AS n FROM nogroup
-    expect: { rows: [[print]] }
-  - assert-log: { contains: [print] }
+  - sleep: 30s
+  - assert-status: { dataset: full, status: print }
+  - assert-status: { dataset: named, status: print }
+  - assert-status: { dataset: named_sample, status: print }
+  - assert-status: { dataset: generated, status: print }
+  - assert-status: { dataset: nogroup, status: print }
+  - assert-status: { dataset: notopic, status: print }
+  - assert-status: { dataset: pair_a, status: print }
+  - assert-status: { dataset: pair_b, status: print }
+  - source-exec:
+      kafka: |
+        A="--user admin --password pw123456 --sasl-mechanism SCRAM-SHA-256"
+        for p in 0 1 2 3; do echo "{\"id\": $((1000 + p))}" | rpk topic produce t -p $p $A; done
+  - sleep: 10s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id >= 1000) AS late FROM "full"
+    expect: { rows: [['-1', '-1', '-1']] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id >= 1000) AS late FROM "named_sample"
+    expect: { rows: [['-1', '-1', '-1']] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id >= 1000) AS late FROM "generated"
+    expect: { rows: [['-1', '-1', '-1']] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id >= 1000) AS late FROM "pair_a"
+    expect: { rows: [['-1', '-1', '-1']] }
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS d, count(*) FILTER (WHERE id >= 1000) AS late FROM "pair_b"
+    expect: { rows: [['-1', '-1', '-1']] }
+  - assert-status: { dataset: pair_a, status: print }
+  - assert-status: { dataset: pair_b, status: print }

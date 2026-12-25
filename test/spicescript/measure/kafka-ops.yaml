@@ -46,8 +46,7 @@ steps:
     expect: { rows: [['101']] }
   - http: { path: /v1/ready }
     expect: { status: 200, body-contains: print }
-  - http: { path: '/v1/datasets?status=true' }
-    expect: { status: 200, body-contains: print }
+  - assert-status: { dataset: t, status: print }
   - start-source: src
   - source-exec:
       src: |
@@ -65,24 +64,21 @@ steps:
         rpk topic trim-prefix ${sources.src.namespace}_t -p 0 -o $((end - 3)) --no-confirm
   - start: {}
   - sleep: 15s
-  - query: SELECT id FROM t WHERE id > 102 ORDER BY id
-    expect: { rows: [[print]] }
-  - http: { path: '/v1/datasets?status=true' }
-    expect: { status: 200, body-contains: print }
+  - query: SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM t WHERE id > 102
+    expect: { rows: [['-1', '-1', '-1']] }
+  - assert-status: { dataset: t, status: print }
   # A message that is not JSON.
   - source-exec:
       src: |
         printf '%s\n' '{"id": 200}' 'not json' '{"id": 201}' | rpk topic produce ${sources.src.namespace}_t -p 0
   - sleep: 10s
-  - query: SELECT id FROM t WHERE id >= 200 ORDER BY id
-    expect: { rows: [[print]] }
-  - http: { path: '/v1/datasets?status=true' }
-    expect: { status: 200, body-contains: print }
+  - query: SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM t WHERE id >= 200
+    expect: { rows: [['-1', '-1', '-1']] }
+  - assert-status: { dataset: t, status: print }
   - http: { path: /v1/ready }
     expect: { status: 200, body-contains: print }
   - restart: {}
   - sleep: 5s
-  - http: { path: '/v1/datasets?status=true' }
-    expect: { status: 200, body-contains: print }
+  - assert-status: { dataset: t, status: print }
   - query: SELECT count(*) AS n, count(DISTINCT id) AS d FROM t
-    expect: { rows: [[print]] }
+    expect: { rows: [['-1', '-1']] }
