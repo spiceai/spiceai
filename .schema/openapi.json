@@ -3239,6 +3239,75 @@
           }
         }
       }
+    },
+    "/v1development/profiles": {
+      "post": {
+        "tags": [
+          "Datasets"
+        ],
+        "summary": "Ingest OTLP profiles over HTTP",
+        "description": "OpenTelemetry Protocol (OTLP/HTTP) profiles receiver, for OTLP Profiles development\nversion 1. Accepts protobuf or JSON `ExportProfilesServiceRequest` bodies, optionally\ngzip-compressed, and stores every sample observation in the `from: otlp:profiles`\ndatasets, like the gRPC receiver on the Flight port. An export declares its development\nversion in the `OTLP-Profiles-Development-Version` header; one without the header is\nversion 1.",
+        "operationId": "post_otlp_profiles",
+        "parameters": [
+          {
+            "name": "OTLP-Profiles-Development-Version",
+            "in": "header",
+            "description": "The OTLP Profiles development version of the export. Only `1` is read; an export without the header is version 1.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "OTLP ExportProfilesServiceRequest",
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "application/x-protobuf": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Every profile was stored, or the export was a partial success"
+          },
+          "400": {
+            "description": "Invalid body, an unsupported development version, or every profile was rejected"
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "Write access required"
+          },
+          "413": {
+            "description": "Body too large"
+          },
+          "415": {
+            "description": "Unsupported Content-Type or Content-Encoding"
+          },
+          "501": {
+            "description": "No dataset stores OpenTelemetry profiles (`from: otlp:profiles`)"
+          },
+          "503": {
+            "description": "Failed to write to a profiles dataset; retry the export"
+          }
+        }
+      }
     }
   },
   "components": {
