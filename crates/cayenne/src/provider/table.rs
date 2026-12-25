@@ -49150,9 +49150,9 @@ impl CayenneTableProvider {
     async fn reload_from_catalog(&self) -> Result<TableMetadata> {
         // The reload reads snapshot ids from the catalog and publishes them in
         // memory later, where the next capture reads them: a source no other
-        // holder stands for meanwhile. So it holds every cache release,
-        // unstamped, from before its first read until it has published, like
-        // a capture that has not recorded its listing yet.
+        // holder stands for meanwhile. So it holds every cache release that
+        // carries a commit, unstamped, from before its first read until it has
+        // published, like a capture that has not recorded its listing yet.
         let _reloading = super::scan::ScanCapture::begin(&self.snapshot_scan_refs);
         // Reload deletion vectors from the catalog (SQLite) — the source of truth.
         // This picks up any deletions committed by writes that completed after the

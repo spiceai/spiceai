@@ -1330,7 +1330,8 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
         .await
         .expect("plan a scan on the writer before the merge");
 
-    let seen: Arc<parking_lot::Mutex<Option<(usize, usize)>>> = Arc::default();
+    type Seen = (HashSet<ObjectStorePath>, usize, usize);
+    let seen: Arc<parking_lot::Mutex<Option<Seen>>> = Arc::default();
     *replica.test_reload_before_publish_hook.lock() = Some({
         let (writer, replica, seen) =
             (Arc::clone(&writer), Arc::clone(&replica), Arc::clone(&seen));
@@ -1368,7 +1369,8 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
                 let before = cached_for(&paths).await;
                 replica.release_after_stale_scans(paths.clone(), None, at_commit);
                 tokio::time::sleep(HELD_FOR).await;
-                *seen.lock() = Some((before, cached_for(&paths).await));
+                let during = cached_for(&paths).await;
+                *seen.lock() = Some((paths, before, during));
             })
         })
     });
@@ -1376,7 +1378,7 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
         .follow_committed_revision()
         .await
         .expect("the replica follows the writes");
-    let (before, during) = seen
+    let (paths, before, during) = seen
         .lock()
         .take()
         .expect("the hook ran in the replica's reload");
@@ -1389,5 +1391,17 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
         "the retired files' segments stay cached while a replica reload that read their \
          snapshots before the retirement has not published them"
     );
+    // The reload published the snapshots it read, which the state its log
+    // follows no longer holds; the next one publishes that state, and the
+    // release is made.
+    replica
+        .follow_committed_revision()
+        .await
+        .expect("the replica follows the merge");
+    wait_for_release(
+        &paths,
+        "once the replica published the state after the merge",
+    )
+    .await;
     drop(writer_hold);
 }
