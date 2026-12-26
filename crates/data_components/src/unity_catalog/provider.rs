@@ -22,7 +22,7 @@ use datafusion::{
     datasource::TableProvider,
     error::DataFusionError,
 };
-use futures::{StreamExt, future::BoxFuture};
+use futures::StreamExt;
 use snafu::prelude::*;
 use std::{
     collections::HashMap,
@@ -30,7 +30,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use crate::{Read, RefreshableCatalogProvider};
+use crate::{CatalogChangeListener, Read, RefreshableCatalogProvider};
 
 use super::{CatalogId, Result, UCSchema, UCTable, UnityCatalog};
 
@@ -88,10 +88,6 @@ impl UCTableProviderFactory for ReadTableProviderFactory {
         self.read.table_provider(table_reference).await
     }
 }
-
-/// Called after a refresh replaced or removed a registered table. Plans and results
-/// cached against the previous table keep reading it until they are discarded.
-pub type CatalogChangeListener = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub struct UnityCatalogProvider {
     schemas: RwLock<HashMap<String, Arc<UnityCatalogSchemaProvider>>>,

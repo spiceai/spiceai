@@ -22,10 +22,11 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::{
     catalog::CatalogProvider,
     common::TableReference,
-    common::{Statistics, stats::Precision},
+    common::{Constraints, Statistics, stats::Precision},
     datasource::TableProvider,
 };
 use datafusion_federation::FederatedTableProviderAdaptor;
+use futures::future::BoxFuture;
 use spice_table::{LayerWalk, SpiceTable, TableLayer};
 
 /// Canonical Arrow metadata keys, re-exported from `arrow_tools` where they are
@@ -376,6 +377,84 @@ pub trait RefreshableCatalogProvider: CatalogProvider {
     async fn refresh(&self) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
+/// Called after a refresh replaced or removed a registered table. Plans and results
+/// cached against the previous table keep reading it until they are discarded.
+pub type CatalogChangeListener = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What a cached plan takes from a table: its columns, and the keys its rows are unique by.
+struct ListedTable {
+    schema: SchemaRef,
+    constraints: Option<Constraints>,
+}
+
+/// Every table a catalog lists, by schema and table name. `None` when the table could not
+/// be read.
+type ListedTables = HashMap<(String, String), Option<ListedTable>>;
+
+async fn listed_tables(catalog: &dyn RefreshableCatalogProvider) -> ListedTables {
+    let mut listed = HashMap::new();
+    for schema_name in catalog.schema_names() {
+        let Some(schema) = catalog.schema(&schema_name) else {
+            continue;
+        };
+        for table_name in schema.table_names() {
+            let table = match schema.table(&table_name).await {
+                Ok(Some(table)) => Some(ListedTable {
+                    schema: table.schema(),
+                    constraints: table.constraints().cloned(),
+                }),
+                Ok(None) => continue,
+                Err(_) => None,
+            };
+            listed.insert((schema_name.clone(), table_name), table);
+        }
+    }
+    listed
+}
+
+/// Whether two schemas have the same columns. Schema and field metadata is not compared: it
+/// carries values, such as an estimated row count, that change on writes.
+fn same_columns(before: &SchemaRef, after: &SchemaRef) -> bool {
+    Arc::ptr_eq(before, after)
+        || (before.fields().len() == after.fields().len()
+            && before.fields().iter().zip(after.fields()).all(|(a, b)| {
+                a.name() == b.name()
+                    && a.data_type() == b.data_type()
+                    && a.is_nullable() == b.is_nullable()
+            }))
+}
+
+/// Whether a table listed before is gone or has other columns or keys now. A table that is only new
+/// does not count: nothing cached can read it.
+fn replaced_or_removed_a_table(before: &ListedTables, after: &ListedTables) -> bool {
+    before.iter().any(|(name, table)| match after.get(name) {
+        None => true,
+        Some(now) => match (table, now) {
+            (Some(table), Some(now)) => {
+                table.constraints != now.constraints || !same_columns(&table.schema, &now.schema)
+            }
+            _ => false,
+        },
+    })
+}
+
+/// Refreshes `catalog`, then calls `on_change` if a table was replaced or removed. A refresh
+/// that fails can have installed some of its changes, so the listing is compared either way.
+async fn refresh_and_notify(
+    catalog: &dyn RefreshableCatalogProvider,
+    on_change: Option<&CatalogChangeListener>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let Some(on_change) = on_change else {
+        return catalog.refresh().await;
+    };
+    let before = listed_tables(catalog).await;
+    let refreshed = catalog.refresh().await;
+    if replaced_or_removed_a_table(&before, &listed_tables(catalog).await) {
+        on_change().await;
+    }
+    refreshed
+}
+
 /// A [`CatalogProvider`] that periodically refreshes its contents from a remote
 /// catalog by polling the wrapped [`RefreshableCatalogProvider`].
 ///
@@ -389,14 +468,23 @@ pub trait RefreshableCatalogProvider: CatalogProvider {
 /// transparently saw through it. The `Any`-based `downcast_ref` that replaced it
 /// can only ever resolve to the wrapper's own type, so callers must peel
 /// explicitly — see [`RefreshingCatalogProvider::inner_catalog`].
-#[derive(Debug)]
 pub struct RefreshingCatalogProvider {
     /// Named by the refresh failure this logs. A runtime serving several
     /// catalogs refreshes them all on the same loop, so a message that does not
     /// name one says only that something, somewhere, is out of date.
     catalog_name: String,
     inner: Arc<dyn RefreshableCatalogProvider>,
+    on_change: Option<CatalogChangeListener>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RefreshingCatalogProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshingCatalogProvider")
+            .field("catalog_name", &self.catalog_name)
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RefreshingCatalogProvider {
@@ -405,8 +493,16 @@ impl RefreshingCatalogProvider {
         Self {
             catalog_name,
             inner,
+            on_change: None,
             refresh_task: None,
         }
+    }
+
+    /// Calls `on_change` after each refresh that replaced or removed a table.
+    #[must_use]
+    pub fn with_change_listener(mut self, on_change: CatalogChangeListener) -> Self {
+        self.on_change = Some(on_change);
+        self
     }
 
     /// Returns the wrapped catalog provider.
@@ -424,12 +520,13 @@ impl RefreshingCatalogProvider {
     pub fn start_refresh(mut self, interval: Option<std::time::Duration>) -> Self {
         let interval = interval.unwrap_or(std::time::Duration::from_mins(1));
         let inner = Arc::clone(&self.inner);
+        let on_change = self.on_change.clone();
         let catalog_name = self.catalog_name.clone();
         let retry_secs = interval.as_secs();
         self.refresh_task = Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
-                if let Err(e) = inner.refresh().await {
+                if let Err(e) = refresh_and_notify(inner.as_ref(), on_change.as_ref()).await {
                     // Deliberately weaker than "serving the last successful
                     // refresh": this wrapper is shared, and a provider that
                     // refreshes its schemas concurrently (`UnityCatalogProvider`)
@@ -487,8 +584,11 @@ impl Drop for RefreshingCatalogProvider {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field};
-    use datafusion::catalog::Session;
-    use datafusion::datasource::TableType;
+    use datafusion::catalog::{
+        MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider, Session,
+    };
+    use datafusion::common::Constraint;
+    use datafusion::datasource::{MemTable, TableType, empty::EmptyTable};
     use datafusion::error::DataFusionError;
     use datafusion::error::Result as DataFusionResult;
     use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -498,6 +598,7 @@ mod tests {
         FederatedTableProviderAdaptor, FederatedTableSource, FederationAnalyzerForLogicalPlan,
         FederationProvider,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn inferred_statistics_from_size_metadata() {
@@ -526,6 +627,185 @@ mod tests {
         let schema: SchemaRef =
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         assert!(inferred_statistics(&schema).is_none());
+    }
+
+    /// A catalog of one schema whose refresh installs `next`, and then fails if `fails`.
+    #[derive(Debug)]
+    struct SwappingCatalog {
+        current: std::sync::RwLock<Arc<MemoryCatalogProvider>>,
+        next: Arc<MemoryCatalogProvider>,
+        fails: bool,
+    }
+
+    impl CatalogProvider for SwappingCatalog {
+        fn schema_names(&self) -> Vec<String> {
+            self.current.read().expect("current").schema_names()
+        }
+
+        fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+            self.current.read().expect("current").schema(name)
+        }
+    }
+
+    #[async_trait]
+    impl RefreshableCatalogProvider for SwappingCatalog {
+        async fn refresh(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+            *self.current.write().expect("current") = Arc::clone(&self.next);
+            if self.fails {
+                return Err("one schema failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn catalog_of(tables: &[(&str, SchemaRef)]) -> Arc<MemoryCatalogProvider> {
+        catalog_of_providers(
+            tables
+                .iter()
+                .map(|(name, columns)| {
+                    let table: Arc<dyn TableProvider> =
+                        Arc::new(EmptyTable::new(Arc::clone(columns)));
+                    (*name, table)
+                })
+                .collect(),
+        )
+    }
+
+    fn catalog_of_providers(
+        tables: Vec<(&str, Arc<dyn TableProvider>)>,
+    ) -> Arc<MemoryCatalogProvider> {
+        let schema = MemorySchemaProvider::new();
+        for (name, table) in tables {
+            schema
+                .register_table(name.to_string(), table)
+                .expect("register table");
+        }
+        let catalog = MemoryCatalogProvider::new();
+        catalog
+            .register_schema("public", Arc::new(schema))
+            .expect("register schema");
+        Arc::new(catalog)
+    }
+
+    /// How many times the listener ran for one refresh, and whether that refresh succeeded.
+    async fn refresh_once(
+        before: Arc<MemoryCatalogProvider>,
+        after: Arc<MemoryCatalogProvider>,
+        fails: bool,
+    ) -> (usize, bool) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let on_change: CatalogChangeListener = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        });
+        let catalog = SwappingCatalog {
+            current: std::sync::RwLock::new(before),
+            next: after,
+            fails,
+        };
+        let refreshed = refresh_and_notify(&catalog, Some(&on_change)).await;
+        (calls.load(Ordering::SeqCst), refreshed.is_ok())
+    }
+
+    #[tokio::test]
+    async fn a_catalog_refresh_reports_only_replaced_and_removed_tables() {
+        let columns = |fields: &[(&str, DataType, bool)]| -> SchemaRef {
+            Arc::new(Schema::new(
+                fields
+                    .iter()
+                    .map(|(name, data_type, nullable)| {
+                        Field::new(*name, data_type.clone(), *nullable)
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let base = columns(&[("id", DataType::Int64, false)]);
+        let before = || catalog_of(&[("t", Arc::clone(&base)), ("u", Arc::clone(&base))]);
+        let replaced = |t: SchemaRef| catalog_of(&[("t", t), ("u", Arc::clone(&base))]);
+
+        for (what, after) in [
+            (
+                "column added",
+                replaced(columns(&[
+                    ("id", DataType::Int64, false),
+                    ("v", DataType::Utf8, true),
+                ])),
+            ),
+            (
+                "column renamed",
+                replaced(columns(&[("Id", DataType::Int64, false)])),
+            ),
+            (
+                "type changed",
+                replaced(columns(&[("id", DataType::Int32, false)])),
+            ),
+            (
+                "nullability changed",
+                replaced(columns(&[("id", DataType::Int64, true)])),
+            ),
+            ("table removed", catalog_of(&[("u", Arc::clone(&base))])),
+            ("schema removed", Arc::new(MemoryCatalogProvider::new())),
+        ] {
+            assert_eq!(
+                refresh_once(before(), Arc::clone(&after), false).await,
+                (1, true),
+                "{what}"
+            );
+            assert_eq!(
+                refresh_once(before(), after, true).await,
+                (1, false),
+                "{what}, and the refresh failed"
+            );
+        }
+
+        let new_row_count = Arc::new(base.as_ref().clone().with_metadata(HashMap::from([(
+            INFERRED_ROW_COUNT_METADATA_KEY.to_string(),
+            "7".to_string(),
+        )])));
+        for (what, after) in [
+            (
+                "rebuilt with the same columns",
+                replaced(columns(&[("id", DataType::Int64, false)])),
+            ),
+            ("row count estimate changed", replaced(new_row_count)),
+            (
+                "table added",
+                catalog_of(&[
+                    ("t", Arc::clone(&base)),
+                    ("u", Arc::clone(&base)),
+                    ("w", Arc::clone(&base)),
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                refresh_once(before(), after, false).await,
+                (0, true),
+                "{what}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_catalog_refresh_reports_a_dropped_key() {
+        let keyed = |constraints: Constraints| {
+            let schema: SchemaRef =
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let table = MemTable::try_new(schema, vec![vec![]])
+                .expect("table")
+                .with_constraints(constraints);
+            catalog_of_providers(vec![("t", Arc::new(table) as Arc<dyn TableProvider>)])
+        };
+        let by_id = || Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+
+        assert_eq!(
+            refresh_once(keyed(by_id()), keyed(Constraints::default()), false).await,
+            (1, true)
+        );
+        assert_eq!(
+            refresh_once(keyed(by_id()), keyed(by_id()), false).await,
+            (0, true)
+        );
     }
 
     #[derive(Debug)]
