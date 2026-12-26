@@ -170,6 +170,7 @@ steps:
                 - path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json'
                 - path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json'
             - { from: *weights, name: cls, files: *files, params: { pooling: cls } }
+            - { from: file, name: listed, files: [{ path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors' }, { path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json' }, { path: '${instance.dir}/hub/models--sentence-transformers--all-MiniLM-L6-v2/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json' }] }
             - { from: *weights, name: no_files }
             - { from: 'file:/no/such/model.safetensors', name: no_weights, files: *files }
             - { from: 'file:/no/such/model.gguf', name: gguf, files: *files }
@@ -182,6 +183,9 @@ steps:
   - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "cls", "input": "hello world"}' }
     expect: { status: 200, json: [{ pointer: /data/0/embedding/0, above: 0.02572118, below: 0.02612118 }] }
     eventually: 60s
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "listed", "input": "hello world"}' }
+    expect: { status: 200, json: [{ pointer: /data/0/embedding/0, above: -0.03467727, below: -0.03427727 }] }
+    eventually: 60s
   - assert-log:
       contains:
         - "Failed to load Embedding Model no_files\\..* The model weights '[^']*/model\\.safetensors' need a `config\\.json`, and the model has none\\. List it in the model's `files`\\."
@@ -193,5 +197,8 @@ steps:
       lacks:
         - "No 'config_path' parameter"
     eventually: 60s
-  # Only a Spicepod change clears these two, so their load is not retried.
+  # A file that cannot be read may be replaced, so that load is retried. Only a Spicepod change
+  # clears the other two.
+  - assert-log: { count: { 'Failed to load Embedding Model bad_weights\.': '>=3' } }
+    eventually: 60s
   - assert-log: { count: { 'Failed to load Embedding Model no_files\.': 1, 'Failed to load Embedding Model gguf\.': 1 } }

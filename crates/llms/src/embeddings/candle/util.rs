@@ -114,8 +114,8 @@ pub(crate) async fn load_tokenization(
         let kind: Kind =
             serde_json::from_str(&config_str).map_err(|e| unreadable("config.json", &e))?;
         if kind.model_type == "embedding_gemma2" {
-            let config: Box<super::gemma2::Config> = serde_json::from_str(&config_str)
-                .map_err(|e| unreadable("config.json", &e))?;
+            let config: Box<super::gemma2::Config> =
+                serde_json::from_str(&config_str).map_err(|e| unreadable("config.json", &e))?;
             let max = config.max_tokens();
             let limit = match max_seq_length_overwrite {
                 Some(limit) => limit,

@@ -734,22 +734,25 @@ async fn file(
     params: &embedding_params::file::FileEmbeddingParams,
     embeddings_cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
 ) -> Result<Arc<dyn Embed>, EmbedError> {
-    let weights = model_id.unwrap_or_default();
+    let weights = model_id
+        .map(ToString::to_string)
+        .or_else(|| component.find_any_file_path(ModelFileType::Weights))
+        .unwrap_or_default();
     if !matches!(
-        Path::new(weights).file_name().and_then(|name| name.to_str()),
+        Path::new(&weights)
+            .file_name()
+            .and_then(|name| name.to_str()),
         Some("model.safetensors" | "pytorch_model.bin")
     ) {
-        return Err(EmbedError::UnsupportedLocalWeights {
-            weights: weights.to_string(),
-        });
+        return Err(EmbedError::UnsupportedLocalWeights { weights });
     }
     let listed = |file_type, file| {
-        component
-            .find_any_file_path(file_type)
-            .ok_or_else(|| EmbedError::LocalModelFileNotProvided {
-                weights: weights.to_string(),
+        component.find_any_file_path(file_type).ok_or_else(|| {
+            EmbedError::LocalModelFileNotProvided {
+                weights: weights.clone(),
                 file,
-            })
+            }
+        })
     };
     let config_path = listed(ModelFileType::Config, "config.json")?;
     let tokenizer_path = listed(ModelFileType::Tokenizer, "tokenizer.json")?;
@@ -759,7 +762,7 @@ async fn file(
     let truncation = params.truncate.unwrap_or_default().direction();
     Ok(Arc::new(
         TeiEmbed::from_local(
-            Path::new(weights),
+            Path::new(&weights),
             Path::new(&config_path),
             Path::new(&tokenizer_path),
             pooling,
