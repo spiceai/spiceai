@@ -72,9 +72,13 @@ use tokio::sync::RwLock;
                 }
             })
         ))),
-        (status = 400, description = "The request has more than 2048 inputs", content((
+        (status = 400, description = "The request has more than 2048 inputs, or input that the model, or every target of a route, cannot take", content((
             String = "text/plain",
             example = json!("`input` has 2049 items, and a request may embed at most 2048. Split the input across requests.")
+        ))),
+        (status = 429, description = "The model's provider, or every target of a route, refused the request with a rate limit", content((
+            String = "text/plain",
+            example = json!("Embedding rate limit exceeded. All models in model router 'embed' failed: 'local' Embedding rate limit exceeded. Rate limit reached.")
         ))),
         (status = 404, description = "Model not found", content((
             String = "application/json",
@@ -108,6 +112,12 @@ pub(crate) async fn post(
 
     match model.embed_request(req).await {
         Ok(response) => Json(response).into_response(),
+        Err(e @ llms::embeddings::Error::RateLimited { .. }) => {
+            (StatusCode::TOO_MANY_REQUESTS, e.to_string()).into_response()
+        }
+        Err(e @ llms::embeddings::Error::FailedToPrepareInput { .. }) => {
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -200,5 +210,71 @@ mod tests {
 
         let over = vec![vec![1]; MAX_EMBEDDING_INPUTS + 1];
         assert!(check_input_count(&EmbeddingInput::ArrayOfIntegerArray(over)).is_err());
+    }
+
+    /// An embedding model that fails every request with the error `fails` makes.
+    #[derive(Debug)]
+    struct Failing {
+        fails: fn() -> llms::embeddings::Error,
+    }
+
+    #[async_trait::async_trait]
+    impl llms::embeddings::Embed for Failing {
+        async fn embed(
+            &self,
+            _input: EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            Err((self.fails)())
+        }
+
+        fn size(&self) -> i32 {
+            4
+        }
+    }
+
+    /// Input that the model cannot take is the client's to fix, a rate limit is the client's to
+    /// retry later, and any other failure is the server's.
+    #[tokio::test]
+    async fn each_failure_of_the_model_has_its_status() {
+        use llms::embeddings::Error;
+        let cases: [(fn() -> Error, StatusCode); 3] = [
+            (
+                || Error::FailedToPrepareInput {
+                    source: "integer arrays are not supported".into(),
+                },
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                || Error::RateLimited {
+                    source: "Rate limit reached".into(),
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                || Error::FailedToCreateEmbedding {
+                    source: "the server is down".into(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (fails, status) in cases {
+            let mut store = EmbeddingModelStore::new();
+            store.insert(
+                "embed".to_string(),
+                Arc::new(Failing { fails }) as Arc<dyn llms::embeddings::Embed>,
+            );
+            let response = post(
+                Extension(Arc::new(RwLock::new(store))),
+                Extension(RuntimeStatus::new()),
+                Json(
+                    serde_json::from_value::<CreateEmbeddingRequest>(
+                        json!({"model": "embed", "input": "hello"}),
+                    )
+                    .expect("embedding request"),
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), status, "{:?}", fails());
+        }
     }
 }
