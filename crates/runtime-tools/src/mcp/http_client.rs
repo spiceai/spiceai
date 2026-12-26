@@ -600,7 +600,7 @@ mod tests {
     use crate::{
         catalog::SpiceToolCatalog,
         mcp::{
-            MCP_CALL_TOOL_TIMEOUT, MCP_HANDSHAKE_TIMEOUT, MCPConfig, McpCallTimeout,
+            MCP_CALL_TOOL_TIMEOUT, MCP_HANDSHAKE_TIMEOUT, MCPConfig, McpCallTimeout, McpToolFilter,
             catalog::McpToolCatalog,
         },
     };
@@ -873,6 +873,7 @@ mod tests {
                 auth_token: None,
                 headers: HashMap::new(),
             },
+            McpToolFilter::All,
             call_timeout,
             SERVER_NAME,
             None,
@@ -1059,6 +1060,7 @@ mod tests {
                 auth_token: None,
                 headers: HashMap::new(),
             },
+            McpToolFilter::All,
             McpCallTimeout::default(),
             SERVER_NAME,
             None,
