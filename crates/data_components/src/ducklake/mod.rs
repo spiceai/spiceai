@@ -319,20 +319,19 @@ pub fn create_ducklake_pool(
     let path = path.unwrap_or(":memory:");
     // An in-memory database cannot be opened read-only.
     let read_only = read_only && path != ":memory:";
-    let attach = |metadata_path: &str| {
+    let attach = |metadata: &MetadataConnection| {
         attach_lake(
             path,
             read_only,
             connection_string,
-            metadata_path,
-            metadata.password.as_ref(),
+            metadata,
             catalog_name,
             automatic_migration,
             s3,
         )
     };
     let Some(file) = local_metadata_file(&metadata.path) else {
-        return DuckLakePool::new(attach(&metadata.path)?);
+        return DuckLakePool::new(attach(&metadata)?);
     };
     let file = resolve_lake_path(&file)?;
     // Held until the lake is attached and recorded, so that connectors loading
@@ -355,7 +354,10 @@ pub fn create_ducklake_pool(
         }
         lake
     } else {
-        let lake = attach(&file.to_string_lossy())?;
+        let lake = attach(&MetadataConnection {
+            path: file.to_string_lossy().into_owned(),
+            ..metadata
+        })?;
         let Some(id) = file_id(&file) else {
             return Err(Error::MissingMetadataFile { path: file }.into());
         };
@@ -371,8 +373,7 @@ fn attach_lake(
     path: &str,
     read_only: bool,
     connection_string: &str,
-    metadata_path: &str,
-    metadata_password: Option<&(MetadataDatabase, String)>,
+    metadata: &MetadataConnection,
     catalog_name: &str,
     automatic_migration: bool,
     s3: &DuckLakeS3Params,
@@ -396,7 +397,7 @@ fn attach_lake(
     if let Some(sql) = build_ducklake_s3_secret_sql(s3) {
         execute_sql(&mut connection, &sql)?;
     }
-    if let Some((metadata_database, password)) = metadata_password {
+    if let Some((metadata_database, password)) = &metadata.password {
         install_extensions(&mut connection, &[metadata_database.extension()])?;
         execute_sql(
             &mut connection,
@@ -406,10 +407,10 @@ fn attach_lake(
     execute_sql(
         &mut connection,
         &build_ducklake_attach_sql(
-            metadata_path,
+            &metadata.path,
             catalog_name,
             automatic_migration,
-            metadata_password.is_some(),
+            metadata.password.is_some(),
         ),
     )?;
     Ok(AttachedLake {
@@ -745,12 +746,12 @@ pub fn build_ducklake_attach_sql(
     if has_metadata_secret {
         options.push(format!("META_SECRET '{METADATA_SECRET}'"));
     }
-    let mut attach_sql =
+    let attach_sql =
         format!("ATTACH 'ducklake:{escaped_metadata_path}' AS \"{escaped_catalog_name}\"");
-    if !options.is_empty() {
-        attach_sql.push_str(&format!(" ({})", options.join(", ")));
+    if options.is_empty() {
+        return attach_sql;
     }
-    attach_sql
+    format!("{attach_sql} ({})", options.join(", "))
 }
 
 #[cfg(test)]
