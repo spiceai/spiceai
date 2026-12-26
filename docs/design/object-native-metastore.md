@@ -76,8 +76,8 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   view only moves forward.
 - **A table that no longer writes its dataset serves only committed state.** A
   writer whose lease renewal is late, while no other instance has committed,
-  still answers from its own state, buffered rows included. Once its role ends,
-  that table never writes again, and its queries drop the rows it only buffered.
+  still serves the changes it holds in memory. Once its role ends, that table
+  never writes again, and its queries drop the rows it only buffered.
   Those were never acknowledged, so a row it served can disappear, and appear
   again when the new writer commits it.
 - **A replica's query sees every commit acknowledged at least S (the view

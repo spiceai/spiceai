@@ -891,3 +891,24 @@ async fn a_replaced_table_whose_index_loads_across_a_commit_serves_the_committed
         .expect("the load ran");
     assert_each_once(&ids(&queries).await, 30, "after the write commits");
 }
+
+/// Two tables of one instance write a dataset. While the lease renewal is late,
+/// a refresh of one loads what the other committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_while_the_renewal_is_late_loads_another_tables_commit() {
+    let Pair {
+        writer,
+        written,
+        successor,
+        ..
+    } = writer_and_replica().await;
+    written.set_replica_view_lag(Duration::ZERO);
+    assert_each_once(&ids(&writer).await, 30, "before");
+    let other = Arc::new(successor.open().await);
+    let session = SessionContext::new();
+    register(&session, &other);
+    insert(&session, 31, 40).await;
+    assert!(written.table_writes.suspend(), "the gate was open");
+    written.refresh(&other).await.expect("refresh");
+    assert_each_once(&ids(&writer).await, 40, "after the refresh");
+}

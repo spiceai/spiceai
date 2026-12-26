@@ -48248,11 +48248,10 @@ impl CayenneTableProvider {
             self.follow_head_within_deadline(previous).await?
         };
         let revision = followed.revision;
-        // The read just found this instance still the writer, so its own state
-        // is the head's, and holds the rows it has not committed. The committed
-        // state also holds a copy of the rows it sealed.
-        if !self.only_follows() {
-            self.loaded_revision.store(revision, Ordering::Release);
+        // A table that may write again serves the rows it holds in memory from
+        // there. The committed state has a copy of those it sealed, so loading
+        // it would serve them twice. `loaded_revision` stays, as nothing loads.
+        if !self.only_follows() && !self.mem_tier.is_empty() {
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
