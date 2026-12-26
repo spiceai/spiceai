@@ -143,9 +143,9 @@ impl NanSafeParquetFormat {
     }
 }
 
-/// The `FileFormat` every listing connector must use for `Parquet`.
+/// The `FileFormat` every listing connector and URL tables must use for `Parquet`.
 #[must_use]
-pub(crate) fn listing_parquet_format(options: TableParquetOptions) -> Arc<dyn FileFormat> {
+pub fn listing_parquet_format(options: TableParquetOptions) -> Arc<dyn FileFormat> {
     Arc::new(NanSafeParquetFormat::from_options(options))
 }
 
