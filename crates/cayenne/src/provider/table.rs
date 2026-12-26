@@ -54087,6 +54087,11 @@ impl CayenneTableProvider {
         current_input_only: bool,
         requested_at: Instant,
     ) -> Option<Arc<ScanView>> {
+        // A view captured before the table stopped writing can hold rows it only
+        // buffered. Adopting the committed state invalidates every such view.
+        if self.lacks_catalog_view() {
+            return None;
+        }
         // Bracket the candidate with both versions. Ordinary writes invalidate
         // UntilInvalidated; a structural event rejects either reuse mode when it
         // straddles selection. No drain, no mutex.
