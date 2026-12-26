@@ -8,6 +8,7 @@ description: >
   and adds the provider's token counts to `llm_prompt_tokens_total` and
   `llm_completion_tokens_total`. runtime.task_history records each completion
   as an `ai_completion` task whose parent is the request's `ai_chat` task. A
+  completion made by the `ai` SQL function carries the model's name too. A
   mock server stands in for the provider and answers with token
   counts no other request uses, so each number traces back to one answer.
   The `spice` CLI against the same model: `spice chat --temperature -1` is
@@ -172,3 +173,23 @@ steps:
     output-contains: ' 3 rows.'
   - source-query: { api: count /v1/chat/completions }
     expect: { rows: [['4']] }
+
+  # `ai` names the model in SQL only, and its completion is still counted under that name.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-ai\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ai answer\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"c-ai\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":3,\"total_tokens\":20}}\n\ndata: [DONE]\n\n"
+  - mark-metrics: before-ai
+  - query: SELECT ai('marker-ai', 'm') AS a
+    expect: { rows: [['ai answer']] }
+  - wait-metric: { name: llm_requests, labels: { model: m, stream: 'true' }, increased-by: 1, since: before-ai, timeout: 30s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m }, increased-by: 17, since: before-ai, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m }, increased-by: 3, since: before-ai, timeout: 30s }
+  - query: >-
+      SELECT p.task AS parent, c.labels['model'] AS model
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task = 'ai_completion' AND strpos(c.input, 'marker-ai') > 0
+    eventually: 30s
+    expect: { rows: [['ai', 'm']] }
