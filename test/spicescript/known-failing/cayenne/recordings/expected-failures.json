@@ -1318,5 +1318,55 @@
       "signature": "2 log problems in <path>",
       "group": "cayenne"
     }
+  ],
+  "file-parquet-uuid-acceleration": [
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "dataset-setting",
+      "key": "assert-status: {\"dataset\":\"ids\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Not served: waits for its source because it uses the `file` connector. Cause: Failed to initialize data connector: Failed to load the dataset ids (file). Unsupp…",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "dataset-setting",
+      "key": "query: SELECT \"Id\", t_uuid IS NULL AS z FROM ids ORDER BY \"Id\"",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.ids' not found: table 'spice.public.ids' not found",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "dataset-setting",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT t_uuid) AS d FROM ids",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.ids' not found: table 'spice.public.ids' not found",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "cayenne-setting",
+      "key": "assert-status: {\"dataset\":\"ids\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Arrow error: Cast error: Casting from FixedSizeBinary(16) to Utf8 not supported. Ensure the datase…",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "cayenne-setting",
+      "key": "query: SELECT \"Id\", t_uuid IS NULL AS z FROM ids ORDER BY \"Id\"",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for ids: Acceleration not ready; loading initial data for ids",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "cayenne-setting",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT t_uuid) AS d FROM ids",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for ids: Acceleration not ready; loading initial data for ids",
+      "group": "cayenne"
+    }
   ]
 }

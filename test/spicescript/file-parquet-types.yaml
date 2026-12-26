@@ -1,0 +1,302 @@
+name: file-parquet-types
+duration: 9s
+tags: [macos-smoke]
+description: >
+  A Parquet file written by DuckDB, with a column of each type Parquet
+  stores (boolean, signed and unsigned integers, both floats, date, time,
+  timestamps in seconds, milliseconds, microseconds and nanoseconds, with and
+  without a time zone, string, binary, decimals stored as INT32, INT64 and
+  fixed-length bytes, lists, a struct, a map and nested lists), holding each
+  type's limits, its zero or empty value, NaN and the infinities, and NULL,
+  answers through a `file:` dataset as DuckDB answers reading the same file:
+  read in place, and accelerated into Cayenne in file and memory mode, over
+  Flight, Flight SQL and, but for NaN and the infinities, HTTP JSON. A UUID
+  column answers the same read in place. Each column has the Arrow type its
+  Parquet logical type names. Filters on a second file of 20,000 rows in ten
+  row groups (unsigned values past the signed range, decimals, timestamps
+  with a time zone, strings that share their first 140 bytes, and a float
+  column that holds NULL, negative zero and NaN) return DuckDB's rows; read
+  in place, the filter is inside the Parquet scan and skips the row groups
+  whose statistics rule them out.
+
+sources:
+  src: { kind: duckdb }
+
+# `ids` holds a UUID column, which Cayenne does not store, so it is read in
+# place in every variant
+# (known-failing/cayenne/file-parquet-uuid-acceleration.yaml).
+variants:
+  federated: {}
+  cayenne:
+    datasets: &file
+      t: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      big: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native:
+    datasets: *file
+    spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
+  cayenne-memory:
+    datasets:
+      t: { acceleration: { enabled: true, engine: cayenne, mode: memory } }
+      big: { acceleration: { enabled: true, engine: cayenne, mode: memory } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-parquet-types
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'file:${instance.dir}/types.parquet'
+      name: t
+      params: { file_format: parquet }
+    - from: 'file:${instance.dir}/big.parquet'
+      name: big
+      params: { file_format: parquet }
+    - from: 'file:${instance.dir}/ids.parquet'
+      name: ids
+      params: { file_format: parquet }
+
+defaults:
+  # A cluster buckets each acceleration on this column (--cluster).
+  cluster-partition-by: { '*': Id }
+
+steps:
+  # Row 1 holds each type's largest value, row 2 its smallest, row 3 its zero
+  # or empty value (NaN and Infinity for the floats, and the first value past
+  # the signed range for the unsigned integers), and row 4 NULL. DuckDB reads
+  # the file it wrote through the view `t`, which is the oracle.
+  - source-exec:
+      src: |
+        CREATE TABLE staged (
+          "Id" INTEGER,
+          t_boolean BOOLEAN,
+          t_int8 TINYINT, t_int16 SMALLINT, t_int32 INTEGER, t_int64 BIGINT,
+          t_uint8 UTINYINT, t_uint16 USMALLINT, t_uint32 UINTEGER, t_uint64 UBIGINT,
+          t_float32 FLOAT, t_float64 DOUBLE,
+          t_date DATE, t_time TIME,
+          t_ts_s TIMESTAMP_S, t_ts_ms TIMESTAMP_MS, t_ts TIMESTAMP, t_ts_ns TIMESTAMP_NS, t_tstz TIMESTAMPTZ,
+          t_string VARCHAR, t_binary BLOB,
+          t_dec_5_1 DECIMAL(5, 1), t_dec_18_2 DECIMAL(18, 2), t_dec_38_10 DECIMAL(38, 10),
+          t_list_int INTEGER[], t_list_string VARCHAR[],
+          t_struct STRUCT("A" INTEGER, b VARCHAR), t_map MAP(VARCHAR, INTEGER),
+          t_list_list INTEGER[][]
+        );
+        INSERT INTO staged VALUES
+          (1, true, 127, 32767, 2147483647, 9223372036854775807,
+           255, 65535, 4294967295, 18446744073709551615,
+           3.4028235e38, 1.7976931348623157e308,
+           DATE '9999-12-31', TIME '23:59:59.999999',
+           TIMESTAMP_S '9999-12-31 23:59:59', TIMESTAMP_MS '9999-12-31 23:59:59.999', TIMESTAMP '9999-12-31 23:59:59.999999',
+           TIMESTAMP_NS '2262-04-11 23:47:16.854775806', TIMESTAMPTZ '9999-12-31 23:59:59.999999+00',
+           'hello', '\xAB\xCD'::BLOB,
+           9999.9, 9999999999999999.99, 9999999999999999999999999999.9999999999,
+           [1, 2, 3], ['abc', 'def'], {'A': 1, 'b': 'x'}, MAP {'k': 1, 'j': 2}, [[1], [2, 3]]),
+          (2, false, -128, -32768, -2147483648, -9223372036854775808,
+           0, 0, 0, 0,
+           -3.4028235e38, -1.7976931348623157e308,
+           DATE '0001-01-01', TIME '00:00:00',
+           TIMESTAMP_S '0001-01-01 00:00:00', TIMESTAMP_MS '0001-01-01 00:00:00.001', TIMESTAMP '0001-01-01 00:00:00.000001',
+           TIMESTAMP_NS '1677-09-22 00:00:00', TIMESTAMPTZ '1900-01-01 00:00:00+00',
+           '日本語 naïve 😀', '\x00\xFF'::BLOB,
+           -9999.9, -9999999999999999.99, -9999999999999999999999999999.9999999999,
+           [-1, NULL], [NULL, ''], {'A': NULL, 'b': NULL}, MAP {'k': NULL}, [[], NULL]),
+          (3, false, 0, 0, 0, 0,
+           128, 32768, 2147483648, 9223372036854775808,
+           'NaN', 'Infinity',
+           DATE '1970-01-01', TIME '12:00:00',
+           TIMESTAMP_S '1969-12-31 23:59:59', TIMESTAMP_MS '1969-12-31 23:59:59.999', TIMESTAMP '1969-12-31 23:59:59.999999',
+           TIMESTAMP_NS '1969-12-31 23:59:59.999999999', TIMESTAMPTZ '1969-12-31 23:59:59.999999+00',
+           '', ''::BLOB,
+           0.0, 0.00, 0.0000000000,
+           [], [], {'A': 0, 'b': ''}, MAP {}, []),
+          (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+           NULL, NULL, NULL, NULL, NULL);
+        COPY staged TO '${instance.dir}/types.parquet' (FORMAT parquet);
+        CREATE VIEW t AS SELECT * FROM read_parquet('${instance.dir}/types.parquet');
+        COPY (
+          SELECT * FROM (VALUES
+            (1, '123e4567-e89b-12d3-a456-426614174000'::UUID), (2, '00000000-0000-0000-0000-000000000000'),
+            (3, 'ffffffff-ffff-ffff-ffff-ffffffffffff'), (4, NULL)
+          ) AS v("Id", t_uuid)
+        ) TO '${instance.dir}/ids.parquet' (FORMAT parquet);
+        CREATE VIEW ids AS SELECT * FROM read_parquet('${instance.dir}/ids.parquet');
+  # 20,000 rows in ten row groups, in "Id" order, so each group's statistics
+  # bound a range. `ub` and `ui` cross from the signed range into the unsigned
+  # one at row 10000, `d38` and `d5` cross zero, `tz` crosses the epoch, every
+  # `s` shares its first 140 bytes, and `f` holds NULLs, a negative zero and,
+  # in two row groups, NaN.
+  - source-exec:
+      src: |
+        CREATE TABLE staged_big AS
+        SELECT g::INTEGER AS "Id",
+          (9223372036854765807::UBIGINT + g::UBIGINT) AS ub,
+          (2147473647 + g)::UINTEGER AS ui,
+          CAST(printf('%d.%010d', (g - 10000) * 100000000000000, g) AS DECIMAL(38, 10)) AS d38,
+          CAST((g % 2000 - 1000) / 10.0 AS DECIMAL(5, 1)) AS d5,
+          TIMESTAMPTZ '1969-01-01 00:00:00+00' + g * INTERVAL 1 HOUR AS tz,
+          repeat('prefix-', 20) || lpad(g::VARCHAR, 6, '0') AS s,
+          CASE WHEN g % 777 = 0 THEN NULL WHEN g IN (13000, 17000) THEN 'NaN'::DOUBLE
+               WHEN g = 5 THEN -0.0 ELSE (g - 10000) * 1.5 END AS f
+        FROM range(1, 20001) r(g);
+        COPY (SELECT * FROM staged_big ORDER BY "Id") TO '${instance.dir}/big.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2000);
+        CREATE VIEW big AS SELECT * FROM read_parquet('${instance.dir}/big.parquet');
+  # The fixture is what the filters below assume: ten row groups, and NaN in two.
+  - source-query:
+      src: SELECT count(DISTINCT row_group_id) FROM parquet_metadata('${instance.dir}/big.parquet')
+    expect: { rows: [[10]] }
+  - source-query:
+      src: SELECT count(*), count(f), count(*) FILTER (WHERE isnan(f)) FROM big
+    expect: { rows: [[20000, 19975, 2]] }
+  - start: {}
+
+  # The Arrow type each Parquet logical type names: the integer's width and
+  # sign, the time unit, UTC adjustment, and the decimal's precision and scale
+  # (https://parquet.apache.org/docs/file-format/types/logicaltypes/). DuckDB
+  # writes TIMESTAMP_S as microseconds, and a UUID is 16 bytes.
+  - query: >-
+      SELECT column_name, data_type FROM information_schema.columns
+      WHERE table_name IN ('t', 'ids') AND column_name NOT IN ('t_string', 't_binary')
+      AND column_name NOT LIKE 't_list%' AND column_name NOT IN ('t_struct', 't_map')
+      ORDER BY table_name DESC, ordinal_position
+    expect:
+      rows:
+        - [Id, Int32]
+        - [t_boolean, Boolean]
+        - [t_int8, Int8]
+        - [t_int16, Int16]
+        - [t_int32, Int32]
+        - [t_int64, Int64]
+        - [t_uint8, UInt8]
+        - [t_uint16, UInt16]
+        - [t_uint32, UInt32]
+        - [t_uint64, UInt64]
+        - [t_float32, Float32]
+        - [t_float64, Float64]
+        - [t_date, Date32]
+        - [t_time, Time64(µs)]
+        - [t_ts_s, Timestamp(µs)]
+        - [t_ts_ms, Timestamp(ms)]
+        - [t_ts, Timestamp(µs)]
+        - [t_ts_ns, Timestamp(ns)]
+        - [t_tstz, 'Timestamp(µs, "UTC")']
+        - ['t_dec_5_1', 'Decimal128(5, 1)']
+        - ['t_dec_18_2', 'Decimal128(18, 2)']
+        - ['t_dec_38_10', 'Decimal128(38, 10)']
+        - [Id, Int32]
+        - [t_uuid, FixedSizeBinary(16)]
+
+  - query: SELECT "Id", t_boolean, t_int8, t_int16, t_int32, t_int64 FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", t_uint8, t_uint16, t_uint32, t_uint64 FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  # NaN and the infinities do not survive HTTP JSON
+  # (known-failing/api-and-errors/http-float-specials.yaml).
+  - query: SELECT "Id", t_float32, t_float64 FROM t ORDER BY "Id"
+    protocols: [flight, flightsql]
+    comparison: exact
+    expect: { oracle: src }
+  - query: SELECT "Id", t_float32, t_float64 FROM t WHERE "Id" <> 3 ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    comparison: exact
+    expect: { oracle: src }
+  - query: SELECT "Id", t_date, t_time FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", t_ts_s, t_ts_ms, t_ts, t_ts_ns, t_tstz FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", t_string, encode(t_binary, 'hex') AS b FROM t ORDER BY "Id"
+    oracle-sql: SELECT "Id", t_string, lower(hex(t_binary)) AS b FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", t_dec_5_1, t_dec_18_2, t_dec_38_10 FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    comparison: exact
+    expect: { oracle: src }
+  - query: SELECT "Id", encode(t_uuid, 'hex') AS u FROM ids ORDER BY "Id"
+    oracle-sql: SELECT "Id", replace(t_uuid::VARCHAR, '-', '') AS u FROM ids ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id" FROM ids WHERE t_uuid = X'123e4567e89b12d3a456426614174000'
+    oracle-sql: SELECT "Id" FROM ids WHERE t_uuid = '123e4567-e89b-12d3-a456-426614174000'
+    expect: { oracle: src }
+  - query: SELECT "Id", array_length(t_list_int) AS n, t_list_int[1] AS a, t_list_int[2] AS b, t_list_int[4] AS c FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", unnest(t_list_int) AS e FROM t
+    expect: { oracle: src }
+  - query: SELECT "Id", array_length(t_list_string) AS n, t_list_string[1] AS a, t_list_string[2] AS b FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", unnest(t_list_string) AS e FROM t
+    expect: { oracle: src }
+  - query: SELECT "Id", t_struct IS NULL AS z, t_struct['A'] AS a, t_struct['b'] AS b FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", cardinality(t_map) AS n, t_map['k'] AS k, t_map['j'] AS j, t_map['absent'] AS x FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", unnest(map_keys(t_map)) AS k, unnest(map_values(t_map)) AS v FROM t
+    expect: { oracle: src }
+  - query: SELECT "Id", array_length(t_list_list) AS n, array_length(t_list_list[1]) AS n1, t_list_list[2] IS NULL AS z2, t_list_list[2][2] AS e FROM t ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Id", unnest(unnest(t_list_list)) AS e FROM t
+    oracle-sql: SELECT "Id", unnest(t_list_list, recursive := true) AS e FROM t
+    expect: { oracle: src }
+  - query: SELECT "Id", ub FROM big WHERE ub > 9223372036854775807
+    expect: { oracle: src }
+  - query: SELECT "Id", ub, ui FROM big WHERE ub = 9223372036854775808 OR ui = 2147483647
+    expect: { oracle: src }
+  - query: SELECT "Id", ui FROM big WHERE ui >= 2147483648 AND ui < 2147483658
+    expect: { oracle: src }
+  - query: SELECT "Id", d38, d5 FROM big WHERE d38 < 0 AND d38 > -300000000000000
+    comparison: exact
+    expect: { oracle: src }
+  - query: SELECT "Id", d5 FROM big WHERE d5 = -0.1
+    comparison: exact
+    expect: { oracle: src }
+  - query: SELECT "Id", tz FROM big WHERE tz < CAST('1970-01-01T00:00:00Z' AS TIMESTAMP WITH TIME ZONE) AND "Id" > 8750
+    expect: { oracle: src }
+  - query: SELECT "Id", s FROM big WHERE s > repeat('prefix-', 20) || '009998' AND s <= repeat('prefix-', 20) || '010002'
+    expect: { oracle: src }
+  - query: SELECT "Id", f FROM big WHERE f > 14990
+    expect: { oracle: src }
+  - query: SELECT "Id" FROM big WHERE isnan(f)
+    expect: { oracle: src }
+  - query: SELECT "Id" FROM big WHERE f IS NULL
+    expect: { oracle: src }
+  - query: SELECT "Id", f FROM big WHERE f = 0
+    expect: { oracle: src }
+  - query: >-
+      SELECT count(*) AS n, min(ub) AS min_ub, max(ub) AS max_ub, min(ui) AS min_ui, max(ui) AS max_ui,
+      CAST(sum(d38) AS VARCHAR) AS s38, CAST(sum(d5) AS VARCHAR) AS s5, min(tz) AS min_tz, max(tz) AS max_tz,
+      min(s) AS min_s, max(s) AS max_s FROM big
+    expect: { oracle: src }
+  # Read in place, the filter is inside the Parquet scan and prunes by the
+  # unsigned statistics: the six row groups whose largest `ub` is past the
+  # signed range are read, as the file's own metadata counts them. Accelerated,
+  # the rows come from Cayenne.
+  - source-query:
+      src: >-
+        SELECT count(*) FROM parquet_metadata('${instance.dir}/big.parquet')
+        WHERE path_in_schema = 'ub' AND stats_max_value::UBIGINT > 9223372036854775807
+    expect: { rows: [[6]] }
+  - explain: SELECT "Id", ub FROM big WHERE ub > 9223372036854775807
+    analyze: true
+    only: federated
+    contains:
+      - 'file_type=parquet, predicate=ub@1 > 9223372036854775807, pruning_predicate='
+      - 'row_groups_pruned_statistics=10 total → 6 matched'
+  - explain: SELECT "Id", ub FROM big WHERE ub > 9223372036854775807
+    except: federated
+    contains: [CayenneAccelerationExec]
+    omits: ['file_type=parquet']
+  - explain: SELECT "Id", t_int8 FROM t
+    except: federated
+    contains: [CayenneAccelerationExec]
+    omits: ['file_type=parquet']
