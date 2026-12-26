@@ -80,6 +80,9 @@ pub struct RefreshTaskRunnerBuilder {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves.
+    source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
 }
 
 impl RefreshTaskRunnerBuilder {
@@ -120,7 +123,19 @@ impl RefreshTaskRunnerBuilder {
             in_flight_revalidations: None,
             append_cursor_store: None,
             data_update_publisher: None,
+            source_schema_evolution: None,
         }
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<super::refresh_task::SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
+        self
     }
 
     /// Forward each committed append refresh to the dataset's `DoExchange`
@@ -265,7 +280,8 @@ impl RefreshTaskRunnerBuilder {
         .with_cache_write_sender(self.cache_write_sender)
         .with_last_updated_at(Arc::clone(&self.last_updated_at))
         .with_metrics(self.metrics)
-        .with_data_update_publisher(self.data_update_publisher);
+        .with_data_update_publisher(self.data_update_publisher)
+        .with_source_schema_evolution(self.source_schema_evolution);
 
         if let Some(semaphore) = self.semaphore {
             refresh_task_builder = refresh_task_builder.with_semaphore(semaphore);

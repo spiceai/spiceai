@@ -1,0 +1,46 @@
+name: schema-widen-json-cluster
+duration: 7s
+description: >
+  On a cluster, sync_all_columns keeps the schema the scheduler registered:
+  a JSON field that held only nulls stays Null after the file holds strings,
+  the refresh fails, and the dataset keeps serving the rows it loaded. The
+  literal fixture file is the reference for every expected row.
+
+sources:
+  src: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: schema-widen-json-cluster
+  datasets:
+    - from: 'file:${sources.src.path}/list.ndjson'
+      name: t
+      params: { file_format: ndjson }
+      on_schema_change: sync_all_columns
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_retry_max_attempts: 1 }
+
+defaults:
+  cluster: { executors: 1 }
+
+steps:
+  - source-exec:
+      src: |
+        list.ndjson: |
+          {"id":1,"domain":null}
+          {"id":2,"domain":null}
+  - start: {}
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, 'Null'], [2, null, 'Null']] }
+    # A cluster's executor loads the rows after the scheduler is ready.
+    eventually: 30s
+
+  - source-exec:
+      src: |
+        list.ndjson: |
+          {"id":1,"domain":null}
+          {"id":2,"domain":null}
+          {"id":3,"domain":"d3.com"}
+  - refresh: { dataset: t, expect-error: true }
+  - query: SELECT id, CAST(domain AS VARCHAR) AS domain, arrow_typeof(domain) AS domain_type FROM t ORDER BY id
+    expect: { rows: [[1, null, 'Null'], [2, null, 'Null']] }

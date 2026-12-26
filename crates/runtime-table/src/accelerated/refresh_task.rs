@@ -121,6 +121,9 @@ mod deletion;
 mod latest_by_time;
 mod published_append;
 mod slow_refresh;
+mod source_schema;
+
+pub use source_schema::SourceSchemaEvolution;
 
 /// The largest UTC offset a time may carry (+14:00), in nanoseconds.
 const MAX_UTC_OFFSET_NANOS: u128 = 14 * 3_600 * 1_000_000_000;
@@ -295,6 +298,9 @@ pub struct RefreshTaskBuilder {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
 }
 
 impl RefreshTaskBuilder {
@@ -337,7 +343,19 @@ impl RefreshTaskBuilder {
             )),
             append_cursor_store: None,
             data_update_publisher: None,
+            source_schema_evolution: None,
         }
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
+        self
     }
 
     /// Forward each committed append refresh to the dataset's `DoExchange`
@@ -579,6 +597,7 @@ impl RefreshTaskBuilder {
             in_flight_revalidations: self.in_flight_revalidations,
             append_cursor_store: self.append_cursor_store,
             data_update_publisher: self.data_update_publisher,
+            source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
         }
@@ -679,6 +698,9 @@ pub struct RefreshTask {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<DataUpdatePublisher>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
@@ -1035,24 +1057,30 @@ impl RefreshTask {
             }
             // A full refresh of a dataset whose append refresh follows its source's
             // commits reads the source pinned to its current commit and saves it, so the
-            // next append refresh reads only what lands after it.
-            RefreshMode::Full => match self.pin_full_refresh(refresh).await {
-                Ok(pinned) => {
-                    let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
-                    append_cursor_to_save = pinned.map(|read| read.cursor);
-                    match self
-                        .get_full_or_incremental_append_update_from(refresh, None, source)
-                        .await
-                    {
-                        Ok(update) if refresh.versions_by_time.is_some() => {
-                            self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
-                                .await
+            // next append refresh reads only what lands after it. Before reading, a full
+            // refresh takes a source schema change the dataset's `on_schema_change`
+            // evolves, as a restart would.
+            RefreshMode::Full => {
+                self.take_source_schema_change_unless_overridden(refresh)
+                    .await;
+                match self.pin_full_refresh(refresh).await {
+                    Ok(pinned) => {
+                        let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
+                        append_cursor_to_save = pinned.map(|read| read.cursor);
+                        match self
+                            .get_full_or_incremental_append_update_from(refresh, None, source)
+                            .await
+                        {
+                            Ok(update) if refresh.versions_by_time.is_some() => {
+                                self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
+                                    .await
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             RefreshMode::Append => match self.get_incremental_append_update(refresh).await {
                 // The source holds nothing the acceleration lacks, decided from its
                 // metadata alone: no data was scanned.
@@ -1110,7 +1138,7 @@ impl RefreshTask {
                 );
                 with_find_max_timestamp_in_stream(
                     streaming_data_update,
-                    self.federated.schema(),
+                    self.source_schema(),
                     refresh.time_column.clone(),
                     refresh.time_format,
                     source_name,
@@ -1630,7 +1658,7 @@ impl RefreshTask {
         let update_type = Self::update_type_for(refresh.mode);
         let source = match source {
             Some(source) => source,
-            None => self.federated.table_provider().await,
+            None => self.source_provider().await,
         };
         self.get_data_update(filters, &refresh, update_type, source)
             .await
@@ -1655,7 +1683,7 @@ impl RefreshTask {
         // A source that records which rows each commit added has its append refresh
         // follow its commits instead of a time window.
         if let Some(store) = self.commit_cursor_store(refresh) {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             if let Some(source) = incremental_append_source(federated_provider.as_ref()) {
                 if refresh.override_sql_raw.is_none() {
                     return self.incremental_append(refresh, source, store).await;
@@ -1853,7 +1881,7 @@ impl RefreshTask {
         let Some(store) = self.commit_cursor_store(refresh) else {
             return Ok(None);
         };
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let Some(source) = incremental_append_source(federated_provider.as_ref()) else {
             return Ok(None);
         };
@@ -2068,7 +2096,7 @@ impl RefreshTask {
         if stored_from != StoredRowsFrom::None
             && let Some(filter_converter) = self.get_accelerator_filter_converter(refresh)
         {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             let ctx = Self::create_refresh_df_context(
                 federated_provider,
                 &self.dataset_name,
@@ -2784,7 +2812,7 @@ impl RefreshTask {
     }
 
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
-        let schema = self.federated.schema();
+        let schema = self.source_schema();
         self.build_high_water_converter(&schema, refresh)
     }
 
@@ -2825,7 +2853,7 @@ impl RefreshTask {
     /// Either side being day-granular is enough. Widening the dedupe side only ever adds
     /// rows to the comparison set, so it cannot cause duplication; leaving it narrow can.
     fn day_granular_high_water_columns(&self, refresh: &Refresh) -> (bool, bool) {
-        let schemas = [self.federated.schema(), self.accelerator.schema()];
+        let schemas = [self.source_schema(), self.accelerator.schema()];
         let any_day_granular = |column: Option<&str>| {
             let Some(column) = column else { return false };
             schemas.iter().any(|schema| {
@@ -2985,7 +3013,7 @@ impl RefreshTask {
 
         // Computed columns, such as embeddings, are not compared: a model can return
         // different vectors for the same text, so a re-read row would not match its stored copy.
-        let computed_columns = computed_columns(&self.federated.table_provider().await.schema());
+        let computed_columns = computed_columns(&self.source_provider().await.schema());
         let mut existing_records = self
             .stored_rows_to_compare(refresh, &filter_converter, stored_from, &computed_columns)
             .await?;
@@ -3091,7 +3119,7 @@ impl RefreshTask {
         stored_from: StoredRowsFrom,
         skipped: &[String],
     ) -> Result<Vec<RecordBatch>, RetryError<super::Error>> {
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let skipped: Vec<Column> = skipped.iter().map(Column::new_unqualified).collect();
 
         // The high-water filter below must widen in step with the source-side filter in
@@ -3195,7 +3223,7 @@ impl RefreshTask {
         &self,
         refresh: &Refresh,
     ) -> super::Result<Option<u128>> {
-        let federated = self.federated.table_provider().await;
+        let federated = self.source_provider().await;
         let ctx = Self::create_refresh_df_context(
             federated,
             &self.dataset_name,

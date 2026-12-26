@@ -23,11 +23,13 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::WideningPlan;
 use async_trait::async_trait;
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use runtime_acceleration::AccelerationSource;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -116,6 +118,20 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     fn pk_column_names(&self) -> Vec<String>;
 
     fn table_schema(&self) -> SchemaRef;
+
+    /// Widens the table's schema in place to `plan`'s evolved schema while the table
+    /// keeps serving: the rows already stored read with the widened types, and later
+    /// writes carry them. Each new type is stored as the engine stores it when it
+    /// creates the table for `source`. The caller holds the dataset's write lock.
+    ///
+    /// # Errors
+    /// Returns an error if the plan is not a widening of the table's current schema, the
+    /// engine refuses a new type, or the table cannot change its schema in place.
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError>;
 
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
 

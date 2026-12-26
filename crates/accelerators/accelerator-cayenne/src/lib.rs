@@ -2553,7 +2553,9 @@ impl CayenneAccelerator {
             })
     }
 
-    fn get_unsupported_type_action(source: &dyn AccelerationSource) -> UnsupportedTypeAction {
+    pub(crate) fn get_unsupported_type_action(
+        source: &dyn AccelerationSource,
+    ) -> UnsupportedTypeAction {
         // Check if unsupported_type_action is specified in acceleration params
         if let Some(acceleration) = source.acceleration()
             && let Some(action_str) = acceleration

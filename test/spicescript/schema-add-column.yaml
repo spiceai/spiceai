@@ -5,9 +5,9 @@ description: >
   A column added at the source is handled by each on_schema_change mode as
   documented: block keeps serving the registered columns and keeps up with
   their data, while append_new_columns and sync_all_columns serve the new
-  column with its values; the dataset stays ready throughout and across a
-  restart. Under full refresh the new column is checked after a restart; what
-  full refresh does before one, and block's refresh after one, are in
+  column with its values, under full refresh from the next refresh; the
+  dataset stays ready throughout and across a restart. What block's full
+  refresh does after a restart is in
   known-failing/schema-evolution/schema-add-column-full-refresh.yaml.
 
 sources:
@@ -54,12 +54,9 @@ steps:
     oracle-sql: SELECT id, v, s FROM t
     eventually: 30s
     only: [block, object-native]
-  # Under full refresh the new column is adopted only after a restart
-  # (known-failing/schema-evolution/schema-add-column-full-refresh.yaml).
   - query: SELECT * FROM t
     eventually: 30s
     only: [append-new-columns, sync-all-columns]
-    when: { refresh_mode: changes }
   - assert-status: { dataset: t, status: Ready, ready: true }
 
   - restart: {}

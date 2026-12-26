@@ -21,18 +21,21 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
 use cayenne::CayenneTransaction;
-use cayenne::{CayenneStagedAppend, CayenneTableProvider};
+use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, StagedAppend, TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+
+use crate::CayenneAccelerator;
 
 #[derive(Debug)]
 pub struct CayenneStore(pub Arc<CayenneTableProvider>);
@@ -121,6 +124,34 @@ impl AcceleratedStore for CayenneStore {
 
     fn table_schema(&self) -> SchemaRef {
         self.0.table_schema()
+    }
+
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError> {
+        // The table stores what the engine makes of each source type: a type it cannot
+        // store is mapped, dropped or refused as the dataset says, as when the table was
+        // created and as registration evolves it.
+        let evolved = transform_schema_for_vortex(
+            plan.evolved_schema.as_ref(),
+            CayenneAccelerator::get_unsupported_type_action(source),
+        )?;
+        // The guard on key and partition columns is applied again by the live evolution.
+        let context = EvolutionContext {
+            constraint_columns: &[],
+        };
+        match classify(&self.0.table_schema(), &evolved, &context) {
+            SchemaEvolution::Identical => Ok(()),
+            SchemaEvolution::Widening(plan) => {
+                self.0.evolve_schema_live(&plan).await?;
+                Ok(())
+            }
+            SchemaEvolution::Incompatible { reason } => Err(Box::new(DataFusionError::Plan(
+                format!("the stored types cannot be widened in place: {reason}"),
+            ))),
+        }
     }
 
     fn runtime_env(&self) -> Arc<RuntimeEnv> {
