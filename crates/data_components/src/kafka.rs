@@ -616,7 +616,7 @@ pub struct KafkaConsumer {
     /// Set by [`KafkaConsumer::subscribe_on_read`] until the change stream
     /// subscribes.
     subscribe_pending: std::sync::atomic::AtomicBool,
-    /// The change streams reading this consumer (see [`OpenChangeStream`]).
+    /// How many change streams read this consumer (see [`OpenChangeStream`]).
     open_change_streams: std::sync::atomic::AtomicUsize,
 }
 
@@ -626,9 +626,24 @@ pub struct KafkaConsumer {
 struct OpenChangeStream(&'static KafkaConsumer);
 
 impl OpenChangeStream {
-    fn new(consumer: &'static KafkaConsumer) -> Self {
-        consumer.open_change_streams.fetch_add(1, Ordering::AcqRel);
-        Self(consumer)
+    /// In place of the number of open streams, once the consumer closes: a stream opened
+    /// later would wait forever for messages, so it is refused.
+    const CLOSED: usize = usize::MAX;
+
+    fn new(consumer: &'static KafkaConsumer) -> Result<Self> {
+        consumer
+            .open_change_streams
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+                (open != Self::CLOSED).then(|| open + 1)
+            })
+            .map(|_| Self(consumer))
+            .map_err(|_| Error::UnableToSubscribeToTopic {
+                topic: consumer.topic.get().cloned().unwrap_or_default(),
+                source: KafkaError::Subscription(format!(
+                    "this instance has left consumer group '{}' because it is shutting down",
+                    consumer.group_id
+                )),
+            })
     }
 }
 
@@ -926,15 +941,25 @@ impl KafkaConsumer {
     ///
     /// The steps of [`BaseConsumer`]'s `Drop`, for a consumer that is still borrowed.
     async fn close(&self) {
-        // Another change stream was opened since the one whose end registered this.
-        if self.open_change_streams.load(Ordering::Acquire) > 0 {
-            return;
-        }
-
         use rdkafka::bindings::{
             rd_kafka_consumer_close_queue, rd_kafka_consumer_closed, rd_kafka_error_code,
             rd_kafka_error_destroy, rd_kafka_queue_destroy, rd_kafka_queue_get_consumer,
         };
+
+        // Another change stream was opened since the one whose end registered this, or
+        // the consumer is closed already.
+        if self
+            .open_change_streams
+            .compare_exchange(
+                0,
+                OpenChangeStream::CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
 
         let refused = {
             let client = self.consumer.client().native_ptr();
@@ -2337,12 +2362,17 @@ where
         async move {
             // Only the instance that reads the change stream joins the consumer
             // group (see `KafkaConsumer::subscribe_on_read`).
-            if let Err(e) = consumer.subscribe_if_pending() {
-                return futures::StreamExt::boxed(futures::stream::iter([Err(
-                    cdc::StreamError::Kafka(e),
-                )]));
-            }
-            let open = OpenChangeStream::new(consumer);
+            let opened = consumer
+                .subscribe_if_pending()
+                .and_then(|()| OpenChangeStream::new(consumer));
+            let open = match opened {
+                Ok(open) => open,
+                Err(e) => {
+                    return futures::StreamExt::boxed(futures::stream::iter([Err(
+                        cdc::StreamError::Kafka(e),
+                    )]));
+                }
+            };
             let mut catch_up = consumer.catch_up().await;
             let ready = catch_up.ready_signal(&schema);
             futures::StreamExt::boxed(futures::stream::iter(ready).chain(changes(catch_up)).map(
@@ -3129,6 +3159,17 @@ mod tests {
         .expect("reader task")
         .expect("committed offsets");
         assert_eq!(offsets(&committed), vec![(0, Offset::Offset(1))]);
+
+        let refused = ended.stream_changes().next().await;
+        assert!(
+            matches!(
+                &refused,
+                Some(Err(cdc::StreamError::Kafka(
+                    Error::UnableToSubscribeToTopic { .. }
+                )))
+            ),
+            "a stream of a closed consumer would never yield, so it is refused"
+        );
 
         assert!(!has_left_its_group(running.consumer));
         produce_ids(&cluster, 2..=2);
