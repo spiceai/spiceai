@@ -22,6 +22,7 @@ limitations under the License.
 //! scan/update plumbing. The provider drives these from its insert/delete path.
 
 use super::delete::CayenneDeletionSink;
+use super::inlined_cache::InlineStoredDelta;
 use super::pk_index::{
     CachedPkIndex, CheckedOutShardedPkIndex, PendingPkExistence, PkCheckoutGuard, PkDigestSet,
     PkExistenceRef,
@@ -425,6 +426,23 @@ impl InlinedDataRewrite {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.updated_data.is_empty() && self.deleted_inlined_ids.is_empty()
+    }
+
+    /// How the rewrite moves the stored entries: the entries it deletes, and
+    /// the payload bytes of the entries it stores less those of every entry
+    /// it replaces. The bytes can grow: a replaced entry may be stored
+    /// compressed ([`crate::inline_payload`]), and the rows kept of it are
+    /// stored as a raw stream.
+    #[must_use]
+    pub(crate) fn stored_delta(&self) -> InlineStoredDelta {
+        let stored = |entries: &mut dyn Iterator<Item = usize>| {
+            entries.fold(0_i64, |sum, bytes| {
+                sum.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX))
+            })
+        };
+        let replaced = stored(&mut self.replaced.iter().map(|entry| entry.data_ipc.len()));
+        let kept = stored(&mut self.updated_data.iter().map(|entry| entry.data_ipc.len()));
+        InlineStoredDelta::rewritten(self.deleted_inlined_ids.len(), replaced, kept)
     }
 }
 

@@ -1677,15 +1677,17 @@ impl CayenneTableProvider {
     /// inline tier's limits on an append. `None` for a table none of whose
     /// batches carries its rows: one that stages no batch, keeps no rows
     /// inline, writes every append as data files
-    /// ([`Self::append_inline_policy`]), or whose write buffer is behind its
-    /// flushes ([`Self::inline_backlog_stops_staged_rows`]). A stager that
-    /// keeps several batches in flight reads it to tell the batches that are
-    /// staged as files whatever happens.
+    /// ([`Self::append_inline_policy`]), or that writes the dataset while its
+    /// write buffer is behind its flushes ([`Self::rows_buffer_is_behind`]).
+    /// A stager that keeps several batches in flight reads it to tell the
+    /// batches that are staged as files whatever happens, and the instance
+    /// that writes the dataset answers each batch with whether it is `None`
+    /// there, which is what a stager on another instance goes by.
     #[must_use]
     pub fn staged_rows_bound(&self) -> Option<StagedRowsBound> {
         if !self.stages_files()
             || !self.append_inline_policy().can_inline()
-            || self.inline_backlog_stops_staged_rows()
+            || self.rows_buffer_is_behind()
         {
             return None;
         }
@@ -1694,6 +1696,17 @@ impl CayenneTableProvider {
                 max_rows,
                 max_bytes,
             })
+    }
+
+    /// Whether this table writes its dataset and its write buffer is behind
+    /// its flushes ([`Self::inline_backlog_stops_staged_rows`]), so it stages
+    /// no batch carrying its rows. A table that does not write the dataset
+    /// does not judge: its count of the buffer is as old as its last read of
+    /// the catalog, so its stager goes by what the writer answers, and the
+    /// writer refuses a batch that the buffer cannot take
+    /// ([`Self::inline_backlog_refuses_staged_rows`]).
+    fn rows_buffer_is_behind(&self) -> bool {
+        self.writes_dataset() && self.inline_backlog_stops_staged_rows()
     }
 
     /// Stage `data` as batch `id` carrying its rows, when it can
@@ -1715,7 +1728,7 @@ impl CayenneTableProvider {
         // Rows carried into the buffer are encoded by its one flush, after
         // their exports were answered; as data files they are encoded here,
         // before the answer, which is the wait that lets the flush catch up.
-        if self.inline_backlog_stops_staged_rows() {
+        if self.rows_buffer_is_behind() {
             return Ok(Err(NotStagedAsRows {
                 data,
                 reason: ROWS_BUFFER_BEHIND,
@@ -3109,6 +3122,7 @@ impl CayenneTableProvider {
                                     envelope.sequence_number = sequence;
                                     envelope
                                 });
+                                let stored_bytes = entry.data_ipc.len();
                                 let added = self
                                     .commit_rows_at_slice_position(entry, sequence, &position)
                                     .await;
@@ -3119,6 +3133,7 @@ impl CayenneTableProvider {
                                     rows.recorded = Some(self.recorded_inline_append(
                                         usize::try_from(batch.rows).unwrap_or(usize::MAX),
                                         sequence,
+                                        stored_bytes,
                                         std::mem::take(&mut rows.batches),
                                         envelope,
                                     ));
