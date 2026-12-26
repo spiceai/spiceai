@@ -99,6 +99,15 @@ async fn create_in(
     name: &'static str,
     keys: Keys,
 ) -> (Arc<CayenneTableProvider>, Arc<dyn ObjectStore>, String) {
+    create_on(name, keys, Arc::new(InMemory::new())).await
+}
+
+/// [`create_in`], on `bucket`.
+async fn create_on(
+    name: &'static str,
+    keys: Keys,
+    bucket: Arc<dyn ObjectStore>,
+) -> (Arc<CayenneTableProvider>, Arc<dyn ObjectStore>, String) {
     require_process_per_test("it installs the process-wide segment cache");
     // The cache `spiced` installs at startup, which Cayenne's scans share.
     vortex_datafusion::install_process_segment_cache(64 * 1024 * 1024);
@@ -106,7 +115,6 @@ async fn create_in(
         vortex_datafusion::process_segment_cache_capacity_bytes().is_some(),
         "precondition: the process-wide segment cache is installed"
     );
-    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog = ObjectNativeCatalog::open_or_create_at(
         Arc::clone(&bucket),
         ObjectStorePath::from(CATALOG_PREFIX),
@@ -1862,4 +1870,271 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// A store that refuses every delete of the paths in `refused`, counting each
+/// refusal, and passes everything else through.
+struct RefusedDeletes {
+    inner: Arc<dyn ObjectStore>,
+    refused: Arc<ParkingMutex<HashSet<ObjectStorePath>>>,
+    refusals: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for RefusedDeletes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusedDeletes")
+    }
+}
+
+impl std::fmt::Display for RefusedDeletes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusedDeletes")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for RefusedDeletes {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        use futures::StreamExt as _;
+        let inner = Arc::clone(&self.inner);
+        let refused = Arc::clone(&self.refused);
+        let refusals = Arc::clone(&self.refusals);
+        locations
+            .flat_map(move |location| match location {
+                Ok(path) if refused.lock().contains(&path) => {
+                    refusals.fetch_add(1, Ordering::AcqRel);
+                    futures::stream::iter([Err(object_store::Error::Generic {
+                        store: "RefusedDeletes",
+                        source: format!("the test refuses the delete of {path}").into(),
+                    })])
+                    .boxed()
+                }
+                other => inner.delete_stream(futures::stream::iter([other]).boxed()),
+            })
+            .boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+fn install_metrics() -> telemetry::metrics_reader::MetricsReader {
+    let reader = telemetry::metrics_reader::MetricsReader::new_cumulative();
+    opentelemetry::global::set_meter_provider(
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build(),
+    );
+    reader
+}
+
+/// The cumulative value of counter `name` for table `table` and `op`.
+fn counter(
+    reader: &telemetry::metrics_reader::MetricsReader,
+    name: &str,
+    table: &str,
+    op: &str,
+) -> u64 {
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::reader::MetricReader as _;
+    let mut resource_metrics = ResourceMetrics::default();
+    reader
+        .collect(&mut resource_metrics)
+        .expect("collect metrics");
+    let mut total = 0;
+    for metric in resource_metrics
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+    {
+        if metric.name() != name {
+            continue;
+        }
+        if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+            for point in sum.data_points() {
+                let label = |key: &str| {
+                    point
+                        .attributes()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
+                };
+                if label("table") == table && label("op") == op {
+                    total += point.value();
+                }
+            }
+        }
+    }
+    total
+}
+
+/// A retired data file whose delete fails in one pass is counted at its stored
+/// size when a later pass deletes it, though the pass that failed meanwhile
+/// forgot the replaced snapshot whose entry was the only record of its size.
+/// Every retired file is counted at its stored size: the expected bytes are
+/// the store's own sizes of the objects, read before the sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_file_deleted_after_the_snapshot_naming_it_is_forgotten_counts_its_size() {
+    const NAME: &str = "size_after_snapshot_forget";
+    let refused = Arc::new(ParkingMutex::new(HashSet::new()));
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(RefusedDeletes {
+        inner: Arc::new(InMemory::new()),
+        refused: Arc::clone(&refused),
+        refusals: Arc::clone(&refusals),
+    });
+    let reader = install_metrics();
+    let (provider, store, _) = create_on(NAME, Keys::Keyed, store).await;
+    let root = write_and_warm(&provider).await;
+    merge_and_observe(&provider, &root).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let (catalog, id) = (&provider.catalog, &table_id);
+    let retired = move || async move {
+        catalog
+            .retired_files(id)
+            .await
+            .expect("read the retirement record")
+            .expect("the catalog keeps a retirement record")
+    };
+    let named = || async {
+        provider
+            .catalog
+            .get_all_snapshot_files(&table_id)
+            .await
+            .expect("read the manifest entries")
+            .into_iter()
+            .map(|row| provider.data_file_key(&row.snapshot_id, &row.file_path))
+            .collect::<HashSet<String>>()
+    };
+    let keys = retired().await;
+    let mut stored: HashMap<String, u64> = HashMap::new();
+    for key in &keys {
+        let location = CayenneTableProvider::retired_file_location(&root, key);
+        let meta = store
+            .head(&location)
+            .await
+            .expect("precondition: every retired file is stored");
+        stored.insert(key.clone(), meta.size);
+    }
+    let before = named().await;
+    let b = keys
+        .iter()
+        .find(|key| before.contains(*key))
+        .expect("precondition: a replaced snapshot names a retired data file")
+        .clone();
+    refused
+        .lock()
+        .insert(CayenneTableProvider::retired_file_location(&root, &b));
+
+    let settled = provider.hold_compaction().await;
+    provider.sweep_retired_files_now().await;
+    provider.elapse_data_file_retention();
+    provider.sweep_retired_files_now().await;
+    assert!(
+        refusals.load(Ordering::Acquire) > 0,
+        "precondition: a pass tried to delete {b} and was refused"
+    );
+    assert!(
+        !named().await.contains(&b),
+        "precondition: the pass forgot the replaced snapshot, so no entry names {b}"
+    );
+    assert!(
+        retired().await.contains(&b),
+        "precondition: {b} is still retired"
+    );
+    let counted_before = counter(
+        &reader,
+        "cayenne_maintenance_reclaimed_bytes_total",
+        NAME,
+        "retired_dir_sweep",
+    );
+
+    refused.lock().clear();
+    provider.elapse_data_file_retention();
+    provider.sweep_retired_files_now().await;
+    drop(settled);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = retired().await;
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: every retired file is deleted and forgotten within 30s: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for key in &keys {
+        let location = CayenneTableProvider::retired_file_location(&root, key);
+        assert!(
+            matches!(
+                store.head(&location).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "precondition: retired file {key} is deleted"
+        );
+    }
+    let counted = counter(
+        &reader,
+        "cayenne_maintenance_reclaimed_bytes_total",
+        NAME,
+        "retired_dir_sweep",
+    );
+    assert_eq!(
+        counted - counted_before,
+        stored[&b],
+        "the later pass counts {b} at its stored size"
+    );
+    assert_eq!(
+        counted,
+        stored.values().sum::<u64>(),
+        "every retired file is counted at its stored size: {stored:?}"
+    );
 }
