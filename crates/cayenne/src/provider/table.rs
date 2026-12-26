@@ -3712,6 +3712,9 @@ struct TestListingSeams {
     shared_requests: AtomicU64,
     /// Fail the next listing build. Consumed on first use.
     fail_next: AtomicBool,
+    /// Runs once a scan has selected its files from the listing. Consumed on
+    /// first fire.
+    after_file_selection: ParkingMutex<Option<TestPostCaptureHook>>,
 }
 
 /// Test-only synchronous hook fired at the start of the checkpoint's fold-and-union
@@ -11455,12 +11458,15 @@ impl CayenneTableProvider {
     /// afterwards nothing of this table can still land, and a table that
     /// replaces it holds every change that committed. Returns whether it did:
     /// `false` for a table outside the object-native location, for one whose
-    /// writes were never suspended for a late lease renewal since it opened
-    /// (its failures are not the location's), and once its state stays
-    /// unreadable for a writer lease's duration: no table can replace this
-    /// one safely until then, so it stays fenced.
+    /// writes were neither suspended for a late lease renewal nor ended by a
+    /// takeover since it opened (its failures are not the location's), and
+    /// once its state stays unreadable for a writer lease's duration: no table
+    /// can replace this one safely until then, so it stays fenced.
     pub async fn settle_before_replacement(&self) -> bool {
-        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
+        if !self.data_in_object_native_location()
+            || !(self.table_writes.suspended_since_bound()
+                || self.table_writes.opened_before_takeover())
+        {
             return false;
         }
         let deadline =
@@ -62949,6 +62955,14 @@ impl CayenneTableProvider {
             truncated_file_set || has_pending_deletions,
         )?;
 
+        #[cfg(test)]
+        {
+            let hook = self.test_listing.after_file_selection.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+
         Ok(SnapshotFilesForScan {
             file_groups,
             statistics,
@@ -88277,27 +88291,31 @@ mod tests {
         );
     }
 
-    /// Concurrent PK lookup throughput on the production planner path
-    /// (`read_table` + `id = ?` + collect), covering both reuse modes.
+    /// Warm PK lookups on the production planner path (`read_table` + `id = ?` +
+    /// collect) reuse the scan view and the file listing, and none waits for
+    /// another, in both reuse modes.
     ///
-    /// Sequential p50 tests do not catch a lock that serializes the warm hit.
-    /// This drives 8 workers against many on-disk files after the listing cache
-    /// and `ScanView` are warm, and requires: every row is the seeded
-    /// `value = id * 10`, zero metastore queries, no per-file statistics
-    /// collected, and concurrent elapsed at least 2× faster than a one-worker
-    /// baseline on the same fixture.
+    /// First, eight workers look up rows of many on-disk files at once. Every
+    /// row is the seeded `value = id * 10`, and no lookup captures the table,
+    /// lists its files, queries the metastore or collects a file's statistics.
+    ///
+    /// Then the test takes the lock every capture needs and stops seven lookups
+    /// partway, each before the next one starts. Each still gets to its stop, and
+    /// the eighth worker's lookups still finish. They would not if a lookup took
+    /// that lock before it reuses the view, or held another one at a stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn pk_point_lookup_warm_concurrent_throughput_reuses_listing_and_scan_view() {
+    async fn pk_point_lookup_warm_concurrent_lookups_reuse_listing_and_scan_view() {
         const FILES: i64 = 32;
         const ROWS_PER_FILE: i64 = 256;
         const WORKERS: usize = 8;
         const LOOKUPS_PER_WORKER: usize = 64;
         let cases: [(&str, ScanViewReuse); 2] = [
             ("full_append", ScanViewReuse::UntilInvalidated),
-            ("changes", ScanViewReuse::WithinLag(Duration::from_secs(1))),
+            // A lag no run outlasts, so every lookup may reuse the view.
+            ("changes", ScanViewReuse::WithinLag(Duration::from_hours(1))),
         ];
         for (mode, reuse) in cases {
-            pk_lookup_concurrent_throughput_case(
+            pk_lookup_concurrent_reuse_case(
                 mode,
                 reuse,
                 FILES,
@@ -88309,7 +88327,72 @@ mod tests {
         }
     }
 
-    async fn pk_lookup_concurrent_throughput_case(
+    /// Where [`stopped_pk_lookup`] stops.
+    #[derive(Clone, Copy, Debug)]
+    enum LookupStop {
+        /// It selected its scan view and has not selected its files.
+        ViewSelected,
+        /// It selected its files and has not finished its plan.
+        FilesSelected,
+        /// It returned its first rows and has not ended its stream.
+        RowsReturned,
+    }
+
+    /// Start `SELECT value WHERE id = ?`, and return once it is at `stop`, where
+    /// it stays until `go_on` is closed.
+    async fn stopped_pk_lookup(
+        provider: &Arc<CayenneTableProvider>,
+        ctx: &Arc<SessionContext>,
+        id: i64,
+        stop: LookupStop,
+        go_on: &Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<Vec<i64>> {
+        let (stopped, at_stop) = tokio::sync::oneshot::channel();
+        let go_on = Arc::clone(go_on);
+        let hook: TestPostCaptureHook = Box::new(move || {
+            Box::pin(async move {
+                let _ = stopped.send(());
+                // Nobody adds a permit: this returns once the semaphore closes.
+                let _ = go_on.acquire().await;
+            })
+        });
+        let mut after_rows = None;
+        match stop {
+            LookupStop::ViewSelected => {
+                *provider.test_post_scan_view_selection_hook.lock() = Some(hook);
+            }
+            LookupStop::FilesSelected => {
+                *provider.test_listing.after_file_selection.lock() = Some(hook);
+            }
+            LookupStop::RowsReturned => after_rows = Some(hook),
+        }
+        let table = Arc::clone(provider) as Arc<dyn TableProvider>;
+        let ctx = Arc::clone(ctx);
+        let lookup = tokio::spawn(async move {
+            let mut rows = ctx
+                .read_table(table)
+                .expect("read_table")
+                .filter(col("id").eq(lit_i64(id)))
+                .expect("pk filter")
+                .select_columns(&["value"])
+                .expect("project")
+                .execute_stream()
+                .await
+                .expect("pk execute");
+            let mut batches = vec![rows.next().await.expect("a batch").expect("pk read")];
+            if let Some(hook) = after_rows {
+                hook().await;
+            }
+            while let Some(batch) = rows.next().await {
+                batches.push(batch.expect("pk read"));
+            }
+            collect_i64_column(&batches, 0)
+        });
+        at_stop.await.expect("the lookup reaches its stop");
+        lookup
+    }
+
+    async fn pk_lookup_concurrent_reuse_case(
         mode: &str,
         reuse: ScanViewReuse,
         files: i64,
@@ -88317,6 +88400,13 @@ mod tests {
         workers: usize,
         lookups_per_worker: usize,
     ) {
+        /// Longer than one lookup takes unless it waits for a stopped one.
+        const STUCK: Duration = Duration::from_secs(60);
+        const STOPS: [LookupStop; 3] = [
+            LookupStop::ViewSelected,
+            LookupStop::FilesSelected,
+            LookupStop::RowsReturned,
+        ];
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
@@ -88347,7 +88437,7 @@ mod tests {
             CayenneTableProviderBuilder::new(catalog_dyn, runtime_env)
                 .with_scan_view_reuse(reuse)
                 .create(CreateTableOptions {
-                    table_name: format!("pk_lookup_throughput_{mode}"),
+                    table_name: format!("pk_lookup_concurrent_{mode}"),
                     schema: Arc::clone(&schema),
                     primary_key: vec!["id".to_string()],
                     on_conflict: None,
@@ -88358,7 +88448,13 @@ mod tests {
                 .await
                 .expect("create table"),
         );
-        provider.init_scan_view_cache();
+        // Builds run off the scan's task as in production, without the evictor
+        // `init_scan_view_cache` starts: it drops a view that no lookup used for
+        // 5 s, which a slow machine can take between two of them.
+        provider
+            .weak_self
+            .set(Arc::downgrade(&provider))
+            .expect("nothing set the weak self-reference yet");
         for f in 0..files {
             let start = f * rows_per_file;
             let batch = RecordBatch::try_new(
@@ -88373,14 +88469,14 @@ mod tests {
             .expect("batch");
             insert_batch_with_context(&ctx, &provider, batch).await;
         }
-        // The inserts leave a post-write maintenance pass behind them, which
-        // persists table statistics and rebuilds the snapshot manifest through
-        // the metastore. Finish it before the warmup, so it neither runs inside
-        // the measured window nor holds the warmup's statistics writes back.
+        // The inserts leave a post-write maintenance pass behind them, and opening
+        // the table an orphan sweep, and both query the metastore. Finish them
+        // before the warmup, so they neither run while the lookups are counted nor
+        // hold the warmup's statistics writes back.
         provider
-            .flush_pending_maintenance()
+            .drain_in_flight_maintenance()
             .await
-            .expect("flush post-write maintenance");
+            .expect("finish the table's maintenance");
         let ctx = Arc::new(ctx);
         let total_rows = files * rows_per_file;
         // One PK from each quartile so workers prune different files.
@@ -88411,84 +88507,111 @@ mod tests {
         // background; let those writes land before anything is measured.
         provider.wait_for_scan_file_statistics_persistence().await;
 
-        // One-worker baseline on the same fixture: 8 mutex-serialized workers
-        // at ~307 µs/lookup would still beat a 10 ms serial budget. Require
-        // the concurrent run to beat fully-serialized one-worker time.
-        let baseline_t0 = Instant::now();
-        for n in 0..lookups_per_worker {
-            let id = target_ids[n % target_ids.len()];
-            assert_eq!(
-                query_pk_i64(
-                    Arc::clone(&provider) as Arc<dyn TableProvider>,
-                    &ctx,
-                    id,
-                    "value",
-                )
-                .await,
-                vec![id * 10],
-                "{mode}: one-worker baseline PK lookup id={id}"
-            );
-        }
-        let baseline = baseline_t0.elapsed();
+        let view_before = latest_scan_view(&provider);
+        let listings_before = snapshot_listing_builds(&provider);
         let queries_before = catalog.metastore_query_count();
         let statistics_before = provider.scan_file_statistics_counters();
+        // Runs when a scan captures the table, so it is still there if none did.
+        *provider.test_post_scan_input_capture_hook.lock() = Some(Box::new(|| Box::pin(async {})));
 
-        let errors = Arc::new(AtomicU64::new(0));
-        let t0 = Instant::now();
         let mut joins = Vec::with_capacity(workers);
         for worker in 0..workers {
             let provider = Arc::clone(&provider);
             let ctx = Arc::clone(&ctx);
-            let errors = Arc::clone(&errors);
             joins.push(tokio::spawn(async move {
+                let mut wrong = 0_u64;
                 for n in 0..lookups_per_worker {
                     let id = target_ids[(worker + n) % target_ids.len()];
-                    let values = query_pk_i64(
-                        Arc::clone(&provider) as Arc<dyn TableProvider>,
-                        &ctx,
-                        id,
-                        "value",
-                    )
-                    .await;
-                    if values != vec![id * 10] {
-                        errors.fetch_add(1, Ordering::Relaxed);
+                    if lookup_value(&provider, &ctx, id).await != vec![id * 10] {
+                        wrong += 1;
                     }
                 }
+                wrong
             }));
         }
+        let mut wrong = 0;
         for join in joins {
-            join.await.expect("throughput worker");
+            wrong += join.await.expect("lookup worker");
         }
-        let elapsed = t0.elapsed();
-        let completed = u64::try_from(workers.saturating_mul(lookups_per_worker))
-            .expect("lookup count fits u64");
-        let error_count = errors.load(Ordering::Relaxed);
-        let queries_after = catalog.metastore_query_count();
-        let statistics_after = provider.scan_file_statistics_counters();
-        let elapsed_ms = u64::try_from(elapsed.as_millis())
-            .expect("elapsed ms fits u64")
-            .max(1);
-        let qps = completed.saturating_mul(1000) / elapsed_ms;
-        // Fully serialized: `workers` copies of the one-worker baseline.
-        // Wait-free hits must beat that by at least 2×.
-        let serialized =
-            baseline.saturating_mul(u32::try_from(workers).expect("worker count fits u32"));
         assert_eq!(
-            error_count, 0,
-            "{mode}: {error_count} PK lookups returned the wrong row"
-        );
-        assert_eq!(
-            queries_before, queries_after,
-            "{mode}: warm concurrent PK lookups queried the metastore ({queries_before} -> {queries_after})"
-        );
-        assert_eq!(
-            statistics_before, statistics_after,
-            "{mode}: warm concurrent PK lookups collected per-file statistics"
+            wrong, 0,
+            "{mode}: {wrong} PK lookups returned the wrong row"
         );
         assert!(
-            elapsed.saturating_mul(2) < serialized,
-            "{mode}: {workers} workers took {elapsed:?} for {lookups_per_worker} lookups each; one worker took {baseline:?} for {lookups_per_worker}, so fully serialized is {serialized:?}. Want concurrent at least 2× faster (elapsed*2 < serialized); qps={qps}"
+            provider
+                .test_post_scan_input_capture_hook
+                .lock()
+                .take()
+                .is_some(),
+            "{mode}: a warm concurrent PK lookup captured the table instead of reusing its view"
         );
+        assert!(
+            Arc::ptr_eq(&view_before, &latest_scan_view(&provider)),
+            "{mode}: warm concurrent PK lookups replaced the scan view"
+        );
+        assert_eq!(
+            listings_before,
+            snapshot_listing_builds(&provider),
+            "{mode}: warm concurrent PK lookups built the file listing again"
+        );
+        assert_eq!(
+            queries_before,
+            catalog.metastore_query_count(),
+            "{mode}: warm concurrent PK lookups queried the metastore"
+        );
+        assert_eq!(
+            statistics_before,
+            provider.scan_file_statistics_counters(),
+            "{mode}: warm concurrent PK lookups collected per-file statistics"
+        );
+
+        let capture_lock = provider.scan_view_cache.build_lock.lock().await;
+        let go_on = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut stopped = Vec::with_capacity(workers - 1);
+        for (id, stop) in target_ids
+            .into_iter()
+            .cycle()
+            .zip(STOPS.into_iter().cycle())
+            .take(workers - 1)
+        {
+            let lookup = tokio::time::timeout(
+                STUCK,
+                stopped_pk_lookup(&provider, &ctx, id, stop, &go_on),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{mode}: a lookup did not get to {stop:?} while the lock of a capture is held and {} lookups are stopped",
+                    stopped.len()
+                )
+            });
+            stopped.push((id, stop, lookup));
+        }
+        for n in 0..lookups_per_worker {
+            let id = target_ids[n % target_ids.len()];
+            let values = tokio::time::timeout(STUCK, lookup_value(&provider, &ctx, id))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{mode}: a lookup waited for one of {} stopped lookups",
+                        stopped.len()
+                    )
+                });
+            assert_eq!(
+                values,
+                vec![id * 10],
+                "{mode}: PK lookup id={id} while others are stopped"
+            );
+        }
+        go_on.close();
+        for (id, stop, lookup) in stopped {
+            assert_eq!(
+                lookup.await.expect("stopped lookup"),
+                vec![id * 10],
+                "{mode}: PK lookup id={id} that was stopped at {stop:?}"
+            );
+        }
+        drop(capture_lock);
     }
 
     /// Phase 2 manifest snapshot model: with `scan_from_manifest` ON, the scan's

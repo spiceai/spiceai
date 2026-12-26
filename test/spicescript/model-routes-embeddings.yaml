@@ -1,0 +1,154 @@
+name: model-routes-embeddings
+duration: 30s
+description: >
+  An embeddings route: an `embeddings` entry with `route` in place of `from`.
+  The route loads once its first target loads, even when the Spicepod lists the
+  route first, and answers `/v1/embeddings` in its own name from that target. When
+  that target fails, the next target that makes vectors in the route's space
+  answers. A target that makes vectors in another space (another model) never
+  gets a request, and the log says why. When every target it tries is rate
+  limited, the route answers HTTP 429. The task history labels each routed
+  request with its target. A route that names a missing model
+  fails to load and says so. A mock server stands in for the providers: each
+  answers every request with the same three vectors, so the route's check of
+  each target (three fixed texts) gets one vector per text. `other` returns
+  the vectors of `local` in another order, as a different model would. All
+  three name the same provider model, and each keeps its own entries in the
+  embeddings cache, so the route's check reaches each target.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-routes-embeddings
+  runtime:
+    caching:
+      embeddings: { enabled: true, item_ttl: 10m }
+  embeddings:
+    - name: embed
+      route:
+        targets:
+          - model: local
+          - model: other
+          - model: hosted
+    - from: openai:spice-test-embed
+      name: local
+      params: { endpoint: '${sources.api.url}/local/v1', openai_api_key: test }
+    - from: openai:spice-test-embed
+      name: other
+      params: { endpoint: '${sources.api.url}/other/v1', openai_api_key: test }
+    - from: openai:spice-test-embed
+      name: hosted
+      params: { endpoint: '${sources.api.url}/hosted/v1', openai_api_key: test }
+    - name: typo
+      route:
+        targets:
+          - model: missing
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"spice-test-embed","usage":{"prompt_tokens":1,"total_tokens":1},"data":[{"object":"embedding","index":0,"embedding":[1.0,0.0,0.0]},{"object":"embedding","index":1,"embedding":[0.0,1.0,0.0]},{"object":"embedding","index":2,"embedding":[0.0,0.0,1.0]}]}'
+        - |
+          path: /hosted/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"spice-test-embed","usage":{"prompt_tokens":1,"total_tokens":1},"data":[{"object":"embedding","index":0,"embedding":[0.99,0.05,0.0]},{"object":"embedding","index":1,"embedding":[0.0,0.99,0.05]},{"object":"embedding","index":2,"embedding":[0.05,0.0,0.99]}]}'
+        - |
+          path: /other/v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"spice-test-embed","usage":{"prompt_tokens":1,"total_tokens":1},"data":[{"object":"embedding","index":0,"embedding":[0.0,1.0,0.0]},{"object":"embedding","index":1,"embedding":[0.0,0.0,1.0]},{"object":"embedding","index":2,"embedding":[1.0,0.0,0.0]}]}'
+  # `typo` stays in error, so the runtime never reports ready.
+  - start: { ready: false }
+
+  # Listed before its targets, the route still loads, and answers from its first target.
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "embed", "input": "hello"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /model, equals: embed }
+        - { pointer: /data/0/embedding/0, equals: 1.0 }
+    eventually: 30s
+
+  # Each model has its own cache entries: `other` answers "hello" with its own vectors,
+  # not the ones `local` answered for the same provider model and input.
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "other", "input": "hello"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /model, equals: other }
+        - { pointer: /data/0/embedding/1, equals: 1.0 }
+
+  - assert-log:
+      contains:
+        - "Route 'embed' passes over model 'other': its vectors are not in the route's vector space"
+        - "Route 'typo' lists 'missing', which is not an embedding model in this Spicepod. Set the target to the name of a model under embeddings."
+
+  - mark-metrics: local-down
+
+  # `local` fails: the request goes to `hosted`, past `other`.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/embeddings
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"local is down","type":"server_error","param":null,"code":"500"}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "embed", "input": "hello from a second request"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /model, equals: embed }
+        - { pointer: /data/0/embedding/0, equals: 0.99 }
+  - wait-metric: { name: model_route_requests, labels: { model: embed, target: local, outcome: error }, increased-by: 1, since: local-down, timeout: 30s }
+  - wait-metric: { name: model_route_requests, labels: { model: embed, target: other, outcome: skipped }, increased-by: 1, since: local-down, timeout: 30s }
+  - wait-metric: { name: model_route_requests, labels: { model: embed, target: hosted, outcome: ok }, increased-by: 1, since: local-down, timeout: 30s }
+  - wait-metric: { name: model_route_requests, labels: { model: embed, target: other, outcome: ok }, absent: true, timeout: 2s }
+
+  # Each embedding model keeps its answers in the embeddings cache, so each request has new input.
+  # Every target the route tries is rate limited: the route answers 429.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/embeddings
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Rate limit reached for local","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+        - |
+          path: /hosted/v1/embeddings
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Rate limit reached for hosted","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "embed", "input": "hello again"}'
+    expect:
+      status: 429
+      body-contains: "All models in model router 'embed' failed"
+
+  # The task history labels each routed request with the target that answered it.
+  - query: >-
+      SELECT DISTINCT array_to_string(map_extract(labels, 'route_target'), '') AS target
+      FROM runtime.task_history
+      WHERE task = 'text_embed' AND array_has(map_keys(labels), 'route_target')
+      ORDER BY target
+    expect: { rows: [[hosted], [local]] }
+    eventually: 30s
