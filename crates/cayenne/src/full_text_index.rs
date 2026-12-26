@@ -572,7 +572,7 @@ pub struct FullTextRun {
 /// names a full-text run object by.
 #[must_use]
 pub(crate) fn retired_key(index_key: &str, run_name: &str) -> String {
-    format!("{}/{index_key}/{run_name}", cayenne_text_search::INDEX_DIR)
+    cayenne_metastore_actions::state::index_run_key(index_key, run_name)
 }
 
 /// Whether a metastore row belongs to the reserved full-text index namespace.

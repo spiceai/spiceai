@@ -2154,7 +2154,7 @@ the cascade is not required).
   retirement record is not settled. A read error during a pass stops it before
   it deletes.
 
-**Full-text runs: retired once no covered file is readable.** A full-text
+**Full-text runs: retired once no snapshot names a covered file.** A full-text
 run (`_fts_index/<index key>/<run>.fts`) indexes the data files of one commit:
 an append, an overwrite, or the outputs of a compaction. So one run can cover
 several files, and a compaction can replace only some of them. The commit that
@@ -2165,35 +2165,49 @@ such run's header once and records its coverage in an `AddIndexRun` of the
 same run. A run without recorded coverage is never retired.
 
 - A data file is readable while any snapshot's manifest, an entry a replaced
-  snapshot keeps, the retired set, or a write of this process names it
-  (`TableState::readable_file_names`). A retired file stays readable until it
-  is forgotten, so a scan that captured it before the commit can still use its
-  run.
+  snapshot keeps, a deletion vector, or a write of this process names it
+  (`TableState::readable_file_names`). A retired file that only the retired
+  set names is not readable for this rule. The lookup index keeps its own
+  rule, which counts retired files too (`TableState::undeleted_file_names`).
 - One commit unregisters a run (`RemoveIndexRun`) and retires its object
-  (`RetireFiles`) once no covered file is readable. The writer checks after
+  (`RetireFiles`) once no covered file is readable. That commit is the one
+  that retires the last covered file, or a later one: the writer checks after
   the retirement sweep forgets files and forgets replaced snapshots, and in the
   orphan sweep. While one covered file is readable the run stays registered,
   so a compaction of part of a run's files keeps it. The lookup-index rule,
   which retires a run file once one covered file is gone, is wrong here: it
   leaves a live file with no run.
 - The retirement sweep deletes a retired run object like any retired file:
-  T plus a twelfth after it first observes the retirement. By then no covered
-  file exists, and a run's name derives from its bytes, which name its files,
-  so no later record can register that name again.
+  T plus a twelfth after it first observes the retirement. The run is retired
+  no earlier than its files, so its timer starts no earlier than theirs, and
+  the run is deleted only after every file it covers can be deleted. A scan
+  that can still read the files, because its read deadline ends before they
+  are deleted, can also read the run.
+- A run's key is never registered and retired at once. The state refuses an
+  `AddIndexRun` of a retired run key and a `RetireFiles` of a registered run's
+  key (`index_run_key`). A refused record stops the log, so the catalog
+  refuses such a commit before it applies it, and the log goes on. A run's
+  name derives from its bytes, which name its new data files, so a write that
+  meets this refusal fails, and a retry writes new files under new names.
 - The orphan sweep lists `_fts_index/` too. A run object that no run is
   registered for, that is older than the floor, and of which no covered file
   is readable (its files come from its header) is retired in one
   `RetireFiles` record. This collects the run that a write uploads before its
   commit when the commit never lands, such as an aborted compaction's. A run
-  is registered only with the commit that makes its files live, so a run whose
-  files are all gone can never be registered.
+  is registered only with the commit that makes its files live, and a commit
+  that would register a retired run is refused.
 - The full-text search does not yet read its runs from its scan view, and it
-  has no read deadline. Until it does, a search that runs past T can find a
-  run unregistered or deleted.
+  has no read deadline. Until it does, a search whose scan view holds files
+  that a compaction replaced can find their run unregistered once the next
+  sweep retires it, and a search that runs past T can find a run deleted.
 
 Model: `full-text-runs`, `full-text-runs-retire-one-gone`,
 `full-text-runs-ignores-protected`, `full-text-runs-delete-before-reclaim`,
-`full-text-runs-orphan-ignores-in-flight`, `full-text-runs-retire-unlogged`.
+`full-text-runs-run-clock-first`, `full-text-runs-orphan-ignores-in-flight`,
+`full-text-runs-orphan-ignores-in-flight-no-register-guard`,
+`full-text-runs-orphan-stale-registry`,
+`full-text-runs-orphan-stale-registry-no-retire-guard`,
+`full-text-runs-retire-unlogged`.
 
 **Deletion vectors: retired like data files.** Deletion vectors at or below
 the table's surviving-sequence floor hide no row in the current state, but a

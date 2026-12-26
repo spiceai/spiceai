@@ -1828,7 +1828,7 @@ impl Domain {
         table: &'a cayenne_metastore_actions::TableState,
         in_flight: &'a std::collections::HashSet<String>,
     ) -> std::collections::HashSet<&'a str> {
-        table.readable_file_names(in_flight.iter().map(String::as_str))
+        table.undeleted_file_names(in_flight.iter().map(String::as_str))
     }
 
     /// Unregister and retire, in one commit, every registered full-text run of
@@ -1850,7 +1850,7 @@ impl Domain {
             return Ok(None);
         }
         let table = inner.table(table_id)?;
-        let readable = Self::readable_file_names(table, in_flight);
+        let readable = table.readable_file_names(in_flight.iter().map(String::as_str));
         let gone: Vec<(String, String)> = table
             .full_text_runs_covering_none(&readable)
             .map(|(key, name)| (key.to_string(), name.to_string()))
@@ -1923,6 +1923,14 @@ impl Domain {
                     .index_runs
                     .get(&(index_key.clone(), run_name.clone()))
                     .filter(|run| run.covers.is_none())?;
+                if table
+                    .retired
+                    .contains(&cayenne_metastore_actions::state::index_run_key(
+                        index_key, run_name,
+                    ))
+                {
+                    return None;
+                }
                 let registration = cayenne_metastore_actions::state::IndexRunEntry {
                     covers: Some(covers.clone()),
                     ..run.clone()
@@ -1960,7 +1968,7 @@ impl Domain {
             return Ok(None);
         }
         let table = inner.table(table_id)?;
-        let readable = Self::readable_file_names(table, in_flight);
+        let readable = table.readable_file_names(in_flight.iter().map(String::as_str));
         let mut keys: Vec<String> = runs
             .iter()
             .filter(|run| {

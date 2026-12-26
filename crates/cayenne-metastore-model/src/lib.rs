@@ -100,7 +100,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 17] = [
+const RULE_NOT_REQUIRED: [&str; 18] = [
     // The sweep observes every replaced snapshot in one pass, and a snapshot
     // that resolves through S was replaced before S, so it is due no later
     // than S: the cascade never fires. The state keeps it so that a forget
@@ -124,6 +124,9 @@ const RULE_NOT_REQUIRED: [&str; 17] = [
     "data-files-retire-prepared-lean-3-retire-ignores-reservation",
     "standby-early-safety",
     "intent-roll-forward-partitioned-without-done-2-exhaust",
+    // A commit that would register a retired run is refused, so the orphan
+    // sweep retiring a run over a file a write holds only aborts that write.
+    "full-text-runs-orphan-ignores-in-flight",
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
@@ -3958,8 +3961,18 @@ fn additional_runs() -> Vec<Run> {
             "a run a scan captured exists while the scan may read",
         ),
         (
-            "full-text-runs-orphan-ignores-in-flight",
-            "registered run's object exists",
+            "full-text-runs-run-clock-first",
+            "a run is deleted only after every file it covers",
+        ),
+        ("full-text-runs-orphan-ignores-in-flight", ""),
+        (
+            "full-text-runs-orphan-ignores-in-flight-no-register-guard",
+            "no run is registered and retired at once",
+        ),
+        ("full-text-runs-orphan-stale-registry", ""),
+        (
+            "full-text-runs-orphan-stale-registry-no-retire-guard",
+            "no run is registered and retired at once",
         ),
         (
             "full-text-runs-retire-unlogged",

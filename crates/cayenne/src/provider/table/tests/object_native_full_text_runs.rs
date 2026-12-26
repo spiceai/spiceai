@@ -14,13 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Full-text runs leave the registry once no data file they cover is readable,
-//! and their objects leave the store once the retention has passed after that.
-//! A run keeps its registration while any of its files is readable, retired
-//! files included. A run object that no commit registered is retired by the
-//! orphan sweep once no file it covers is readable, and kept while a write
-//! holds one. A run registered before coverage was recorded gets its coverage
-//! from its header, and is then retired the same way.
+//! Full-text runs leave the registry once no snapshot and no write names a
+//! data file they cover, and their objects leave the store once the retention
+//! has passed after that. A run keeps its registration while any of its files
+//! is named. A run object that no commit registered is retired by the orphan
+//! sweep once no file it covers is named, and kept while a write holds one. A
+//! run registered before coverage was recorded gets its coverage from its
+//! header, and is then retired the same way. A run key is never registered and
+//! retired at once: a commit that would do so is refused, and the log goes on.
 
 use super::*;
 use crate::metadata::ObjectStoreConfig;
@@ -367,7 +368,8 @@ async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_reten
     );
     assert_eq!(f.matching_ids("fizz").await, fizz(1..=60));
 
-    // The replaced files are retired and still readable: their runs stay.
+    // The replaced files are retired, and the replaced snapshot still names
+    // them: their runs stay.
     f.sweep(false).await;
     assert_eq!(f.registered_runs().await, committed);
     assert_eq!(f.run_objects().await, committed);
@@ -472,7 +474,7 @@ async fn an_unregistered_run_is_kept_while_a_file_it_covers_is_readable_and_then
     );
     let (_, over_held) = f.plant_run(&[held]).await;
     let (_, over_committed) = f.plant_run(&[committed_file.as_str()]).await;
-    let (_, abandoned) = f
+    let (abandoned_record, abandoned) = f
         .plant_run(&["01b0000000000000000000000000000e_00000.vortex"])
         .await;
     // A commit after the uploads, so the store dates them before its head.
@@ -493,6 +495,32 @@ async fn an_unregistered_run_is_kept_while_a_file_it_covers_is_readable_and_then
     assert!(retired.contains(&abandoned) && retired.contains(&over_held));
     assert!(!retired.contains(&over_committed));
 
+    // A retired run key is not registered again, and a registered run's key is
+    // not retired: each commit is refused, and the log takes later changes.
+    let refused = f
+        .catalog
+        .register_index_run(&abandoned_record)
+        .await
+        .expect_err("a retired run is not registered");
+    assert!(refused.to_string().contains("is retired"), "{refused}");
+    let registered = f
+        .registered_runs()
+        .await
+        .into_iter()
+        .next()
+        .expect("a registered run");
+    let refused = f
+        .native()
+        .retire_orphans(&f.table_id(), std::slice::from_ref(&registered))
+        .await
+        .expect_err("a registered run's key is not retired");
+    assert!(
+        refused.to_string().contains("stays registered"),
+        "{refused}"
+    );
+    f.insert(41, 60).await;
+    assert!(f.registered_runs().await.contains(&registered));
+
     // Deleted after the retention, and forgotten.
     f.sweep(false).await;
     assert!(f.run_objects().await.contains(&abandoned));
@@ -503,7 +531,7 @@ async fn an_unregistered_run_is_kept_while_a_file_it_covers_is_readable_and_then
         "the retired orphans are deleted: {stored:?}"
     );
     assert!(stored.contains(&over_committed));
-    assert_eq!(f.matching_ids("fizz").await, fizz(1..=40));
+    assert_eq!(f.matching_ids("fizz").await, fizz(1..=60));
 }
 
 /// A run registered the way a build that kept no coverage registered it
