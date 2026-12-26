@@ -5105,3 +5105,36 @@ fn a_long_chain_of_predicates_does_not_overflow_the_stack() {
         .expect("the thread returns");
     assert_eq!(evaluated, [Some(true), Some(true), Some(false)]);
 }
+
+/// spiceai/datafusion#199. A query whose tasks are cancelled, as when their runtime shuts
+/// down, reached an arm that was taken for unreachable, and panicked.
+#[test]
+fn a_query_whose_runtime_shuts_down_returns_an_error() {
+    use datafusion::physical_plan::collect_partitioned;
+    use futures::FutureExt;
+
+    // This runtime runs a task only while it is driven, and it never is.
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("start a runtime")
+    };
+    let query_runtime = runtime();
+    let source = sorted_leaf::sorted_leaf(2);
+    let mut query = Box::pin(collect_partitioned(
+        source,
+        SessionContext::new().task_ctx(),
+    ));
+    {
+        let _entered = query_runtime.enter();
+        assert!(
+            query.as_mut().now_or_never().is_none(),
+            "the query waits for its tasks"
+        );
+    }
+    drop(query_runtime);
+    let error = runtime()
+        .block_on(query)
+        .expect_err("the tasks are cancelled");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+}
