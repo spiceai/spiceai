@@ -9,7 +9,11 @@ description: >
   `response.completed` for Responses, and `message_stop` for Messages. A Chat
   Completions endpoint may leave `[DONE]` out: a `finish_reason` also ends the
   answer. Two cuts are checked on Chat Completions, one inside an event and
-  one between events. A mock server stands in for the providers.
+  one between events. runtime.task_history records why on each request's task
+  and on its model call, beside the part of the answer that arrived, as it does
+  when the provider reports a failure in the stream, with `response.failed` or
+  an `error` event. A mock server
+  stands in for the providers.
 
 sources:
   api: { kind: mock-http }
@@ -18,6 +22,8 @@ spicepod:
   version: v1
   kind: Spicepod
   name: model-stream-cut-short
+  runtime:
+    task_history: { captured_output: truncated }
   models:
     - from: openai:gpt-4o-mini
       name: m
@@ -166,6 +172,48 @@ steps:
       body-lacks: 'data: \[DONE\]'
       body-matches: 'event: error'
 
+  # A response the provider ends itself, with its reason.
+  - source-exec:
+      api:
+        - |+
+          path: /v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            event: response.output_text.delta
+            data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_f","output_index":0,"content_index":0,"delta":"half a failure","logprobs":[]}
+
+            event: response.failed
+            data: {"type":"response.failed","sequence_number":2,"response":{"id":"resp_f","object":"response","created_at":1,"status":"failed","model":"gpt-4o-mini","output":[],"error":{"code":"server_error","message":"marker-reason"}}}
+
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "r", "stream": true, "input": "provider failure"}'
+    expect:
+      body-contains: 'marker-reason'
+      body-matches: 'event: response.failed'
+
+  - source-exec:
+      api:
+        - |+
+          path: /v1/responses
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            event: error
+            data: {"type":"error","sequence_number":1,"code":"server_error","message":"marker-reason","param":null}
+
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "r", "stream": true, "input": "provider error event"}'
+    expect:
+      body-contains: 'marker-reason'
+      body-matches: 'event: error'
+
   # The model still answers.
   - http:
       method: POST
@@ -176,3 +224,27 @@ steps:
       status: 200
       json:
         - { pointer: /choices/0/message/content, equals: healthy answer }
+
+  # Each failed request has its reason on both of its tasks, the request and
+  # the model call, with the text that arrived. The answered ones have none.
+  - query: >-
+      SELECT c.task AS call, p.labels['model'] AS model,
+        coalesce(regexp_match(p.input, 'cut mid-event|cut between events|no terminator|provider failure|provider error event|after the cuts|cut')[1], p.input) AS input,
+        coalesce(regexp_match(p.error_message, 'marker-reason|before the answer was complete|message is incomplete')[1], p.error_message) AS request_error,
+        coalesce(regexp_match(c.error_message, 'marker-reason|before the answer was complete|message is incomplete')[1], c.error_message) AS call_error,
+        p.captured_output AS output
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE p.task = 'ai_chat' AND c.task IN ('ai_completion', 'responses') ORDER BY c.start_time
+    eventually: 30s
+    expect:
+      rows:
+        - [ai_completion, m, cut mid-event, before the answer was complete, before the answer was complete, 'partial ']
+        - [ai_completion, m, cut between events, before the answer was complete, before the answer was complete, 'half an ']
+        - [ai_completion, m, no terminator, null, null, a whole answer]
+        - [responses, r, cut, before the answer was complete, before the answer was complete, half a response]
+        - [ai_completion, r, cut, before the answer was complete, before the answer was complete, half a response]
+        - [ai_completion, claude, cut, message is incomplete, message is incomplete, half a message]
+        - [ai_completion, claude, cut, message is incomplete, message is incomplete, half a message]
+        - [responses, r, provider failure, marker-reason, marker-reason, half a failure]
+        - [responses, r, provider error event, marker-reason, marker-reason, '']
+        - [ai_completion, m, after the cuts, null, null, healthy answer]
