@@ -439,7 +439,7 @@ impl TableState {
     /// snapshot's predecessors, so each is visited once.
     fn resolving_into<'a>(&'a self, to: impl IntoIterator<Item = &'a str>) -> BTreeSet<Arc<str>> {
         let mut predecessors: HashMap<&str, Vec<&Arc<str>>> = HashMap::new();
-        for (id, delta) in self.replaced.iter() {
+        for (id, delta) in &self.replaced {
             predecessors
                 .entry(delta.successor.as_ref())
                 .or_default()
@@ -606,11 +606,21 @@ impl TableState {
         self.forget_snapshots(naming.iter().map(AsRef::as_ref));
     }
 
-    /// The kept snapshots whose deltas name one of `forgotten`.
+    /// The kept snapshots whose deltas name one of `forgotten`, probing
+    /// the smaller of each delta's files and `forgotten`.
     fn naming<'a>(&'a self, forgotten: &'a BTreeSet<&str>) -> impl Iterator<Item = Arc<str>> + 'a {
         self.replaced
             .iter()
-            .filter(|(_, delta)| forgotten.iter().any(|path| delta.own.contains_key(*path)))
+            .filter(|(_, delta)| {
+                if delta.own.len() < forgotten.len() {
+                    delta
+                        .own
+                        .keys()
+                        .any(|path| forgotten.contains(path.as_ref()))
+                } else {
+                    forgotten.iter().any(|path| delta.own.contains_key(*path))
+                }
+            })
             .map(|(id, _)| Arc::clone(id))
     }
 
