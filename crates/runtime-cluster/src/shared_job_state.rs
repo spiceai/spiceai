@@ -1584,12 +1584,12 @@ mod tests {
         );
     }
 
-    /// Guards for patches Spice carries on `spiceai/datafusion-ballista`, each of whose
-    /// loss fails a distributed query (see `docs/dev/fork_patches.md`).
+    /// Guards for patches Spice carries on `spiceai/datafusion-ballista` (see
+    /// `docs/dev/fork_patches.md`).
     mod ballista_fork {
         use std::sync::Arc;
 
-        use arrow::array::{ArrayRef, AsArray, RecordBatch, StringArray};
+        use arrow::array::{ArrayRef, RecordBatch, StringArray};
         use arrow_schema::{ArrowError, DataType, Field, Schema};
         use ballista_core::error::BallistaError;
         use ballista_core::execution_plans::ShuffleReaderExec;
@@ -1664,25 +1664,29 @@ mod tests {
                 let union = stages.find(|stage| stage.contains("UnionExec"));
                 union.expect("a stage has the union").contains("JoinExec")
             };
-            // The sides can be swapped when the right one has a single partition.
-            for (right_partitions, expected) in [(1, false), (2, true)] {
-                let left = Arc::new(CoalescePartitionsExec::new(scan(2)));
+            // The sides are swapped only when the right one has a single partition, and
+            // that matters only when every task needs the whole left one.
+            let whole: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(scan(2)));
+            for (left, right_partitions, expected) in
+                [(&whole, 1, false), (&whole, 2, true), (&scan(1), 1, true)]
+            {
                 let right = scan(right_partitions);
                 let nested_loop = NestedLoopJoinExec::try_new(
-                    Arc::clone(&left) as _,
+                    Arc::clone(left),
                     Arc::clone(&right),
                     None,
                     &JoinType::Inner,
                     None,
                 );
-                let cross = Arc::new(CrossJoinExec::new(left, right));
+                let cross = Arc::new(CrossJoinExec::new(Arc::clone(left), right));
                 assert_eq!(inline(Arc::new(nested_loop.expect("join"))), expected);
                 assert_eq!(inline(Arc::clone(&cross) as _), expected);
                 assert_eq!(inline(Arc::new(CooperativeExec::new(cross))), expected);
             }
         }
 
-        /// A column can be planned as `LargeUtf8` and written as `Utf8`.
+        /// A column can be planned as `LargeUtf8` and written as `Utf8`. The reader
+        /// combines its small batches.
         #[tokio::test]
         async fn a_shuffle_file_can_hold_another_string_type_than_planned() {
             let dir = tempfile::tempdir().expect("dir");
@@ -1692,7 +1696,9 @@ mod tests {
             let file = std::fs::File::create(&path).expect("create");
             let mut writer =
                 arrow_ipc::writer::StreamWriter::try_new(file, &batch.schema()).expect("writer");
-            writer.write(&batch).expect("write");
+            for part in [batch.slice(0, 1), batch.slice(1, 2)] {
+                writer.write(&part).expect("write");
+            }
             writer.finish().expect("finish");
 
             let location = PartitionLocation {
@@ -1721,12 +1727,7 @@ mod tests {
                 TaskContext::default().with_session_config(SessionConfig::new_with_ballista());
             let stream = reader.execute(0, Arc::new(context)).expect("execute");
             let rows = collect(stream).await.expect("the file is read");
-            let [rows] = &rows[..] else {
-                panic!("three rows make one batch: {rows:?}");
-            };
-            let read = arrow::compute::cast(rows.column(0), &DataType::Utf8).expect("cast");
-            let read: Vec<_> = read.as_string::<i32>().iter().collect();
-            assert_eq!(read, [Some("a"), None, Some("b")]);
+            assert_eq!(rows, [batch]);
         }
 
         /// The scheduler reruns the map stage only when it is told which fetch failed, and
