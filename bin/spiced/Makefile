@@ -32,3 +32,11 @@ ifneq ($(findstring metal,$(SPICED_NON_DEFAULT_FEATURES)$(SPICED_CUSTOM_FEATURES
 	$(eval export MISTRALRS_METAL_PRECOMPILE ?= 0)
 endif
 	cargo build --locked ${OPT_LEVEL} $(SPICED_FEATURES) --target-dir $(TARGET_DIR) $(CUSTOM_FEATURES)
+
+# `RUSTFLAGS` would replace every flag from the cargo config files, the target CPU included.
+.PHONY: dial9
+dial9:
+	@if [ -n "$$RUSTFLAGS$$CARGO_ENCODED_RUSTFLAGS" ]; then \
+		echo "Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: they override the flags in bin/spiced/.cargo" >&2; exit 1; \
+	fi
+	cargo build --locked ${OPT_LEVEL} --config .cargo/dial9.toml --features dial9 $(SPICED_FEATURES) --target-dir $(TARGET_DIR)/dial9 $(CUSTOM_FEATURES)

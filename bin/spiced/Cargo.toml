@@ -115,6 +115,14 @@ webpki-root-certs.workspace = true
 webpki-roots.workspace = true
 
 # Raising the soft open file limit at startup (`open_file_limit.rs`).
+# Tokio runtime profiling, behind the `dial9` feature. See docs/dev/profiling_with_dial9.md.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+dial9 = { version = "0.5.12", features = ["tokio", "schedule-latency"], optional = true }
+
+# CPU sampling uses `perf_event_open`, which only Linux has.
+[target.'cfg(target_os = "linux")'.dependencies]
+dial9 = { version = "0.5.12", features = ["tokio", "schedule-latency", "cpu-profiling"], optional = true }
+
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["resource"] }
 
@@ -201,6 +209,9 @@ default = [
 ]
 delta_lake = ["connector-delta-lake", "runtime/delta_lake"]
 dev = ["runtime/dev", "runtime-http/dev"]
+# Records every Tokio runtime with dial9, for profiling. Build it with
+# `make build-spiced-dial9`, which sets the compiler flags it needs.
+dial9 = ["dep:dial9"]
 dremio = ["connector-dremio", "runtime/dremio"]
 elasticsearch = ["connector-elasticsearch", "runtime/elasticsearch"]
 dynamodb = ["connector-dynamodb"]
