@@ -79,10 +79,6 @@ impl LeftKeys {
         std::mem::replace(&mut self.unknown, self.clock)
     }
 
-    pub(crate) fn unknown(&self) -> u64 {
-        self.unknown
-    }
-
     pub(crate) fn take_back(&mut self, unknown: u64) {
         self.unknown = unknown;
     }

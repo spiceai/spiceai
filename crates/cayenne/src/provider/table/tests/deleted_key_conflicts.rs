@@ -512,6 +512,12 @@ async fn a_transaction_that_read_an_absent_key_commits() {
                     Then::RetentionFindsNothing,
                     Then::AgeFindsNothing,
                 ] {
+                    // Without an upsert it rewrites the inline rows, and does not
+                    // name their keys.
+                    let inline = matches!(rows, Rows::Inline | Rows::ObjectNativeInline);
+                    if then == Then::UpdatesOther && inline && !upsert {
+                        continue;
+                    }
                     let deleter = match then {
                         Then::RetentionFindsNothing => Some(Deleter::Retention),
                         Then::AgeFindsNothing if rows == Rows::Files => Some(Deleter::Age),
@@ -710,6 +716,25 @@ async fn a_transaction_commits_beside_a_delete_of_another_key() {
         conflicted.len(),
         conflicted.join("\n")
     );
+}
+
+/// Its commit can have landed although it reported an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_conflicts_with_an_overwrite_that_did_not_finish() {
+    for rows in [
+        Rows::Files,
+        Rows::ObjectNativeInline,
+        Rows::ObjectNativeFiles,
+    ] {
+        let table = Box::pin(Table::create(rows, true, None)).await;
+        let txn = table.begin(Read::Key(READ)).await;
+        let input = single_batch_stream(id_value_batch(schema(), &[NEVER], &[9]));
+        let overwrite = Box::pin(table.provider.begin_overwrite(input, 1)).await;
+        let overwrite = overwrite.expect("prepare the overwrite");
+        overwrite.apply_owned_txn().await.expect("commit it");
+        drop(overwrite);
+        assert!(!Box::pin(table.commits(txn)).await, "{rows:?}");
+    }
 }
 
 /// The key was absent when the transaction read it, and is again at the commit.

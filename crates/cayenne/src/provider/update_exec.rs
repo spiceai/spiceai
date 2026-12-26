@@ -72,9 +72,6 @@ pub(crate) struct CayenneUpdateExec {
     /// or partition column: the insert leg alone supersedes every matched row
     /// in one commit, so the separate delete leg is skipped.
     upsert_only: bool,
-    /// The statement assigns no key column, so every row it deletes comes back
-    /// under its key.
-    keeps_keys: bool,
     properties: Arc<PlanProperties>,
 }
 
@@ -86,7 +83,6 @@ impl CayenneUpdateExec {
         filters: Vec<Expr>,
         validator: Option<Arc<dyn UpdateValidator>>,
         upsert_only: bool,
-        keeps_keys: bool,
     ) -> Self {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
@@ -106,7 +102,6 @@ impl CayenneUpdateExec {
             filters,
             validator,
             upsert_only,
-            keeps_keys,
             properties,
         }
     }
@@ -201,7 +196,6 @@ impl ExecutionPlan for CayenneUpdateExec {
         let filters = self.filters.clone();
         let validator = self.validator.clone();
         let upsert_only = self.upsert_only;
-        let keeps_keys = self.keeps_keys;
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
             DataType::UInt64,
@@ -230,14 +224,9 @@ impl ExecutionPlan for CayenneUpdateExec {
                 .within(async {
                     #[cfg(test)]
                     table.run_test_admitted_write_hook().await;
-                    write_lock_held::scope(write_guard, async {
-                        // Recovery may count keys of its own: it runs before this reads.
-                        table
-                            .ensure_no_incomplete_write()
-                            .await
-                            .map_err(DataFusionError::from)?;
-                        let unknown = table.left_keys().unknown();
-                        let count = apply_update(
+                    write_lock_held::scope(
+                        write_guard,
+                        apply_update(
                             logical_plan,
                             table.clone_for_write(),
                             session_state,
@@ -245,13 +234,8 @@ impl ExecutionPlan for CayenneUpdateExec {
                             validator,
                             upsert_only,
                             context,
-                        )
-                        .await?;
-                        if keeps_keys {
-                            table.left_keys().take_back(unknown);
-                        }
-                        Ok(count)
-                    })
+                        ),
+                    )
                     .await
                 })
                 .await

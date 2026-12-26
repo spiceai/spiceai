@@ -392,7 +392,6 @@ impl PreparedOverwrite {
         // catalog clear and insert already committed together, so the in-memory
         // inline counters must go from "old corpus" to "these rows" without a
         // window in which the new snapshot is paired with an empty inline view.
-        self.table.left_keys().note_unknown();
         let discarded_epoch = self
             .table
             .publish_overwrite_snapshot(
@@ -722,6 +721,8 @@ impl CayenneTableProvider {
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
         let permit = self.admit_write()?;
+        // Before the commit: one that reports an error can still have landed.
+        self.left_keys().note_unknown();
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this

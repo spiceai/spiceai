@@ -55320,12 +55320,12 @@ impl CayenneTableProvider {
             return Ok(None);
         }
         let _permit = self.admit_write()?;
-        self.ensure_no_incomplete_write().await?;
         let write_start = Instant::now();
         // Serialize with every other writer (the upsert mem path holds this
         // guard across its drain + append), so sequence reservation order
         // matches sub-batch apply order within a burst.
         let write_guard = self.write_lock_arc().lock_owned().await;
+        self.ensure_no_incomplete_write().await?;
 
         let Some((deletions, key_count, incoming_bytes)) =
             self.cdc_delete_intents_from_batch(delete_rows)?
@@ -66756,13 +66756,12 @@ impl TableProvider for CayenneTableProvider {
         // leg supersedes every matched row in the same commit that makes the
         // replacement visible (no torn "rows missing" window for readers).
         let metadata = self.metadata();
-        let keeps_keys = !assigned
-            .iter()
-            .any(|col| metadata.primary_key.iter().any(|pk| pk == col));
         let upsert_only = !metadata.primary_key.is_empty()
             && matches!(metadata.on_conflict, Some(OnConflict::Upsert(_)))
             && metadata.partition_column.is_none()
-            && keeps_keys;
+            && !assigned
+                .iter()
+                .any(|col| metadata.primary_key.iter().any(|pk| pk == col));
         let exec = Arc::new(super::update_exec::CayenneUpdateExec::new(
             plan,
             self.clone_for_write(),
@@ -66770,7 +66769,6 @@ impl TableProvider for CayenneTableProvider {
             filters,
             check.map(|check| Arc::new(check) as Arc<dyn data_components::update::UpdateValidator>),
             upsert_only,
-            keeps_keys,
         ));
         Ok(Arc::new(
             data_components::update::PreparableUpdateExec::wrap(exec),
