@@ -5138,3 +5138,107 @@ fn a_query_whose_runtime_shuts_down_returns_an_error() {
         .expect_err("the tasks are cancelled");
     assert!(error.to_string().contains("cancelled"), "{error}");
 }
+
+/// A memory pool that another operator shares. Once the pool is full, that operator takes
+/// every byte that is freed.
+mod contended_pool {
+    use std::sync::Mutex;
+
+    use datafusion::common::{Result, resources_err};
+    use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+
+    #[derive(Debug)]
+    pub(super) struct ContendedPool(Mutex<State>);
+
+    #[derive(Debug)]
+    struct State {
+        used: usize,
+        limit: usize,
+        was_full: bool,
+    }
+
+    impl ContendedPool {
+        pub(super) fn new(limit: usize) -> Self {
+            Self(Mutex::new(State {
+                used: 0,
+                limit,
+                was_full: false,
+            }))
+        }
+
+        pub(super) fn was_full(&self) -> bool {
+            self.0.lock().expect("lock the pool").was_full
+        }
+    }
+
+    impl std::fmt::Display for ContendedPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ContendedPool")
+        }
+    }
+
+    impl MemoryPool for ContendedPool {
+        fn name(&self) -> &'static str {
+            "ContendedPool"
+        }
+
+        fn grow(&self, _: &MemoryReservation, bytes: usize) {
+            self.0.lock().expect("lock the pool").used += bytes;
+        }
+
+        fn shrink(&self, _: &MemoryReservation, bytes: usize) {
+            let mut state = self.0.lock().expect("lock the pool");
+            state.used -= bytes;
+            if state.was_full {
+                state.limit = state.limit.saturating_sub(bytes);
+            }
+        }
+
+        fn try_grow(&self, _: &MemoryReservation, bytes: usize) -> Result<()> {
+            let mut state = self.0.lock().expect("lock the pool");
+            if state.used + bytes > state.limit {
+                state.was_full = true;
+                state.limit = state.used;
+                return resources_err!("the pool is full");
+            }
+            state.used += bytes;
+            Ok(())
+        }
+
+        fn transfer(&self, _: &MemoryReservation, _: &MemoryReservation, _: usize) {
+            // The total stays the same, and nothing is freed.
+        }
+
+        fn reserved(&self) -> usize {
+            self.0.lock().expect("lock the pool").used
+        }
+    }
+}
+
+/// spiceai/datafusion#366. A sort that spills freed the memory of its sorted runs and asked
+/// for it again. If another operator took it in between, the query failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sort_spills_although_another_operator_takes_the_memory_it_frees() {
+    use std::sync::Arc;
+
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    let pool = Arc::new(contended_pool::ContendedPool::new(4 << 20));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as _)
+        .build_arc()
+        .expect("build the runtime");
+    let mut config = get_df_default_config();
+    config.options_mut().execution.target_partitions = 1;
+    config.options_mut().execution.batch_size =
+        datafusion::config::ConfigNonZeroUsize::try_new(1024).expect("not zero");
+    config.options_mut().execution.sort_spill_reservation_bytes = 1 << 20;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    // 7919 and 65537 have no common factor, so the keys are 0 to 65536 in another order.
+    let sql = "SELECT k FROM (SELECT value * 7919 % 65537 AS k, \
+               repeat(CAST(value % 10 AS VARCHAR), 100) AS pad \
+               FROM generate_series(0, 65536)) ORDER BY k, pad";
+    let keys: Vec<String> = (0..65537).map(|key| key.to_string()).collect();
+    assert_eq!(answer(&ctx, sql).await, Ok(keys));
+    assert!(pool.was_full(), "the sort fills the pool");
+}
