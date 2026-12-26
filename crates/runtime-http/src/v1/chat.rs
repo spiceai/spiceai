@@ -399,6 +399,7 @@ fn create_sse_response(
                     yield Ok::<Event, Infallible>(event);
                 },
                 Err(e) => {
+                    tracing::error!(target: "task_history", parent: &span, "{e}");
                     tracing::error!(target: "runtime::http::v1::chat", "Error encountered in chat completion stream: {}", super::loggable_model_error(zero_data_retention, &e));
                     yield Ok(to_openai_error_event(e.to_string()));
                     errored = true;

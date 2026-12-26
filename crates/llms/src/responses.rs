@@ -16,7 +16,9 @@ limitations under the License.
 
 use async_openai::{
     error::OpenAIError,
-    types::responses::{CreateResponse, CreateResponseArgs, Response, ResponseStream},
+    types::responses::{
+        CreateResponse, CreateResponseArgs, Response, ResponseStream, ResponseStreamEvent,
+    },
 };
 use async_trait::async_trait;
 use snafu::prelude::*;
@@ -44,6 +46,24 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The provider's reason, when `event` says that the response failed.
+#[must_use]
+pub fn stream_event_failure(event: &ResponseStreamEvent) -> Option<&str> {
+    match event {
+        ResponseStreamEvent::ResponseFailed(failed) => Some(
+            failed
+                .response
+                .error
+                .as_ref()
+                .map_or("Responses API request failed", |error| {
+                    error.message.as_str()
+                }),
+        ),
+        ResponseStreamEvent::ResponseError(error) => Some(&error.message),
+        _ => None,
+    }
+}
 
 #[async_trait]
 pub trait Responses: Sync + Send {
