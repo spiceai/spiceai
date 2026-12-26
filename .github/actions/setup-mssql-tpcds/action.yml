@@ -4,6 +4,9 @@ inputs:
   scale-factor:
     description: 'TPC-DS scale factor to generate'
     default: '1'
+  database:
+    description: 'Database to create'
+    default: 'tpcds_sf1'
   sa-password:
     description: 'Password for the sa login of the local container'
     required: true
@@ -51,7 +54,7 @@ runs:
       shell: bash
       env:
         MSSQL_SA_PASSWORD: ${{ inputs.sa-password }}
-        DB_NAME: tpcds_sf${{ inputs.scale-factor }}
+        DB_NAME: ${{ inputs.database }}
       run: |
         kit=test/tpc-bench/tpcds-kit/tools
         bash test/tpc-bench/mssql-tpcds/load.sh mssql-tpcds "$DB_NAME" "$kit" "$kit/tmp/data"

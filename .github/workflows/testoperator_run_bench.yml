@@ -648,6 +648,7 @@ jobs:
         uses: $/.github/actions/setup-mssql-tpcds
         with:
           scale-factor: ${{ github.event.inputs.scale_factor }}
+          database: tpcds_sf${{ github.event.inputs.scale_factor }}
           sa-password: S3cretP@ssw0rd
 
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
@@ -760,7 +761,7 @@ jobs:
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
           MSSQL_TPCH_DB: tpch_sf1
-          MSSQL_TPCDS_DB: ${{ format('tpcds_sf{0}', github.event.inputs.scale_factor) }}
+          MSSQL_TPCDS_DB: tpcds_sf${{ github.event.inputs.scale_factor }}
           ORACLE_CLOUD_CONNECTION_STRING: ${{ secrets.ORACLE_CLOUD_CONNECTION_STRING }}
           ORACLE_CLOUD_USERNAME: ${{ secrets.ORACLE_CLOUD_USERNAME }}
           ORACLE_CLOUD_PASSWORD: ${{ secrets.ORACLE_CLOUD_PASSWORD }}

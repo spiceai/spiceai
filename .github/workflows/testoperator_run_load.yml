@@ -223,6 +223,7 @@ jobs:
         uses: $/.github/actions/setup-mssql-tpcds
         with:
           scale-factor: ${{ github.event.inputs.scale_factor }}
+          database: tpcds_sf${{ steps.set_spicepod_path.outputs.fixture_scale }}
           sa-password: S3cretP@ssw0rd
 
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
@@ -274,7 +275,7 @@ jobs:
           MSSQL_HOST: localhost
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
-          MSSQL_TPCDS_DB: ${{ format('tpcds_sf{0}', github.event.inputs.scale_factor) }}
+          MSSQL_TPCDS_DB: tpcds_sf${{ steps.set_spicepod_path.outputs.fixture_scale }}
           MYSQL_HOST: ${{ vars.TEST_MYSQL_HOST }}
           MYSQL_TCP_PORT: 3306
           MYSQL_USER: ${{ secrets.TEST_MYSQL_USERNAME }}

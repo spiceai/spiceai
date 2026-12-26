@@ -325,6 +325,7 @@ jobs:
         uses: $/.github/actions/setup-mssql-tpcds
         with:
           scale-factor: ${{ github.event.inputs.scale_factor }}
+          database: tpcds_sf${{ github.event.inputs.scale_factor }}
           sa-password: S3cretP@ssw0rd
 
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
@@ -414,7 +415,7 @@ jobs:
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
           MSSQL_TPCH_DB: tpch_sf1
-          MSSQL_TPCDS_DB: ${{ format('tpcds_sf{0}', github.event.inputs.scale_factor) }}
+          MSSQL_TPCDS_DB: tpcds_sf${{ github.event.inputs.scale_factor }}
           SPICEAI_BENCHMARK_METRICS_KEY: ${{ secrets.SPICEAI_BENCHMARK_METRICS_KEY }}
           MONGODB_HOST: ${{ vars.TEST_MONGODB_HOST }}
           MONGODB_PASSWORD: ${{ secrets.TEST_MONGODB_PASSWORD }}

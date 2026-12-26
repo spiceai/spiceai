@@ -37,15 +37,16 @@ sqlcmd -d master -Q "
   IF DB_ID(N'$db') IS NOT NULL DROP DATABASE [$db];
   CREATE DATABASE [$db] COLLATE Latin1_General_100_BIN2;
   ALTER DATABASE [$db] SET RECOVERY SIMPLE;"
-{ cat "$kit/tpcds.sql"; printf '\nGO\n'; } | sqlcmd -d "$db"
+sqlcmd -d "$db" < "$kit/tpcds.sql"
 
 for table in $tables; do
-  # dsdgen ends every row with a '|'.
-  sed 's/|$//' "$data/$table.dat" > "$data/$table.load"
+  # dsdgen writes UTF-8 and ends every row with a '|'. BULK INSERT on Linux rejects CODEPAGE and
+  # garbles UTF-8 without it, but reads UTF-16 that starts with a byte order mark.
+  { printf '\xff\xfe'; sed 's/|$//' "$data/$table.dat" | iconv -f UTF-8 -t UTF-16LE; } > "$data/$table.load"
   # MAXERRORS defaults to 10, which drops up to 10 unreadable rows without an error.
   sqlcmd -d "$db" -Q "SET NOCOUNT ON; BULK INSERT [$table] FROM '/data/$table.load'
-    WITH (FIELDTERMINATOR = '|', ROWTERMINATOR = '0x0a', CODEPAGE = '65001', MAXERRORS = 0, TABLOCK);"
-  expected="$(wc -l < "$data/$table.load" | tr -d '[:space:]')"
+    WITH (FIELDTERMINATOR = '|', ROWTERMINATOR = '0x0a00', DATAFILETYPE = 'widechar', MAXERRORS = 0, TABLOCK);"
+  expected="$(wc -l < "$data/$table.dat" | tr -d '[:space:]')"
   loaded="$(sqlcmd -d "$db" -Q "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM [$table];" | tr -d '[:space:]')"
   if [ "$loaded" != "$expected" ]; then
     echo "$table holds $loaded rows after the load, but dsdgen wrote $expected." >&2
@@ -55,7 +56,16 @@ for table in $tables; do
   echo "Loaded $table: $loaded rows"
 done
 
+# Row counts do not show garbled text.
+expected="$(grep -c "|CÔTE D'IVOIRE|" "$data/customer.dat" || true)"
+loaded="$(sqlcmd -d "$db" -Q "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM customer
+  WHERE c_birth_country = N'C' + NCHAR(212) + N'TE D''IVOIRE';" | tr -d '[:space:]')"
+if [ "$loaded" != "$expected" ]; then
+  echo "customer holds $loaded rows with c_birth_country CÔTE D'IVOIRE, but dsdgen wrote $expected." >&2
+  exit 1
+fi
+
 echo "Creating indexes and statistics"
-{ sed -e 's/IF NOT EXISTS //' -e 's/public\.//' "$here/../tpcds_index.sql"; printf '\nGO\n'; } | sqlcmd -d "$db"
+sed -e 's/IF NOT EXISTS //' -e 's/public\.//' "$here/../tpcds_index.sql" | sqlcmd -d "$db"
 sqlcmd -d "$db" -Q "EXEC sp_updatestats;" > /dev/null
 echo "$db is ready."
