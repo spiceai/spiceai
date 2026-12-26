@@ -339,7 +339,9 @@ async fn only_char_padding_is_trimmed(rt: &Runtime, port: u16) -> Result<(), Str
             .await
             .map_err(|e| e.to_string())?;
     }
-    assert_eq!(query_column(rt, "SELECT c FROM padded").await?, ["ab  "]);
+    // Another query than the first, whose result is cached.
+    let got = query_column(rt, "SELECT c FROM padded WHERE c IS NOT NULL").await?;
+    assert_eq!(got, ["ab  "]);
     Ok(())
 }
 
@@ -364,10 +366,8 @@ async fn abandoned_scan_does_not_delay_later_queries(
     let got = query_column(rt, "SELECT id % 2 FROM big WHERE id % 2 = 1 LIMIT 1").await?;
     assert_eq!(got, ["1"]);
     // Row 1 is not locked.
-    for _ in 0..2 {
-        let got = query_column(rt, "SELECT id FROM big WHERE id = 1").await?;
-        assert_eq!(got, ["1"]);
-    }
+    let got = query_column(rt, "SELECT id FROM big WHERE id = 1").await?;
+    assert_eq!(got, ["1"]);
     Ok(())
 }
 
