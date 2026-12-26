@@ -22651,8 +22651,11 @@ impl CayenneTableProvider {
     }
 
     /// Count a change that may take keys out of the table, before it is visible.
-    pub(crate) fn count_keys_left(&self) {
-        self.keys_left.fetch_add(1, Ordering::AcqRel);
+    /// The caller also stamps those keys in the primary-key index, or clears or
+    /// degrades it in the same hold: an entry that stays as it was would pass for
+    /// a row that is still there. Returns the count before it.
+    pub(crate) fn count_keys_left(&self) -> u64 {
+        self.keys_left.fetch_add(1, Ordering::AcqRel)
     }
 
     /// Set [`Self::keys_left`] back to `before`: no key left since it was read,
@@ -23307,9 +23310,12 @@ impl CayenneTableProvider {
             // Trust the per-key stamps ONLY when the keyset is Exact, the
             // footprint is fully bounded, AND the keyset is not degraded — a
             // dropped / stale / unstamped entry (see `pk_keyset_occ_degraded`)
-            // would otherwise let this check miss a real conflict.
+            // would otherwise let this check miss a real conflict. A keyset built
+            // while a delete waits for its record's commit still holds its keys.
             Some(CachedPkIndex::Exact(keyset))
-                if footprint_complete && !self.pk_keyset_occ_degraded.load(Ordering::Acquire) =>
+                if footprint_complete
+                    && !self.pk_keyset_occ_degraded.load(Ordering::Acquire)
+                    && !self.has_held_publishes() =>
             {
                 footprint.iter().any(|digest| {
                     keyset
@@ -45939,8 +45945,7 @@ impl CayenneTableProvider {
         // before the durable delete for the reason documented on it.
         let sink = self.taint_row_count_exactness(Arc::new(sink));
 
-        let keys_left = self.keys_left();
-        self.count_keys_left();
+        let keys_left = self.count_keys_left();
         let file_deleted = sink
             .delete_from(Arc::new(util::session_state::task_context()))
             .await
@@ -45971,12 +45976,11 @@ impl CayenneTableProvider {
             .await
             .map_err(|err| retention_failed(Box::new(err)))?;
 
-        // Cleared INSIDE the hold, unlike the durable clear below. A key this pass just
-        // removed from the tier stays in the existence cache until something clears it,
-        // and on a `DoNothing` table a concurrent insert that takes `write_lock` in that
-        // window is dropped as a duplicate of a row that no longer exists. Clearing after
-        // the fact cannot undo a conflict decision already taken.
-        if mem_tier_deleted > 0 {
+        // Cleared INSIDE the hold. A key this pass just removed stays in the existence
+        // cache until something clears it. A transaction that read the row and takes
+        // `write_lock` in that window would commit, and on a `DoNothing` table an insert
+        // would be dropped as a duplicate of a row that no longer exists.
+        if file_deleted > 0 || mem_tier_deleted > 0 {
             self.clear_cached_pk_keyset();
         }
         drop(write_guard);
@@ -46011,14 +46015,6 @@ impl CayenneTableProvider {
 
         // Refresh deletion cache after applying retention filters
         if deleted_count > 0 {
-            // `file_deleted`, not `deleted_count`: the mem-tier arm already cleared its own
-            // keys inside the hold above. A file delete clears here, before
-            // `refresh_deletion_cache` awaits the catalog, so a writer in that window cannot
-            // judge a deleted key present; the refresh clears again once it has loaded the
-            // new deletion vectors.
-            if file_deleted > 0 {
-                self.clear_cached_pk_keyset();
-            }
             // The sink published each file's whole deletion vector under the
             // write lock. Reloading the cache now, without it, could overwrite a
             // vector a later delete published, and the delete after that would
@@ -55246,12 +55242,12 @@ impl CayenneTableProvider {
             return Ok(None);
         }
         let _permit = self.admit_write()?;
-        self.ensure_no_incomplete_write().await?;
         let write_start = Instant::now();
         // Serialize with every other writer (the upsert mem path holds this
         // guard across its drain + append), so sequence reservation order
         // matches sub-batch apply order within a burst.
         let write_guard = self.write_lock_arc().lock_owned().await;
+        self.ensure_no_incomplete_write().await?;
 
         let Some((deletions, key_count, incoming_bytes)) =
             self.cdc_delete_intents_from_batch(delete_rows)?
@@ -67898,7 +67894,6 @@ impl CayenneTableProvider {
         .with_scan_input_version(Arc::clone(&self.scan_input_version))
         .with_owner(self.clone_for_write());
 
-        self.count_keys_left();
         let deleted = sink
             .delete_by_key_hash_probe(&ctx, &all_tables, matched_keys, key_columns)
             .await

@@ -231,6 +231,11 @@ impl ExecutionPlan for CayenneUpdateExec {
                     #[cfg(test)]
                     table.run_test_admitted_write_hook().await;
                     write_lock_held::scope(write_guard, async {
+                        // Recovery may count keys of its own: it runs before this reads.
+                        table
+                            .ensure_no_incomplete_write()
+                            .await
+                            .map_err(DataFusionError::from)?;
                         let keys_left = table.keys_left();
                         let count = apply_update(
                             logical_plan,

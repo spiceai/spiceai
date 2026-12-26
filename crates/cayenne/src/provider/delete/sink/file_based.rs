@@ -542,12 +542,14 @@ impl DeletionSink for FileBasedDeletionSink {
         // window is between plan-build return and file open.
         let _listing_guard = self.listing_fence.write().await;
 
-        let keys_left = self.provider.keys_left();
-        self.provider.count_keys_left();
-        let result = self.delete_from_internal().await?;
-        if result.total_deleted_rows == 0 {
+        let keys_left = self.provider.count_keys_left();
+        let result = self.delete_from_internal().await;
+        if matches!(&result, Ok(result) if result.total_deleted_rows == 0) {
             self.provider.take_back_keys_left(keys_left);
+        } else {
+            self.provider.mark_pk_keyset_occ_degraded();
         }
+        let result = result?;
 
         // Invalidate the list-files cache for snapshot directories where
         // files were deleted, so the next scan sees the updated listing.

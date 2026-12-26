@@ -73,6 +73,8 @@ enum Deleter {
     Age,
     /// A delete through another handle on the table, then a reload of this one.
     OtherHandle,
+    /// The same, but this handle takes the delete over by recovery.
+    Recovery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +93,7 @@ enum Then {
     UpdatesOther,
     DeletesNothing,
     RetentionFindsNothing,
+    AgeFindsNothing,
 }
 
 fn schema() -> SchemaRef {
@@ -304,7 +307,7 @@ impl Table {
                 assert!(self.provider.file_based_deletes_preferred(whole_files));
                 delete_through(&self.provider, filter).await;
             }
-            Deleter::OtherHandle => {
+            Deleter::OtherHandle | Deleter::Recovery => {
                 if !matches!(self.rows, Rows::Files | Rows::Datalake) {
                     return false;
                 }
@@ -315,7 +318,12 @@ impl Table {
                         .await
                         .expect("open the table again");
                 delete_through(&other, col("id").eq(lit_i64(READ))).await;
-                self.provider.refresh(&other).await.expect("reload");
+                if deleter == Deleter::OtherHandle {
+                    self.provider.refresh(&other).await.expect("reload");
+                } else {
+                    let recovered = self.provider.publish_recovered_protected_snapshots();
+                    recovered.await.expect("recover");
+                }
             }
             Deleter::Overwrite => {
                 self.overwrite_without(READ).await;
@@ -336,8 +344,9 @@ impl Table {
         true
     }
 
-    /// A transaction that has read `read`.
+    /// A transaction that has read `read`, on a table whose keys are indexed.
     async fn begin(&self, read: Read) -> CayenneTransaction {
+        self.provider.warm_pk_index().await.expect("index the keys");
         let table_id = self.provider.table_id().to_string();
         let txn = CayenneTransaction::new();
         txn.register(
@@ -359,9 +368,14 @@ impl Table {
         txn
     }
 
+    async fn row(&self, id: i64) -> Vec<(i64, i64)> {
+        let mut rows = scan_id_values(&self.provider).await;
+        rows.retain(|(row, _)| *row == id);
+        rows
+    }
+
     async fn has(&self, id: i64) -> bool {
-        let rows = scan_id_values(&self.provider).await;
-        rows.iter().any(|(row, _)| *row == id)
+        !self.row(id).await.is_empty()
     }
 
     async fn then(&self, then: Then) {
@@ -375,6 +389,9 @@ impl Table {
             }
             Then::RetentionFindsNothing => {
                 assert!(self.delete(Deleter::Retention).await);
+            }
+            Then::AgeFindsNothing => {
+                assert!(self.delete(Deleter::Age).await);
             }
         }
     }
@@ -412,19 +429,26 @@ async fn a_transaction_that_read_a_deleted_row_conflicts() {
                 Deleter::Overwrite,
                 Deleter::Age,
                 Deleter::OtherHandle,
+                Deleter::Recovery,
             ] {
-                for (read, then) in [
-                    (Read::Key(READ), Then::Nothing),
-                    (Read::Key(READ), Then::InsertsOther),
-                    (Read::Key(READ), Then::InsertsAgain),
-                    (Read::All, Then::Nothing),
+                for (read, indexed, then) in [
+                    (Read::Key(READ), true, Then::Nothing),
+                    (Read::Key(READ), true, Then::InsertsOther),
+                    (Read::Key(READ), false, Then::InsertsOther),
+                    (Read::Key(READ), true, Then::InsertsAgain),
+                    (Read::All, true, Then::Nothing),
                 ] {
                     let table = Box::pin(Table::create(rows, upsert, Some(deleter))).await;
                     let txn = table.begin(read).await;
+                    if !indexed {
+                        table.provider.clear_cached_pk_keyset();
+                    }
                     if !Box::pin(table.delete(deleter)).await {
                         continue;
                     }
-                    let case = format!("{rows:?} upsert={upsert} {deleter:?} {read:?} {then:?}");
+                    let case = format!(
+                        "{rows:?} upsert={upsert} {deleter:?} {read:?} indexed={indexed} {then:?}"
+                    );
                     assert!(!table.has(READ).await, "{case}: the row is still there");
                     Box::pin(table.then(then)).await;
                     cases += 1;
@@ -458,15 +482,20 @@ async fn a_transaction_that_read_an_absent_key_commits() {
                     Then::UpdatesOther,
                     Then::DeletesNothing,
                     Then::RetentionFindsNothing,
+                    Then::AgeFindsNothing,
                 ] {
-                    let retention =
-                        (then == Then::RetentionFindsNothing).then_some(Deleter::Retention);
-                    let table = Box::pin(Table::create(rows, upsert, retention)).await;
+                    let deleter = match then {
+                        Then::RetentionFindsNothing => Some(Deleter::Retention),
+                        Then::AgeFindsNothing if rows == Rows::Files => Some(Deleter::Age),
+                        Then::AgeFindsNothing => continue,
+                        _ => None,
+                    };
+                    let table = Box::pin(Table::create(rows, upsert, deleter)).await;
                     if deleted_before {
                         assert!(table.delete(Deleter::Client(READ)).await);
                     }
-                    if then == Then::RetentionFindsNothing {
-                        assert!(table.delete(Deleter::Retention).await);
+                    if let Some(deleter) = deleter {
+                        assert!(table.delete(deleter).await);
                     }
                     // The check needs an index built since the last delete: the one
                     // an upserting table keeps over a delete compares by table.
@@ -493,28 +522,54 @@ async fn a_transaction_that_read_an_absent_key_commits() {
 }
 
 /// A change of the source whose record is not committed yet is done, but not
-/// visible: a transaction that begins then still reads the row.
+/// visible: an index built meanwhile and a transaction that begins meanwhile see
+/// the row as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_transaction_that_began_before_a_delete_was_visible_conflicts() {
+async fn a_transaction_that_read_a_row_a_waiting_change_replaces_conflicts() {
     let mut committed = Vec::new();
-    for rows in [Rows::ObjectNativeInline, Rows::ObjectNativeFiles] {
-        for upsert in [false, true] {
-            for then in [Then::Nothing, Then::InsertsOther] {
+    let mut cases = 0;
+    for (rows, upsert, deletes) in [
+        (Rows::ObjectNativeInline, false, true),
+        (Rows::ObjectNativeInline, true, true),
+        (Rows::ObjectNativeInline, true, false),
+        (Rows::ObjectNativeFiles, false, true),
+        (Rows::ObjectNativeFiles, true, true),
+    ] {
+        for (begins_first, commits_first) in [(true, false), (true, true), (false, false)] {
+            for indexed_again in [false, true] {
+                let case = format!(
+                    "{rows:?} upsert={upsert} deletes={deletes} begins_first={begins_first} \
+                     commits_first={commits_first} indexed_again={indexed_again}"
+                );
                 let table = Box::pin(Table::create(rows, upsert, None)).await;
-                let (deleted, after) = crate::catalog::with_same_record_commits(Box::pin(
-                    table.delete(Deleter::Source),
-                ))
-                .await;
-                assert!(deleted);
-                let txn = table.begin(Read::Key(READ)).await;
-                let case = format!("{rows:?} upsert={upsert} {then:?}");
-                assert!(table.has(READ).await, "{case}: the delete is visible");
+                let before = table.begin(Read::Key(READ)).await;
+                let change = Box::pin(async {
+                    if deletes {
+                        assert!(table.delete(Deleter::Source).await);
+                    } else {
+                        table.write(&[(READ, 1)]).await;
+                    }
+                });
+                let ((), after) = crate::catalog::with_same_record_commits(change).await;
+                if indexed_again {
+                    table.provider.clear_cached_pk_keyset();
+                }
+                let meanwhile = table.begin(Read::Key(READ)).await;
+                let txn = if begins_first { before } else { meanwhile };
+                let as_it_was = [(READ, 9)];
+                assert_eq!(table.row(READ).await, as_it_was, "{case}: visible");
+                cases += 1;
+                if commits_first {
+                    if Box::pin(table.commits(txn)).await {
+                        committed.push(case);
+                    }
+                    continue;
+                }
                 let table_id = table.provider.table_id();
                 let record = table.catalog.commit_pending_for(table_id).await;
                 record.expect("commit the record");
                 Box::pin(after.run()).await;
-                assert!(!table.has(READ).await, "{case}: the row is still there");
-                Box::pin(table.then(then)).await;
+                assert_ne!(table.row(READ).await, as_it_was, "{case}: not visible");
                 if Box::pin(table.commits(txn)).await {
                     committed.push(case);
                 }
@@ -523,7 +578,30 @@ async fn a_transaction_that_began_before_a_delete_was_visible_conflicts() {
     }
     assert!(
         committed.is_empty(),
-        "committed without a conflict:\n{}",
+        "{} of {cases} committed without a conflict:\n{}",
+        committed.len(),
         committed.join("\n")
     );
+}
+
+/// The keys are indexed again between a delete's start and its turn at the write
+/// lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_waited_for_the_write_lock_conflicts() {
+    for upsert in [false, true] {
+        let table = Box::pin(Table::create(Rows::Files, upsert, Some(Deleter::Age))).await;
+        let txn = table.begin(Read::Key(READ)).await;
+        let degraded = Arc::clone(&table.provider.pk_keyset_occ_degraded);
+        let writer = table.provider.write_lock_arc().lock_owned().await;
+        let indexed_again = async {
+            while !degraded.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            degraded.store(false, Ordering::Release);
+            drop(writer);
+        };
+        let (deleted, ()) = tokio::join!(table.delete(Deleter::Age), indexed_again);
+        assert!(deleted && !table.has(READ).await);
+        assert!(!Box::pin(table.commits(txn)).await, "upsert={upsert}");
+    }
 }
