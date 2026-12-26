@@ -890,6 +890,53 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+    /// Test-only: commit a `Prepare` of transaction `txn` on `table_id`'s log,
+    /// with no intent and nothing published, so the table is reserved until
+    /// [`Self::resolve_for_test`]. Returns the footprint.
+    #[cfg(test)]
+    pub(crate) async fn prepare_for_test(
+        &self,
+        table_id: &str,
+        txn: &str,
+        snapshot_sequence: i64,
+    ) -> CatalogResult<Vec<String>> {
+        let domain = self.for_table(table_id);
+        let _reservation = domain.inner.reserve().await;
+        domain
+            .prepare(
+                txn,
+                &[crate::catalog::CatalogPublication {
+                    table_id,
+                    snapshot_id: txn,
+                    snapshot_sequence,
+                    insert_sequence: None,
+                    delete_files: &[],
+                    insert_pk_bytes: &[],
+                    inline_tombstone: None,
+                    pending_durable_flips: &[],
+                    dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+                    files: &[],
+                    full_text_runs: &[],
+                    lookup_runs: &[],
+                }],
+            )
+            .await
+    }
+
+    /// Test-only: commit the outcome of transaction `txn` on `table_id`'s log.
+    #[cfg(test)]
+    pub(crate) async fn resolve_for_test(
+        &self,
+        table_id: &str,
+        txn: &str,
+        footprint: Vec<String>,
+        commit: bool,
+    ) -> CatalogResult<()> {
+        let domain = self.for_table(table_id);
+        let _reservation = domain.inner.reserve().await;
+        domain.resolve(txn, footprint, commit).await
+    }
+
     /// Register a lookup-index run over the data files `files`, persisted at
     /// `run_key` (relative to the table's directory), unless one of them is
     /// gone or the file is retired. `in_flight` names the files this

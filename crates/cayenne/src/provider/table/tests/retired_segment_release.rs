@@ -1808,8 +1808,19 @@ async fn a_snapshot_whose_files_are_forgotten_before_it_is_no_longer_kept() {
 /// pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
-    const NAME: &str = "forget_deferred";
-    let (provider, _, _) = create_in(NAME, Keys::Keyed).await;
+    a_deferred_forget_is_retried("forget_deferred", Deferral::BufferedChange).await;
+}
+
+/// The same pass with the forget deferred because a transaction across
+/// datasets reserves the table: once the transaction is resolved, the follow-up
+/// the pass armed retries the forget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forget_deferred_by_a_prepared_transaction_is_retried_after_it_resolves() {
+    a_deferred_forget_is_retried("forget_deferred_reserved", Deferral::PreparedTransaction).await;
+}
+
+async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
+    let (provider, _, _) = create_in(name, Keys::Keyed).await;
     let root = write_and_warm(&provider).await;
     merge_and_observe(&provider, &root).await;
     let table_id = provider.table_metadata.table_id.clone();
@@ -1858,7 +1869,7 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
     let DeferringHooks {
         after_deletes,
         finished,
-    } = install_deferring_hooks(&provider, &table_id);
+    } = install_deferring_hooks(&provider, &table_id, deferral);
 
     // Ending the retention hastens that follow-up, which runs the pass.
     provider.elapse_data_file_retention();
@@ -1866,7 +1877,7 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
     while !finished.load(Ordering::Acquire) {
         assert!(
             Instant::now() < deadline,
-            "precondition: within 30s the follow-up sweep buffered a change, deleted retired files, and committed the change"
+            "precondition: within 30s the follow-up sweep deferred its forget, deleted retired files, and ended the deferral"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1885,11 +1896,23 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
         }
         assert!(
             Instant::now() < deadline,
-            "the deferred forget was never retried: {} file(s) still retired 30s after the change committed: {left:?}",
+            "the deferred forget was never retried: {} file(s) still retired 30s after the deferral ended: {left:?}",
             left.len()
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// The transaction the reserving hooks prepare and abort.
+const RESERVING_TXN: &str = "reserving-txn";
+
+fn object_native(
+    catalog: &Arc<dyn crate::catalog::MetadataCatalog>,
+) -> &crate::metastore::object_native::ObjectNativeCatalog {
+    catalog
+        .as_any()
+        .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        .expect("the table's state is kept in the object-native location")
 }
 
 /// What the deferring hooks report: the retirement record the second hook read
@@ -1899,24 +1922,53 @@ struct DeferringHooks {
     finished: Arc<AtomicBool>,
 }
 
+/// What keeps the sweep's forget from committing while the hooks run.
+#[derive(Clone, Copy)]
+enum Deferral {
+    /// A change to the table, buffered before the forget and committed after.
+    BufferedChange,
+    /// A transaction across datasets, prepared on the table before the forget
+    /// and aborted after.
+    PreparedTransaction,
+}
+
 /// Hooks that make the next sweep pass that deletes retired files defer its
-/// forget: the first buffers a change that retires nothing just before the
-/// forget, and the second commits it after the deletes and reads the
-/// retirement record. Returns that record and a flag set once it is read: a
-/// hook leaves its slot before it runs.
-fn install_deferring_hooks(provider: &CayenneTableProvider, table_id: &str) -> DeferringHooks {
-    // Set once the change is buffered, so the second hook records only a pass
-    // that ran the first.
+/// forget: the first starts `deferral` just before the forget, and the second
+/// ends it after the deletes and reads the retirement record. Returns that
+/// record and a flag set once it is read: a hook leaves its slot before it
+/// runs.
+fn install_deferring_hooks(
+    provider: &CayenneTableProvider,
+    table_id: &str,
+    deferral: Deferral,
+) -> DeferringHooks {
+    // Set once the deferral starts, so the second hook records only a pass that
+    // ran the first.
     let buffered = Arc::new(AtomicBool::new(false));
+    let prepared: Arc<ParkingMutex<Option<Vec<String>>>> = Arc::new(ParkingMutex::new(None));
     {
         let catalog = Arc::clone(&provider.catalog);
         let table_id = table_id.to_string();
         let buffered = Arc::clone(&buffered);
+        let prepared = Arc::clone(&prepared);
         *provider.test_before_forget_retired_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
-                crate::catalog::with_deferred_commits(catalog.increment_sequence_number(&table_id))
-                    .await
-                    .expect("buffer a change to the table");
+                match deferral {
+                    Deferral::BufferedChange => {
+                        crate::catalog::with_deferred_commits(
+                            catalog.increment_sequence_number(&table_id),
+                        )
+                        .await
+                        .expect("buffer a change to the table");
+                    }
+                    Deferral::PreparedTransaction => {
+                        let footprint = object_native(&catalog)
+                            .prepare_for_test(&table_id, RESERVING_TXN, i64::MAX / 2)
+                            .await
+                            .expect("prepare a transaction on the table");
+                        *prepared.lock() = Some(footprint);
+                    }
+                }
                 buffered.store(true, Ordering::Release);
             })
         }));
@@ -1928,15 +1980,28 @@ fn install_deferring_hooks(provider: &CayenneTableProvider, table_id: &str) -> D
         let table_id = table_id.to_string();
         let after_deletes = Arc::clone(&after_deletes);
         let finished = Arc::clone(&finished);
+        let prepared = Arc::clone(&prepared);
         *provider.test_after_retired_deletes_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
                 if !buffered.load(Ordering::Acquire) {
                     return;
                 }
-                catalog
-                    .commit_pending()
-                    .await
-                    .expect("commit the buffered change");
+                match deferral {
+                    Deferral::BufferedChange => catalog
+                        .commit_pending()
+                        .await
+                        .expect("commit the buffered change"),
+                    Deferral::PreparedTransaction => {
+                        let footprint = prepared
+                            .lock()
+                            .take()
+                            .expect("the first hook prepared the transaction");
+                        object_native(&catalog)
+                            .resolve_for_test(&table_id, RESERVING_TXN, footprint, false)
+                            .await
+                            .expect("abort the prepared transaction");
+                    }
+                }
                 *after_deletes.lock() = catalog
                     .retired_files(&table_id)
                     .await
