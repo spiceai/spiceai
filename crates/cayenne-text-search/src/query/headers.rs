@@ -34,6 +34,10 @@ use super::{
 };
 use crate::{DictionaryIndex, DictionaryPage, Header, PREFIX_BYTES, PostingList, RunHeader};
 
+/// Pages of one run that a lookup reads through the caches. A lookup that needs more reads
+/// them without caching.
+const SCAN_PAGES: usize = 8;
+
 /// A dictionary block of a run: its page, and its index in the page.
 pub(super) type BlockId = (usize, usize);
 
@@ -158,10 +162,13 @@ impl RunHeaderCache {
             let (lower, upper) = bounds(range);
             needed_pages.extend(dictionary.pages_between(lower, upper));
         }
+        // A lookup over many pages, such as a regex without a literal prefix, would evict the
+        // cache for entries that the next scan evicts again: it bypasses both caches.
+        let scan = needed_pages.len() > SCAN_PAGES;
         let mut pages = BTreeMap::new();
         let mut missing: Vec<(Range<usize>, Range<u64>)> = Vec::new();
         for page in needed_pages {
-            if let Some(decoded) = self.pages.get(&(run.path.clone(), page)) {
+            if let Some(decoded) = self.pages.get(&(run.path.clone(), page)).filter(|_| !scan) {
                 pages.insert(page, decoded);
                 continue;
             }
@@ -194,8 +201,10 @@ impl RunHeaderCache {
                         .decode_page(page, bytes.get(start..end).context(OverflowSnafu)?)
                         .context(FormatSnafu)?,
                 );
-                self.pages
-                    .insert((run.path.clone(), page), Arc::clone(&decoded));
+                if !scan {
+                    self.pages
+                        .insert((run.path.clone(), page), Arc::clone(&decoded));
+                }
                 pages.insert(page, decoded);
             }
         }
@@ -219,14 +228,16 @@ impl RunHeaderCache {
             }
             for block in needed {
                 let key = (run.path.clone(), page, block);
-                let entry = match self.blocks.get(&key) {
+                let entry = match self.blocks.get(&key).filter(|_| !scan) {
                     Some(entry) => entry,
                     None => {
                         tokio::task::consume_budget().await;
                         let entry = Arc::new(DecodedBlock::new(
                             decoded.decode_block(block).context(FormatSnafu)?,
                         ));
-                        self.blocks.insert(key, Arc::clone(&entry));
+                        if !scan {
+                            self.blocks.insert(key, Arc::clone(&entry));
+                        }
                         entry
                     }
                 };
