@@ -1,0 +1,100 @@
+name: cayenne-proven-partition-filter
+duration: 60s
+description: >
+  A filter on the partition column that every listed file of a Cayenne scan
+  proves true answers as PostgreSQL does, and the scan neither keeps it as a
+  predicate nor reads the partition column for it. Partitioned by a nullable
+  text column (8 values and NULL), 200,000 rows. The filter shapes cover
+  equality, IN and NOT IN lists of several lengths, ranges, IS NULL, a filter
+  that partly holds, a function of the key, a residual on another column, the
+  key in the output and in ORDER BY, and the two-branch form a cluster leg
+  uses (IN its values OR NOT IN every value).
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  object-native: object-native
+  file: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-proven-partition-filter
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: id
+        partition_by: [region]
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: >
+        CREATE TABLE acct (id int PRIMARY KEY, region text, v bigint NOT NULL);
+        INSERT INTO acct SELECT i, CASE WHEN i % 9 = 0 THEN NULL ELSE 'r' || (i % 8) END, i % 1000
+        FROM generate_series(1, 200000) i
+  - start: {}
+
+  # The two-branch leg form: true on every file of r0, r2, r4, r6; NULL on the
+  # NULL file, so its rows are excluded.
+  - query: >
+      SELECT v + id AS n FROM acct
+      WHERE (region IN ('r0', 'r2', 'r4', 'r6') OR region NOT IN ('r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'))
+      ORDER BY n DESC LIMIT 1
+  - query: >
+      SELECT count(*) AS n, sum(v) AS s FROM acct
+      WHERE (region IN ('r0', 'r2', 'r4', 'r6') OR region NOT IN ('r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'))
+  - query: SELECT count(*) AS n, sum(v) AS s, min(id) AS lo, max(id) AS hi FROM acct WHERE region = 'r3'
+  - query: SELECT count(*) AS n, sum(v) AS s FROM acct WHERE region IN ('r1', 'r3', 'r5', 'r7')
+  - query: SELECT count(*) AS n, sum(v) AS s FROM acct WHERE region NOT IN ('r0', 'r2', 'r4', 'r6')
+  - query: >
+      SELECT count(*) AS n FROM acct WHERE region IN ('r1', 'r3', 'r5', 'r7',
+      'zz00', 'zz01', 'zz02', 'zz03', 'zz04', 'zz05', 'zz06', 'zz07', 'zz08', 'zz09', 'zz10', 'zz11',
+      'zz12', 'zz13', 'zz14', 'zz15', 'zz16', 'zz17', 'zz18', 'zz19', 'zz20', 'zz21', 'zz22', 'zz23',
+      'zz24', 'zz25', 'zz26', 'zz27')
+  - query: SELECT count(*) AS n FROM acct WHERE region <> 'r1'
+  - query: SELECT count(*) AS n FROM acct WHERE region > 'r5'
+  - query: SELECT count(*) AS n FROM acct WHERE region IS NULL
+  - query: SELECT count(*) AS n FROM acct WHERE region IS NOT NULL
+  - query: SELECT count(*) AS n FROM acct WHERE region IN ('r0') OR region IS NULL
+  - query: SELECT count(*) AS n FROM acct WHERE region BETWEEN 'r2' AND 'r4'
+  - query: SELECT count(*) AS n FROM acct WHERE upper(region) = 'R3'
+  - query: SELECT count(*) AS n, sum(v) AS s FROM acct WHERE region = 'r3' AND v > 500
+  - query: SELECT region, count(*) AS n FROM acct WHERE region IN ('r2', 'r6') GROUP BY region ORDER BY region
+  - query: SELECT id, region, v FROM acct WHERE region = 'r3' ORDER BY id LIMIT 3
+  - query: SELECT id, region, v FROM acct WHERE region IN ('r3', 'r5') ORDER BY region, v, id LIMIT 5
+  - query: SELECT * FROM acct WHERE region IN ('r0', 'r2', 'r4', 'r6') OR region NOT IN ('r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7') ORDER BY id DESC LIMIT 4
+
+  # Proven on every listed file: the scan keeps no region predicate and reads
+  # only the columns the query needs.
+  - explain: >
+      SELECT v + id AS n FROM acct
+      WHERE (region IN ('r0', 'r2', 'r4', 'r6') OR region NOT IN ('r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'))
+      ORDER BY n DESC LIMIT 1
+    contains: ['projection=[id, v]']
+    omits: ['region@']
+    only: object-native
+  - explain: SELECT sum(v) AS s FROM acct WHERE region = 'r3'
+    omits: ['region@']
+    only: object-native
+  # Not proven on the NULL file nor on files of other regions: kept.
+  - explain: SELECT count(*) AS n FROM acct WHERE region IN ('r0') OR region IS NULL
+    contains: ['region@']
+    only: object-native
+  # Proven, but a residual on another column keeps its own predicate.
+  - explain: SELECT sum(v) AS s FROM acct WHERE region = 'r3' AND v > 500
+    contains: ['v@']
+    omits: ['region@']
+    only: object-native

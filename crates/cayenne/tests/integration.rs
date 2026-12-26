@@ -159,6 +159,7 @@ mod position_mode_upsert_test;
 mod predicate_cache_test;
 mod predicate_delete_ram_tier_rows;
 mod protected_snapshot_projection_test;
+mod proven_conjunct_removal_test;
 mod proven_true_filter_test;
 mod read_time_filtering_test;
 mod result_correctness_census_test;

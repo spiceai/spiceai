@@ -5014,6 +5014,7 @@ impl DataAccelerator for CayenneAccelerator {
         flags: CayenneOptimizerRules,
         exact_join_filter_memory_limit: usize,
     ) -> SessionStateBuilder {
+        state = cayenne::proven_conjuncts::with_proven_conjunct_removal(state);
         if flags.dynamic_filter_sharing() {
             state = state
                 .with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()))

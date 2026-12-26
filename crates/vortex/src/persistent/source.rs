@@ -24,6 +24,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -347,6 +348,33 @@ impl VortexSource {
             base_config.limit.is_some() && self.vortex_predicate.is_none(),
             cpu_budget::cpu_budget().scan_split_concurrency(),
         )
+    }
+
+    /// The predicate pushed into this source: every filter it took, which skips
+    /// files and, where Vortex can evaluate it, rows.
+    #[must_use]
+    pub fn pushed_predicate(&self) -> Option<&PhysicalExprRef> {
+        self.full_predicate.as_ref()
+    }
+
+    /// This source without `conjuncts`, each taken out of the predicate that
+    /// skips files and out of the one the scan evaluates row by row, matched by
+    /// equality with a conjunct of either. For a caller that has proven each of
+    /// them TRUE for every row of every file the scan reads.
+    #[must_use]
+    pub fn without_conjuncts(&self, conjuncts: &[PhysicalExprRef]) -> Self {
+        let keep = |predicate: Option<&PhysicalExprRef>| {
+            let kept: Vec<PhysicalExprRef> = split_conjunction(predicate?)
+                .into_iter()
+                .filter(|conjunct| !conjuncts.iter().any(|removed| removed == *conjunct))
+                .map(Arc::clone)
+                .collect();
+            (!kept.is_empty()).then(|| conjunction(kept))
+        };
+        let mut source = self.clone();
+        source.full_predicate = keep(self.full_predicate.as_ref());
+        source.vortex_predicate = keep(self.vortex_predicate.as_ref());
+        source
     }
 
     /// For each of `files`, whether the statistics it was listed with
