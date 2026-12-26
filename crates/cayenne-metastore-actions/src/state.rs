@@ -873,8 +873,7 @@ impl DatasetState {
             if !left.is_empty() {
                 let sizes = sized_before
                     .get(&table_id)
-                    .map(|before| before.live_key_sizes(&left))
-                    .unwrap_or_default();
+                    .map_or_else(BTreeMap::new, |before| before.live_key_sizes(&left));
                 for key in left {
                     let size = sizes.get(key).copied().unwrap_or(0);
                     table.retired.insert(key.clone(), size);
@@ -2766,7 +2765,7 @@ mod tests {
                 upsert: false,
             }))
         };
-        let stats = |name: &str| {
+        let table_stats = |name: &str| {
             Action::new(Kind::SetTableStats(crate::proto::SetTableStats {
                 table_id: "t".into(),
                 blob: Some(ObjRef::named(&[7_u8; 300], format!("blobs/{name}"))),
@@ -2780,7 +2779,7 @@ mod tests {
             committed_unix_ms: 0,
             actions,
         };
-        let sizes = |state: &DatasetState| -> Vec<(String, u64)> {
+        let retired_sizes = |state: &DatasetState| -> Vec<(String, u64)> {
             state.tables["t"]
                 .retired
                 .iter()
@@ -2792,7 +2791,7 @@ mod tests {
         state
             .apply(&record(vec![
                 sized("s", &[("a", 1_000), ("b", 70_000_000_000)]),
-                stats("first"),
+                table_stats("first"),
                 Action::new(Kind::AddDeleteFiles(crate::proto::AddDeleteFiles {
                     table_id: "t".into(),
                     files: vec![DvEntry {
@@ -2812,11 +2811,11 @@ mod tests {
                 sized("s2", &[("b", 70_000_000_000), ("c", 5)]),
                 set_current("t", "s2"),
                 remove_dvs("t", &["d1"]),
-                stats("second"),
+                table_stats("second"),
             ]))
             .expect("replace");
         assert_eq!(
-            sizes(&state),
+            retired_sizes(&state),
             [
                 ("a".to_string(), 1_000),
                 ("blobs/first".to_string(), 300),
@@ -2862,7 +2861,7 @@ mod tests {
             ("blobs/first".to_string(), 300),
             ("s/deletions/d1.arrow".to_string(), 42),
         ];
-        assert_eq!(sizes(&state), expected);
+        assert_eq!(retired_sizes(&state), expected);
         let checkpoint = prost::Message::encode_to_vec(&crate::checkpoint::state_as_record(
             &state.tables["t"],
             "t",
@@ -2871,7 +2870,7 @@ mod tests {
         rebuilt
             .apply(&<Record as prost::Message>::decode(checkpoint.as_slice()).expect("decodes"))
             .expect("the checkpoint applies");
-        assert_eq!(sizes(&rebuilt), expected, "through a checkpoint");
+        assert_eq!(retired_sizes(&rebuilt), expected, "through a checkpoint");
     }
 
     #[test]
