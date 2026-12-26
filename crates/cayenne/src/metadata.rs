@@ -734,6 +734,10 @@ impl CdcDurability {
 pub struct PinnedTuningActuators {
     /// The inline-memtable flush caps were operator-set (don't adapt them).
     pub inline_flush: bool,
+    /// `cayenne_inline_max_rows` was operator-set, so it also bounds the rows of
+    /// a staged batch kept inline. A stored config without it still reads.
+    #[serde(default)]
+    pub inline_max_rows: bool,
     /// `cayenne_compaction_background_interval_ms` was operator-set.
     pub compaction_interval: bool,
     /// `cayenne_compaction_trigger_files` was operator-set.
@@ -2120,6 +2124,19 @@ mod tests {
             opted_in.scan_from_manifest,
             "an explicit scan_from_manifest = true must deserialize as opt-in"
         );
+    }
+
+    /// A table opens with the config stored for it, which may lack a pin.
+    #[test]
+    fn a_stored_config_without_the_inline_max_rows_pin_reads() {
+        let mut stored = serde_json::to_value(VortexConfig::default()).expect("serialize");
+        stored["pinned_tuning_actuators"]
+            .as_object_mut()
+            .expect("the pins are an object")
+            .remove("inline_max_rows")
+            .expect("the pin is stored");
+        let config: VortexConfig = serde_json::from_value(stored).expect("the config reads");
+        assert!(!config.pinned_tuning_actuators.inline_max_rows);
     }
 
     #[test]

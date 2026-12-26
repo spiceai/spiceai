@@ -450,7 +450,8 @@ const SMALL_TARGET_UNCOMPRESSED_FALLBACK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum uncompressed-to-target multiplier tolerated on an uncalibrated first
 /// file before forcing rotation, bounding in-flight memory if object-store
-/// uploads stall behind the encoder.
+/// uploads stall behind the encoder. A write that knows how its rows compress sets
+/// the bound itself ([`super::VortexFormat::with_first_file_bytes`]).
 const MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER: u64 = 8;
 
 #[derive(Clone, Copy)]
@@ -458,14 +459,17 @@ struct CompressionEstimate {
     prev_compressed_bytes: u64,
     prev_uncompressed_bytes: u64,
     learned: bool,
+    /// The raw bytes that end the first file, when the write set them.
+    first_file_bytes: Option<u64>,
 }
 
 impl CompressionEstimate {
-    fn identity() -> Self {
+    fn identity(first_file_bytes: Option<u64>) -> Self {
         Self {
             prev_compressed_bytes: 1,
             prev_uncompressed_bytes: 1,
             learned: false,
+            first_file_bytes,
         }
     }
 
@@ -480,6 +484,7 @@ impl CompressionEstimate {
             prev_compressed_bytes: compressed_bytes,
             prev_uncompressed_bytes: uncompressed_bytes,
             learned: true,
+            first_file_bytes: None,
         })
     }
 
@@ -513,8 +518,8 @@ impl CompressionEstimate {
     /// uncalibrated first file, once Vortex accounts for compressed bytes past
     /// the 4-byte file header, live compressed bytes govern rotation so
     /// compressible inputs do not rotate prematurely at 1:1 raw Arrow bytes,
-    /// bounded by a `MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER * target` raw-byte
-    /// backstop.
+    /// bounded by a raw-byte backstop: `first_file_bytes`, or
+    /// `MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER * target`.
     fn should_rotate(
         self,
         observed_compressed_bytes: u64,
@@ -526,6 +531,9 @@ impl CompressionEstimate {
         }
         if self.learned {
             return Ok(self.estimate_compressed_size(uncompressed_bytes_in_file)? >= target);
+        }
+        if let Some(first_file_bytes) = self.first_file_bytes {
+            return Ok(uncompressed_bytes_in_file >= first_file_bytes);
         }
         if uncompressed_bytes_in_file
             >= target.saturating_mul(MAX_FIRST_FILE_UNCOMPRESSED_MULTIPLIER)
@@ -729,6 +737,8 @@ pub(super) struct FileWriterConfig {
     /// writer checks each row and fails the write on one out of order, and
     /// records the order in the file's footer (see [`super::sorted_file`]).
     pub(super) sorted: Option<SortedFileOrder>,
+    /// See [`super::VortexFormat::with_first_file_bytes`].
+    pub(super) first_file_bytes: Option<u64>,
 }
 
 impl FileWriterConfig {
@@ -1795,7 +1805,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
                 .register(write.memory_pool),
             aborts: Vec::new(),
             staged: Vec::new(),
-            compression_estimate: CompressionEstimate::identity(),
+            compression_estimate: CompressionEstimate::identity(write.writer.first_file_bytes),
             file_index: 0,
             clock: 0,
             slots: write.max_open_files,
@@ -2605,7 +2615,7 @@ async fn run_shard_writer(
     // it is the file-local position of the next batch's first row.
     let mut rows_in_file = 0_u64;
     let mut file_index = 0_usize;
-    let mut compression_estimate = CompressionEstimate::identity();
+    let mut compression_estimate = CompressionEstimate::identity(writer.first_file_bytes);
 
     let write_result: DFResult<()> = async {
         loop {
@@ -2925,7 +2935,12 @@ async fn finish_file_writer(mut writer: ActiveFileWriter) -> DFResult<StagedFile
     }
 }
 
-fn batch_uncompressed_bytes(batch: &RecordBatch) -> DFResult<u64> {
+/// The bytes of `batch` as a write counts them against its file size bounds.
+///
+/// # Errors
+///
+/// Returns an error when a column's type has no known size.
+pub fn batch_uncompressed_bytes(batch: &RecordBatch) -> DFResult<u64> {
     // Measure the *logical* bytes of this batch's rows, not the footprint of the
     // backing buffers. `RecordBatch::get_array_memory_size` counts whole
     // buffers, so a sliced column — e.g. a hash-partitioned sub-batch that
@@ -4682,6 +4697,7 @@ mod tests {
                 upload,
                 staging_budget: super::StagingBudget::default(),
                 sorted: None,
+                first_file_bytes: None,
             },
             store,
             dtype,
@@ -6603,6 +6619,7 @@ mod tests {
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
                 sorted,
+                first_file_bytes: None,
             },
             store,
             dtype,
@@ -8846,6 +8863,7 @@ mod tests {
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
                 sorted: None,
+                first_file_bytes: None,
             },
             ctx.store.clone(),
             dtype,
@@ -9142,6 +9160,7 @@ mod tests {
                 upload: FileUpload::Multipart,
                 staging_budget: super::StagingBudget::default(),
                 sorted: None,
+                first_file_bytes: None,
             },
             store,
             dtype,
@@ -9733,8 +9752,15 @@ mod tests {
 
     #[test]
     fn compression_estimate_uses_live_bytes_before_learning() -> anyhow::Result<()> {
-        let est = super::CompressionEstimate::identity();
+        let est = super::CompressionEstimate::identity(None);
         let target = 64 * 1024 * 1024_u64;
+
+        assert!(est.should_rotate(5, 8 * target, target)?);
+        for bytes in [target / 2, 16 * target] {
+            let bounded = super::CompressionEstimate::identity(Some(bytes));
+            assert!(!bounded.should_rotate(4, bytes - 1, target)?);
+            assert!(bounded.should_rotate(4, bytes, target)?);
+        }
 
         // Before compressed bytes are observed past the 4-byte Vortex header, a large target
         // does not rotate on 1:1 raw Arrow bytes, but still enforces the raw-byte backstop.
@@ -9760,6 +9786,9 @@ mod tests {
         let small_target = 1024 * 1024_u64;
         assert!(!est.should_rotate(4, small_target - 1, small_target)?);
         assert!(est.should_rotate(4, small_target, small_target)?);
+        // A write that set the first file's size keeps it.
+        let sized = super::CompressionEstimate::identity(Some(12 * small_target));
+        assert!(!sized.should_rotate(4, 12 * small_target - 1, small_target)?);
 
         // Subsequent files use both the learned compression ratio and live compressed bytes.
         let learned =

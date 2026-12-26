@@ -267,12 +267,17 @@ struct Inner {
     /// the content that changed is encoded and uploaded again; reset whenever
     /// an upload fails or the floor state is replaced.
     page_encoder: Arc<parking_lot::Mutex<cayenne_metastore_actions::PageEncoder>>,
-    /// The checkpoint uploading beside the commits, and its commit. Its floor
-    /// is recorded at the first commit after the upload finishes. A commit
-    /// waits for the upload only once the head lists as many batches above its
-    /// floor as `upload_backlog_bound` allows, which may be right after staging.
+    /// How many records folded since the last checkpoint started took inline rows
+    /// out of the state.
+    flushes_since_checkpoint: usize,
+    /// The checkpoint uploading beside the commits: its commit, how many batches
+    /// the head may list above its floor meanwhile (`upload_backlog_bound`), and
+    /// the upload. Its floor is recorded at the first commit after the upload
+    /// finishes. A commit waits for the upload only once the head lists that many
+    /// batches, which may be right after staging.
     checkpoint_upload: Option<(
         u64,
+        usize,
         tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
     )>,
     /// Changes accepted and visible on this node but not yet committed, one
@@ -323,13 +328,18 @@ impl Pending {
 ///
 /// A checkpoint uploads every page of the state that changed since the last
 /// one, and a table's write buffer is part of that state: its entries hold the
-/// rows of the appends not yet moved to data files, and a flush replaces them
-/// all every few dozen commits. A checkpoint after each batch therefore writes
-/// most buffered rows a second time, megabytes every 64 commits, beside the
-/// commits that wait on the same store. Eight batches is one such upload per
-/// 512 commits at the batch record limit. A log that opens replays the batches
-/// above its floor: eight in the steady state, up to the 32 a commit lets an
-/// upload fall behind, and every record of a short run that sealed fewer.
+/// rows of the appends no flush has moved to data files yet. A checkpoint after
+/// each batch therefore writes most buffered rows a second time, megabytes every
+/// 64 commits, beside the commits that wait on the same store. Eight batches is
+/// one such upload per 512 commits at the batch record limit. A log that opens
+/// replays the batches above its floor: eight in the steady state, up to the 32 a
+/// commit lets an upload fall behind, and every record of a short run that sealed
+/// fewer.
+///
+/// A table without a primary key may buffer a large slice of rows between two
+/// flushes, many times eight batches of commits. Its checkpoint waits for the
+/// flush that takes them out of the state, up to 40 batches; its log replays up
+/// to 64.
 ///
 /// A catalog whose head can list fewer than twice this many batches
 /// checkpoints at half of what it can list instead, so its batch index never
@@ -344,8 +354,8 @@ pub struct NativeCatalogConfig {
     /// Whether this catalog writes its logs or follows another instance's.
     pub access: Access,
     /// Sealed batches listed in the head before the catalog checkpoints at the
-    /// newest one; at most half of what the head can list
-    /// (`HeadLogConfig::max_listed_batches`).
+    /// newest one, or waits for an inline flush to do so; at most half of what the
+    /// head can list (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,

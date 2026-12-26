@@ -27,10 +27,10 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use object_store::memory::InMemory;
 
-const NAME: &str = "inline_backlog_drain";
+pub(super) const NAME: &str = "inline_backlog_drain";
 /// Inline entries the backlog holds, one per append.
 const ENTRIES: i64 = 64;
-const ROWS_PER_ENTRY: i64 = 1_000;
+pub(super) const ROWS_PER_ENTRY: i64 = 1_000;
 /// Bytes of each row's payload: the backlog decodes into about 17 MiB.
 const PAYLOAD_BYTES: usize = 256;
 /// The memory pool of the reopened table: a quarter of the decoded backlog.
@@ -38,14 +38,14 @@ const POOL_BYTES: usize = 3 * 1024 * 1024;
 /// The reopened table's inline flush cap, far under the backlog.
 const FLUSH_MAX_BYTES: i64 = 64 * 1024;
 
-fn schema() -> SchemaRef {
+pub(super) fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("payload", DataType::Utf8, false),
     ]))
 }
 
-fn entry_batch(entry: i64) -> RecordBatch {
+pub(super) fn entry_batch(entry: i64) -> RecordBatch {
     let ids: Vec<i64> = (entry * ROWS_PER_ENTRY..(entry + 1) * ROWS_PER_ENTRY).collect();
     let payloads: Vec<String> = ids
         .iter()
@@ -61,7 +61,7 @@ fn entry_batch(entry: i64) -> RecordBatch {
     .expect("entry batch")
 }
 
-fn config(inline_flush_max_bytes: i64) -> VortexConfig {
+pub(super) fn config(inline_flush_max_bytes: i64) -> VortexConfig {
     VortexConfig {
         inline_max_rows: 100_000,
         inline_max_bytes: 64 * 1024 * 1024,
@@ -76,7 +76,7 @@ fn config(inline_flush_max_bytes: i64) -> VortexConfig {
 
 /// What one kind of inline reservation holds in a pool, now and at most.
 #[derive(Debug, Default)]
-struct Held {
+pub(super) struct Held {
     now: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -91,11 +91,11 @@ impl Held {
         self.now.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    fn now(&self) -> usize {
+    pub(super) fn now(&self) -> usize {
         self.now.load(Ordering::Relaxed)
     }
 
-    fn peak(&self) -> usize {
+    pub(super) fn peak(&self) -> usize {
         self.peak.load(Ordering::Relaxed)
     }
 }
@@ -103,10 +103,12 @@ impl Held {
 /// A greedy pool that records what inline flushes and inline views hold in
 /// it, by the consumer each reserves under.
 #[derive(Debug)]
-struct InlinePool {
+pub(super) struct InlinePool {
     inner: GreedyMemoryPool,
     flush: Held,
     view: Held,
+    /// Both together.
+    pub(super) inline: Held,
 }
 
 impl InlinePool {
@@ -145,6 +147,7 @@ impl MemoryPool for InlinePool {
         self.inner.grow(reservation, additional);
         if let Some(held) = self.held(reservation) {
             held.grow(additional);
+            self.inline.grow(additional);
         }
     }
 
@@ -152,6 +155,7 @@ impl MemoryPool for InlinePool {
         self.inner.shrink(reservation, shrink);
         if let Some(held) = self.held(reservation) {
             held.shrink(shrink);
+            self.inline.shrink(shrink);
         }
     }
 
@@ -159,6 +163,7 @@ impl MemoryPool for InlinePool {
         self.inner.try_grow(reservation, additional)?;
         if let Some(held) = self.held(reservation) {
             held.grow(additional);
+            self.inline.grow(additional);
         }
         Ok(())
     }
@@ -173,16 +178,16 @@ impl MemoryPool for InlinePool {
 }
 
 /// Where a table keeps its catalog and its data files.
-struct Location {
-    catalog: Arc<dyn MetadataCatalog>,
+pub(super) struct Location {
+    pub(super) catalog: Arc<dyn MetadataCatalog>,
     data: Option<ObjectStoreConfig>,
-    base_path: String,
+    pub(super) base_path: String,
     _dir: tempfile::TempDir,
 }
 
 impl Location {
     /// A `SQLite` catalog over a local data directory.
-    async fn sqlite() -> Self {
+    pub(super) async fn sqlite() -> Self {
         let dir = tempfile::tempdir().expect("temp dir created");
         let catalog = Arc::new(
             CayenneCatalog::new(format!(
@@ -201,7 +206,7 @@ impl Location {
     }
 
     /// An object-native catalog and its data in one object store.
-    async fn object_native() -> Self {
+    pub(super) async fn object_native() -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let native = ObjectNativeCatalog::open_or_create_at(
             Arc::clone(&bucket),
@@ -227,7 +232,7 @@ impl Location {
         }
     }
 
-    fn builder(&self, runtime_env: Arc<RuntimeEnv>) -> CayenneTableProviderBuilder {
+    pub(super) fn builder(&self, runtime_env: Arc<RuntimeEnv>) -> CayenneTableProviderBuilder {
         let builder = CayenneTableProviderBuilder::new(Arc::clone(&self.catalog), runtime_env);
         match &self.data {
             Some(data) => builder.with_object_store(data.clone()),
@@ -321,11 +326,12 @@ fn small_pool() -> (Arc<InlinePool>, Arc<RuntimeEnv>) {
 
 /// A runtime whose memory pool is `bytes`, with the pool that records what
 /// inline flushes and views hold in it.
-fn pool_of(bytes: usize) -> (Arc<InlinePool>, Arc<RuntimeEnv>) {
+pub(super) fn pool_of(bytes: usize) -> (Arc<InlinePool>, Arc<RuntimeEnv>) {
     let pool = Arc::new(InlinePool {
         inner: GreedyMemoryPool::new(bytes),
         flush: Held::default(),
         view: Held::default(),
+        inline: Held::default(),
     });
     let runtime_env = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
@@ -1003,7 +1009,7 @@ async fn wide_log(location: &Location) -> (CayenneTableProvider, Arc<RuntimeEnv>
 }
 
 /// One flush that owns the write lock, as the automatic pass runs it.
-async fn flush_once(provider: &CayenneTableProvider) -> InlineFlushOutcome {
+pub(super) async fn flush_once(provider: &CayenneTableProvider) -> InlineFlushOutcome {
     let guard = provider.write_lock_arc().lock_owned().await;
     provider
         .flush_inline_corpus(InlineFlushLocking::Owned(guard))
@@ -1329,7 +1335,7 @@ const LATER_ENTRIES: i64 = 8;
 
 /// Another consumer's memory: all of a pool of `bytes` but `free`, so nothing
 /// else in it is granted more than `free`, whatever the table gives back.
-fn occupy(pool: &Arc<InlinePool>, bytes: usize, free: usize) -> MemoryReservation {
+pub(super) fn occupy(pool: &Arc<InlinePool>, bytes: usize, free: usize) -> MemoryReservation {
     let pool = Arc::clone(pool) as Arc<dyn MemoryPool>;
     let query = MemoryConsumer::new("a_query").register(&pool);
     query.grow(bytes - free);

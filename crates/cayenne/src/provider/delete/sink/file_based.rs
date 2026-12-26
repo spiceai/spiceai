@@ -520,6 +520,10 @@ impl DeletionSink for FileBasedDeletionSink {
         &self,
         _context: Arc<TaskContext>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let filters = std::slice::from_ref(&self.filter);
+        if self.provider.inline_rows_may_match(filters).await {
+            self.provider.drain_inline_tail_before_write_lock().await;
+        }
         // Acquire write lock to prevent racing with concurrent inserts or catalog refreshes.
         let _write_guard = if crate::provider::write_lock_held::is_held() {
             None
@@ -531,9 +535,11 @@ impl DeletionSink for FileBasedDeletionSink {
         let _permit = self.provider.admit_write()?;
         // Materialize pending inline rows in THIS hold so retention sees the
         // same files the later listing scan will delete (#14217).
-        self.provider
-            .checkpoint_inlined_data_if_present_for_delete()
-            .await?;
+        if self.provider.inline_rows_may_match(filters).await {
+            self.provider
+                .checkpoint_inlined_data_if_present_for_delete()
+                .await?;
+        }
         // Acquire the listing fence in write mode so new scan plan-builds
         // cannot resolve a file listing while we are physically unlinking
         // files. In-flight scans that already released their read fence

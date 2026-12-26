@@ -2106,21 +2106,22 @@ pub mod cayenne {
     // filters — bars inlining outright), or, on the whole-table-replace path,
     // `ipc_bytes_cap` (the serialized payload exceeded the entry cap even though the
     // in-memory buffer fit) / `admission_busy` (a sibling partition holds the
-    // context's single inline-admission slot).
+    // context's single inline-admission slot), or `slices_held` (the rows that wait
+    // inline for a flush fill the memory they may hold).
 
     static INLINE_FALLBACKS: OnceLock<Counter<u64>> = OnceLock::new();
 
     /// Counts inline-admission fallbacks: a write that could not use the inline
     /// memtable and fell back to a staged Vortex write. `dimensions` should carry
     /// `table` and `reason` (`rows_cap` | `bytes_cap` | `blocking_config` |
-    /// `ipc_bytes_cap` | `admission_busy`).
+    /// `ipc_bytes_cap` | `admission_busy` | `slices_held`).
     pub fn track_inline_fallback(dimensions: &[KeyValue]) {
         INLINE_FALLBACKS
         .get_or_init(|| {
             operational_meter()
                 .u64_counter("cayenne_inline_fallback_total")
                 .with_description(
-                    "Writes that fell back from the inline memtable to a staged Vortex write, by reason (rows_cap | bytes_cap | blocking_config | ipc_bytes_cap | admission_busy).",
+                    "Writes that fell back from the inline memtable to a staged Vortex write, by reason (rows_cap | bytes_cap | blocking_config | ipc_bytes_cap | admission_busy | slices_held).",
                 )
                 .build()
         })

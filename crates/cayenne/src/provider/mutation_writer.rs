@@ -1903,10 +1903,14 @@ impl<'a> AppendMutationWriter<'a> {
 
     async fn try_inline_or_restream(
         &self,
-        mut prepared_stream: SendableRecordBatchStream,
+        prepared_stream: SendableRecordBatchStream,
         post_validation: &Arc<ParkingMutex<Option<PostValidationState>>>,
     ) -> Result<InlineMutationOutcome> {
         let schema = prepared_stream.schema();
+        // A fallback reads the stream on after its rows, also when it has ended.
+        let mut prepared_stream: SendableRecordBatchStream = Box::pin(
+            RecordBatchStreamAdapter::new(Arc::clone(&schema), prepared_stream.fuse()),
+        );
         let mut buffer = InlineBatchBuffer::new(
             Arc::clone(&schema),
             self.context.inline_max_rows(),
@@ -1920,7 +1924,8 @@ impl<'a> AppendMutationWriter<'a> {
             }
         }
 
-        if buffer.should_continue_buffering() {
+        let slices_held = buffer.total_rows() > 0 && self.table.inline_rows_fill_all_slices();
+        if buffer.should_continue_buffering() && !slices_held {
             let state = take_post_validation(post_validation);
 
             if buffer.total_rows() == 0 {
@@ -2036,12 +2041,20 @@ impl<'a> AppendMutationWriter<'a> {
         // consumes the buffer.
         let estimated_bytes = Some(buffer.total_bytes() as u64);
         // METRIC 3 (inline admission flip): record the flip when a cap tripped,
-        // attributed to which one (`rows_cap` / `bytes_cap`). The other way to
+        // attributed to which one (`rows_cap` / `bytes_cap`), or when the rows
+        // inline leave no room for these (`slices_held`). The other way to
         // reach here is the buffer fitting but `try_inline_batches_with_inlined_deletions`
         // returning false (a rare deletions-couldn't-apply-inline case) — that is
         // not an admission-cap event, so it is deliberately left uncounted rather
         // than mislabeled as a cap.
-        if let Some(reason) = buffer.overflow_reason() {
+        let held = slices_held.then_some("slices_held");
+        if slices_held {
+            // No write is inline until a flush makes room, so a flush that failed is
+            // retried from here.
+            self.table
+                .schedule_inline_checkpoint_if_memtable_pressure_exceeded();
+        }
+        if let Some(reason) = buffer.overflow_reason().or(held) {
             telemetry::cayenne::track_inline_fallback(&[
                 telemetry::KeyValue::new("table", self.table.table_name().to_string()),
                 telemetry::KeyValue::new("reason", reason),

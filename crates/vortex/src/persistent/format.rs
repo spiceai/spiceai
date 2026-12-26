@@ -351,6 +351,7 @@ pub struct VortexFormat {
     segment_cache: Option<Arc<SharedSegmentCache>>,
     write_shard: Option<WriteShardConfig>,
     sorted_files: Option<SortedFileOrder>,
+    first_file_bytes: Option<u64>,
     write_strategy: Option<Arc<dyn LayoutStrategy>>,
     file_upload: FileUpload,
     encode_lease: Option<EncodeLease>,
@@ -569,6 +570,7 @@ impl VortexFormat {
             segment_cache,
             write_shard: None,
             sorted_files: None,
+            first_file_bytes: None,
             write_strategy: None,
             file_upload: FileUpload::default(),
             encode_lease: None,
@@ -826,6 +828,18 @@ impl VortexFormat {
     pub fn with_sorted_files(&self, order: SortedFileOrder) -> Self {
         Self {
             sorted_files: Some(order),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a format whose writes end the first file of each shard, before its
+    /// compression is known, at `bytes` of uncompressed rows
+    /// ([`super::batch_uncompressed_bytes`]) at the latest. The write may hold as
+    /// many in memory when uploads stall.
+    #[must_use]
+    pub fn with_first_file_bytes(&self, bytes: u64) -> Self {
+        Self {
+            first_file_bytes: Some(bytes),
             ..self.clone()
         }
     }
@@ -1373,6 +1387,7 @@ impl FileFormat for VortexFormat {
                 upload: self.file_upload,
                 staging_budget: StagingBudget::default(),
                 sorted: self.sorted_files.clone(),
+                first_file_bytes: self.first_file_bytes,
             },
             target_file_size,
             shard_spec,

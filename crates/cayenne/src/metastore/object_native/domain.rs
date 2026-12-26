@@ -992,9 +992,15 @@ pub(super) fn commit_time(records: &[Record]) -> Option<u64> {
 /// allows half of them, so a checkpoint that does not land never exhausts it.
 const MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD: usize = 32;
 
+/// Most batches the head lists above its floor before a checkpoint that waits for
+/// an inline flush starts without one ([`Inner::latest_checkpoint_batches`]).
+const MAX_BATCHES_WAITING_FOR_FLUSH: usize = 40;
+
 impl Inner {
-    /// Checkpoint at the newest sealed batch once enough batches are listed. The
-    /// root is the floor state with every record up to that batch end applied.
+    /// Checkpoint at the newest sealed batch once enough batches are listed, and,
+    /// where a flush will soon take most inline rows out of the state, once one
+    /// has ([`Self::latest_checkpoint_batches`]). The root is the floor state with
+    /// every record up to that batch end applied.
     pub(super) async fn maybe_checkpoint(&mut self) -> CatalogResult<()> {
         if !matches!(self.head, Head::Writer(_)) {
             return Ok(());
@@ -1005,9 +1011,9 @@ impl Inner {
         // until then no other checkpoint starts. The head lists a bounded number
         // of batches above its floor, so once an upload falls this far behind,
         // the commit waits for it rather than let the index run out.
-        if let Some((at, upload)) = self.checkpoint_upload.take() {
-            if !upload.is_finished() && self.batches_above_floor() < self.upload_backlog_bound() {
-                self.checkpoint_upload = Some((at, upload));
+        if let Some((at, backlog_bound, upload)) = self.checkpoint_upload.take() {
+            if !upload.is_finished() && self.batches_above_floor() < backlog_bound {
+                self.checkpoint_upload = Some((at, backlog_bound, upload));
                 return Ok(());
             }
             return self.record_checkpoint_upload(at, upload).await;
@@ -1024,6 +1030,12 @@ impl Inner {
         if at <= floor || listed < self.checkpoint_after_batches() {
             return Ok(());
         }
+        let latest = self.latest_checkpoint_batches();
+        if listed < latest && self.flushes_since_checkpoint == 0 {
+            return Ok(());
+        }
+        let backlog_bound = self.upload_backlog_bound(latest);
+        self.flushes_since_checkpoint = 0;
         // The floor state shares its structure with this copy, so the copy is
         // cheap. The encoding runs on a blocking thread inside the upload, and
         // re-encodes only the pages whose content changed since the last one.
@@ -1073,10 +1085,10 @@ impl Inner {
         });
         // A head with no room for further batches above its floor records the
         // checkpoint before the next commit, as if it were uploaded in line.
-        if self.batches_above_floor() >= self.upload_backlog_bound() {
+        if self.batches_above_floor() >= backlog_bound {
             return self.record_checkpoint_upload(at, upload).await;
         }
-        self.checkpoint_upload = Some((at, upload));
+        self.checkpoint_upload = Some((at, backlog_bound, upload));
         Ok(())
     }
 
@@ -1104,6 +1116,11 @@ impl Inner {
             .partition_point(|(commit, _)| *commit <= at);
         for (_, records) in self.since_floor.drain(..folded) {
             for record in &records {
+                let flushed = record
+                    .actions
+                    .iter()
+                    .any(|action| matches!(action.kind, Some(Kind::RemoveInlinedData(_))));
+                self.flushes_since_checkpoint += usize::from(flushed);
                 if let Err(error) = self.floor_state.apply_in_place(record) {
                     // These records already applied to the live state from the
                     // same floor, so the floor state no longer describes the log.
@@ -1127,6 +1144,25 @@ impl Inner {
             .checkpoint_after_batches
             .min(self.config.log.max_listed_batches / 2)
             .max(1)
+    }
+
+    /// How many sealed batches the head lists at most before this catalog
+    /// checkpoints. A checkpoint writes the inline rows a second time, and a table
+    /// without a primary key flushes them a large slice at a time, so while one
+    /// holds any, its checkpoint waits for the flush that takes them out of the
+    /// state. Any other checkpoint is due at once.
+    fn latest_checkpoint_batches(&self) -> usize {
+        let due = self.checkpoint_after_batches();
+        let flush_shrinks_state = self
+            .floor_state
+            .tables
+            .values()
+            .any(|table| table.primary_key_json.is_none() && !table.inlined_data.is_empty());
+        if flush_shrinks_state {
+            due.max(MAX_BATCHES_WAITING_FOR_FLUSH.min(self.config.log.max_listed_batches / 2))
+        } else {
+            due
+        }
     }
 
     /// Wait for the checkpoint upload at `at`, then record its floor, which
@@ -1157,11 +1193,14 @@ impl Inner {
         Ok(())
     }
 
-    /// How many batches the head may list above its floor while a checkpoint
-    /// uploads beside the commits: half of what the head can list, and at
-    /// most [`MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD`].
-    fn upload_backlog_bound(&self) -> usize {
-        (self.config.log.max_listed_batches / 2).min(MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD)
+    /// How many batches the head may list above its floor while a checkpoint that
+    /// started at `latest` batches or before uploads beside the commits: half of
+    /// what the head can list, and at most
+    /// [`MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD`], or as many more as the checkpoint
+    /// could wait for a flush, so that its upload has as long as any other.
+    fn upload_backlog_bound(&self, latest: usize) -> usize {
+        let waited = latest - self.checkpoint_after_batches();
+        (self.config.log.max_listed_batches / 2).min(MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD + waited)
     }
 
     /// How many batches the head lists above the newest floor this writer has
@@ -2954,6 +2993,7 @@ impl Inner {
                 floor_state,
                 since_floor,
                 staged_checkpoint: 0,
+                flushes_since_checkpoint: 0,
                 page_encoder: new_page_encoder(),
                 checkpoint_upload: None,
                 pending: Vec::new(),
@@ -4113,6 +4153,15 @@ mod tests {
 
     /// A log holding the table [`ROWS_TABLE`] of dataset `orders`, in `store`.
     async fn log_with_a_table(store: &Arc<dyn ObjectStore>, config: NativeCatalogConfig) -> Domain {
+        log_with_a_keyed_table(store, config, None).await
+    }
+
+    /// [`log_with_a_table`], whose table has the primary key `primary_key_json`.
+    async fn log_with_a_keyed_table(
+        store: &Arc<dyn ObjectStore>,
+        config: NativeCatalogConfig,
+        primary_key_json: Option<&str>,
+    ) -> Domain {
         use cayenne_metastore_actions::{Action, Kind, proto};
         let domain = Domain::create_with_config(
             Arc::clone(store),
@@ -4131,11 +4180,86 @@ mod tests {
                 name: "orders".into(),
                 path: "data".into(),
                 current_snapshot_id: "s0".into(),
+                primary_key_json: primary_key_json.map(Into::into),
                 ..proto::CreateTable::default()
             }))])
             .await
             .expect("create the table");
         domain
+    }
+
+    /// Commits inline entries one at a time, and a flush of them all once the log
+    /// lists `flush_at` batches, until the first checkpoint starts. Returns how
+    /// many batches the log lists then, and how many entries the checkpoint holds.
+    async fn first_checkpoint(
+        primary_key_json: Option<&str>,
+        flush_at: Option<usize>,
+    ) -> (usize, usize) {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = NativeCatalogConfig {
+            log: object_store_occ::headlog::HeadLogConfig {
+                batch_max_records: 2,
+                ..object_store_occ::headlog::HeadLogConfig::default()
+            },
+            ..NativeCatalogConfig::default()
+        };
+        let domain = log_with_a_keyed_table(&store, config, primary_key_json).await;
+        let mut flush_at = flush_at;
+        for number in 0..200 {
+            let entry = inline_entry(&format!("e{number}"), b"rows", 1);
+            domain
+                .add_inlined_data_and_advance_counters(ROWS_TABLE, vec![entry], number, &[], None)
+                .await
+                .expect("commit an entry");
+            let listed = {
+                let inner = domain.inner.take().await;
+                let Head::Writer(writer) = &inner.head else {
+                    panic!("the log's creator writes it");
+                };
+                let listed = writer.state().head.batches.len();
+                if inner.checkpoint_upload.is_some() {
+                    let held = inner.floor_state.tables[ROWS_TABLE].inlined_data.len();
+                    return (listed, held);
+                }
+                listed
+            };
+            if flush_at.is_some_and(|at| listed >= at) {
+                flush_at = None;
+                domain
+                    .commit_actions(vec![crate::metastore::actions::remove_inlined(
+                        ROWS_TABLE,
+                        cayenne_metastore_actions::proto::Select::All,
+                        &[],
+                    )])
+                    .await
+                    .expect("commit a flush");
+            }
+        }
+        panic!("no checkpoint started");
+    }
+
+    /// The checkpoint of a table without a primary key waits for the flush that
+    /// takes its inline rows out of the state, and starts without one at the cap.
+    /// A flush never makes it come earlier than any other table's.
+    #[tokio::test]
+    async fn a_checkpoint_waits_for_the_flush_that_shrinks_the_state() {
+        let due = NativeCatalogConfig::default().checkpoint_after_batches;
+
+        let (batches, entries) = first_checkpoint(None, Some(due + 4)).await;
+        assert!(
+            (due + 4..=due + 6).contains(&batches) && entries <= 2,
+            "it starts at the first batch end after the flush: {batches} batches, {entries} entries"
+        );
+
+        let (batches, _) = first_checkpoint(None, Some(2)).await;
+        assert_eq!(batches, due, "a flush before it is due does not start it");
+
+        let (batches, entries) = first_checkpoint(None, None).await;
+        assert_eq!(batches, super::MAX_BATCHES_WAITING_FOR_FLUSH);
+        assert!(entries > 2, "without a flush it writes the entries");
+
+        let (batches, _) = first_checkpoint(Some("[\"id\"]"), None).await;
+        assert_eq!(batches, due, "a table with a primary key does not wait");
     }
 
     /// An inline entry of [`ROWS_TABLE`] under `id`, holding `payload`.

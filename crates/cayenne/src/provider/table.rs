@@ -1395,6 +1395,11 @@ impl OneRecordPublish {
 #[cfg(test)]
 pub(crate) const INLINE_MAX_ROWS: usize = crate::metadata::DEFAULT_INLINE_MAX_ROWS;
 
+/// Most rows of a staged batch kept as one inline entry on a table whose rows wait
+/// for a slice, unless the operator set `cayenne_inline_max_rows`: what the
+/// runtime's OTLP lanes put in one batch at most.
+const STAGED_BATCH_INLINE_MAX_ROWS: usize = 524_288;
+
 /// Maximum rows to keep inline before flushing to Vortex.
 #[cfg(test)]
 pub(crate) const INLINE_FLUSH_MAX_ROWS: i64 = crate::metadata::DEFAULT_INLINE_FLUSH_MAX_ROWS;
@@ -1421,7 +1426,8 @@ pub(crate) const INLINE_FLUSH_MAX_BYTES: i64 = crate::metadata::DEFAULT_INLINE_F
 pub(crate) const INLINE_MAX_BUFFER_BYTES: usize = crate::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES;
 
 /// How many bytes of inline entries, decoded rows and stored payload, one inline
-/// flush of a position-based table takes, oldest writes first: what the sort of
+/// flush of a position-based table takes, oldest writes first, unless it takes a
+/// whole slice of the table's tail ([`super::inline_tail`]): what the sort of
 /// its file keeps in memory ([`util::stream_utils::write_sort_bytes_for`]). It
 /// takes writes whole, so its last one may end past this; a sort of more spills.
 const INLINE_FLUSH_SLICE_BYTES: usize = 256 * 1024 * 1024;
@@ -4498,6 +4504,11 @@ pub struct CayenneTableProvider {
     /// The gates of the steps of every inline flush; see
     /// [`Self::hold_inline_flush_at`].
     inline_flush_gates: Arc<super::inline_flush::InlineFlushGates>,
+    /// The table's rows that wait inline for a flush of a whole slice. `None` on
+    /// a table whose inline tier is flushed at its flush caps: one with a primary
+    /// key, without a sort order of the operator's, with a flush cap of the
+    /// operator's, or in a small query memory pool.
+    pub(super) inline_tail: Option<Arc<super::inline_tail::InlineTail>>,
     /// Cached inlined row count. Maintained while the process is running so
     /// append-heavy inline CDC writes don't query the metastore after every
     /// burst just to decide whether to checkpoint.
@@ -4652,7 +4663,7 @@ pub struct CayenneTableProvider {
     /// How many times the inline cache was refilled from the metastore, by the
     /// delta or a full rebuild ([`Self::inline_cache_refills`]).
     inline_cache_refills: Arc<AtomicU64>,
-    /// How many inline entries were decoded for a view or a flush
+    /// How many inline entries were decoded for a view, a flush or a delete
     /// ([`Self::inline_entries_decoded`]).
     inline_entries_decoded: Arc<AtomicU64>,
     /// In-memory sequence allocator (lever B2). The single source of truth for
@@ -10393,6 +10404,8 @@ impl CayenneTableProvider {
 
     /// [`Self::evolve_schema_live`], within its admission.
     async fn evolve_schema_live_admitted(&self, plan: &WideningPlan) -> Result<()> {
+        // Before the plan is checked against the live schema: it may take long.
+        self.drain_inline_tail_before_write_lock().await;
         let current = self.table_schema();
         if current.as_ref() == plan.evolved_schema.as_ref() {
             return Ok(());
@@ -18223,11 +18236,36 @@ impl CayenneTableProvider {
             &table_metadata.table_id,
             &context.runtime_env().memory_pool,
         ));
+        let durable_inlined_row_count = Arc::new(AtomicI64::new(inlined_row_count));
+        let inline_tail = (!has_primary_key
+            && context.sort_columns_are_authoritative()
+            && super::sorted_runs::sorted_file_order(
+                context.sort_columns(),
+                &table_metadata.schema,
+            )
+            .is_some()
+            && !context.inline_flush_caps_are_set()
+            // The background tick flushes the rows of a table that went idle.
+            && context.compaction_background_interval().is_some())
+        .then(|| super::inline_tail::InlineTails::of(&context.runtime_env().memory_pool))
+        .flatten()
+        .map(|tails| {
+            super::inline_tail::InlineTail::new(
+                tails,
+                Arc::clone(&durable_inlined_row_count),
+                &inlined_stats,
+                table_writes.clone(),
+                Arc::clone(&maintenance_closed),
+            )
+        });
         let inline_cache_memory = Arc::new(
             datafusion::execution::memory_pool::MemoryConsumer::new(format!(
                 "cayenne_inline_cache:{table_name}"
             ))
-            .register(&context.runtime_env().memory_pool),
+            .register(&inline_tail.as_ref().map_or_else(
+                || Arc::clone(&context.runtime_env().memory_pool),
+                |tail| tail.pool(),
+            )),
         );
         // Secondary indexes over the table's Vortex files, or — for a memory-mode
         // table, which writes no files — over its rows where they live.
@@ -18548,11 +18586,12 @@ impl CayenneTableProvider {
             mem_tier_index,
             inline_checkpoint_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             inline_flush_gates: Arc::default(),
+            inline_tail,
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
             inline_appended: Arc::default(),
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
-            durable_inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
+            durable_inlined_row_count,
             mem_tier_pending_superseded: Arc::new(AtomicI64::new(0)),
             inlined_generation: Arc::new(AtomicU64::new(0)),
             inlined_structural_epoch: Arc::new(AtomicU64::new(0)),
@@ -19552,10 +19591,12 @@ impl CayenneTableProvider {
             lookup_runs,
             max_shards,
             sorted_input,
+            inline_slice,
             sort_input_bytes,
             marks_unsketched,
             side_by_side_writes,
         } = policy;
+        let slice_tail = self.inline_tail.as_ref().filter(|_| inline_slice);
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
             super::delta_encoding::ShardRouting::Key
@@ -19878,7 +19919,14 @@ impl CayenneTableProvider {
             && !is_delta
             && let Some(order) = self.sorted_file_order(&write_schema)
         {
-            (stream, Arc::new(write_format.with_sorted_files(order)))
+            let sorted = write_format.with_sorted_files(order);
+            let first_file_bytes =
+                slice_tail.and_then(|tail| tail.first_file_bytes(target_size_bytes as u64));
+            let sorted = match first_file_bytes {
+                Some(bytes) => sorted.with_first_file_bytes(bytes),
+                None => sorted,
+            };
+            (stream, Arc::new(sorted))
         } else {
             (stream, write_format)
         };
@@ -20098,6 +20146,19 @@ impl CayenneTableProvider {
                 .boxed(),
                 None => tracked_stream.boxed(),
             };
+        // Counted with the columns the files add, as the writer counts them.
+        let encoded_bytes = Arc::new(AtomicU64::new(0));
+        let tracked_stream = if slice_tail.is_some() {
+            let encoded_bytes = Arc::clone(&encoded_bytes);
+            tracked_stream
+                .inspect_ok(move |batch| {
+                    let bytes = vortex_datafusion::batch_uncompressed_bytes(batch).unwrap_or(0);
+                    encoded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                })
+                .boxed()
+        } else {
+            tracked_stream
+        };
         let tracked_stream =
             RecordBatchStreamAdapter::new(Arc::clone(&file_schema), tracked_stream);
         // The Vortex sink performs intra-write sharding internally (see
@@ -20149,6 +20210,9 @@ impl CayenneTableProvider {
         };
 
         collect(insert_plan, session_state.task_ctx()).await?;
+        if let Some(tail) = slice_tail {
+            tail.encoded(encoded_bytes.load(Ordering::Relaxed));
+        }
         // Nothing after this encodes.
         if let Some(lease) = &encode_lease {
             lease.release();
@@ -21675,6 +21739,7 @@ impl CayenneTableProvider {
             mem_tier_index: self.mem_tier_index.as_ref().map(Arc::clone),
             inline_checkpoint_state: Arc::clone(&self.inline_checkpoint_state),
             inline_flush_gates: Arc::clone(&self.inline_flush_gates),
+            inline_tail: self.inline_tail.as_ref().map(Arc::clone),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
             inline_appended: Arc::clone(&self.inline_appended),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
@@ -35043,7 +35108,8 @@ impl CayenneTableProvider {
     /// end, even where it waits for a writer, a publish or a catalog read:
     /// a step holding `compaction_lock` (a position-delete
     /// rewrite's waits for writers and publishes included), a scheduled inline
-    /// checkpoint, which takes `write_lock`, a cold-tier tick's promotion and
+    /// checkpoint, which takes `write_lock` (one that encodes a whole slice drops
+    /// it instead, see `flush_inline_corpus`), a cold-tier tick's promotion and
     /// datalake merge, a GC delete already issued, an orphaned-DV sweep, a
     /// snapshot-directory sweep and the file deletions it started, a manifest
     /// rebuild, and queued retention, statistics and listing-refresh passes.
@@ -35994,6 +36060,7 @@ impl CayenneTableProvider {
                         if !table.inline_checkpoint_may_be_due().await? {
                             return Ok::<_, Error>(InlineFlushOutcome::default());
                         }
+                        let _turn = table.inline_flush_turn().await;
                         let write_guard = table.write_lock_arc().lock_owned().await;
                         table.wait_for_sealed_publishes().await;
                         let outcome = table
@@ -39022,6 +39089,9 @@ impl CayenneTableProvider {
         {
             self.checkpoint_mem_tier().await?;
         }
+        if held_position_guards.is_none() {
+            self.drain_inline_tail_before_write_lock().await;
+        }
         let compaction_start = std::time::Instant::now();
 
         // CONVERGENCE FENCE — prevents a delete/upsert that races this rewrite
@@ -41253,6 +41323,7 @@ impl CayenneTableProvider {
             self.table_metadata.table_name
         );
 
+        self.drain_inline_tail_before_write_lock().await;
         // Exclude writers for the whole graduation (mirrors begin_overwrite),
         // once the pipelined Stage-B publishes in flight have run, so the
         // visible set captured below holds them.
@@ -45755,6 +45826,7 @@ impl CayenneTableProvider {
         // count is a relaxed atomic, so the common case of nothing inlined costs a load
         // and never queues for the exclusive lock the sink is about to take.
         if self.cached_inlined_row_count() > 0 {
+            self.drain_inline_tail_before_write_lock().await;
             let guard = self.write_lock.lock().await;
             let checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
             // Defer while a staged inline-conflict tombstone is unpublished (Option D),
@@ -50972,20 +51044,56 @@ impl CayenneTableProvider {
     /// inline at all, and the append is within its caps on an entry's rows
     /// and stream length.
     pub(crate) fn inline_tier_admits(&self, rows: usize, ipc_len: usize) -> bool {
-        let inline_max_rows = self.context.inline_max_rows();
-        let inline_max_bytes = self.context.inline_max_bytes();
-        inline_max_rows != 0
-            && inline_max_bytes != 0
-            && rows <= inline_max_rows
-            && ipc_len <= inline_max_bytes
+        self.inline_entry_fits(self.context.inline_max_rows(), rows, ipc_len)
     }
 
-    /// The most rows, and the most bytes of rows in memory, of an append the
-    /// inline tier may take as one entry: its caps on an entry's rows, on what
-    /// an append's admission buffers, and on an entry's stream. `None` for a
-    /// table that keeps no rows inline.
-    pub(crate) fn inline_append_bound(&self) -> Option<(usize, usize)> {
-        let rows = self.context.inline_max_rows();
+    /// [`Self::inline_tier_admits`] with `max_rows` as the cap on an entry's rows.
+    fn inline_entry_fits(&self, max_rows: usize, rows: usize, ipc_len: usize) -> bool {
+        let inline_max_bytes = self.context.inline_max_bytes();
+        max_rows != 0 && inline_max_bytes != 0 && rows <= max_rows && ipc_len <= inline_max_bytes
+    }
+
+    /// Most rows of a staged batch this table commits as one inline entry,
+    /// whether or not its own rows wait for a slice: that depends on this
+    /// instance's memory, and another instance may have staged the batch.
+    fn committed_batch_max_rows(&self) -> usize {
+        match self.context.inline_max_rows() {
+            0 => 0,
+            rows if self.context.inline_max_rows_is_set() => rows,
+            rows => rows.max(STAGED_BATCH_INLINE_MAX_ROWS),
+        }
+    }
+
+    /// Most rows of a batch this table stages to be one inline entry. Where rows
+    /// do not wait for a slice, a few batches of
+    /// [`STAGED_BATCH_INLINE_MAX_ROWS`] reach the flush caps, and their rows are
+    /// written to small files right after they were written inline.
+    fn staged_batch_max_rows(&self) -> usize {
+        if self.inline_tail.is_some() {
+            self.committed_batch_max_rows()
+        } else {
+            self.context.inline_max_rows()
+        }
+    }
+
+    /// Whether this table stages a batch of `rows` rows whose Arrow IPC stream is
+    /// `ipc_len` bytes long to be one inline entry.
+    pub(crate) fn stages_inline(&self, rows: usize, ipc_len: usize) -> bool {
+        self.inline_entry_fits(self.staged_batch_max_rows(), rows, ipc_len)
+    }
+
+    /// Whether this table commits a staged batch of `rows` rows whose Arrow IPC
+    /// stream is `ipc_len` bytes long as one inline entry.
+    pub(crate) fn commits_inline(&self, rows: usize, ipc_len: usize) -> bool {
+        self.inline_entry_fits(self.committed_batch_max_rows(), rows, ipc_len)
+    }
+
+    /// The most rows, and the most bytes of rows in memory, of a batch this table
+    /// stages to be one inline entry: its caps on the rows, on what an append's
+    /// admission buffers, and on an entry's stream. `None` for a table that keeps
+    /// no rows inline.
+    pub(crate) fn staged_inline_bound(&self) -> Option<(usize, usize)> {
+        let rows = self.staged_batch_max_rows();
         let bytes = self
             .context
             .inline_max_buffer_bytes()
@@ -50993,16 +51101,15 @@ impl CayenneTableProvider {
         (rows != 0 && bytes != 0).then_some((rows, bytes))
     }
 
-    /// A buffer that takes an append's batches while they are within what the
-    /// inline tier reads to judge an append: the caps an append's admission
-    /// buffers its stream under before it encodes anything.
-    pub(crate) fn inline_admission_buffer(
+    /// A buffer that takes a staged batch's rows while they are within what
+    /// [`Self::staged_inline_bound`] lets it keep inline.
+    pub(crate) fn staged_inline_buffer(
         &self,
         schema: SchemaRef,
     ) -> super::mutation_writer::InlineBatchBuffer {
         super::mutation_writer::InlineBatchBuffer::new(
             schema,
-            self.context.inline_max_rows(),
+            self.staged_batch_max_rows(),
             self.context.inline_max_buffer_bytes(),
         )
     }
@@ -51355,7 +51462,7 @@ impl CayenneTableProvider {
         self.inline_cache_refills.load(Ordering::Relaxed)
     }
 
-    /// How many inline entries this table decoded, for its view or a flush.
+    /// How many inline entries this table decoded, for its view, a flush or a delete.
     #[doc(hidden)]
     #[must_use]
     pub fn inline_entries_decoded(&self) -> u64 {
@@ -51799,8 +51906,13 @@ impl CayenneTableProvider {
 
     /// Whether an inline view the size of `backlog` is past
     /// [`INLINE_VIEW_ADMITTED_CAPS`] times the table's flush caps. Tombstones
-    /// are not part of the view.
+    /// are not part of the view. A table whose rows wait for a whole slice reads
+    /// every view as one past them: its pool admits the rows
+    /// ([`super::inline_tail::InlineTails`]).
     fn inline_view_over_admitted_caps(&self, backlog: InlinedDataStats) -> bool {
+        if self.inline_tail.is_some() {
+            return true;
+        }
         let view = InlinedDataStats {
             tombstone_entry_count: 0,
             tombstone_ipc_bytes: 0,
@@ -51941,13 +52053,15 @@ impl CayenneTableProvider {
         view: &[Arc<InlinedViewEntry>],
         entry: DecodedInlinedEntry,
     ) -> Option<InlinedViewEntry> {
-        let backlog = inlined_view_stats(
-            view.iter()
-                .map(|cached| cached.envelope.as_ref())
-                .chain(std::iter::once(entry.envelope.as_ref())),
-        );
-        if !self.inline_view_over_admitted_caps(backlog) {
-            return Some(self.count_inlined_entry(entry));
+        if self.inline_tail.is_none() {
+            let backlog = inlined_view_stats(
+                view.iter()
+                    .map(|cached| cached.envelope.as_ref())
+                    .chain(std::iter::once(entry.envelope.as_ref())),
+            );
+            if !self.inline_view_over_admitted_caps(backlog) {
+                return Some(self.count_inlined_entry(entry));
+            }
         }
         let memory = self.inline_cache_memory.new_empty();
         memory.try_grow(entry.bytes()).ok()?;
@@ -53361,6 +53475,9 @@ impl CayenneTableProvider {
     const REPLICA_STRICT_REFRESH_PERIOD: Duration = Duration::from_secs(1);
     /// How often a replica follows the head of a table no query uses.
     const REPLICA_IDLE_REFRESH_PERIOD: Duration = Duration::from_secs(10);
+    /// How often a replica that stages batches for a table whose rows wait for a slice
+    /// follows its head: whether a batch can carry its rows depends on the rows inline.
+    const REPLICA_STAGING_REFRESH_PERIOD: Duration = Duration::from_secs(1);
     /// How often the background view refresh of a table that writes its
     /// dataset wakes to notice the table's teardown, while it waits for the
     /// table to stop writing.
@@ -53404,10 +53521,11 @@ impl CayenneTableProvider {
     /// themselves; a strict replica's queries still confirm the head, but
     /// usually find it unchanged and the view already built. A table no query
     /// has used within the idle window follows the head every
-    /// [`Self::REPLICA_IDLE_REFRESH_PERIOD`] instead. Holds only a
-    /// `Weak<Self>` and exits after the table is torn down; a table that
-    /// writes the dataset skips each round, and refreshes again once it
-    /// serves another writer.
+    /// [`Self::REPLICA_IDLE_REFRESH_PERIOD`] instead, or every
+    /// [`Self::REPLICA_STAGING_REFRESH_PERIOD`] while it stages batches whose
+    /// rows would wait inline. Holds only a `Weak<Self>` and exits after the
+    /// table is torn down; a table that writes the dataset skips each round,
+    /// and refreshes again once it serves another writer.
     async fn run_replica_view_refresh(weak: std::sync::Weak<Self>) {
         let mut last_idle_confirm: Option<Instant> = None;
         loop {
@@ -53445,9 +53563,17 @@ impl CayenneTableProvider {
                 // A table no query uses still follows the head now and then, so
                 // what it reports (`dataset_acceleration_replica_lag_ms`) stays
                 // current, and the next query usually finds the head unchanged.
-                let due = last_idle_confirm.is_none_or(|last| {
-                    now.saturating_duration_since(last) >= Self::REPLICA_IDLE_REFRESH_PERIOD
-                });
+                let stages = provider
+                    .inline_tail
+                    .as_ref()
+                    .is_some_and(|tail| tail.staged_within(Self::REPLICA_IDLE_REFRESH_PERIOD));
+                let every = if stages {
+                    Self::REPLICA_STAGING_REFRESH_PERIOD
+                } else {
+                    Self::REPLICA_IDLE_REFRESH_PERIOD
+                };
+                let due = last_idle_confirm
+                    .is_none_or(|last| now.saturating_duration_since(last) >= every);
                 if !due {
                     continue;
                 }
@@ -58704,7 +58830,10 @@ impl CayenneTableProvider {
     }
 
     /// Flush the inline corpus of a position-based table this instance writes
-    /// until it is under its flush caps, before the table serves anything.
+    /// until it is under its flush caps, or on a table whose rows wait for a
+    /// whole slice ([`super::inline_tail`]) until less than one is left, before
+    /// the table serves anything. The first flush measures what the rows hold
+    /// decoded.
     ///
     /// Retention, scans and the inline flush itself each read the decoded
     /// inline view, which holds the whole corpus. A corpus left far over its
@@ -58730,14 +58859,15 @@ impl CayenneTableProvider {
                     .catalog
                     .get_inlined_data_stats(&self.table_metadata.table_id)
                     .await?;
-                if inline_memtable_pressure_with_thresholds(
-                    stats,
-                    self.context.inline_flush_max_rows(),
-                    self.context.inline_flush_max_segments(),
-                    self.context.inline_flush_max_bytes(),
-                )
-                .is_none()
-                {
+                let left = self
+                    .inline_tail
+                    .as_ref()
+                    .and_then(|tail| Some((tail.decoded_bytes(&stats)?, tail.slice_bytes())));
+                let serves = match left {
+                    Some((decoded, slice)) => decoded < slice as u64,
+                    None => self.inline_flush_caps_reached(stats).is_none(),
+                };
+                if serves {
                     return Ok::<_, Error>(());
                 }
                 if flushes == 0 {
@@ -58800,10 +58930,43 @@ impl CayenneTableProvider {
     /// removal of an inline entry, another flush, an overwrite) advances the
     /// inline structural epoch, and then the staged file is discarded and the
     /// flush runs again under the re-acquired lock.
+    ///
+    /// On a table whose rows wait for a whole slice ([`super::inline_tail`]) a
+    /// flush that releases `write_lock` takes one, and writes files compaction
+    /// leaves alone. When the query memory pool has no room for that, it flushes a
+    /// part under the re-acquired lock, as every other table does. It ends without its file when the table's maintenance closes
+    /// before the commit: the rows stay inline, and the close does not wait for
+    /// the encode.
     async fn flush_inline_corpus(&self, locking: InlineFlushLocking) -> Result<InlineFlushOutcome> {
-        let capture = match self.capture_inline_flush().await? {
+        let began = Instant::now();
+        let slice_bytes = match (&locking, &self.inline_tail) {
+            (InlineFlushLocking::Owned(_), Some(tail)) => Some(tail.slice_bytes()),
+            _ => None,
+        };
+        let capture = match self
+            .capture_inline_flush(slice_bytes.unwrap_or_else(|| self.locked_inline_flush_bytes()))
+            .await?
+        {
             InlineFlushCaptured::Rows(capture) => capture,
             InlineFlushCaptured::NoRows(outcome) => return Ok(outcome),
+        };
+        let taken = self.inline_tail.as_ref().map(|tail| {
+            let entries = &capture.entries;
+            tail.capture(
+                began,
+                &inlined_view_stats(entries.iter().map(|entry| entry.envelope.as_ref())),
+                entries
+                    .iter()
+                    .map(|entry| {
+                        inline_entry_bytes(&entry.batches, &entry.envelope, &entry.statistics)
+                    })
+                    .sum(),
+            )
+        });
+        let published = |outcome: &Result<InlineFlushOutcome>| {
+            if let (Ok(_), Some(taken)) = (outcome, &taken) {
+                taken.published();
+            }
         };
         let owned_guard = match locking {
             InlineFlushLocking::CallerHolds => None,
@@ -58815,45 +58978,66 @@ impl CayenneTableProvider {
         // keyset the publish relabels.
         let release = owned_guard.is_some() && self.pk_deletion_strategy.is_position_based();
         if !release {
-            let staged = self.encode_inline_flush(&capture).await?;
+            let staged = self.encode_inline_flush(&capture, false).await?;
             let outcome = self.publish_inline_flush(staged, &capture).await;
+            published(&outcome);
             drop(owned_guard);
             return outcome;
         }
 
         drop(owned_guard);
-        let staged = self.encode_inline_flush(&capture).await;
+        let whole_slice = slice_bytes.is_some();
+        let staged = self.encode_inline_flush(&capture, whole_slice).await;
         let guard = self.write_lock_arc().lock_owned().await;
-        let staged = staged?;
-        let still_holds = match self
-            .inline_flush_capture_still_holds(&capture, &staged)
-            .await
-        {
-            Ok(still_holds) => still_holds,
-            Err(error) => {
+        if whole_slice && self.is_maintenance_closed() {
+            if let Ok(staged) = staged {
                 self.discard_staged_inline_flush(staged).await;
-                return Err(error);
             }
-        };
-        if still_holds {
-            let outcome = self.publish_inline_flush(staged, &capture).await;
-            drop(guard);
-            return outcome;
+            return Ok(InlineFlushOutcome::default());
         }
-        tracing::debug!(
-            table = %self.table_metadata.table_name,
-            "An inline flush's input changed while it encoded; discarding its file and flushing again under the write lock"
-        );
-        self.discard_staged_inline_flush(staged).await;
-        self.inline_flush_gates.record_restart();
+        match staged {
+            Err(error) if whole_slice && error.is_resources_exhausted() => tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "The query memory pool has no room to write a whole slice of inline rows; flushing a part of it under the write lock"
+            ),
+            Err(error) => return Err(error),
+            Ok(staged) => {
+                let still_holds = match self
+                    .inline_flush_capture_still_holds(&capture, &staged)
+                    .await
+                {
+                    Ok(still_holds) => still_holds,
+                    Err(error) => {
+                        self.discard_staged_inline_flush(staged).await;
+                        return Err(error);
+                    }
+                };
+                if still_holds {
+                    let outcome = self.publish_inline_flush(staged, &capture).await;
+                    published(&outcome);
+                    drop(guard);
+                    return outcome;
+                }
+                tracing::debug!(
+                    table = %self.table_metadata.table_name,
+                    "An inline flush's input changed while it encoded; discarding its file and flushing again under the write lock"
+                );
+                self.discard_staged_inline_flush(staged).await;
+                self.inline_flush_gates.record_restart();
+            }
+        }
+        // The next capture needs the memory this one's rows are reserved in.
+        drop((taken, capture));
         let outcome = Box::pin(self.flush_inline_corpus(InlineFlushLocking::CallerHolds)).await;
         drop(guard);
         outcome
     }
 
-    /// Step 1 of [`Self::flush_inline_corpus`]: the rows to flush and the entries
-    /// that hold them, read under `write_lock`.
-    async fn capture_inline_flush(&self) -> Result<InlineFlushCaptured> {
+    /// Step 1 of [`Self::flush_inline_corpus`]: the rows to flush, on a
+    /// position-based table about `limit` bytes of them, and the entries that
+    /// hold them, read under `write_lock`.
+    async fn capture_inline_flush(&self, limit: usize) -> Result<InlineFlushCaptured> {
         self.ensure_publication_outcome_known()?;
         // The view this captures is what readers see. A write whose publish
         // waits for its commit has buffered entries readers do not see yet:
@@ -58870,16 +59054,19 @@ impl CayenneTableProvider {
         let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
         let view_refused = !self.pool_admits_newer_inline_payload().await?;
         let capture = match self
-            .capture_inline_flush_slice(structural_epoch, view_refused)
+            .capture_inline_flush_slice(structural_epoch, limit, view_refused)
             .await?
         {
             Some(capture) => capture,
-            None => match self.capture_inline_flush_view(structural_epoch).await {
+            None => match self
+                .capture_inline_flush_view(structural_epoch, limit)
+                .await
+            {
                 // The pool has no room to bring the cached view up to date.
                 // Only a flush shrinks that view, so it takes what a slice may
                 // hold instead: failing here would fail every flush after it.
                 Err(error) if error.is_resources_exhausted() => self
-                    .capture_inline_flush_slice(structural_epoch, true)
+                    .capture_inline_flush_slice(structural_epoch, limit, true)
                     .await?
                     .ok_or(error)?,
                 capture => capture?,
@@ -58958,8 +59145,12 @@ impl CayenneTableProvider {
     /// The capture of [`Self::capture_inline_flush`] from the decoded inline
     /// view: on a primary-key table every entry readers see and every inline
     /// tombstone, and on a position-based table, which has no tombstones, the
-    /// oldest entries up to [`INLINE_FLUSH_SLICE_BYTES`].
-    async fn capture_inline_flush_view(&self, structural_epoch: u64) -> Result<InlineFlushCapture> {
+    /// oldest entries up to `limit` bytes.
+    async fn capture_inline_flush_view(
+        &self,
+        structural_epoch: u64,
+        limit: usize,
+    ) -> Result<InlineFlushCapture> {
         // The view built for the current generation, never an older one another
         // reader stored in the shared slot: the flush removes the entries of
         // this view, so it must write exactly their rows.
@@ -58972,7 +59163,7 @@ impl CayenneTableProvider {
             }
         }
         let limit = if self.pk_deletion_strategy.is_position_based() {
-            INLINE_FLUSH_SLICE_BYTES
+            limit
         } else {
             usize::MAX
         };
@@ -59026,15 +59217,14 @@ impl CayenneTableProvider {
             tombstone_bytes,
             structural_epoch,
             partial: entries.len() < view.len(),
-            _entries: entries,
+            entries,
         })
     }
 
     /// The capture of [`Self::capture_inline_flush`] on a position-based table
     /// whose decoded inline view is not cached: the oldest entries readers see,
-    /// read from the catalog a page at a time, up to
-    /// [`INLINE_FLUSH_SLICE_BYTES`] of decoded rows reserved from the memory
-    /// pool. Building the view instead would decode the whole corpus into
+    /// read from the catalog a page at a time, up to `limit` bytes of decoded
+    /// rows reserved from the memory pool. Building the view instead would decode the whole corpus into
     /// memory no pool counts, and a corpus that grew while flushes failed is
     /// many times larger once decoded than as stored. The flush of a slice
     /// removes exactly its entries, and the pass that ran it flushes again
@@ -59048,6 +59238,7 @@ impl CayenneTableProvider {
     async fn capture_inline_flush_slice(
         &self,
         structural_epoch: u64,
+        limit: usize,
         view_refused: bool,
     ) -> Result<Option<InlineFlushCapture>> {
         let view_extends = {
@@ -59074,7 +59265,10 @@ impl CayenneTableProvider {
             "cayenne_inline_flush:{}",
             self.table_metadata.table_name
         ))
-        .register(&self.context.runtime_env().memory_pool);
+        .register(&self.inline_tail.as_ref().map_or_else(
+            || Arc::clone(&self.context.runtime_env().memory_pool),
+            |tail| tail.pool(),
+        ));
         let mut batches = Vec::new();
         let mut entry_ids = Vec::new();
         let mut stored_rows = 0_i64;
@@ -59142,7 +59336,7 @@ impl CayenneTableProvider {
                 let sequence = entry.envelope.sequence_number;
                 let charge = decoding.split(bytes.min(decoding.size()));
                 let short = bytes - charge.size();
-                let fits = slice_bytes.saturating_add(bytes) <= INLINE_FLUSH_SLICE_BYTES
+                let fits = slice_bytes.saturating_add(bytes) <= limit
                     && (short == 0 || charge.try_grow(short).is_ok());
                 if !fits {
                     if last_taken.is_some_and(|taken| taken != sequence) {
@@ -59194,7 +59388,7 @@ impl CayenneTableProvider {
             tombstone_bytes: 0,
             structural_epoch,
             partial,
-            _entries: entries,
+            entries,
         }))
     }
 
@@ -59254,8 +59448,13 @@ impl CayenneTableProvider {
     }
 
     /// Step 2 of [`Self::flush_inline_corpus`]: encode the captured rows into a
-    /// file no reader sees yet.
-    async fn encode_inline_flush(&self, capture: &InlineFlushCapture) -> Result<StagedInlineFlush> {
+    /// file no reader sees yet. A `whole_slice` is written at the full level, as
+    /// compaction would write it, and fails once the table's maintenance closes.
+    async fn encode_inline_flush(
+        &self,
+        capture: &InlineFlushCapture,
+        whole_slice: bool,
+    ) -> Result<StagedInlineFlush> {
         let total_rows: usize = capture.batches.iter().map(RecordBatch::num_rows).sum();
         // The corpus is fully materialized here, so the write is sized exactly:
         // the resident memory of the batches, each Arrow allocation counted once.
@@ -59275,26 +59474,45 @@ impl CayenneTableProvider {
         );
         let ctx = self.create_session_context();
         let target_partitions = ctx.state().config().target_partitions();
-        // Whole batches: a memory scan hands them on in slices, and a sort charges
-        // each slice for the memory of the batch it is cut from.
-        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
-            self.table_schema(),
-            futures::stream::iter(capture.batches.clone()).map(Ok),
-        ));
-        // The sort charges each batch on its own, so an allocation two entries
-        // share counts for both, unlike in the size of the write.
-        let sort_input_bytes = capture
-            .batches
-            .iter()
-            .map(|batch| {
-                datafusion::physical_plan::spill::get_record_batch_memory_size(batch) as u64
-            })
-            .sum();
-        let write_policy = super::delta_encoding::WritePolicy {
-            sort_input_bytes: Some(sort_input_bytes),
-            ..super::delta_encoding::WritePolicy::DELTA
-        };
         let target_size_bytes = self.context.target_file_size_bytes();
+        let schema = self.table_schema();
+        let slice_order = whole_slice
+            .then(|| util::stream_utils::build_lex_ordering(&schema, self.context.sort_columns()))
+            .flatten();
+        let (stream, write_policy) = if let Some(order) = slice_order {
+            let stream = self.sorted_inline_slice(schema, capture, order).await?;
+            let write_policy = super::delta_encoding::WritePolicy {
+                class: super::delta_encoding::WriteClass::Maintenance,
+                // Side by side, writers would each write a part of the slice's rows
+                // from its whole key range, in files under the target size.
+                fan_out: EncodeFanOut::Serial,
+                sorted_input: true,
+                inline_slice: true,
+                ..super::delta_encoding::WritePolicy::DELTA
+            };
+            (stream, write_policy)
+        } else {
+            // Whole batches: a memory scan hands them on in slices, and a sort
+            // charges each slice for the memory of the batch it is cut from.
+            let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(capture.batches.clone()).map(Ok),
+            ));
+            // The sort charges each batch on its own, so an allocation two entries
+            // share counts for both, unlike in the size of the write.
+            let sort_input_bytes = capture
+                .batches
+                .iter()
+                .map(|batch| {
+                    datafusion::physical_plan::spill::get_record_batch_memory_size(batch) as u64
+                })
+                .sum();
+            let write_policy = super::delta_encoding::WritePolicy {
+                sort_input_bytes: Some(sort_input_bytes),
+                ..super::delta_encoding::WritePolicy::DELTA
+            };
+            (stream, write_policy)
+        };
 
         if !self.pk_deletion_strategy.is_position_based() {
             // A primary-key table publishes the file as a new protected
@@ -59386,6 +59604,19 @@ impl CayenneTableProvider {
             } else {
                 self.staged_data_files(&staging_snapshot_id).await?
             };
+            if let Some(tail) = self
+                .inline_tail
+                .as_ref()
+                .filter(|_| write_policy.inline_slice)
+            {
+                let file_bytes = if final_key {
+                    let files = self.uncommitted_files.files(&staging_snapshot_id);
+                    files.iter().map(|(_, size)| size).sum()
+                } else {
+                    encoded_files.iter().map(|(_, size)| size).sum()
+                };
+                tail.wrote(file_bytes);
+            }
             Ok::<_, Error>((stats, encoded_files))
         }
         .await;
@@ -59411,6 +59642,53 @@ impl CayenneTableProvider {
                 Err(error)
             }
         }
+    }
+
+    /// The rows of `capture` in `order`, until the table's maintenance closes:
+    /// the stream then ends in an error, so the write that reads it stops. Fails
+    /// when the pool has no room for the sort.
+    async fn sorted_inline_slice(
+        &self,
+        schema: SchemaRef,
+        capture: &InlineFlushCapture,
+        order: datafusion_physical_expr::LexOrdering,
+    ) -> Result<SendableRecordBatchStream> {
+        let pool = self.inline_tail.as_ref().map_or_else(
+            || Arc::clone(&self.context.runtime_env().memory_pool),
+            |tail| tail.pool(),
+        );
+        let memory = datafusion::execution::memory_pool::MemoryConsumer::new(format!(
+            "cayenne_inline_flush_sort:{}",
+            self.table_metadata.table_name
+        ))
+        .register(&pool);
+        let batches = capture.batches.clone();
+        // The entries hold the charge for the rows, also while a caller that gave
+        // up no longer waits for the sort.
+        let entries = capture.entries.clone();
+        let gathered_schema = Arc::clone(&schema);
+        let sorted = task::spawn_blocking(move || {
+            let sorted =
+                super::inline_tail::gather_sorted(&gathered_schema, batches, &order, memory);
+            drop(entries);
+            sorted
+        })
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))
+        .flatten()
+        .map_err(|source| Error::DataFusion { source })?;
+        let closed = Arc::clone(&self.maintenance_closed);
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            sorted.map(move |batch| {
+                if closed.load(Ordering::Acquire) {
+                    return Err(DataFusionError::Execution(
+                        "The table closed while an inline flush was encoding".to_string(),
+                    ));
+                }
+                batch
+            }),
+        )))
     }
 
     /// Step 3 of [`Self::flush_inline_corpus`]: commit the staged file and the
@@ -60205,7 +60483,7 @@ impl CayenneTableProvider {
         let datafusion::execution::memory_pool::MemoryLimit::Finite(limit) = limit else {
             return false;
         };
-        if !self.pk_deletion_strategy.is_position_based() {
+        if self.inline_tail.is_some() || !self.pk_deletion_strategy.is_position_based() {
             return false;
         }
         let cached = self.inlined_cache.load();
@@ -60243,8 +60521,13 @@ impl CayenneTableProvider {
     /// flush catches up: its buffer holds half the rows a read is given
     /// without a reservation in the query memory pool
     /// ([`INLINE_VIEW_ADMITTED_CAPS`]), which is twice what makes a flush
-    /// due, so a flush took in more rows than it moved out.
+    /// due, so a flush took in more rows than it moved out. A table whose rows
+    /// wait for a whole slice holds more than that on purpose: it stops once
+    /// the tables of its pool hold all their slices.
     pub(crate) fn inline_backlog_stops_staged_rows(&self) -> bool {
+        if self.inline_tail.is_some() {
+            return self.inline_rows_fill_all_slices();
+        }
         self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS / 2)
     }
 
@@ -60253,8 +60536,12 @@ impl CayenneTableProvider {
     /// reservation ([`INLINE_VIEW_ADMITTED_CAPS`]). That is twice the backlog
     /// at which it stops staging such batches itself, so the batches it staged
     /// just before still commit, and another instance's stager, which cannot
-    /// see this buffer, is told to write data files.
+    /// see this buffer, is told to write data files. A table whose rows wait
+    /// for a whole slice refuses them one slice after its stagers stop.
     pub(crate) fn inline_backlog_refuses_staged_rows(&self) -> bool {
+        if let Some(tail) = &self.inline_tail {
+            return tail.tables_hold_refused_slices();
+        }
         self.inline_backlog_is_behind(INLINE_VIEW_ADMITTED_CAPS)
     }
 
@@ -60264,6 +60551,9 @@ impl CayenneTableProvider {
         let (all_rows, all_bytes) = &*self.inline_appended;
         all_rows.fetch_add(rows, Ordering::Relaxed);
         all_bytes.fetch_add(ipc_len as u64, Ordering::Relaxed);
+        if let Some(tail) = &self.inline_tail {
+            tail.arrived(rows, ipc_len);
+        }
     }
 
     /// Whether the in-process row count and the decoded rows' size prove the inline
@@ -60280,7 +60570,187 @@ impl CayenneTableProvider {
             self.context.inline_flush_max_rows(),
             self.context.inline_flush_max_segments(),
         );
-        cached_rows < safe_skip_threshold && !self.inline_rows_fill_their_pool_part()
+        cached_rows < safe_skip_threshold
+            && !self.inline_rows_fill_their_pool_part()
+            && !self
+                .inline_tail
+                .as_ref()
+                .is_some_and(|tail| tail.leads_a_full_slice())
+    }
+
+    /// Which of its flush caps an inline tier of size `stats` has reached.
+    fn inline_flush_caps_reached(&self, stats: InlinedDataStats) -> Option<InlineMemtablePressure> {
+        inline_memtable_pressure_with_thresholds(
+            stats,
+            self.context.inline_flush_max_rows(),
+            self.context.inline_flush_max_segments(),
+            self.context.inline_flush_max_bytes(),
+        )
+    }
+
+    /// What makes a flush of an inline tier of size `stats` due: a flush cap, or
+    /// on a table whose rows wait for a whole slice ([`super::inline_tail`]) a
+    /// slice of decoded rows. There a cap counts until a first flush has measured
+    /// the rows, once the rows waiting in all tables of the pool fill a slice,
+    /// and once the oldest row has waited long enough. Wide rows may fill a slice
+    /// with no table at a cap, and as writes add none past two slices none would
+    /// get there: the table where the most wait flushes without one.
+    fn inline_flush_due(&self, stats: InlinedDataStats) -> Option<InlineMemtablePressure> {
+        let reached = self.inline_flush_caps_reached(stats);
+        let Some(tail) = &self.inline_tail else {
+            return reached.or_else(|| {
+                self.inline_rows_fill_their_pool_part()
+                    .then_some(InlineMemtablePressure::MemoryPool)
+            });
+        };
+        let decoded = tail.decoded_bytes(&stats);
+        if decoded.is_some_and(|decoded| decoded >= tail.slice_bytes() as u64)
+            || tail.leads_a_full_slice()
+        {
+            return Some(InlineMemtablePressure::IpcBytes);
+        }
+        reached.filter(|_| decoded.is_none() || tail.tables_fill_a_slice() || tail.waited_long())
+    }
+
+    /// Bytes one flush of a position-based table takes while its caller holds
+    /// `write_lock`: [`INLINE_FLUSH_SLICE_BYTES`], less than any whole slice.
+    fn locked_inline_flush_bytes(&self) -> usize {
+        self.inline_tail
+            .as_ref()
+            .map_or(INLINE_FLUSH_SLICE_BYTES, |tail| {
+                INLINE_FLUSH_SLICE_BYTES.min(tail.slice_bytes() / 5)
+            })
+    }
+
+    /// This table's turn to flush a whole slice, for a flush that releases
+    /// `write_lock` while it encodes: two of them at once would encode the same
+    /// rows. Taken before `write_lock`. `None` on a table that flushes none.
+    async fn inline_flush_turn(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        match &self.inline_tail {
+            Some(tail) => Some(tail.flush_turn().await),
+            None => None,
+        }
+    }
+
+    /// Flush the inline rows of a table whose rows wait for a whole slice
+    /// ([`super::inline_tail`]) down to what one flush under `write_lock` takes
+    /// ([`Self::locked_inline_flush_bytes`]), letting appends through while each
+    /// file encodes. For a caller about to take `write_lock` for work that flushes
+    /// or decodes every inline row, which would otherwise hold appends back for as
+    /// long as a slice takes.
+    ///
+    /// A flush that fails leaves its rows to that work, which reports its own
+    /// failure. The flushes stop after a few when appends outrun them.
+    pub(crate) async fn drain_inline_tail_before_write_lock(&self) {
+        const MAX_FLUSHES: usize = 4;
+        if super::write_lock_held::is_held() {
+            return;
+        }
+        for _ in 0..MAX_FLUSHES {
+            let Some(tail) = &self.inline_tail else {
+                return;
+            };
+            let _turn = tail.flush_turn().await;
+            let stats = self
+                .catalog
+                .get_inlined_data_stats(&self.table_metadata.table_id)
+                .await;
+            let decoded = stats.ok().and_then(|stats| tail.decoded_bytes(&stats));
+            if decoded.is_none_or(|bytes| bytes <= self.locked_inline_flush_bytes() as u64) {
+                return;
+            }
+            let write_guard = self.write_lock_arc().lock_owned().await;
+            self.wait_for_sealed_publishes().await;
+            if self.inline_changes_unpublished() {
+                return;
+            }
+            let flushed = match self.admit_write() {
+                Ok(permit) => {
+                    permit
+                        .within(self.flush_inline_corpus(InlineFlushLocking::Owned(write_guard)))
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match flushed {
+                Ok(outcome) if outcome.removed => {}
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        %error,
+                        "An inline flush ahead of the write lock failed; its rows are left to the work under the lock"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// [`Self::drain_inline_tail_before_write_lock`] for a delete by `filters`, which
+    /// reads only the inline entries they may match: those are left to it while one
+    /// flush under `write_lock` would take as much.
+    pub(crate) async fn drain_inline_tail_before_delete(&self, filters: &[Expr]) {
+        if super::write_lock_held::is_held() {
+            return;
+        }
+        if let Some(tail) = &self.inline_tail
+            && let Some(entries) = self.inlined_entries_that_may_match(filters).await
+        {
+            if entries.is_empty() {
+                return;
+            }
+            // A flush whose rows the delete rewrites would encode them again.
+            drop(tail.flush_turn().await);
+            let stats = inlined_view_stats(entries.iter().map(Arc::as_ref));
+            let decoded = tail.decoded_bytes(&stats);
+            if decoded.is_some_and(|bytes| bytes <= self.locked_inline_flush_bytes() as u64) {
+                return;
+            }
+        }
+        self.drain_inline_tail_before_write_lock().await;
+    }
+
+    /// The inline entries that may hold a row `filters` are true for, by the column
+    /// statistics the decoded view keeps of each, on a table whose rows wait for a
+    /// slice. `None` when any entry may: on another table, and while the view lacks a
+    /// change the catalog holds. Without `write_lock` the answer is a hint.
+    async fn inlined_entries_that_may_match(
+        &self,
+        filters: &[Expr],
+    ) -> Option<Vec<Arc<InlinedData>>> {
+        self.inline_tail.as_ref()?;
+        if self.any_scope_has_unpublished_changes()
+            || self.inline_changes_unpublished()
+            || !self.inlined_entries_awaiting_publish.lock().is_empty()
+        {
+            return None;
+        }
+        let filters = self.coerce_filters_for_inlined_delete(filters).ok()?;
+        let filters = self
+            .build_physical_filters_for_inlined_delete(&filters)
+            .ok()?;
+        let view = self.cached_inlined_view().await.ok()?;
+        let stats: Vec<&Arc<Statistics>> = view.iter().map(|entry| &entry.statistics).collect();
+        let may_match = super::file_pruning::statistics_may_match(
+            &stats,
+            &self.table_schema(),
+            &datafusion_physical_expr::conjunction(filters),
+        );
+        Some(
+            view.iter()
+                .zip(may_match)
+                .filter(|(_, may_match)| *may_match)
+                .map(|(entry, _)| Arc::clone(&entry.envelope))
+                .collect(),
+        )
+    }
+
+    /// Whether an inline row may be one `filters` are true for.
+    pub(crate) async fn inline_rows_may_match(&self, filters: &[Expr]) -> bool {
+        self.inlined_entries_that_may_match(filters)
+            .await
+            .is_none_or(|entries| !entries.is_empty())
     }
 
     /// Whether a checkpoint pass would flush or reclaim, read without
@@ -60310,20 +60780,6 @@ impl CayenneTableProvider {
             .get_inlined_data_stats(&self.table_metadata.table_id)
             .await?;
         Ok(self.inline_flush_due(stats).is_some())
-    }
-
-    /// What makes a flush of an inline tier of size `stats` due.
-    fn inline_flush_due(&self, stats: InlinedDataStats) -> Option<InlineMemtablePressure> {
-        inline_memtable_pressure_with_thresholds(
-            stats,
-            self.context.inline_flush_max_rows(),
-            self.context.inline_flush_max_segments(),
-            self.context.inline_flush_max_bytes(),
-        )
-        .or_else(|| {
-            self.inline_rows_fill_their_pool_part()
-                .then_some(InlineMemtablePressure::MemoryPool)
-        })
     }
 
     /// Flush the inline level-0 memtable when accumulated entries would make reads or
@@ -60530,16 +60986,22 @@ impl CayenneTableProvider {
         filters: &[Expr],
     ) -> datafusion_common::Result<(InlinedDataRewrite, u64)> {
         let position_based = self.pk_deletion_strategy.is_position_based();
-        let inlined_data = self
-            .catalog
-            .get_inlined_data(&self.table_metadata.table_id)
-            .await
-            .map_err(|e| {
-                datafusion_common::DataFusionError::Execution(format!(
-                    "Failed to read inlined data for delete on table {}: {e}",
-                    self.table_metadata.table_name
-                ))
-            })?;
+        let inlined_data = match self.inlined_entries_that_may_match(filters).await {
+            Some(entries) => entries,
+            None => self
+                .catalog
+                .get_inlined_data(&self.table_metadata.table_id)
+                .await
+                .map_err(|e| {
+                    datafusion_common::DataFusionError::Execution(format!(
+                        "Failed to read inlined data for delete on table {}: {e}",
+                        self.table_metadata.table_name
+                    ))
+                })?
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+        };
         if inlined_data.is_empty() {
             return Ok((InlinedDataRewrite::default(), 0));
         }
@@ -60571,6 +61033,7 @@ impl CayenneTableProvider {
         let mut matched_deleted_rows = 0_usize;
 
         for entry in inlined_data {
+            self.inline_entries_decoded.fetch_add(1, Ordering::Relaxed);
             let batches = deserialize_inlined_entry(&entry)?;
             // Same widening-evolution adaptation the cached read path applies: a
             // DELETE predicate naming an added column must resolve against rows
@@ -60646,9 +61109,9 @@ impl CayenneTableProvider {
 
             matched_deleted_rows += entry_matched_rows;
             rewrite.removed_rows += original_rows.saturating_sub(remaining_rows);
-            rewrite.replaced.push(Arc::new(entry.clone()));
+            rewrite.replaced.push(Arc::clone(&entry));
             if remaining_rows == 0 {
-                rewrite.deleted_inlined_ids.push(entry.inlined_id);
+                rewrite.deleted_inlined_ids.push(entry.inlined_id.clone());
             } else {
                 rewrite.updated_data.push(
                     Self::rewritten_inlined_data_entry(&entry, &rewritten_batches, remaining_rows)
@@ -66728,7 +67191,7 @@ struct InlineFlushCapture {
     /// The view entries `batches` come from. They hold the query memory
     /// pool's charge for those rows, so the pool counts them until the flush
     /// is done with them, whether or not a view still holds the entries.
-    _entries: Vec<Arc<InlinedViewEntry>>,
+    entries: Vec<Arc<InlinedViewEntry>>,
 }
 
 impl InlineFlushCapture {
@@ -67770,6 +68233,7 @@ impl CayenneTableProvider {
         matched_keys: std::collections::HashSet<Vec<datafusion_common::ScalarValue>>,
         key_columns: &[String],
     ) -> datafusion_common::Result<u64> {
+        self.drain_inline_tail_before_write_lock().await;
         let _write_guard = self.write_lock.lock().await;
         self.ensure_publication_outcome_known()?;
         let _permit = self.admit_write()?;
@@ -68302,6 +68766,17 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         // An idle table's orphans are reclaimed on this tick as well as after
         // its commits.
         self.maybe_schedule_orphan_sweep();
+
+        // Writes start a table's flushes; the rows of one that went idle are flushed
+        // from here once they waited long, or leave the other tables no room.
+        if self.writes_dataset()
+            && self
+                .inline_tail
+                .as_ref()
+                .is_some_and(|tail| tail.waited_long() || tail.leads_a_full_slice())
+        {
+            self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
+        }
 
         // Observe the query-health signal — protected-snapshot runs a scan must
         // merge (read amplification, the ingest→query coupling) — and cgroup
@@ -118353,6 +118828,7 @@ mod tests {
     mod grouped_write_publish;
     mod inline_backlog_drain;
     mod inline_json_keys;
+    mod inline_tail;
     mod layered_upsert_state;
     mod ndv_publish;
     mod object_native_append_during_compaction;

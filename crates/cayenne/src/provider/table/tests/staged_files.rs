@@ -28,6 +28,7 @@ use crate::metadata::ObjectStoreConfig;
 use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use crate::provider::inline_tail::InlineTails;
 use crate::provider::{StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use object_store::ObjectStoreExt;
@@ -3744,41 +3745,38 @@ async fn commit_together_after(
 /// `before_release` once every commit waits for the write lock, release the
 /// lock, and return the commits' tasks, in `sent`'s order, without waiting
 /// for their answers.
-#[expect(
-    clippy::needless_collect,
-    reason = "the tables are cloned before the lock's references are counted, so the count measures only the commits waiting for it"
-)]
 async fn send_together(
     provider: &CayenneTableProvider,
     sent: &[Vec<u8>],
     before_release: impl std::future::Future<Output = ()>,
 ) -> Vec<tokio::task::JoinHandle<Result<StagedCommit>>> {
-    let tables: Vec<CayenneTableProvider> =
-        sent.iter().map(|_| provider.clone_for_write()).collect();
-    let write_lock = provider.write_lock_arc();
-    let held = Arc::clone(&write_lock).lock_owned().await;
-    let holders = Arc::strong_count(&write_lock);
-    let commits: Vec<_> = tables
-        .into_iter()
-        .zip(sent)
-        .map(|(table, bytes)| {
-            let bytes = bytes.clone();
-            tokio::spawn(async move { commit_encoded(&table, &bytes).await })
-        })
-        .collect();
-    // A commit waiting for the lock holds two references to it: its own
-    // handle on the lock, and the table its commit runs on (or, before
-    // commits were grouped, the lock's handle and the guard it waits for).
+    let held = provider.write_lock_arc().lock_owned().await;
+    let commits = sent.iter().map(|bytes| send(provider, bytes)).collect();
+    until_queued(provider, sent.len()).await;
+    before_release.await;
+    drop(held);
+    commits
+}
+
+/// Commit the batch encoded in `sent` from a task of its own.
+fn send(
+    provider: &CayenneTableProvider,
+    sent: &[u8],
+) -> tokio::task::JoinHandle<Result<StagedCommit>> {
+    let table = provider.clone_for_write();
+    let sent = sent.to_vec();
+    tokio::spawn(async move { commit_encoded(&table, &sent).await })
+}
+
+/// Return once `batches` batches wait for their round.
+async fn until_queued(provider: &CayenneTableProvider, batches: usize) {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while Arc::strong_count(&write_lock) < holders + 2 * sent.len() {
+        while provider.staged_commits.queued() != batches {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("every commit waits for the write lock");
-    before_release.await;
-    drop(held);
-    commits
+    .expect("the batches wait for the write lock");
 }
 
 /// Batches of several slices sent at once commit together: sent while
@@ -8538,6 +8536,276 @@ async fn a_batch_past_the_inline_limits_is_staged_as_files() {
     );
 }
 
+/// The config of a table whose rows wait for a slice on an instance with enough
+/// memory for one, and whose appends are kept inline up to 4 rows.
+fn waiting_config() -> VortexConfig {
+    VortexConfig {
+        sort_columns: vec!["id DESC".to_string()],
+        inline_max_rows: 4,
+        inline_max_bytes: 64 * 1024 * 1024,
+        inline_max_buffer_bytes: 64 * 1024 * 1024,
+        ..VortexConfig::default()
+    }
+}
+
+/// [`waiting_config`] with its row cap set by the operator, which staged batches
+/// keep to as well, as on an instance that knows no larger bound for them.
+fn capped_config() -> VortexConfig {
+    let mut config = waiting_config();
+    config.pinned_tuning_actuators.inline_max_rows = true;
+    config
+}
+
+/// A session with too little query memory for rows to wait for a slice.
+fn small_ctx() -> SessionContext {
+    let pool = datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 30);
+    let runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(pool))
+        .build_arc()
+        .expect("runtime env");
+    SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env)
+}
+
+async fn table_of(name: &'static str, ctx: &SessionContext, config: VortexConfig) -> Fixture {
+    let bucket = Arc::new(InMemory::new());
+    Fixture::keeping_rows_inline_with(name, ctx, config, bucket, NativeCatalogConfig::default())
+        .await
+}
+
+fn max_rows_staged_inline(provider: &CayenneTableProvider) -> usize {
+    provider
+        .staged_rows_bound()
+        .expect("the table stages batches as rows")
+        .max_rows
+}
+
+/// A batch past the cap on an append's rows is staged as rows only where rows wait
+/// for a slice, up to 524,288 of them, and not past a cap the operator set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_batch_is_staged_as_rows_only_where_rows_wait_for_a_slice() {
+    let unsorted = VortexConfig {
+        sort_columns: Vec::new(),
+        ..waiting_config()
+    };
+    for (name, ctx, config, max_rows) in [
+        ("waits", SessionContext::new(), waiting_config(), 524_288),
+        ("small_memory", small_ctx(), waiting_config(), 4),
+        ("operators_cap", SessionContext::new(), capped_config(), 4),
+        ("unsorted", SessionContext::new(), unsorted, 4),
+    ] {
+        let fixture = table_of(name, &ctx, config).await;
+        let provider = &fixture.provider;
+        assert_eq!(max_rows_staged_inline(provider), max_rows, "{name}");
+        // A file batch reads the store's time, which dates the batches after it.
+        stage_in_form(provider, &[&[0]], "a", 1, StageAs::Files)
+            .await
+            .expect("stage a file batch");
+        let ids: Vec<i64> = (0..=i64::try_from(max_rows).expect("a row count")).collect();
+        let most = stage_in_form(provider, &[&ids[1..]], "a", 2, StageAs::Rows)
+            .await
+            .expect("a batch of the most rows carries them");
+        assert_eq!(most.rows, max_rows as u64, "{name}");
+        assert_eq!(
+            not_staged_as_rows(stage_in_form(provider, &[&ids], "a", 2, StageAs::Rows).await),
+            "the batch is larger than the dataset keeps as rows",
+            "{name}"
+        );
+    }
+}
+
+/// The writer commits a large batch another instance rightly staged as rows, though
+/// it has too little memory for its own rows to wait and stages no such batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_rows_do_not_wait_commits_a_large_batch_of_rows() {
+    let ctx = small_ctx();
+    let fixture = table_of("large_rows_on_replica", &ctx, waiting_config()).await;
+    let (writer, name) = (&fixture.provider, fixture.name);
+    insert_batch(writer, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    assert_eq!(max_rows_staged_inline(writer), 4, "premise");
+    assert_eq!(max_rows_staged_inline(&replica), 524_288, "premise");
+
+    let files = stage_in_form(&replica, &[&[2]], "r", 1, StageAs::Files)
+        .await
+        .expect("stage a file batch");
+    let large = stage_in_form(&replica, &[&[3, 4, 5], &[6, 7]], "r", 2, StageAs::Rows)
+        .await
+        .expect("stage a batch past the cap on an append's rows");
+    for (batch, rows) in [(files, 1), (large, 5)] {
+        assert_eq!(
+            commit_encoded(writer, &batch.encode())
+                .await
+                .expect("the writer commits it"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    let expected = rows_of(1..=7);
+    assert_eq!(collect_id_value_pairs(&ctx, writer, name).await, expected);
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        expected
+    );
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
+/// A writer with a lower row bound than the stager's takes over: it answers a large
+/// batch its predecessor committed as committed, and refuses a new one without
+/// adding a row or moving its slice, so the rows staged again as data files in a
+/// new slice, as the stager does, are stored once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_batch_a_writer_with_a_lower_bound_refuses_commits_once_as_files() {
+    let ctx = SessionContext::new();
+    let fixture = table_of("large_rows_refused", &ctx, waiting_config()).await;
+    let name = fixture.name;
+    insert_batch(&fixture.provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica = fixture.open_replica(&SessionContext::new()).await;
+    let files = stage_in_form(&replica, &[&[2]], "r", 1, StageAs::Files)
+        .await
+        .expect("stage a file batch");
+    let committed = stage_in_form(&replica, &[&[3, 4, 5, 6, 7]], "r", 2, StageAs::Rows)
+        .await
+        .expect("stage a large batch")
+        .encode();
+    let refused = stage_in_form(&replica, &[&[8, 9, 10, 11, 12]], "r", 3, StageAs::Rows)
+        .await
+        .expect("stage a large batch")
+        .encode();
+    for batch in [&files.encode(), &committed] {
+        commit_encoded(&fixture.provider, batch)
+            .await
+            .expect("the first writer commits it");
+    }
+    fixture.provider.quiesce().await;
+
+    let context = CayenneContext::new(&capped_config(), ctx.runtime_env(), name);
+    let writer = CayenneTableProviderBuilder::new(
+        Arc::new(open_catalog(&fixture.bucket).await),
+        ctx.runtime_env(),
+    )
+    .with_object_store(Fixture::store_config(&fixture.bucket, &fixture.data_url))
+    .with_context(context)
+    .open(name)
+    .await
+    .expect("the next writer opens the table");
+    assert_eq!(max_rows_staged_inline(&writer), 4, "premise");
+    assert_eq!(
+        commit_encoded(&writer, &committed).await.expect("resend"),
+        StagedCommit::AlreadyCommitted { position: 2 }
+    );
+    let entries = inline_entries(&writer).await;
+    for _ in 0..2 {
+        let error = commit_encoded(&writer, &refused)
+            .await
+            .expect_err("the batch is over the writer's bound");
+        assert!(
+            matches!(&error, Error::StagedBatchConflict { rows: 5, .. }),
+            "a conflict, got: {error}"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &writer, name).await,
+            rows_of(1..=7),
+            "the refusal adds no row and loses none"
+        );
+        assert_eq!(inline_entries(&writer).await, entries);
+        assert_eq!(slice_positions(&writer).await, vec![slice_position("r", 2)]);
+    }
+
+    let again = stage_in_form(&replica, &[&[8, 9, 10, 11, 12]], "s", 1, StageAs::Files)
+        .await
+        .expect("stage the rows again as data files");
+    assert_eq!(
+        commit_encoded(&writer, &again.encode())
+            .await
+            .expect("every writer commits data files"),
+        StagedCommit::Committed { rows: 5 }
+    );
+    let expected = rows_of(1..=12);
+    assert_eq!(collect_id_value_pairs(&ctx, &writer, name).await, expected);
+    writer.quiesce().await;
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
+/// A delete of one row of a large inline entry rewrites that entry alone, and a
+/// filter reads only the entry it may match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_row_of_a_large_inline_entry_is_deleted_and_found() {
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        inline_flush_max_rows: 5_000,
+        ..waiting_config()
+    };
+    let fixture = table_of("large_rows_deleted", &ctx, config).await;
+    let (provider, name) = (&fixture.provider, fixture.name);
+    let commit = async |number: u64, ids: std::ops::Range<i64>| {
+        let ids: Vec<i64> = ids.collect();
+        let batch = rows_batch(provider, &ids, "a", number, Some(STAGED_AT)).await;
+        let id = entry_id(&batch);
+        commit_encoded(provider, &batch.encode())
+            .await
+            .expect("commit");
+        id
+    };
+    // Rows wait for a slice once a flush has measured what they hold decoded.
+    commit(1, 0..5_000).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !inline_entries(provider).await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the caps flush the first rows");
+    let whole = commit(2, 5_000..10_000).await;
+    let hit = commit(3, 10_000..110_000).await;
+    let before = inline_entries(provider).await;
+    assert_eq!(before.len(), 2, "premise: the rows wait inline");
+    let view = provider.cached_inlined_view().await.expect("view");
+    let decoded = provider.inline_entries_decoded();
+
+    super::inline_tail::delete(provider, col("id").eq(lit_i64(62_345))).await;
+
+    assert_eq!(
+        provider.inline_entries_decoded() - decoded,
+        1,
+        "the delete decodes only the entry that holds the row"
+    );
+    let after = inline_entries(provider).await;
+    assert_eq!(after.get(&whole), before.get(&whole), "the other is kept");
+    assert_eq!(after.len(), 2);
+    assert_eq!(after.get(&hit).map(|(rows, _)| *rows), Some(99_999));
+    let expected = rows_of((0..110_000).filter(|id| *id != 62_345));
+    assert_eq!(collect_id_value_pairs(&ctx, provider, name).await, expected);
+
+    let filter = col("id").eq(lit_i64(7_000));
+    let predicate = provider
+        .build_physical_filters_for_inlined_delete(&[filter])
+        .expect("predicate")
+        .remove(0);
+    let read = provider
+        .pruned_inlined_batches_with_removal(&view, None, None, Some(&predicate), &schema())
+        .expect("the entries a scan reads");
+    assert_eq!(
+        read.iter()
+            .map(|visible| visible.rows.num_rows())
+            .sum::<usize>(),
+        5_000,
+        "the filter reads only the entry that may hold the row"
+    );
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, name).await,
+        expected
+    );
+}
+
 /// A replica stages a small batch carrying its rows, writing nothing to the
 /// store, once a batch it wrote as data files read the store's time; it
 /// commits no batch itself. The writer commits both batches, and both
@@ -9047,6 +9315,572 @@ async fn queries_answer_through_every_head_write_of_a_round_of_files_and_rows() 
     let expected = [1, 2, 10, 11, 20];
     store.expect_rows(&expected, "after the round").await;
     store.expect_rows_after_restart(&expected).await;
+}
+
+/// Batches that commit in one round wait for the write lock once between them, so a
+/// write that waits behind them goes ahead of a batch sent during their round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_behind_a_round_goes_ahead_of_the_batches_sent_later() {
+    let store = StalledStore::new("staged_turns", VortexConfig::default()).await;
+    let provider = store.provider();
+    let mut sent = Vec::new();
+    for (slice, id) in ["a", "b", "c", "d", "later"].into_iter().zip(1..) {
+        let batch = rows_batch(provider, &[id], slice, 1, Some(STAGED_AT)).await;
+        sent.push(batch.encode());
+    }
+    let later = sent.pop().expect("a batch");
+    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
+    store
+        .faults
+        .arm(op, is_it, object_store_sim::fault::Fault::Hold);
+    let mut write = Box::pin(provider.write_lock_arc().lock_owned());
+    let round = send_together(provider, &sent, async {
+        assert!(
+            futures::poll!(&mut write).is_pending(),
+            "precondition: the write waits behind the batches"
+        );
+    })
+    .await;
+    let request = soon("the store holds the round's head write", async {
+        let mut held = Box::pin(store.faults.wait_held(None));
+        loop {
+            tokio::select! {
+                request = &mut held => break request,
+                // Ahead of the round, whose task had not asked for the lock yet.
+                turn = &mut write => {
+                    drop(turn);
+                    write = Box::pin(provider.write_lock_arc().lock_owned());
+                }
+            }
+        }
+    })
+    .await;
+    let later = send(provider, &later);
+    until_queued(provider, 1).await;
+    store
+        .faults
+        .deliver(request)
+        .await
+        .expect("the held request lands");
+    store
+        .faults
+        .respond(request)
+        .expect("answer the held request");
+
+    let turn = soon("the write takes the lock", write).await;
+    assert_eq!(
+        slice_positions(provider).await,
+        ["a", "b", "c", "d"].map(|slice| slice_position(slice, 1)),
+        "the round's batches committed, and no later one"
+    );
+    drop(turn);
+    for answer in round.into_iter().chain([later]) {
+        assert_eq!(
+            soon("a batch is answered", answer)
+                .await
+                .expect("the commit's task")
+                .expect("commit"),
+            StagedCommit::Committed { rows: 1 }
+        );
+    }
+    store.expect_rows_after_restart(&[1, 2, 3, 4, 5]).await;
+}
+
+/// A round whose record fails for good fails its own batches and no other: the one
+/// queued behind it commits, and those that failed commit when they are sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_round_fails_its_own_batches_and_not_the_one_behind_it() {
+    let store = StalledStore::new("staged_failed_round", VortexConfig::default()).await;
+    let provider = store.provider();
+    let mut sent = Vec::new();
+    for (slice, ids) in [("a", vec![1]), ("b", vec![2, 3]), ("c", vec![4, 5, 6])] {
+        let batch = rows_batch(provider, &ids, slice, 1, Some(STAGED_AT)).await;
+        sent.push(batch.encode());
+    }
+    let behind = sent.pop().expect("a batch");
+    let round = store
+        .commit_together_held_at(HeldAt::HeadWrite, &sent)
+        .await;
+    let behind = send(provider, &behind);
+    until_queued(provider, 1).await;
+    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
+    let refused_before = store.faults.blocked().len();
+    // The commit and its two retries send the head three times each.
+    for _ in 0..8 {
+        store
+            .faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Fail);
+    }
+    store
+        .faults
+        .drop_response(round.request)
+        .expect("fail the held request");
+
+    for answer in soon("the failed round answers", round.answers()).await {
+        answer.expect_err("the store refused every attempt at the round's record");
+    }
+    assert_eq!(
+        store.faults.blocked().len() - refused_before,
+        8,
+        "precondition: every retry was refused"
+    );
+    assert_eq!(
+        soon("the batch behind the round is answered", behind)
+            .await
+            .expect("the commit's task")
+            .expect("it commits"),
+        StagedCommit::Committed { rows: 3 }
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("c", 1)]
+    );
+    store
+        .expect_rows(&[4, 5, 6], "after the failed round")
+        .await;
+    for (bytes, rows) in sent.iter().zip([1, 2]) {
+        assert_eq!(
+            commit_encoded(provider, bytes).await.expect("sent again"),
+            StagedCommit::Committed { rows }
+        );
+    }
+    store.expect_rows_after_restart(&[1, 2, 3, 4, 5, 6]).await;
+}
+
+/// A sender that stops waiting while its batch is the first in the queue leaves no
+/// batch behind: its own and the one queued after it commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_that_stops_waiting_strands_no_batch() {
+    let store = StalledStore::new("staged_sender_gone", VortexConfig::default()).await;
+    let provider = store.provider();
+    let first = rows_batch(provider, &[1], "a", 1, Some(STAGED_AT)).await;
+    let second = rows_batch(provider, &[2, 3], "b", 1, Some(STAGED_AT)).await;
+    let held = provider.write_lock_arc().lock_owned().await;
+    let gone = send(provider, &first.encode());
+    until_queued(provider, 1).await;
+    gone.abort();
+    assert!(gone.await.expect_err("aborted").is_cancelled());
+    let second = send(provider, &second.encode());
+    until_queued(provider, 2).await;
+    drop(held);
+    assert_eq!(
+        soon("the second batch is answered", second)
+            .await
+            .expect("the commit's task")
+            .expect("commit"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    store.expect_rows_after_restart(&[1, 2, 3]).await;
+}
+
+/// A runtime that shuts down while its batch is the first in the queue takes the task
+/// that waits for the write lock with it: the next batch, from another runtime, gets
+/// one of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_whose_task_is_dropped_strands_no_later_batch() {
+    let store = StalledStore::new("staged_task_gone", VortexConfig::default()).await;
+    let provider = store.provider();
+    let first = rows_batch(provider, &[1], "a", 1, Some(STAGED_AT)).await;
+    let second = rows_batch(provider, &[2, 3], "b", 1, Some(STAGED_AT)).await;
+    let held = provider.write_lock_arc().lock_owned().await;
+    let other = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a second runtime");
+    let table = provider.clone_for_write();
+    let gone = other.spawn(async move { table.commit_staged_files(first).await });
+    until_queued(provider, 1).await;
+    other.shutdown_background();
+    assert!(gone.await.expect_err("its runtime is gone").is_cancelled());
+    until_queued(provider, 0).await;
+    drop(held);
+    assert_eq!(
+        soon(
+            "the next batch is answered",
+            send(provider, &second.encode())
+        )
+        .await
+        .expect("the commit's task")
+        .expect("commit"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    store.expect_rows_after_restart(&[2, 3]).await;
+}
+
+/// Several senders, each of which sends its next batch once its last is answered: every
+/// batch is answered with its own rows, the last ones, which no later batch follows,
+/// included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_batch_of_several_senders_is_answered_with_its_own_rows() {
+    const BATCHES: u64 = 25;
+    let store = StalledStore::new("staged_senders", VortexConfig::default()).await;
+    let provider = store.provider();
+    let mut senders = Vec::new();
+    let mut expected = Vec::new();
+    for sender in 0..8_i64 {
+        let mut batches = Vec::new();
+        for number in 1..=BATCHES {
+            let first = i64::try_from(number).expect("a batch number") * 100 + sender * 10_000;
+            // A sender's batches hold as many rows as its place, from one up.
+            let ids: Vec<i64> = (first..=first + sender).collect();
+            let slice = format!("s{sender}");
+            let batch = rows_batch(provider, &ids, &slice, number, Some(STAGED_AT)).await;
+            batches.push(batch.encode());
+            expected.extend(ids);
+        }
+        let table = provider.clone_for_write();
+        senders.push(tokio::spawn(async move {
+            for batch in batches {
+                assert_eq!(
+                    commit_encoded(&table, &batch).await.expect("commit"),
+                    StagedCommit::Committed {
+                        rows: u64::try_from(sender + 1).expect("rows")
+                    }
+                );
+            }
+        }));
+    }
+    for sender in senders {
+        tokio::time::timeout(std::time::Duration::from_secs(60), sender)
+            .await
+            .expect("every batch is answered")
+            .expect("the sender");
+    }
+    assert_eq!(provider.staged_commits.queued(), 0);
+    store.expect_rows_after_restart(&expected).await;
+}
+
+/// A session of 256 MiB of query memory whose tables wait for slices of `slice_bytes`
+/// while the tails returned live.
+fn slices_ctx(slice_bytes: usize) -> (SessionContext, Arc<InlineTails>) {
+    let pool = datafusion::execution::memory_pool::GreedyMemoryPool::new(256 << 20);
+    let runtime_env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(pool))
+        .build_arc()
+        .expect("runtime env");
+    let tails = InlineTails::with_slice(&runtime_env.memory_pool, slice_bytes);
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
+    (ctx, tails)
+}
+
+/// While the rows inline fill two slices, the writer and an instance that only stages
+/// for it write every batch as data files, and carry rows again once a flush made room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batches_are_staged_as_files_while_the_rows_inline_fill_two_slices() {
+    const SLICE: usize = 1 << 20;
+    const ROWS: i64 = 20_000;
+    let (ctx, _tails) = slices_ctx(SLICE);
+    let fixture = table_of("two_slices", &ctx, waiting_config()).await;
+    let (writer, name) = (&fixture.provider, fixture.name);
+    let (replica_ctx, _replica_tails) = slices_ctx(SLICE);
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let mut ids: Vec<i64> = Vec::new();
+    // A file batch reads the store's time, which dates the batches after it.
+    for (table, slice) in [(writer, "w"), (&replica, "r")] {
+        let id = -1 - i64::try_from(ids.len()).expect("an id");
+        let files = stage_in_form(table, &[&[id]], slice, 1, StageAs::Files)
+            .await
+            .expect("stage a file batch");
+        commit_encoded(writer, &files.encode())
+            .await
+            .expect("commit");
+        ids.push(id);
+    }
+    let next = |ids: &mut Vec<i64>| {
+        let first = i64::try_from(ids.len()).expect("an id") - 2;
+        let batch: Vec<i64> = (first..first + ROWS).collect();
+        ids.extend(&batch);
+        batch
+    };
+    let hold = writer.hold_inline_flush_encode().await;
+
+    let both = [(writer, &ctx, "w"), (&replica, &replica_ctx, "r")];
+    let mut carried = 0_usize;
+    let mut number = 1;
+    loop {
+        number += 1;
+        let mut files = 0;
+        for (table, ctx, slice) in both {
+            // Reading the table brings the replica up to the writer's last commit.
+            collect_id_value_pairs(ctx, table, name).await;
+            let rows = next(&mut ids);
+            let bounded = table.staged_rows_bound().is_none();
+            let batch = stage_in_form(table, &[&rows], slice, number, StageAs::RowsWhenSmall)
+                .await
+                .expect("stage");
+            assert_eq!(batch.inline.is_none(), bounded, "{slice}: {number}");
+            commit_encoded(writer, &batch.encode())
+                .await
+                .expect("commit");
+            files += usize::from(bounded);
+        }
+        carried += both.len() - files;
+        if files == both.len() {
+            break;
+        }
+        assert!(number < 100, "the bound is reached");
+    }
+    // The rows hold 16 bytes in a batch, and more once a flush has measured them.
+    let carried_bytes = carried * usize::try_from(ROWS).expect("rows") * 16;
+    assert!(
+        carried_bytes > SLICE && carried_bytes < 3 * SLICE,
+        "the batches that carry their rows fill about two slices: {carried_bytes} bytes"
+    );
+
+    drop(hold);
+    {
+        let _held = writer.write_lock_arc().lock_owned().await;
+        writer.checkpoint_inlined_data().await.expect("flush");
+    }
+    for (table, ctx, slice) in both {
+        collect_id_value_pairs(ctx, table, name).await;
+        assert!(table.staged_rows_bound().is_some(), "{slice}");
+        let batch = stage_in_form(
+            table,
+            &[&next(&mut ids)],
+            slice,
+            number + 1,
+            StageAs::RowsWhenSmall,
+        )
+        .await
+        .expect("stage");
+        assert!(batch.inline.is_some(), "{slice}: the flush made room");
+        commit_encoded(writer, &batch.encode())
+            .await
+            .expect("commit");
+    }
+    assert_eq!(
+        collect_id_value_pairs(&ctx, writer, name).await,
+        rows_of(ids)
+    );
+}
+
+/// The writer takes the rows another instance staged while it could not see the writer's
+/// until three slices wait, one more than those at which it stops staging rows itself.
+/// Then it refuses them, though no flush cap was reached and no flush has ended, and the
+/// same rows staged again as data files commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_of_another_instance_are_refused_while_three_slices_wait() {
+    const SLICE: u64 = 1 << 20;
+    const ROWS: i64 = 20_000;
+    let (ctx, _tails) = slices_ctx(1 << 20);
+    let config = VortexConfig {
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..waiting_config()
+    };
+    let fixture = table_of("three_slices", &ctx, config).await;
+    let (writer, name) = (&fixture.provider, fixture.name);
+    let inline = || writer.inline_tail.as_ref().expect("a tail").inline_bytes();
+    let mut hold = writer.hold_inline_flush_encode().await;
+
+    let mut ids: Vec<i64> = Vec::new();
+    let (mut number, mut past_two, mut flushing) = (1, 0, false);
+    let refused = loop {
+        let first = i64::try_from(ids.len()).expect("an id");
+        let rows: Vec<i64> = (first..first + ROWS).collect();
+        let batch = rows_batch(writer, &rows, "other", number, Some(STAGED_AT)).await;
+        let committed = StagedCommit::Committed { rows: batch.rows };
+        let (stops, before) = (writer.staged_rows_bound().is_none(), inline());
+        match commit_encoded(writer, &batch.encode()).await {
+            Ok(commit) => {
+                assert_eq!(commit, committed);
+                assert!(before < 3 * SLICE, "taken with {before} bytes inline");
+            }
+            Err(error) => {
+                assert!(
+                    matches!(&error, Error::StagedBatchConflict { reason, .. }
+                        if reason.contains("write buffer holds more rows")),
+                    "a conflict naming the write buffer, got: {error}"
+                );
+                assert!(before >= 3 * SLICE, "refused with {before} bytes inline");
+                break rows;
+            }
+        }
+        ids.extend(rows);
+        past_two += usize::from(stops);
+        number += 1;
+        if !flushing && inline() >= SLICE {
+            // It measures the rows, and from then on their size is counted by that.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                hold.wait_until_encoding(),
+            )
+            .await
+            .expect("a flush is due")
+            .expect("a flush is held");
+            flushing = true;
+        }
+        assert!(number < 100, "the writer refuses rows in the end");
+    };
+    assert!(past_two > 0, "rows staged before the stop still commit");
+    let bytes = ids.len() as u64 * 16;
+    assert!(
+        bytes < 4 * SLICE,
+        "no flush had to measure the rows first: {bytes} bytes were taken"
+    );
+    let waiting = writer.cached_inlined_row_count();
+    assert_eq!(waiting, i64::try_from(ids.len()).expect("rows"));
+
+    let again = stage_in_form(writer, &[&refused], "again", 1, StageAs::Files)
+        .await
+        .expect("stage the refused rows as data files");
+    let committed = StagedCommit::Committed { rows: again.rows };
+    assert_eq!(
+        commit_encoded(writer, &again.encode())
+            .await
+            .expect("data files commit whatever waits inline"),
+        committed
+    );
+    ids.extend(refused);
+    assert_eq!(writer.cached_inlined_row_count(), waiting);
+
+    drop(hold);
+    {
+        let _held = writer.write_lock_arc().lock_owned().await;
+        writer.checkpoint_inlined_data().await.expect("flush");
+    }
+    let batch = rows_batch(writer, &[-1], "other", number, Some(STAGED_AT)).await;
+    assert_eq!(
+        commit_encoded(writer, &batch.encode())
+            .await
+            .expect("the flush made room"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    ids.push(-1);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, writer, name).await,
+        rows_of(ids),
+        "every row reads back once, the refused ones as data files"
+    );
+}
+
+/// A flush that fails while the rows inline fill two slices, so that no write is inline,
+/// is tried again by the next write, whether it is staged or appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_flush_is_tried_again_by_the_next_write_to_data_files() {
+    use object_store_sim::fault::FaultStore;
+    use object_store_sim::latency::Op;
+
+    const ROWS: i64 = 20_000;
+    for (name, appended) in [("flush_staged", false), ("flush_appended", true)] {
+        let (ctx, _tails) = slices_ctx(1 << 20);
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let fixture = Fixture::keeping_rows_inline_with(
+            name,
+            &ctx,
+            waiting_config(),
+            Arc::clone(&faults) as Arc<dyn ObjectStore>,
+            NativeCatalogConfig::default(),
+        )
+        .await;
+        let writer = &fixture.provider;
+        let idle = async || {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while writer.inline_checkpoint_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the automatic flushes end");
+        };
+        // A file batch reads the store's time, which dates the batches after it.
+        let mut ids = vec![-1];
+        let files = stage_in_form(writer, &[&[-1]], "s", 1, StageAs::Files)
+            .await
+            .expect("stage a file batch");
+        commit_encoded(writer, &files.encode())
+            .await
+            .expect("commit");
+
+        let hold = writer.hold_inline_flush_encode().await;
+        let mut number = 1;
+        while writer.staged_rows_bound().is_some() {
+            let first = i64::try_from(number - 1).expect("a number") * ROWS;
+            number += 1;
+            let rows: Vec<i64> = (first..first + ROWS).collect();
+            let batch = stage_in_form(writer, &[&rows], "s", number, StageAs::RowsWhenSmall)
+                .await
+                .expect("stage");
+            commit_encoded(writer, &batch.encode())
+                .await
+                .expect("commit");
+            ids.extend(rows);
+        }
+        let full = writer.cached_inlined_row_count();
+        for op in [Op::Put, Op::Create] {
+            faults.fail_while(op, |path| path.as_ref().ends_with(".vortex"));
+        }
+        drop(hold);
+        idle().await;
+        assert_eq!(
+            writer.cached_inlined_row_count(),
+            full,
+            "{name}: premise: the flush failed"
+        );
+        faults.clear_rules();
+
+        if appended {
+            insert_batch_with_context(&ctx, writer, id_value_batch(schema(), &[-2], &[-20])).await;
+        } else {
+            let batch = stage_in_form(writer, &[&[-2]], "s", number + 1, StageAs::RowsWhenSmall)
+                .await
+                .expect("stage");
+            assert!(batch.inline.is_none(), "{name}: it finds no room inline");
+            commit_encoded(writer, &batch.encode())
+                .await
+                .expect("commit");
+        }
+        ids.push(-2);
+        idle().await;
+        let left = writer.cached_inlined_row_count();
+        assert!(left < full, "{name}: the flush ran again: {left} of {full}");
+        assert_eq!(
+            collect_id_value_pairs(&ctx, writer, fixture.name).await,
+            rows_of(ids),
+            "{name}"
+        );
+    }
+}
+
+/// An instance that stages batches and answers no query learns within seconds which
+/// rows the writer holds inline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_only_stages_follows_the_rows_inline() {
+    let (ctx, _tails) = slices_ctx(1 << 20);
+    let fixture = table_of("stager_follows", &ctx, waiting_config()).await;
+    let writer = &fixture.provider;
+    let (replica_ctx, _replica_tails) = slices_ctx(1 << 20);
+    let replica = Arc::new(fixture.open_replica_beside_the_writer(&replica_ctx).await);
+    replica.init_scan_view_cache();
+    // A file batch reads the store's time, which dates the batches after it.
+    let files = stage_in_form(&replica, &[&[1]], "r", 1, StageAs::Files)
+        .await
+        .expect("stage a file batch");
+    commit_encoded(writer, &files.encode())
+        .await
+        .expect("commit");
+    for number in 2..=3 {
+        let id = i64::try_from(number).expect("an id");
+        let batch = stage_in_form(&replica, &[&[id]], "r", number, StageAs::RowsWhenSmall)
+            .await
+            .expect("stage");
+        assert!(batch.inline.is_some(), "premise: it carries its rows");
+        commit_encoded(writer, &batch.encode())
+            .await
+            .expect("commit");
+        let rows = writer.cached_inlined_row_count();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while replica.cached_inlined_row_count() < rows {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the instance follows the writer in time");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

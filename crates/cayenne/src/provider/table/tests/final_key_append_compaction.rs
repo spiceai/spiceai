@@ -386,6 +386,31 @@ async fn seed(provider: &CayenneTableProvider) {
         .expect("finish the seed writes' maintenance");
 }
 
+/// The sort order that makes a table's rows wait for a whole slice, or none.
+fn flushed_whole_slices(whole_slice: bool) -> Vec<String> {
+    whole_slice
+        .then(|| "id DESC".to_string())
+        .into_iter()
+        .collect()
+}
+
+/// Flushes the inline rows under `write_lock`, or as one whole slice, which
+/// releases the lock while it encodes.
+async fn flush_rows(provider: &CayenneTableProvider, whole_slice: bool) -> Result<u64> {
+    if !whole_slice {
+        return provider.checkpoint_inlined_data().await;
+    }
+    assert!(
+        provider.inline_tail.is_some(),
+        "premise: the table's rows wait for a whole slice"
+    );
+    let guard = provider.write_lock_arc().lock_owned().await;
+    provider
+        .flush_inline_corpus(InlineFlushLocking::Owned(guard))
+        .await
+        .map(|outcome| outcome.rows)
+}
+
 /// Appends `batch` through the table's insert path, returning its outcome.
 async fn append(
     provider: CayenneTableProvider,
@@ -3301,6 +3326,17 @@ async fn a_mem_tier_checkpoint_cancelled_before_its_commit_keeps_serving_queries
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inline_rows_and_a_later_flush_serves_them_once()
  {
+    an_inline_flush_loses_its_record_to_another_commit(false).await;
+}
+
+/// As above, for the flush of a whole slice of a sorted table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_of_a_whole_inline_slice_whose_record_another_commit_lost_keeps_serving_its_inline_rows_and_a_later_flush_serves_them_once()
+ {
+    an_inline_flush_loses_its_record_to_another_commit(true).await;
+}
+
+async fn an_inline_flush_loses_its_record_to_another_commit(whole_slice: bool) {
     const NAME: &str = "inline_flush_record_lost_by_another_commit";
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog_store = Arc::new(LostCommitResponse {
@@ -3318,6 +3354,7 @@ async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inli
             inline_max_bytes: 64 * 1024 * 1024,
             inline_max_buffer_bytes: 64 * 1024 * 1024,
             compaction_background_interval_ms: 3_600_000,
+            sort_columns: flushed_whole_slices(whole_slice),
             ..VortexConfig::default()
         },
         bucket,
@@ -3369,7 +3406,7 @@ async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inli
                 .expect("the competing commit's result") = Some(outcome);
         })
     }));
-    let flushed = provider.checkpoint_inlined_data().await;
+    let flushed = flush_rows(&provider, whole_slice).await;
     let competing = competing
         .lock()
         .expect("the competing commit's result")
@@ -3391,7 +3428,7 @@ async fn an_inline_flush_whose_record_another_commit_lost_keeps_serving_its_inli
         "the table keeps serving the inline rows its catalog still holds"
     );
     *provider.test_inline_flush_pre_commit_hook.lock() = None;
-    let flushed_again = provider.checkpoint_inlined_data().await;
+    let flushed_again = flush_rows(&provider, whole_slice).await;
     assert!(
         flushed_again.is_ok(),
         "a later flush commits: {flushed_again:?}"
@@ -4107,6 +4144,17 @@ async fn an_inline_flush_stopped_after_another_commit_serves_every_row_once_afte
 /// longer holds. Reopened, the table serves every row once, from the files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inline_flush_whose_commit_response_is_lost_refuses_queries_until_reload() {
+    an_inline_flush_loses_its_commit_response(false).await;
+}
+
+/// As above, for the flush of a whole slice of a sorted table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_of_a_whole_inline_slice_whose_commit_response_is_lost_refuses_queries_until_reload()
+ {
+    an_inline_flush_loses_its_commit_response(true).await;
+}
+
+async fn an_inline_flush_loses_its_commit_response(whole_slice: bool) {
     const NAME: &str = "inline_flush_commit_response_lost";
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog_store = Arc::new(LostCommitResponse {
@@ -4124,6 +4172,7 @@ async fn an_inline_flush_whose_commit_response_is_lost_refuses_queries_until_rel
             inline_max_bytes: 64 * 1024 * 1024,
             inline_max_buffer_bytes: 64 * 1024 * 1024,
             compaction_background_interval_ms: 3_600_000,
+            sort_columns: flushed_whole_slices(whole_slice),
             ..VortexConfig::default()
         },
         bucket,
@@ -4172,7 +4221,7 @@ async fn an_inline_flush_whose_commit_response_is_lost_refuses_queries_until_rel
             });
         })
     }));
-    let flushed = provider.checkpoint_inlined_data().await;
+    let flushed = flush_rows(&provider, whole_slice).await;
     assert!(
         catalog_store.tripped.load(Ordering::Acquire),
         "premise: the flush's head write landed and its response was lost"

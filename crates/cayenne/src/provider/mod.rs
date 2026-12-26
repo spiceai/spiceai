@@ -98,6 +98,7 @@ mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
 pub(crate) mod inline_flush;
+pub(crate) mod inline_tail;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod lookup_index;

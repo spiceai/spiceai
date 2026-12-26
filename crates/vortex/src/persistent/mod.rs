@@ -51,6 +51,7 @@ pub use segment_cache::{
 };
 pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;
 pub use sink::PartitionEncoders;
+pub use sink::batch_uncompressed_bytes;
 pub use sorted_file::{SortedColumn, SortedFileOrder};
 pub use source::VortexSource;
 pub use upload::FileUpload;

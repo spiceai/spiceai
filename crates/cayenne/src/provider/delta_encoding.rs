@@ -526,6 +526,10 @@ pub(crate) struct WritePolicy {
     /// (see `CayenneTableProvider::sorted_file_order`). A delta write sorts its
     /// own input and needs no declaration.
     pub(crate) sorted_input: bool,
+    /// Of a write of sorted input: it is a slice of the inline tier, whose first file
+    /// the slice before it sizes (`InlineTail::first_file_bytes`), and it measures its
+    /// rows for the next.
+    pub(crate) inline_slice: bool,
     /// The bytes the write's input holds in memory, when its caller measured
     /// them: a delta's sort then reserves room for all of it rather than
     /// spilling past its base reservation. `None` reserves the base.
@@ -575,6 +579,7 @@ impl WritePolicy {
         lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
+        inline_slice: false,
         sort_input_bytes: None,
         marks_unsketched: true,
         side_by_side_writes: 1,
@@ -602,6 +607,7 @@ impl WritePolicy {
         lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
+        inline_slice: false,
         sort_input_bytes: None,
         marks_unsketched: false,
         side_by_side_writes: 1,
@@ -617,6 +623,7 @@ impl WritePolicy {
         lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
+        inline_slice: false,
         sort_input_bytes: None,
         marks_unsketched: false,
         side_by_side_writes: 1,
