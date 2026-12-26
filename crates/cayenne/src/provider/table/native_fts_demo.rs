@@ -31,10 +31,12 @@ use cayenne_text_search::query::{
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::TableType;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -63,7 +65,9 @@ use vortex_datafusion::VortexFormat;
 
 use super::CayenneTableProvider;
 use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
+use crate::metadata::RecordedFileStatistics;
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
+use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prune_statistics};
 use crate::provider::on_conflict::PkDeletionSnapshot;
 
 #[derive(Debug)]
@@ -207,7 +211,8 @@ struct LiveFile {
 
 impl NativeTextQuery {
     /// The files a scan of the table reads now, by the name the index runs and
-    /// the manifest give them, with the rows of each that a scan hides.
+    /// the manifest give them, with the rows of each that a scan hides. Leaves
+    /// out a file whose every row is past the retention period.
     ///
     /// They come from the same scan view an ordinary scan plans from: the
     /// current snapshot and every protected snapshot, captured together with
@@ -267,6 +272,7 @@ impl NativeTextQuery {
             .map(|file| (file.file_path, file.row_count))
             .collect();
 
+        let expiry = RowExpiry::of(table)?;
         let mut live = BTreeMap::new();
         for (files, rule, _) in captured {
             for file in files.files.iter() {
@@ -276,6 +282,14 @@ impl NativeTextQuery {
                     invalid("Native text search found a data file its manifest does not name")
                 })?;
                 let row_count = u64::try_from(*row_count).map_err(external)?;
+                let expired = match &expiry {
+                    Some(expiry) => expiry.expired_rows(table, store, file, row_count).await?,
+                    None => ExpiredRows::Some(Vec::new()),
+                };
+                let expired = match expired {
+                    ExpiredRows::All => continue,
+                    ExpiredRows::Some(rows) => rows,
+                };
                 let mut deleted: Vec<u64> = files
                     .positions
                     .get(&location.to_string())
@@ -290,6 +304,7 @@ impl NativeTextQuery {
                     )
                     .await?,
                 );
+                deleted.extend(expired);
                 deleted.sort_unstable();
                 deleted.dedup();
                 let file_statistics = file
@@ -885,6 +900,112 @@ fn relative_name(root: &Path, location: &Path) -> Result<String> {
         .map(|part| part.as_ref().to_owned())
         .collect::<Vec<_>>()
         .join("/"))
+}
+
+/// The rows of a data file past the table's retention period.
+enum ExpiredRows {
+    All,
+    /// These physical rows, ascending; possibly none.
+    Some(Vec<u64>),
+}
+
+/// Which rows a scan starting now hides as past the table's retention period, whether or not
+/// retention has deleted them.
+struct RowExpiry {
+    table_schema: Arc<super::LiveSchema>,
+    /// The time column's index in `table_schema`.
+    column: usize,
+    /// The time column alone: what `keep` and `expired` read.
+    schema: SchemaRef,
+    /// True for the rows a scan returns.
+    keep: Arc<dyn PhysicalExpr>,
+    /// The negation of `keep`, which a file with no expired row is proven never to match.
+    expired: Arc<dyn PhysicalExpr>,
+}
+
+impl RowExpiry {
+    /// `None` when the table has no retention period.
+    fn of(table: &CayenneTableProvider) -> Result<Option<Self>> {
+        let Some(builder) = &table.time_retention_filter_builder else {
+            return Ok(None);
+        };
+        let table_schema = table.table_schema.load_full();
+        let column = table_schema.schema.index_of(builder.column_name())?;
+        let schema = Arc::new(table_schema.schema.project(&[column])?);
+        let keep = builder.keep_filter();
+        let physical = |filter: Expr| -> Result<Arc<dyn PhysicalExpr>> {
+            let filter = util::expr::simplify_expr(filter, &schema)?;
+            build_listing_pruning_predicate(&schema, &[filter])?
+                .ok_or_else(|| invalid("Native text search lost the retention filter"))
+        };
+        Ok(Some(Self {
+            table_schema,
+            column,
+            keep: physical(keep.clone())?,
+            expired: physical(!keep)?,
+            schema,
+        }))
+    }
+
+    /// Reads the time column of `file` only when the statistics its writer recorded do not
+    /// show that all or none of its rows have expired.
+    async fn expired_rows(
+        &self,
+        table: &CayenneTableProvider,
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        row_count: u64,
+    ) -> Result<ExpiredRows> {
+        if let Some(statistics) = self.recorded_statistics(file) {
+            if should_prune_statistics(&statistics, &self.schema, &self.keep) {
+                return Ok(ExpiredRows::All);
+            }
+            if should_prune_statistics(&statistics, &self.schema, &self.expired) {
+                return Ok(ExpiredRows::Some(Vec::new()));
+            }
+        }
+        let batches = read_file(table, store, &file.object_meta, self.schema.fields()).await?;
+        let mut expired = Vec::new();
+        let mut row = 0_u64;
+        for batch in &batches {
+            let keep = self.keep.evaluate(batch)?.into_array(batch.num_rows())?;
+            let keep = keep
+                .as_boolean_opt()
+                .ok_or_else(|| invalid("Native text retention filter is not a boolean"))?;
+            for keep in keep {
+                if keep != Some(true) {
+                    expired.push(row);
+                }
+                row += 1;
+            }
+        }
+        if row != row_count {
+            return Err(invalid(
+                "Native text search read a data file whose row count disagrees with the manifest",
+            ));
+        }
+        Ok(ExpiredRows::Some(expired))
+    }
+
+    /// The time column's statistics as `file`'s writer recorded them, when it laid them out as
+    /// `table_schema`.
+    fn recorded_statistics(&self, file: &PartitionedFile) -> Option<Statistics> {
+        let recorded = file.extensions.get::<RecordedFileStatistics>()?;
+        if self.table_schema.identity != Some(recorded.schema) {
+            return None;
+        }
+        let statistics = crate::stats::restore_persisted_statistics(
+            &recorded.blob,
+            &self.table_schema.schema,
+            recorded.rows,
+        )?
+        .statistics;
+        Some(Statistics {
+            num_rows: statistics.num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![statistics.column_statistics.get(self.column)?.clone()],
+        })
+    }
 }
 
 /// The physical rows of the file that the key tombstones in

@@ -100,7 +100,8 @@ impl ComponentErrorType {
             return ComponentErrorType::Unknown;
         };
 
-        let message = message.to_lowercase();
+        // A model's tokenizer is a file, not a credential, so it must not match `token` below.
+        let message = message.to_lowercase().replace("tokenizer", "");
 
         if message.contains("rate limit") || message.contains("too many requests") {
             return ComponentErrorType::RateLimit;
@@ -371,6 +372,19 @@ mod tests {
         assert_eq!(
             ComponentErrorType::from_message(Some("unexpected internal failure")),
             ComponentErrorType::Internal
+        );
+    }
+
+    #[test]
+    fn a_missing_tokenizer_is_not_an_auth_error() {
+        let missing = "The model weights 'm/model.safetensors' need a `tokenizer.json`, and the model has none.";
+        assert_eq!(
+            ComponentErrorType::from_message(Some(missing)),
+            ComponentErrorType::Unknown
+        );
+        assert_eq!(
+            ComponentErrorType::from_message(Some("The tokenizer download needs a token")),
+            ComponentErrorType::Auth
         );
     }
 

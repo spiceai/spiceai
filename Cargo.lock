@@ -26346,12 +26346,16 @@ version = "2.5.0-unstable"
 dependencies = [
  "async-openai",
  "async-trait",
+ "chat-api",
+ "chunking",
  "futures",
  "llms",
  "model-capabilities",
+ "opentelemetry 0.32.0",
  "rand 0.10.4",
  "serde_json",
  "spicepod",
+ "telemetry",
  "tokio",
  "tracing",
 ]

@@ -1,0 +1,66 @@
+name: catalog-refresh-repeated-query
+duration: 75s
+tags: [long]
+description: >
+  A column added to a table at the source reaches a PostgreSQL and a MySQL
+  catalog on their refresh, and a query then returns it, whether or not the same
+  text was asked before the refresh. Known failing: the repeated query runs its
+  cached plan, so `SELECT *` leaves the new column out without an error.
+
+sources:
+  pg: { kind: postgres }
+  my: { kind: mysql }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: catalog-refresh-repeated-query
+  catalogs:
+    - from: pg
+      name: pg
+      include: ['public.*']
+      params: ${sources.pg.params}
+    - from: mysql
+      name: my
+      include: ['${sources.my.namespace}.*']
+      params: ${sources.my.params}
+
+steps:
+  - source-exec:
+      pg: CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL)
+  - source-exec:
+      my: CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL)
+  - start: {}
+  - query: SELECT * FROM pg.public.t
+    oracle-sql: SELECT * FROM t
+    expect: { oracle: pg }
+  - query: SELECT * FROM my."${sources.my.namespace}".t
+    oracle-sql: SELECT * FROM t
+    expect: { oracle: my }
+
+  - source-exec:
+      pg: ALTER TABLE t ADD COLUMN added INT DEFAULT 7
+  - source-exec:
+      my: ALTER TABLE t ADD COLUMN added INT DEFAULT 7
+  # A catalog refreshes every 60s, and CI caps `eventually` at 30s for known-failing scripts.
+  - sleep: 60s
+  - query: >
+      SELECT table_catalog, column_name FROM information_schema.columns
+      WHERE table_catalog IN ('pg', 'my') AND table_name = 't' ORDER BY 1, ordinal_position
+    expect: { rows: [[my, id], [my, v], [my, added], [pg, id], [pg, v], [pg, added]] }
+    eventually: 150s
+
+  # Text not asked before is planned against the refreshed table.
+  - query: SELECT * FROM pg.public.t AS fresh
+    oracle-sql: SELECT * FROM t
+    expect: { oracle: pg }
+  - query: SELECT * FROM my."${sources.my.namespace}".t AS fresh
+    oracle-sql: SELECT * FROM t
+    expect: { oracle: my }
+
+  - query: SELECT * FROM pg.public.t
+    oracle-sql: SELECT * FROM t
+    expect: { oracle: pg }
+  - query: SELECT * FROM my."${sources.my.namespace}".t
+    oracle-sql: SELECT * FROM t
+    expect: { oracle: my }
