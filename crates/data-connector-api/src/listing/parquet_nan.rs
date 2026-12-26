@@ -28,7 +28,8 @@ use std::fmt::{self, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow::record_batch::RecordBatch;
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::catalog::Session;
@@ -56,12 +57,16 @@ use datafusion::parquet::basic::{LogicalType, SortOrder, Type as ParquetType};
 use datafusion::parquet::errors::Result as ParquetResult;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, LexRequirement, PhysicalExpr, PhysicalSortExpr,
 };
+use datafusion::physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,
+};
+use datafusion::physical_plan::ColumnarValue;
 use datafusion::physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, SortOrderPushdownResult};
@@ -413,6 +418,152 @@ fn drop_bounds_in_another_order(
     statistics
 }
 
+/// Whether a time without a zone shifts when it is cast to `data_type`.
+fn is_time_of_other_zone(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Timestamp(_, Some(zone))
+        if !matches!(zone.as_ref(), "UTC" | "+00:00" | "Z"))
+}
+
+/// Drop min/max on columns that the scan shifts into the time zone of the table.
+///
+/// A time without a zone is a local time in a table column with one: 10:00 is
+/// 09:00Z in `+01:00`. `DataFusion` gives its bounds the zone of the table and
+/// does not shift them.
+fn drop_shifted_bounds(
+    mut statistics: Statistics,
+    table_schema: &Schema,
+    footer: &ParquetMetaData,
+) -> Statistics {
+    let file = footer.file_metadata();
+    let file_schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata()).ok();
+    let has_zone = |field: &Field| matches!(field.data_type(), DataType::Timestamp(_, Some(_)));
+    for (field, column) in table_schema
+        .fields()
+        .iter()
+        .zip(&mut statistics.column_statistics)
+    {
+        let file_field = file_schema
+            .as_ref()
+            .map(|schema| schema.field_with_name(field.name()));
+        if is_time_of_other_zone(field.data_type())
+            && !file_field.is_some_and(|field| field.is_ok_and(has_zone))
+        {
+            column.min_value = Precision::Absent;
+            column.max_value = Precision::Absent;
+        }
+    }
+    statistics
+}
+
+/// The cast of a time without a zone into the time zone of the table.
+///
+/// `DataFusion` moves a [`CastExpr`] between times from the column to the literal
+/// of a comparison, for rows and for bounds, and loses the shift. It leaves this
+/// expression alone, and prunes nothing by it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ShiftedTime(CastExpr);
+
+impl fmt::Display for ShiftedTime {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl PhysicalExpr for ShiftedTime {
+    fn return_field(&self, input_schema: &Schema) -> Result<FieldRef> {
+        self.0.return_field(input_schema)
+    }
+
+    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        self.0.nullable(input_schema)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        self.0.evaluate(batch)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        self.0.children()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let [child] = children.as_slice() else {
+            return Err(internal_datafusion_err!("a cast has one child"));
+        };
+        Ok(Arc::new(Self(CastExpr::new_with_target_field(
+            Arc::clone(child),
+            Arc::clone(self.0.target_field()),
+            Some(self.0.cast_options().clone()),
+        ))))
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.0.fmt_sql(f)
+    }
+}
+
+/// Adapts expressions to a file as `inner` does, with [`ShiftedTime`] for the
+/// casts of the table's columns that shift.
+#[derive(Debug)]
+struct ShiftedTimeAdapterFactory {
+    inner: Arc<dyn PhysicalExprAdapterFactory>,
+}
+
+impl PhysicalExprAdapterFactory for ShiftedTimeAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        let has_no_zone = |field: &Field| matches!(field.data_type(), DataType::Timestamp(_, None));
+        let shifted: HashSet<String> = logical_file_schema
+            .fields()
+            .iter()
+            .filter(|field| is_time_of_other_zone(field.data_type()))
+            .map(|field| field.name())
+            .filter(|name| {
+                let file_field = physical_file_schema.field_with_name(name);
+                file_field.is_ok_and(has_no_zone)
+            })
+            .cloned()
+            .collect();
+        let inner = self
+            .inner
+            .create(logical_file_schema, physical_file_schema)?;
+        if shifted.is_empty() {
+            return Ok(inner);
+        }
+        Ok(Arc::new(ShiftedTimeAdapter { inner, shifted }))
+    }
+}
+
+#[derive(Debug)]
+struct ShiftedTimeAdapter {
+    inner: Arc<dyn PhysicalExprAdapter>,
+    shifted: HashSet<String>,
+}
+
+impl PhysicalExprAdapter for ShiftedTimeAdapter {
+    fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+        let expr = self.inner.rewrite(expr)?;
+        let expr = expr.transform_up(|node| {
+            let shifts = node.downcast_ref::<CastExpr>().filter(|cast| {
+                let column = cast.expr().downcast_ref::<Column>();
+                column.is_some_and(|column| self.shifted.contains(column.name()))
+                    && is_time_of_other_zone(cast.cast_type())
+            });
+            Ok(match shifts {
+                Some(cast) => Transformed::yes(Arc::new(ShiftedTime(cast.clone())) as _),
+                None => Transformed::no(node),
+            })
+        })?;
+        Ok(expr.data)
+    }
+}
+
 /// Drop every min/max that is `NULL`, as it says nothing about the values.
 ///
 /// `DataFusion` keeps the declared order of several files in one partition if
@@ -657,13 +808,20 @@ impl FileSource for NanSafeParquetSource {
             },
             Arc::clone,
         );
+        let mut config = base_config.clone();
+        config.expr_adapter_factory = Some(Arc::new(ShiftedTimeAdapterFactory {
+            inner: config
+                .expr_adapter_factory
+                .take()
+                .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
+        }));
         source
             .clone()
             .with_parquet_file_reader_factory(Arc::new(FloatBoundsHiddenReaderFactory {
                 inner,
                 filter_columns: Arc::new(filter_columns),
             }))
-            .create_morselizer(object_store, base_config, partition)
+            .create_morselizer(object_store, &config, partition)
     }
 
     fn table_schema(&self) -> &TableSchema {
@@ -918,6 +1076,7 @@ impl FileFormat for NanSafeParquetFormat {
             &table_schema,
         );
         let statistics = drop_bounds_in_another_order(statistics, &table_schema, &footer);
+        let statistics = drop_shifted_bounds(statistics, &table_schema, &footer);
         let statistics = drop_null_bounds(statistics);
         let ordering = ordering
             .and_then(|ordering| known_ordering(ordering, &statistics, &table_schema, &footer));
@@ -956,7 +1115,6 @@ impl FileFormat for NanSafeParquetFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::Field;
 
     fn exact_i64(value: i64) -> Precision<ScalarValue> {
         Precision::Exact(ScalarValue::Int64(Some(value)))

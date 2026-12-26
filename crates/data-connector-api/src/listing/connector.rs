@@ -5638,6 +5638,59 @@ mod tests {
         }
     }
 
+    /// A time without a zone is a local time in a table column with a zone, so the
+    /// second file has the earlier rows although its bounds are the later ones.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_the_bounds_of_shifted_times() {
+        use arrow::array::{ArrayRef, TimestampSecondArray};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (file, zone, minutes) in [(0, Some("+01:00"), [60, 70]), (1, None, [70, 80])] {
+            let times = TimestampSecondArray::from_iter_values(minutes.map(|minute| minute * 60));
+            let times = match zone {
+                Some(zone) => times.with_timezone(zone),
+                None => times,
+            };
+            let batch = RecordBatch::try_from_iter([("ts", Arc::new(times) as ArrayRef)]);
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.expect("batch"));
+        }
+        let ctx = register_listing(
+            &format!("file://{}/", dir.path().display()),
+            HashMap::from([(
+                "schema_source_path".to_string(),
+                format!("file://{}/0.parquet", dir.path().display()),
+            )]),
+        )
+        .await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, expected) in [
+            (
+                "SELECT to_unixtime(ts) / 60 FROM t ORDER BY ts",
+                &["10", "20", "60", "70"][..],
+            ),
+            ("SELECT to_unixtime(max(ts)) / 60 FROM t", &["70"]),
+            ("SELECT to_unixtime(min(ts)) / 60 FROM t", &["10"]),
+            (
+                "SELECT to_unixtime(ts) / 60 FROM t ORDER BY ts LIMIT 1",
+                &["10"],
+            ),
+            (
+                "SELECT count(*) FROM t WHERE ts < '1970-01-01T00:30:00Z'",
+                &["2"],
+            ),
+            (
+                "SELECT count(*) FROM t WHERE ts >= '1970-01-01T01:10:00Z'",
+                &["1"],
+            ),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
     /// signed. Those of strings and unsigned integers prune nothing and answer
     /// no `max`; signed integers and booleans still prune.
