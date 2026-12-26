@@ -5,7 +5,8 @@ description: >
   searched. With `on_schema_change: append_new_columns`, an acceleration in
   memory takes them from an edit of the watched spicepod. After a restart, so
   do an acceleration in memory with the default policy, one on disk that also
-  refreshes on startup, and one with `mode: file_update`, which is rebuilt.
+  refreshes on startup, and one on disk that the edit sets to
+  `mode: file_update`, which is rebuilt.
 
 sources:
   # An OpenAI-compatible embeddings API that gives every text one fixed vector.
@@ -38,7 +39,7 @@ spicepod:
     - from: 'file://${sources.lake.path}/docs.csv'
       name: rebuilt
       params: { file_format: csv }
-      acceleration: { enabled: true, engine: cayenne, mode: file_update }
+      acceleration: { enabled: true, engine: cayenne, mode: file }
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
