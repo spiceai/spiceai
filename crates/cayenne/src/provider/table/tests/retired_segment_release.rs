@@ -1415,9 +1415,9 @@ async fn a_replica_reload_in_progress_holds_the_release_of_files_it_read() {
 /// Recovery of a committed write whose in-memory publication was cut short
 /// reads the protected snapshots from the catalog, then publishes them in
 /// memory. A merge of those snapshots that commits in between is released
-/// only once nothing can still read their files: the recovery is about to
-/// publish them, and a capture after that lists them, so the release waits
-/// for the recovery.
+/// only once nothing can still read their files: the release waits for the
+/// recovery, which reads the protected snapshots again once the merge has
+/// published, and is made once the recovery has published the merge's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
     let provider = create("held_by_recovery_publish").await;
@@ -1430,6 +1430,12 @@ async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
         !provider.scans_running(),
         "precondition: no scan or cached view pins a snapshot"
     );
+    let before_merge: HashSet<String> = provider
+        .protected_snapshots
+        .load()
+        .keys()
+        .cloned()
+        .collect();
 
     let seen: Arc<parking_lot::Mutex<Option<ReleaseSeen>>> = Arc::default();
     *provider.test_recovery_before_publish_hook.lock() = Some({
@@ -1461,24 +1467,20 @@ async fn a_recovery_publish_in_progress_holds_the_release_of_files_it_read() {
         "the retired files' segments stay cached while a recovery that read their \
          snapshots before the merge has not published them"
     );
-    // The recovery published the snapshots it read, which the catalog no
-    // longer holds, so a capture may still list them: the release still
-    // waits.
-    tokio::time::sleep(HELD_FOR).await;
-    assert_eq!(
-        cached_for(&paths).await,
-        before,
-        "the retired files' segments stay cached while memory names the snapshots the \
-         recovery read"
+    let published: HashSet<String> = provider
+        .protected_snapshots
+        .load()
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        !published.is_empty() && published.is_disjoint(&before_merge),
+        "the recovery published the merge's snapshot, none it read before the merge: \
+         before {before_merge:?}, published {published:?}"
     );
-    // The next recovery publishes the merge's, and the release is made.
-    provider
-        .publish_recovered_protected_snapshots()
-        .await
-        .expect("publish the protected snapshots after the merge");
     wait_for_release(
         &paths,
-        "once a recovery published the protected snapshots after the merge",
+        "once the recovery published the protected snapshots after the merge",
     )
     .await;
 }
