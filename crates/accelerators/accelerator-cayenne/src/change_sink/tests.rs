@@ -1569,16 +1569,20 @@ async fn a_reloads_replacement_waits_for_a_staged_cdc_batchs_record() {
 
 /// A store that holds the first head write made after it is armed, once that
 /// write has landed, until the test lets it go: the write whose commit it is
-/// then pauses just after it committed.
+/// then pauses just after it committed. No read of the head is answered
+/// meanwhile: the log reads the head back when its write goes unanswered, and
+/// would find the commit there.
 #[derive(Debug)]
 struct HoldsAHeadWrite {
     inner: Arc<dyn object_store::ObjectStore>,
     armed: parking_lot::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::watch::Receiver<bool>,
         )>,
     >,
+    /// Turns `true` once the test lets the held write go.
+    held: parking_lot::Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
 }
 
 impl HoldsAHeadWrite {
@@ -1588,12 +1592,20 @@ impl HoldsAHeadWrite {
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::watch::Sender<bool>,
     ) {
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
-        let (resume, resume_rx) = tokio::sync::oneshot::channel();
-        *self.armed.lock() = Some((reached, resume_rx));
+        let (resume, resumed) = tokio::sync::watch::channel(false);
+        *self.armed.lock() = Some((reached, resumed));
         (reached_rx, resume)
+    }
+
+    /// Wait until the test lets a held write go.
+    async fn let_go(&self) {
+        let held = self.held.lock().clone();
+        if let Some(mut resumed) = held {
+            let _ = resumed.wait_for(|resumed| *resumed).await;
+        }
     }
 }
 
@@ -1613,10 +1625,11 @@ impl object_store::ObjectStore for HoldsAHeadWrite {
     ) -> object_store::Result<object_store::PutResult> {
         let result = self.inner.put_opts(location, payload, opts).await;
         if result.is_ok() && location.filename() == Some("head") {
-            let held = self.armed.lock().take();
-            if let Some((reached, resume)) = held {
+            let armed = self.armed.lock().take();
+            if let Some((reached, resumed)) = armed {
+                *self.held.lock() = Some(resumed);
                 let _ = reached.send(());
-                let _ = resume.await;
+                self.let_go().await;
             }
         }
         result
@@ -1635,6 +1648,9 @@ impl object_store::ObjectStore for HoldsAHeadWrite {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if location.filename() == Some("head") {
+            self.let_go().await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -1685,6 +1701,7 @@ async fn a_reloads_replacement_waits_for_both_legs_of_a_scope_replacement() {
     let held = Arc::new(HoldsAHeadWrite {
         inner: Arc::new(object_store::memory::InMemory::new()),
         armed: parking_lot::Mutex::new(None),
+        held: parking_lot::Mutex::new(None),
     });
     let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&held) as _;
     let catalog = Arc::new(
@@ -1822,7 +1839,7 @@ async fn a_reloads_replacement_waits_for_both_legs_of_a_scope_replacement() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    resume.send(()).expect("the head write is held");
+    resume.send(true).expect("the head write is held");
     let written = tokio::time::timeout(Duration::from_secs(30), writing)
         .await
         .expect("the scope replacement ends")
