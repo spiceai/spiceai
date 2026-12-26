@@ -468,8 +468,7 @@ fn reads_text_as_text(cast: &datafusion_expr::expr::Cast, schema: &DFSchema) -> 
 }
 
 /// Whether `TRY_CAST` is NULL for exactly the values `cast` fails on, with
-/// `schema` giving the columns' types: `cast` reads a text or a `Date32` as a
-/// timestamp.
+/// `schema` giving the columns' types: `cast` reads a text as a timestamp.
 ///
 /// [`counted_where_a_cast_fails`] reads a failure from that NULL. A kernel
 /// whose `TRY_CAST` wraps a value out of the range, as the one that reads a
@@ -484,7 +483,7 @@ fn try_cast_is_null_where_it_fails(cast: &datafusion_expr::expr::Cast, schema: &
         && cast.expr.get_type(schema).is_ok_and(|read| {
             matches!(
                 read,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Date32
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
             )
         })
 }
@@ -3458,8 +3457,7 @@ mod tests {
         }
     }
 
-    /// Each kind of time column whose filter reads it with a cast, read as
-    /// each kind of timestamp.
+    /// A text and a date of each kind, read as each kind of timestamp.
     fn casts_to_timestamps() -> Vec<(DataType, DataType)> {
         let mut casts = Vec::new();
         for read in [
@@ -3497,15 +3495,15 @@ mod tests {
         try_cast_is_null_where_it_fails(&cast, &types)
     }
 
-    /// The casts a delete lets answer NULL where they fail read a text or a
-    /// `Date32` as a timestamp. No other cast is one: not the cast that reads a
-    /// `Date64`, nor one to a number, nor one from a timestamp.
+    /// The casts a delete lets answer NULL where they fail read a text as a
+    /// timestamp. No other cast is one: not the cast that reads a date, nor
+    /// one to a number, nor one from a timestamp.
     #[test]
-    fn the_casts_that_answer_null_where_they_fail_read_a_text_or_a_date32_as_a_timestamp() {
+    fn the_casts_that_answer_null_where_they_fail_read_a_text_as_a_timestamp() {
         for (read, read_as) in casts_to_timestamps() {
             assert_eq!(
                 answers_null_where_it_fails(&read, &read_as),
-                read != DataType::Date64,
+                !matches!(read, DataType::Date32 | DataType::Date64),
                 "{read} as {read_as}"
             );
         }
@@ -3535,14 +3533,13 @@ mod tests {
     /// asked of a value alone or of all of them.
     ///
     /// A timestamp counts nanoseconds from 1677-09-21T00:12:43.145224192 to
-    /// 2262-04-11T23:47:16.854775807, so days from -106751 to 106751, and
-    /// microseconds for days from -106751991 to 106751991. The values are
-    /// those ends, the values next past them, 9999-12-31, texts that are no
-    /// time, and no value. The values a cast with no zone or in UTC fails on
-    /// come from that calendar, not from the cast.
+    /// 2262-04-11T23:47:16.854775807. The values are texts of those ends, of
+    /// the nanoseconds next past them, of 9999-12-31 and of the year 1, texts
+    /// that are no time, and no value. The values a cast with no zone or in
+    /// UTC fails on come from that calendar, not from the cast.
     #[test]
     fn try_cast_is_null_for_exactly_the_values_the_cast_fails_on() {
-        use arrow::array::{ArrayRef, Date32Array, Date64Array};
+        use arrow::array::{ArrayRef, Date64Array};
         use datafusion::logical_expr::try_cast;
 
         const TEXTS: [Option<&str>; 14] = [
@@ -3565,22 +3562,6 @@ mod tests {
         /// nanoseconds.
         const NO_TIME: [usize; 3] = [10, 11, 12];
         const NO_NANOSECONDS: [usize; 8] = [1, 3, 4, 5, 6, 10, 11, 12];
-        const DAYS: [Option<i32>; 14] = [
-            Some(106_751),
-            Some(106_752),
-            Some(-106_751),
-            Some(-106_752),
-            Some(106_751_991),
-            Some(106_751_992),
-            Some(-106_751_991),
-            Some(-106_751_992),
-            Some(2_932_896),
-            Some(i32::MAX),
-            Some(i32::MIN),
-            Some(0),
-            Some(18_262),
-            None,
-        ];
         // 2262-04-11, 2262-04-12 and 9999-12-31, for a `Date64` should its cast
         // become one of these.
         const MILLISECONDS: [Option<i64>; 5] = [
@@ -3602,7 +3583,6 @@ mod tests {
                 panic!("{case}: a timestamp");
             };
             let values: ArrayRef = match &read {
-                DataType::Date32 => Arc::new(Date32Array::from(DAYS.to_vec())),
                 DataType::Date64 => Arc::new(Date64Array::from(MILLISECONDS.to_vec())),
                 text => arrow::compute::cast(&StringArray::from(TEXTS.to_vec()), text)
                     .expect("texts of the type"),
@@ -3648,21 +3628,6 @@ mod tests {
             }
 
             let from_the_calendar: Vec<usize> = match (&read, unit) {
-                (DataType::Date32, unit) => {
-                    let in_a_day: i128 = match unit {
-                        TimeUnit::Second => 86_400,
-                        TimeUnit::Millisecond => 86_400_000,
-                        TimeUnit::Microsecond => 86_400_000_000,
-                        TimeUnit::Nanosecond => 86_400_000_000_000,
-                    };
-                    (0..DAYS.len())
-                        .filter(|day| {
-                            DAYS[*day].is_some_and(|day| {
-                                i64::try_from(i128::from(day) * in_a_day).is_err()
-                            })
-                        })
-                        .collect()
-                }
                 (DataType::Date64, unit) => {
                     let (times, in_a_unit): (i128, i128) = match unit {
                         TimeUnit::Second => (1, 1_000),
@@ -3697,10 +3662,7 @@ mod tests {
                 Some(_) => {}
             }
         }
-        assert_eq!(
-            casts, 48,
-            "four kinds of time column, each read as 12 timestamps"
-        );
+        assert_eq!(casts, 36, "three kinds of text, each read as 12 timestamps");
     }
 
     /// A filter with a cast whose `TRY_CAST` is not known to be NULL where it
@@ -3859,10 +3821,10 @@ mod tests {
     /// side of every literal: it shares no code with the form whose casts
     /// answer NULL.
     ///
-    /// The casts read a text and a `Date32` as timestamps. The values they
-    /// cannot read are texts that are no time, the nanosecond and the day next
-    /// past the ones a timestamp counts, and 9999-12-31; the last nanosecond
-    /// and the last day it counts are among the values they read.
+    /// The casts read two texts as timestamps. The values they cannot read
+    /// are texts that are no time, the nanosecond and the day next past the
+    /// ones a timestamp counts, and 9999-12-31; the last nanosecond and the
+    /// last day it counts are among the values they read.
     #[test]
     fn a_shown_filter_never_counts_fewer_rows_than_some_reading_shows() {
         use datafusion::functions::core::expr_fn::coalesce;
@@ -3885,16 +3847,16 @@ mod tests {
             Some("2020-02-30T00:00:00"),
             Some("2262-04-11T23:47:16.854775808"),
         ];
-        /// Days from 1970: 2019-12-31, 2020-01-01, 2030-03-27 and 2262-04-11,
-        /// no day, then 2262-04-12 and 9999-12-31.
-        const OTHERS: [Option<i32>; 7] = [
-            Some(18_261),
-            Some(18_262),
-            Some(22_000),
-            Some(106_751),
+        /// Days a timestamp counts, the last of them its last, no day, then
+        /// the day next past them and 9999-12-31.
+        const OTHERS: [Option<&str>; 7] = [
+            Some("2019-12-31"),
+            Some("2020-01-01"),
+            Some("2030-03-27"),
+            Some("2262-04-11"),
             None,
-            Some(106_752),
-            Some(2_932_896),
+            Some("2262-04-12"),
+            Some("9999-12-31"),
         ];
         /// Where the values that cannot be read start in `TIMES` and `OTHERS`.
         const UNREADABLE_TIMES: usize = 7;
@@ -3908,7 +3870,13 @@ mod tests {
             "2030-01-01T00:00:00",
             "2031-05-01T12:00:00",
         ];
-        const OTHER_READINGS: [i32; 5] = [18_261, 18_262, 20_000, 21_915, 22_000];
+        const OTHER_READINGS: [&str; 5] = [
+            "2019-12-31",
+            "2020-01-01",
+            "2024-10-04",
+            "2030-01-01",
+            "2030-03-27",
+        ];
 
         struct Random(u64);
         impl Random {
@@ -3927,11 +3895,11 @@ mod tests {
             )
         }
         /// Rows of ids from 0, each with a `time` text and an `other` day.
-        fn rows_with_days(times: &[Option<&str>], others: &[Option<i32>]) -> RecordBatch {
+        fn rows_with_days(times: &[Option<&str>], others: &[Option<&str>]) -> RecordBatch {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("id", DataType::Int64, false),
                 Field::new("time", DataType::Utf8, true),
-                Field::new("other", DataType::Date32, true),
+                Field::new("other", DataType::LargeUtf8, true),
             ]));
             let ids: Vec<i64> = (0_i64..).take(times.len()).collect();
             RecordBatch::try_new(
@@ -3939,7 +3907,7 @@ mod tests {
                 vec![
                     Arc::new(Int64Array::from(ids)),
                     Arc::new(StringArray::from(times.to_vec())),
-                    Arc::new(arrow::array::Date32Array::from(others.to_vec())),
+                    Arc::new(arrow::array::LargeStringArray::from(others.to_vec())),
                 ],
             )
             .expect("rows")
@@ -4017,7 +3985,7 @@ mod tests {
             })
             .collect();
         let times: Vec<Option<&str>> = kinds.iter().map(|(time, _)| TIMES[*time]).collect();
-        let others: Vec<Option<i32>> = kinds.iter().map(|(_, other)| OTHERS[*other]).collect();
+        let others: Vec<Option<&str>> = kinds.iter().map(|(_, other)| OTHERS[*other]).collect();
         let batch = rows_with_days(&times, &others);
         let schema = batch.schema();
         let types = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
@@ -4037,7 +4005,7 @@ mod tests {
                     .collect();
                 let kinds = &kinds;
                 OTHER_READINGS.iter().map(move |other_reading| {
-                    let others: Vec<Option<i32>> = kinds
+                    let others: Vec<Option<&str>> = kinds
                         .iter()
                         .map(|(_, other)| {
                             if *other >= UNREADABLE_OTHERS {
