@@ -375,6 +375,138 @@ impl TextMatchBackend for NativeTextMatchBackend {
     }
 }
 
+/// A condition that every row matching a query meets, over the query's analyzed terms. A row
+/// that fails it cannot match, so the fallback does not index it. Built from the term, phrase,
+/// regex, fuzzy and Boolean parts of a parsed query; any other part imposes no condition.
+enum Necessary {
+    /// No condition.
+    Anything,
+    /// The row has an analyzed term that meets the slot with this index in
+    /// [`NecessaryTerms::slots`].
+    Has(usize),
+    All(Vec<Necessary>),
+    AnyOf(Vec<Necessary>),
+}
+
+/// What a row's analyzed terms must contain for one bit of its term mask.
+enum TermSlot {
+    /// This analyzed term.
+    Term(String),
+    /// Any analyzed term that a single-term query (regex or fuzzy) matches. Such a query
+    /// matches a document exactly when the document has one of those terms.
+    Matching(Box<dyn Query>),
+}
+
+/// The slots that a [`Necessary`] condition names.
+#[derive(Default)]
+struct NecessaryTerms {
+    slots: Vec<TermSlot>,
+}
+
+/// Most slots a condition can name: each slot sets one bit of a row's term mask.
+const MAX_NECESSARY_TERMS: usize = 64;
+
+impl NecessaryTerms {
+    fn has(&mut self, term: &tantivy::Term) -> Necessary {
+        let value = term.value();
+        let Some(text) = value.as_str() else {
+            return Necessary::Anything;
+        };
+        let known = self
+            .slots
+            .iter()
+            .position(|slot| matches!(slot, TermSlot::Term(known) if known == text));
+        match known {
+            Some(index) => Necessary::Has(index),
+            None => self.push(TermSlot::Term(text.to_owned())),
+        }
+    }
+
+    fn push(&mut self, slot: TermSlot) -> Necessary {
+        if self.slots.len() >= MAX_NECESSARY_TERMS {
+            return Necessary::Anything;
+        }
+        self.slots.push(slot);
+        Necessary::Has(self.slots.len() - 1)
+    }
+
+    fn has_any_term_of(&mut self, query: &dyn Query) -> Necessary {
+        self.push(TermSlot::Matching(query.box_clone()))
+    }
+}
+
+impl Necessary {
+    fn of(query: &dyn Query, terms: &mut NecessaryTerms) -> Self {
+        use tantivy::query::{
+            BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, RegexQuery, TermQuery,
+        };
+        if let Some(term) = query.downcast_ref::<TermQuery>() {
+            return terms.has(term.term());
+        }
+        if query.downcast_ref::<RegexQuery>().is_some()
+            || query.downcast_ref::<FuzzyTermQuery>().is_some()
+        {
+            return terms.has_any_term_of(query);
+        }
+        if let Some(phrase) = query.downcast_ref::<PhraseQuery>() {
+            return Self::all(
+                phrase
+                    .phrase_terms()
+                    .iter()
+                    .map(|term| terms.has(term))
+                    .collect(),
+            );
+        }
+        if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
+            let clauses = |wanted: Occur, terms: &mut NecessaryTerms| -> Vec<Self> {
+                boolean
+                    .clauses()
+                    .iter()
+                    .filter(|(occur, _)| *occur == wanted)
+                    .map(|(_, query)| Self::of(query.as_ref(), terms))
+                    .collect()
+            };
+            let musts = clauses(Occur::Must, terms);
+            if !musts.is_empty() {
+                return Self::all(musts);
+            }
+            // Without a Must clause, a match matches at least one Should clause.
+            return Self::any_of(clauses(Occur::Should, terms));
+        }
+        Self::Anything
+    }
+
+    fn all(children: Vec<Self>) -> Self {
+        let mut children: Vec<_> = children
+            .into_iter()
+            .filter(|child| !matches!(child, Self::Anything))
+            .collect();
+        match children.len() {
+            0 => Self::Anything,
+            1 => children.pop().unwrap_or(Self::Anything),
+            _ => Self::All(children),
+        }
+    }
+
+    fn any_of(children: Vec<Self>) -> Self {
+        if children.is_empty() || children.iter().any(|child| matches!(child, Self::Anything)) {
+            Self::Anything
+        } else {
+            Self::AnyOf(children)
+        }
+    }
+
+    /// Whether a row whose analyzed terms set the bits of `mask` meets the condition.
+    fn holds(&self, mask: u64) -> bool {
+        match self {
+            Self::Anything => true,
+            Self::Has(index) => mask & (1 << index) != 0,
+            Self::All(children) => children.iter().all(|child| child.holds(mask)),
+            Self::AnyOf(children) => children.iter().any(|child| child.holds(mask)),
+        }
+    }
+}
+
 /// Field name the fallback uses when the argument has no usable name.
 const DEFAULT_FIELD_NAME: &str = "text";
 /// Initial memory for the fallback's single-segment writer. Tantivy's minimum writer budget;
@@ -463,9 +595,16 @@ impl InMemoryTextMatcher {
 
         // One segment, documents added in order: a document's `DocId` is its index in
         // `doc_rows`, which maps it back to its row.
+        let candidates = self.candidate_rows(&*query, &schema, field, &rows);
         let mut doc_rows: Vec<usize> = Vec::with_capacity(rows.len());
         for (row, text) in rows.iter().enumerate() {
             let Some(text) = text else { continue };
+            if candidates
+                .as_ref()
+                .is_some_and(|candidates| !candidates[row])
+            {
+                continue;
+            }
             let mut doc = TantivyDocument::new();
             doc.add_text(field, text);
             writer.add_document(doc).map_err(tantivy_err)?;
@@ -502,6 +641,150 @@ impl InMemoryTextMatcher {
             .zip(matched)
             .map(|(value, is_match)| value.map(|_| is_match))
             .collect())
+    }
+
+    /// Which rows can match `query`, or `None` when the query imposes no term condition.
+    ///
+    /// Analyzes each row as the `en_stem` tokenizer of [`tokenized_text_options`] does: split,
+    /// drop tokens of 40 bytes or more, lowercase, then stem. Each filter after the split
+    /// works on one token at a time, so each distinct word is analyzed once per batch.
+    fn candidate_rows(
+        &self,
+        query: &dyn Query,
+        schema: &Schema,
+        field: Field,
+        rows: &[Option<&str>],
+    ) -> Option<Vec<bool>> {
+        use tantivy::tokenizer::{
+            Language, LowerCaser, RawTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer,
+            TextAnalyzer, TokenStream,
+        };
+        let mut terms = NecessaryTerms::default();
+        let necessary = Necessary::of(query, &mut terms);
+        if matches!(necessary, Necessary::Anything) {
+            return None;
+        }
+        // `en_stem` up to its per-token filters.
+        let mut split = TextAnalyzer::builder(SimpleTokenizer::default())
+            .filter(RemoveLongFilter::limit(40))
+            .build();
+        // The per-token filters of `en_stem`, on one whole word.
+        let mut stemmer = TextAnalyzer::builder(RawTokenizer::default())
+            .filter(LowerCaser)
+            .filter(Stemmer::new(Language::English))
+            .build();
+
+        // Each row's words, as ids into `words`.
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut words: Vec<String> = Vec::new();
+        let mut row_words: Vec<usize> = Vec::new();
+        let mut row_ends: Vec<usize> = Vec::with_capacity(rows.len());
+        for text in rows {
+            if let Some(text) = text {
+                let mut tokens = split.token_stream(text);
+                while tokens.advance() {
+                    let word = &tokens.token().text;
+                    let id = if let Some(&id) = ids.get(word.as_str()) {
+                        id
+                    } else {
+                        let id = words.len();
+                        ids.insert(word.clone(), id);
+                        words.push(word.clone());
+                        id
+                    };
+                    row_words.push(id);
+                }
+            }
+            row_ends.push(row_words.len());
+        }
+
+        // Slot bits by word.
+        let mut bits = vec![0_u64; words.len()];
+        for (word, mask) in words.iter().zip(&mut bits) {
+            let mut stems = stemmer.token_stream(word);
+            while stems.advance() {
+                for (index, slot) in terms.slots.iter().enumerate() {
+                    if matches!(slot, TermSlot::Term(term) if *term == stems.token().text) {
+                        *mask |= 1 << index;
+                    }
+                }
+            }
+        }
+        if terms
+            .slots
+            .iter()
+            .any(|slot| matches!(slot, TermSlot::Matching(_)))
+        {
+            // One document per distinct word, analyzed as the rows are: a single-term query
+            // matches a word's document exactly when it matches the word's analyzed term.
+            for (index, matched) in self.matching_words(schema, field, &words, &terms.slots)? {
+                for id in matched {
+                    bits[id] |= 1 << index;
+                }
+            }
+        }
+
+        let mut start = 0;
+        Some(
+            rows.iter()
+                .zip(row_ends)
+                .map(|(text, end)| {
+                    let mask = row_words[start..end]
+                        .iter()
+                        .fold(0_u64, |mask, &id| mask | bits[id]);
+                    start = end;
+                    text.is_some() && necessary.holds(mask)
+                })
+                .collect(),
+        )
+    }
+
+    /// For each [`TermSlot::Matching`] slot, by slot index: the ids of the `words` whose
+    /// analyzed term its query matches. `None` if the word index cannot be built.
+    fn matching_words(
+        &self,
+        schema: &Schema,
+        field: Field,
+        words: &[String],
+        slots: &[TermSlot],
+    ) -> Option<Vec<(usize, Vec<usize>)>> {
+        let mut writer = IndexBuilder::new()
+            .schema(schema.clone())
+            .tokenizers(self.tokenizers.clone())
+            .single_segment_index_writer::<TantivyDocument>(
+                RamDirectory::create(),
+                IN_MEMORY_WRITER_BUDGET,
+            )
+            .ok()?;
+        // A word's document id is its index in `words`.
+        for word in words {
+            let mut doc = TantivyDocument::new();
+            doc.add_text(field, word);
+            writer.add_document(doc).ok()?;
+        }
+        let index = writer.finalize().ok()?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .ok()?;
+        let searcher = reader.searcher();
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| match slot {
+                TermSlot::Matching(query) => Some((index, query)),
+                TermSlot::Term(_) => None,
+            })
+            .map(|(index, query)| {
+                let hits = searcher.search(query.as_ref(), &DocAddressCollector).ok()?;
+                let ids = hits
+                    .into_iter()
+                    .map(|hit| usize::try_from(hit.doc_id).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                Some((index, ids))
+            })
+            .collect()
     }
 
     /// The one-field schema for `field_name`, built once.
@@ -870,6 +1153,117 @@ mod tests {
                 .evaluate("Body", &rows(), "no_such_field:order")
                 .expect_err("a field the index does not have is an error");
             assert!(err.to_string().contains("text_match"), "{err}");
+        }
+
+        /// The rows of `rows` that `query` matches in a Tantivy index of every row, with the
+        /// same tokenizer and query parsing: the reference that the prefilter must not change.
+        fn reference(rows: &[&str], query: &str) -> Vec<bool> {
+            use tantivy::{Index, TantivyDocument, collector::DocSetCollector, schema::Schema};
+            let mut builder = Schema::builder();
+            let field = builder.add_text_field(
+                "Body",
+                crate::generation::text_search::index::tokenized_text_options(),
+            );
+            let index = Index::create_in_ram(builder.build());
+            let mut writer = index.writer(15_000_000).expect("writer");
+            for text in rows {
+                let mut doc = TantivyDocument::new();
+                doc.add_text(field, text);
+                writer.add_document(doc).expect("add document");
+            }
+            writer.commit().expect("commit");
+            let parsed = crate::generation::text_search::parse_text_match(
+                &index.schema(),
+                Some(field),
+                index.tokenizers(),
+                query,
+            )
+            .expect("query parses");
+            let hits = index
+                .reader()
+                .expect("reader")
+                .searcher()
+                .search(&*parsed, &DocSetCollector)
+                .expect("search");
+            let mut matched = vec![false; rows.len()];
+            for hit in hits {
+                matched[usize::try_from(hit.doc_id).expect("doc id")] = true;
+            }
+            matched
+        }
+
+        #[test]
+        fn the_term_prefilter_never_changes_a_result() {
+            // Stems that are not substrings of the word (dying -> die, skies -> sky,
+            // happy -> happi), inflections, case, a character that lowercases to ASCII
+            // (U+212A KELVIN SIGN -> k), a character that lowercases to two characters
+            // (U+0130 -> i and a combining dot), and a word just under the 40-byte limit.
+            let long = "a".repeat(39);
+            let rows = [
+                "The dying birds",
+                "dyed cloth",
+                "skies are clear",
+                "sky blue",
+                "failing orders",
+                "Failed to place an ORDER",
+                "failed to place order",
+                "flies and flying",
+                "happy happiness",
+                "relational relations",
+                "conditional orders",
+                "\u{212A}ey rotated",
+                "key rotated",
+                "\u{130}stanbul office",
+                long.as_str(),
+                "",
+            ];
+            let values = StringArray::from(rows.to_vec());
+            let istanbul = "\u{130}stanbul".to_lowercase();
+            for query in [
+                "dying",
+                "sky",
+                "happy",
+                "+fail +order",
+                "\"failed to place\"",
+                "\"failed to place\" condition",
+                "happy OR relation",
+                "+condition -order",
+                "flies",
+                "key",
+                "-order",
+                "Body:/fl.*/",
+                // Regexes match analyzed (stemmed) terms, not words.
+                "Body:/di.*/",
+                "Body:/happi.*/",
+                "Body:/happy/",
+                "Body:/.*tion.*/",
+                "Body:/k.y/",
+                "+Body:/fail.*/ +order",
+                "Body:/sk.*/ OR dyed",
+                "Body:/zzz.*/",
+                "Body:/i.*stanbul/",
+                "missing",
+                istanbul.as_str(),
+                long.as_str(),
+            ] {
+                let expected: Vec<Option<bool>> =
+                    reference(&rows, query).into_iter().map(Some).collect();
+                assert_eq!(matches("Body", &values, query), expected, "{query}");
+            }
+        }
+
+        #[test]
+        fn a_regex_prefilters_rows() {
+            let matcher = InMemoryTextMatcher::new();
+            let (schema, field) = matcher.schema("Body");
+            let query = matcher
+                .query("Body", &schema, field, "Body:/fl.*/")
+                .expect("query parses");
+            let rows = [Some("flies"), Some("sky"), None, Some("a flying bird")];
+            assert_eq!(
+                matcher.candidate_rows(&*query, &schema, field, &rows),
+                Some(vec![true, false, false, true])
+            );
         }
 
         #[test]
