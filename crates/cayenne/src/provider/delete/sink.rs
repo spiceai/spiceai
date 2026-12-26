@@ -114,12 +114,72 @@ use pk_filter_extract::ExtractedPkDeletes;
 
 const PK_DELETE_FLUSH_BATCH_SIZE: usize = 50_000;
 
+/// How many of the keys a delete stages a scan shows.
+///
+/// A scan of a table with a primary key shows one row of a key, so a key
+/// counts once, when any live matched row of it passes the delete's shown
+/// filter, however many rows of the key the delete's scan returns and in
+/// whatever order. The scan returns a row twice where a rewrite commits
+/// between the capture of the protected snapshots and the capture of the main
+/// listing. Two live rows of one key with different times would count by
+/// either; a rewrite copies a row unchanged.
+///
+/// It holds the keys shown in the chunk being staged, which is staged once
+/// it reaches [`PK_DELETE_FLUSH_BATCH_SIZE`] keys, and the staged keys no row
+/// has shown.
+struct ShownKeys<K> {
+    in_chunk: HashSet<K>,
+    hidden: HashSet<K>,
+    count: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> ShownKeys<K> {
+    fn new() -> Self {
+        Self {
+            in_chunk: HashSet::new(),
+            hidden: HashSet::new(),
+            count: 0,
+        }
+    }
+
+    /// A live matched row of `key`, a key of the chunk being staged, passes
+    /// the shown filter.
+    fn shows(&mut self, key: K) {
+        self.in_chunk.insert(key);
+    }
+
+    /// Adds `key`, a key of the chunk being staged, to `staged`, the keys the
+    /// delete removes.
+    fn stage(&mut self, key: K, staged: &mut HashSet<K>) {
+        let shown = self.in_chunk.contains(&key);
+        if staged.contains(&key) {
+            if shown && self.hidden.remove(&key) {
+                self.count += 1;
+            }
+            return;
+        }
+        if shown {
+            self.count += 1;
+        } else {
+            self.hidden.insert(key.clone());
+        }
+        staged.insert(key);
+    }
+
+    /// Every key of the chunk is staged.
+    fn end_chunk(&mut self) {
+        self.in_chunk.clear();
+    }
+}
+
 enum StagedPkDelete {
     Int64 {
         delete_files: Vec<DeleteFile>,
         /// This delete's primary keys, de-duplicated across chunks. Published by
         /// merging (compare-and-swap) onto the live snapshot at commit.
         new_pks: HashSet<i64>,
+        /// The count of the keys a scan shows, for a delete with a shown filter.
+        shown: Option<ShownKeys<i64>>,
         /// The single delete sequence shared by every chunk of this delete.
         delete_sequence: Option<i64>,
         /// The table's storage, which uncommitted vector files are removed through.
@@ -128,6 +188,7 @@ enum StagedPkDelete {
     RowKeys {
         delete_files: Vec<DeleteFile>,
         new_keys: HashSet<Box<[u8]>>,
+        shown: Option<ShownKeys<Box<[u8]>>>,
         delete_sequence: Option<i64>,
         storage: Option<Arc<DatasetStorage>>,
     },
@@ -1379,12 +1440,14 @@ impl StagedPkDelete {
             PkDeletionStrategyWithCache::Int64Pk { .. } => Ok(Self::Int64 {
                 delete_files: Vec::new(),
                 new_pks: HashSet::new(),
+                shown: None,
                 delete_sequence: None,
                 storage: storage.map(Arc::clone),
             }),
             PkDeletionStrategyWithCache::RowConverterBased { .. } => Ok(Self::RowKeys {
                 delete_files: Vec::new(),
                 new_keys: HashSet::new(),
+                shown: None,
                 delete_sequence: None,
                 storage: storage.map(Arc::clone),
             }),
@@ -1392,6 +1455,46 @@ impl StagedPkDelete {
                 table: table_name.to_string(),
                 message: "Primary-key delete staging used with position-based strategy".to_string(),
             }),
+        }
+    }
+
+    /// Counts, of the keys this delete stages, the ones a scan shows
+    /// ([`ShownKeys`]).
+    fn count_shown_keys(&mut self) {
+        match self {
+            Self::Int64 { shown, .. } => *shown = Some(ShownKeys::new()),
+            Self::RowKeys { shown, .. } => *shown = Some(ShownKeys::new()),
+        }
+    }
+
+    /// A live matched row of `pk`, a key of the chunk being staged, passes the
+    /// delete's shown filter.
+    fn shows_int64(&mut self, pk: i64) {
+        if let Self::Int64 {
+            shown: Some(shown), ..
+        } = self
+        {
+            shown.shows(pk);
+        }
+    }
+
+    /// [`Self::shows_int64`] for a composite or non-integer primary key.
+    fn shows_row_key(&mut self, key: &[u8]) {
+        if let Self::RowKeys {
+            shown: Some(shown), ..
+        } = self
+            && !shown.in_chunk.contains(key)
+        {
+            shown.shows(key.into());
+        }
+    }
+
+    /// How many of the staged keys a scan shows; `None` for a delete that does
+    /// not count them, every key of which counts.
+    fn shown_count(&self) -> Option<usize> {
+        match self {
+            Self::Int64 { shown, .. } => shown.as_ref().map(|shown| shown.count),
+            Self::RowKeys { shown, .. } => shown.as_ref().map(|shown| shown.count),
         }
     }
 
@@ -1405,6 +1508,7 @@ impl StagedPkDelete {
             Self::Int64 {
                 delete_files,
                 new_pks,
+                shown,
                 delete_sequence: staged_sequence,
                 ..
             } => {
@@ -1422,7 +1526,13 @@ impl StagedPkDelete {
                                             "Int64 deletion key did not contain exactly 8 bytes"
                                                 .to_string(),
                                     })?;
-                                new_pks.insert(i64::from_be_bytes(bytes));
+                                let pk = i64::from_be_bytes(bytes);
+                                match shown.as_mut() {
+                                    Some(shown) => shown.stage(pk, new_pks),
+                                    None => {
+                                        new_pks.insert(pk);
+                                    }
+                                }
                             }
                         }
                         DeletionIdentifier::PositionBased { .. } => {
@@ -1434,10 +1544,14 @@ impl StagedPkDelete {
                         }
                     }
                 }
+                if let Some(shown) = shown {
+                    shown.end_chunk();
+                }
             }
             Self::RowKeys {
                 delete_files,
                 new_keys,
+                shown,
                 delete_sequence: staged_sequence,
                 ..
             } => {
@@ -1445,7 +1559,14 @@ impl StagedPkDelete {
                 for result in results {
                     delete_files.push(result.delete_file);
                     match result.identifiers {
-                        DeletionIdentifier::KeyBased(result_keys) => new_keys.extend(result_keys),
+                        DeletionIdentifier::KeyBased(result_keys) => match shown.as_mut() {
+                            Some(shown) => {
+                                for key in result_keys {
+                                    shown.stage(key, new_keys);
+                                }
+                            }
+                            None => new_keys.extend(result_keys),
+                        },
                         DeletionIdentifier::PositionBased { .. } => {
                             return Err(Error::Internal {
                                 table: table_name.to_string(),
@@ -1454,6 +1575,9 @@ impl StagedPkDelete {
                             });
                         }
                     }
+                }
+                if let Some(shown) = shown {
+                    shown.end_chunk();
                 }
             }
         }
@@ -2045,7 +2169,7 @@ impl CayenneDeletionSink {
                         table_name,
                     )?;
                     return self
-                        .prepare_staged_pk_deletions(staged, None)
+                        .prepare_staged_pk_deletions(staged)
                         .map(|prepared| Some(prepared.with_sentinel_count()));
                 }
                 Some(ExtractedPkDeletes::RowKeys(row_keys)) => {
@@ -2072,7 +2196,7 @@ impl CayenneDeletionSink {
                         table_name,
                     )?;
                     return self
-                        .prepare_staged_pk_deletions(staged, None)
+                        .prepare_staged_pk_deletions(staged)
                         .map(|prepared| Some(prepared.with_sentinel_count()));
                 }
                 None => {}
@@ -2095,18 +2219,15 @@ impl CayenneDeletionSink {
             PkDeletionStrategyWithCache::Int64Pk { .. } => {
                 let mut pending_pk_values: Vec<i64> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
-                // A key counts as shown when any live matched row of it passes the
-                // shown filter. The liveness check below leaves a key one live row,
-                // so the rows that pass are counted as they come. The delete holds
-                // one set of the keys it removes; a set of the keys shown beside it
-                // would double that.
-                let mut shown_live_rows: usize = 0;
                 let mut delete_sequence: Option<i64> = None;
                 let mut staged = StagedPkDelete::new(
                     &self.pk_deletion_strategy,
                     table_name,
                     self.dataset_storage.as_ref(),
                 )?;
+                if shown_rows.is_some() {
+                    staged.count_shown_keys();
+                }
 
                 for source in tables {
                     let scan_plan = self
@@ -2137,7 +2258,7 @@ impl CayenneDeletionSink {
                                 continue;
                             }
                             if shown.as_ref().is_some_and(|shown| shown.value(row)) {
-                                shown_live_rows += 1;
+                                staged.shows_int64(pk);
                             }
                             pending_pk_values.push(pk);
                         }
@@ -2176,11 +2297,7 @@ impl CayenneDeletionSink {
                 if delete_sequence.is_none() {
                     return Ok(None);
                 }
-                self.prepare_staged_pk_deletions(
-                    staged,
-                    shown_rows.is_some().then_some(shown_live_rows),
-                )
-                .map(Some)
+                self.prepare_staged_pk_deletions(staged).map(Some)
             }
             PkDeletionStrategyWithCache::RowConverterBased { .. } => {
                 let Some(row_converter) = self.pk_row_converter.as_ref() else {
@@ -2193,15 +2310,15 @@ impl CayenneDeletionSink {
 
                 let mut pending_row_keys: Vec<Box<[u8]>> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
-                // See the Int64 branch: the live matched rows that pass the shown
-                // filter, counted as they come.
-                let mut shown_live_rows: usize = 0;
                 let mut delete_sequence: Option<i64> = None;
                 let mut staged = StagedPkDelete::new(
                     &self.pk_deletion_strategy,
                     table_name,
                     self.dataset_storage.as_ref(),
                 )?;
+                if shown_rows.is_some() {
+                    staged.count_shown_keys();
+                }
 
                 for source in tables {
                     let scan_plan = self
@@ -2228,7 +2345,7 @@ impl CayenneDeletionSink {
                                 continue;
                             }
                             if shown.as_ref().is_some_and(|shown| shown.value(row)) {
-                                shown_live_rows += 1;
+                                staged.shows_row_key(&key);
                             }
                             pending_row_keys.push(key);
                         }
@@ -2268,11 +2385,7 @@ impl CayenneDeletionSink {
                 if delete_sequence.is_none() {
                     return Ok(None);
                 }
-                self.prepare_staged_pk_deletions(
-                    staged,
-                    shown_rows.is_some().then_some(shown_live_rows),
-                )
-                .map(Some)
+                self.prepare_staged_pk_deletions(staged).map(Some)
             }
             PkDeletionStrategyWithCache::PositionBased { .. } => {
                 unreachable!(
@@ -2531,14 +2644,11 @@ impl CayenneDeletionSink {
             .await
     }
 
-    /// The publish of `staged`. `shown_live_rows` is how many live matched rows
-    /// the delete's shown filter is TRUE for, which is what a scan showed of
-    /// the keys; `None` for a delete with no such filter, every key of which
-    /// counts.
+    /// The publish of `staged`. Its count of shown rows is the keys a scan
+    /// showed ([`ShownKeys`]), or every key for a delete with no shown filter.
     fn prepare_staged_pk_deletions(
         &self,
         mut staged: StagedPkDelete,
-        shown_live_rows: Option<usize>,
     ) -> super::super::Result<PreparedDeletionPublish> {
         let count = |rows: usize, what: &str| {
             convert_to_u64_box(rows, what).map_err(|error| Error::Internal {
@@ -2547,7 +2657,7 @@ impl CayenneDeletionSink {
             })
         };
         let deleted_count = count(staged.new_count(), "deleted row count")?;
-        let shown_count = match shown_live_rows {
+        let shown_count = match staged.shown_count() {
             Some(shown) => count(shown, "deleted shown row count")?,
             None => deleted_count,
         };
@@ -2688,8 +2798,9 @@ mod tests {
     use datafusion_physical_expr::PhysicalExpr;
 
     use super::{
-        ShownFilter, ShownFilterAsks, ShownRows, TypeCoercionRewriter, counted_where_a_cast_fails,
-        reads_text_as_text, rows_asked_in_halves, try_cast_is_null_where_it_fails,
+        ShownFilter, ShownFilterAsks, ShownKeys, ShownRows, TypeCoercionRewriter,
+        counted_where_a_cast_fails, reads_text_as_text, rows_asked_in_halves,
+        try_cast_is_null_where_it_fails,
     };
 
     /// 2020-01-01T00:00:00Z.
@@ -3618,6 +3729,119 @@ mod tests {
         // The four rows, no row, each half of the four, and each row of the
         // half that fails.
         assert_eq!(evaluations.load(Ordering::Relaxed), 6);
+    }
+
+    /// How many keys a delete counts as shown, and how many it stages, when its
+    /// scan returns `rows` (a key, and whether the row passes the shown
+    /// filter) and it stages them in chunks of `chunk` rows.
+    fn shown_and_staged(rows: &[(i64, bool)], chunk: usize) -> (usize, usize) {
+        let mut shown = ShownKeys::new();
+        let mut staged = std::collections::HashSet::new();
+        for rows in rows.chunks(chunk) {
+            for (key, passes) in rows {
+                if *passes {
+                    shown.shows(*key);
+                }
+            }
+            for (key, _) in rows {
+                shown.stage(*key, &mut staged);
+            }
+            shown.end_chunk();
+            assert!(
+                shown.in_chunk.is_empty(),
+                "the keys shown in a chunk are held until it is staged"
+            );
+            assert_eq!(
+                shown.hidden.len(),
+                staged.len() - shown.count,
+                "it holds the staged keys no row has shown"
+            );
+        }
+        (shown.count, staged.len())
+    }
+
+    /// A staged key counts as shown once when any row of it passes the shown
+    /// filter, whichever of its rows comes first and whether they come in one
+    /// chunk or in several. A key no row of which passes does not count.
+    #[test]
+    fn a_staged_key_counts_as_shown_once_whichever_of_its_rows_comes_first() {
+        const HIDDEN: bool = false;
+        const SHOWN: bool = true;
+        const SEED: u64 = 0x0001_5542_5eed;
+        // (the rows, the keys shown, the keys staged)
+        let cases: [(&[(i64, bool)], usize, usize); 7] = [
+            (&[(1, HIDDEN), (1, SHOWN)], 1, 1),
+            (&[(1, SHOWN), (1, HIDDEN)], 1, 1),
+            (&[(1, HIDDEN), (1, HIDDEN)], 0, 1),
+            (&[(1, SHOWN), (1, SHOWN)], 1, 1),
+            (&[(1, SHOWN), (1, SHOWN), (1, SHOWN)], 1, 1),
+            (&[(1, HIDDEN), (1, SHOWN), (1, SHOWN), (1, HIDDEN)], 1, 1),
+            (
+                &[
+                    (1, HIDDEN),
+                    (2, SHOWN),
+                    (1, SHOWN),
+                    (3, HIDDEN),
+                    (2, HIDDEN),
+                    (3, HIDDEN),
+                ],
+                2,
+                3,
+            ),
+        ];
+        for (rows, shown, staged) in cases {
+            for chunk in 1..=rows.len() + 1 {
+                assert_eq!(
+                    shown_and_staged(rows, chunk),
+                    (shown, staged),
+                    "{rows:?} in chunks of {chunk}"
+                );
+            }
+        }
+
+        // Seeded rows of 8 keys against a count by hand: the keys with a row
+        // that passes, and the keys.
+        println!("seed {SEED:#x}");
+        let mut state = SEED;
+        let mut below = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for sequence in 0..2_000 {
+            let rows: Vec<(i64, bool)> = (0..below(40))
+                .map(|_| (i64::try_from(below(8)).expect("a small key"), below(3) == 0))
+                .collect();
+            let chunk = usize::try_from(1 + below(7)).expect("a small chunk");
+            let mut passes = std::collections::BTreeMap::new();
+            for (key, shown) in &rows {
+                *passes.entry(*key).or_insert(false) |= *shown;
+            }
+            assert_eq!(
+                shown_and_staged(&rows, chunk),
+                (
+                    passes.values().filter(|shown| **shown).count(),
+                    passes.len()
+                ),
+                "seed {SEED:#x}, sequence {sequence}: {rows:?} in chunks of {chunk}"
+            );
+        }
+
+        // A key that is no single integer counts the same way.
+        let key = |text: &str| -> Box<[u8]> { text.as_bytes().into() };
+        let mut shown = ShownKeys::new();
+        let mut staged = std::collections::HashSet::new();
+        shown.stage(key("a"), &mut staged);
+        shown.end_chunk();
+        shown.shows(key("a"));
+        shown.shows(key("b"));
+        shown.stage(key("a"), &mut staged);
+        shown.stage(key("b"), &mut staged);
+        shown.stage(key("b"), &mut staged);
+        shown.stage(key("c"), &mut staged);
+        shown.end_chunk();
+        assert_eq!((shown.count, staged.len()), (2, 3));
     }
 
     /// A delete never counts fewer rows than some reading of the values a cast

@@ -104305,6 +104305,9 @@ mod tests {
         KeepsFirst,
         /// The row written replaces the one the table holds.
         Upsert,
+        /// [`Self::Upsert`] of a table whose primary key is the id and the
+        /// time: a key that is no single integer.
+        UpsertByIdAndTime,
     }
 
     /// [`create_table_with_a_fixed_cutoff`] for a table of `vortex_config`
@@ -104344,15 +104347,22 @@ mod tests {
             .create(CreateTableOptions {
                 table_name: table_name.to_string(),
                 schema,
-                primary_key: if key == FixedCutoffKey::None {
-                    vec![]
-                } else {
-                    vec!["id".to_string()]
+                primary_key: match key {
+                    FixedCutoffKey::None => vec![],
+                    FixedCutoffKey::KeepsFirst | FixedCutoffKey::Upsert => vec!["id".to_string()],
+                    FixedCutoffKey::UpsertByIdAndTime => vec!["id".to_string(), "t".to_string()],
                 },
-                on_conflict: (key == FixedCutoffKey::Upsert).then(|| {
+                on_conflict: match key {
+                    FixedCutoffKey::None | FixedCutoffKey::KeepsFirst => None,
+                    FixedCutoffKey::Upsert => Some(vec!["id".to_string()]),
+                    FixedCutoffKey::UpsertByIdAndTime => {
+                        Some(vec!["id".to_string(), "t".to_string()])
+                    }
+                }
+                .map(|columns| {
                     OnConflict::Upsert(
                         datafusion_table_providers::util::column_reference::ColumnReference::new(
-                            vec!["id".to_string()],
+                            columns,
                         ),
                     )
                 }),
@@ -105324,6 +105334,283 @@ mod tests {
                 stored_ids(&catalog, &name, &ctx).await,
                 Vec::<i64>::new(),
                 "{name}"
+            );
+        }
+    }
+
+    /// Waits, for 10 s at most, until `holds` has held for 25 ms.
+    async fn wait_until_it_holds(holds: impl Fn() -> bool, what: &str) {
+        let mut held = 0;
+        for _ in 0..10_000 {
+            held = if holds() { held + 1 } else { 0 };
+            if held == 25 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("{what}: not within 10 s");
+    }
+
+    /// Runs `plan`, a delete of `provider`, with the commit of `pass` between
+    /// the delete's two captures: after the delete has captured the table's
+    /// protected snapshots and before it captures the main listing. `pass`
+    /// waits before it takes the listing fence for its commit, until
+    /// `release` is sent. Returns the delete's count and what `pass` returned.
+    ///
+    /// The delete takes the listing fence and then the scan state for each
+    /// capture. With the scan state held here it waits holding the fence, the
+    /// commit queues for the fence behind it, and the fence, which serves in
+    /// the order asked, gives the commit its turn before the delete's next
+    /// capture.
+    async fn delete_with_a_commit_between_its_captures<T: Send + 'static>(
+        provider: &CayenneTableProvider,
+        plan: Arc<dyn ExecutionPlan>,
+        task_ctx: Arc<datafusion::execution::TaskContext>,
+        release: tokio::sync::oneshot::Sender<()>,
+        pass: tokio::task::JoinHandle<T>,
+    ) -> (u64, T) {
+        let scan_state = Arc::clone(&provider.scan_state_lock).write_owned().await;
+        let delete = tokio::spawn(collect(plan, task_ctx));
+        wait_until_it_holds(
+            || provider.listing_fence.try_write().is_err(),
+            "the delete holds the listing fence",
+        )
+        .await;
+        release.send(()).expect("the pass waits at its commit");
+        wait_until_it_holds(
+            || provider.listing_fence.try_read().is_err(),
+            "the commit of the pass waits for the listing fence",
+        )
+        .await;
+        drop(scan_state);
+        let passed = pass.await.expect("the task of the pass");
+        let counted = update_count(
+            &delete
+                .await
+                .expect("the delete's task")
+                .expect("the delete runs"),
+        );
+        (counted, passed)
+    }
+
+    /// A seam of `provider` that reports its pass has reached its commit, on
+    /// the first channel, and waits there until the second is sent to.
+    fn waits_at_its_commit() -> (
+        TestPostCaptureHook,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (at_commit, reached_commit) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let hook: TestPostCaptureHook = Box::new(move || {
+            Box::pin(async move {
+                at_commit.send(()).ok();
+                released.await.ok();
+            })
+        });
+        (hook, reached_commit, release)
+    }
+
+    /// A table with the primary key `key`, key deletes and a period, of ids 1
+    /// to 5 in one file and 6 to 8 in another, each in the snapshot it was
+    /// written to and each after the cutoff but ids 4 and 7, before it. A
+    /// merge takes two snapshots, and no pass runs while the last value
+    /// returned is held but the ones the test runs.
+    async fn two_snapshots_with_hidden_rows(
+        name: &str,
+        key: FixedCutoffKey,
+        ctx: &SessionContext,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        TempDir,
+        impl Drop + use<>,
+    ) {
+        use arrow::array::Int64Array;
+
+        const CUTOFF_SECONDS: i64 = 1_577_836_800;
+        const SHOWN: i64 = CUTOFF_SECONDS + 60;
+        const HIDDEN: i64 = CUTOFF_SECONDS - 60;
+        let (provider, catalog, dir) = create_table_with_a_fixed_cutoff_in(
+            name,
+            DataType::Int64,
+            Some(1_000_000_000),
+            (CUTOFF_SECONDS + 3600) * 1_000_000_000,
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                compaction_background_interval_ms: 3_600_000,
+                compaction_trigger_protected_snapshots: 2,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                ..VortexConfig::default()
+            },
+            key,
+        )
+        .await;
+        let held = provider
+            .hold_post_write_maintenance()
+            .expect("no maintenance pass is scheduled");
+        let times = |times: &[i64]| -> arrow::array::ArrayRef {
+            Arc::new(Int64Array::from(times.to_vec()))
+        };
+        insert_time_files(
+            &provider,
+            &[
+                (1, times(&[SHOWN, SHOWN, SHOWN, HIDDEN, SHOWN])),
+                (6, times(&[SHOWN, HIDDEN, SHOWN])),
+            ],
+        )
+        .await;
+        assert_eq!(
+            provider.protected_snapshots.load().len(),
+            2,
+            "{name}: precondition: each file is in the snapshot it was written to"
+        );
+        assert_eq!(
+            scan_ids(&provider).await,
+            vec![1, 2, 3, 5, 6, 8],
+            "{name}: a scan before the delete"
+        );
+        (provider, catalog, dir, held)
+    }
+
+    /// Waits until `pass` reports, through the seam of
+    /// [`waits_at_its_commit`], that it has reached its commit.
+    async fn reaches_its_commit<T: std::fmt::Debug>(
+        reached_commit: tokio::sync::oneshot::Receiver<()>,
+        pass: &mut tokio::task::JoinHandle<T>,
+        what: &str,
+    ) {
+        tokio::select! {
+            reached = reached_commit => reached.expect("the seam reports"),
+            ended = pass => panic!("{what} ended before its commit: {ended:?}"),
+        }
+    }
+
+    /// A `DELETE` statement on a table with a primary key and a period counts
+    /// each key it removes once when a full rewrite commits while it runs,
+    /// after the delete has captured the snapshots the rows were written to
+    /// and before it captures the listing the rewrite folds them into: the
+    /// delete's scan then returns each of those rows twice.
+    ///
+    /// The statement deletes the ids over 2 of
+    /// [`two_snapshots_with_hidden_rows`]: of them a scan shows 3, 5, 6 and 8.
+    #[tokio::test]
+    async fn a_delete_statement_counts_a_key_once_when_a_rewrite_commits_while_it_runs() {
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        for key in [FixedCutoffKey::Upsert, FixedCutoffKey::UpsertByIdAndTime] {
+            let ctx = SessionContext::new();
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let name = format!("rewrite_while_the_delete_runs_{key:?}").to_lowercase();
+            let (provider, catalog, _dir, _held) =
+                two_snapshots_with_hidden_rows(&name, key, &ctx).await;
+
+            let (hook, reached_commit, release) = waits_at_its_commit();
+            *provider.test_pre_rewrite_commit_hook.lock() = Some(hook);
+            let mut rewrite = tokio::spawn({
+                let table = provider.clone_for_write();
+                async move { table.force_full_compaction().await }
+            });
+            reaches_its_commit(reached_commit, &mut rewrite, "the rewrite").await;
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").gt(lit(2_i64))])
+                .await
+                .expect("delete plan");
+            provider.take_delete_shown_filter_asks();
+            let (counted, rewrote) = delete_with_a_commit_between_its_captures(
+                &provider,
+                plan,
+                statement.task_ctx(),
+                release,
+                rewrite,
+            )
+            .await;
+            assert!(
+                rewrote.expect("the rewrite runs"),
+                "{name}: precondition: the rewrite commits"
+            );
+            assert_eq!(
+                provider.take_delete_shown_filter_asks().rows,
+                10,
+                "{name}: precondition: the delete read the six rows over id 2 from the two \
+                 snapshots and, from the listing the rewrite wrote, the four of them it kept"
+            );
+            assert_eq!(counted, 4, "{name}: ids 3, 5, 6 and 8, each once");
+            assert_eq!(scan_ids(&provider).await, vec![1, 2], "{name}: a scan");
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                vec![1, 2],
+                "{name}: the stored rows"
+            );
+        }
+    }
+
+    /// A `DELETE` statement removes every row its filter matches, and counts
+    /// the ones a scan shows, when a merge of the snapshots the rows are in
+    /// commits while it runs, after the delete has captured those snapshots
+    /// and before it captures the main listing. The delete reads the rows from
+    /// the snapshots the merge replaced, and its key deletes hide them in the
+    /// snapshot the merge wrote, which the delete did not capture.
+    #[tokio::test]
+    async fn a_delete_statement_removes_its_rows_when_a_merge_commits_while_it_runs() {
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        for key in [FixedCutoffKey::Upsert, FixedCutoffKey::UpsertByIdAndTime] {
+            let ctx = SessionContext::new();
+            let statement =
+                SessionContext::new_with_config(with_statement_delete(SessionConfig::new()));
+            let name = format!("merge_while_the_delete_runs_{key:?}").to_lowercase();
+            let (provider, catalog, _dir, _held) =
+                two_snapshots_with_hidden_rows(&name, key, &ctx).await;
+
+            let (hook, reached_commit, release) = waits_at_its_commit();
+            *provider.test_pre_publish_hook.lock() = Some(hook);
+            let mut merge = tokio::spawn({
+                let table = provider.clone_for_write();
+                async move { table.compact_protected_snapshots_subset(usize::MAX).await }
+            });
+            reaches_its_commit(reached_commit, &mut merge, "the merge").await;
+            let plan = provider
+                .delete_from(&statement.state(), vec![col("id").gt(lit(2_i64))])
+                .await
+                .expect("delete plan");
+            provider.take_delete_shown_filter_asks();
+            let (counted, merged) = delete_with_a_commit_between_its_captures(
+                &provider,
+                plan,
+                statement.task_ctx(),
+                release,
+                merge,
+            )
+            .await;
+            assert!(
+                merged.expect("the merge runs"),
+                "{name}: precondition: the merge commits"
+            );
+            assert_eq!(
+                provider.protected_snapshots.load().len(),
+                1,
+                "{name}: precondition: the merge replaced the two snapshots with one"
+            );
+            assert_eq!(
+                provider.take_delete_shown_filter_asks().rows,
+                6,
+                "{name}: precondition: the delete read the six rows over id 2 once"
+            );
+            assert_eq!(counted, 4, "{name}: ids 3, 5, 6 and 8");
+            assert_eq!(scan_ids(&provider).await, vec![1, 2], "{name}: a scan");
+            assert_eq!(
+                stored_ids(&catalog, &name, &ctx).await,
+                vec![1, 2],
+                "{name}: the stored rows"
             );
         }
     }

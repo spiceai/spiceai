@@ -65,6 +65,7 @@ mod datafusion_dynamic_filter_backports_test;
 mod datafusion_ordered_scan_backport_test;
 mod datafusion_tdigest_radix_sort_test;
 mod datalake_merge_protected_snapshot_test;
+mod delete_beside_rewrite_test;
 mod deletion_mode_harness;
 mod deletion_strategy_detection_test;
 mod deletion_strategy_test;
