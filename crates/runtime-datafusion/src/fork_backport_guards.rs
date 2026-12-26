@@ -2042,6 +2042,167 @@ async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
     );
 }
 
+/// spiceai/datafusion#361. The optimizer moved the cast of a comparison from the
+/// column to the literal and dropped the literal's zone without its offset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_cast_to_a_time_zone_counts_the_offset() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &["CREATE TABLE zones(id INT, ts TIMESTAMP) AS VALUES \
+             (1, TIMESTAMP '2025-01-01 10:00:00'), (2, TIMESTAMP '2025-01-01 12:00:00')"],
+    )
+    .await;
+    for (filter, expected) in [
+        ("> '2025-01-01T11:00:00+02:00'", "2"),
+        ("< '2025-01-01T11:00:00+02:00'", "1"),
+        ("= '2025-01-01T10:00:00+02:00'", "1"),
+    ] {
+        let sql =
+            format!("SELECT id FROM zones WHERE ts AT TIME ZONE '+02:00' {filter} ORDER BY id");
+        assert_eq!(answer(&ctx, &sql).await, Ok(owned(&[expected])), "{sql}");
+    }
+}
+
+/// spiceai/datafusion#361, a backport of apache/datafusion#26280. Files were
+/// ordered by their smallest and largest values without NULL, so the NULL of one
+/// file came before the values of the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn sorted_parquet_files_with_null_stay_in_order() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        config.options_mut().execution.target_partitions = 1;
+    });
+    for (file, rows) in [("0", "(1), (2), (NULL)"), ("1", "(3), (4)")] {
+        let path = dir.path().join(format!("{file}.parquet"));
+        write_parquet(
+            &ctx,
+            &format!("SELECT * FROM (VALUES {rows}) AS t(b)"),
+            &path,
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE sorted_nulls (b BIGINT) STORED AS PARQUET \
+             WITH ORDER (b ASC NULLS LAST) LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(&ctx, "SELECT b FROM sorted_nulls ORDER BY b LIMIT 4").await,
+        Ok(owned(&["1", "2", "3", "4"]))
+    );
+}
+
+/// spiceai/datafusion#361. Files that are grouped by partition were regrouped by
+/// their bounds, so the files of one partition were read in two groups and
+/// `GROUP BY` returned the partition twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_grouped_by_partition_are_not_regrouped_by_statistics() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|config| {
+        let options = config.options_mut();
+        options.execution.target_partitions = 2;
+        options.execution.split_file_groups_by_statistics = true;
+        options.optimizer.preserve_file_partitions = 1;
+    });
+    for (partition, file, value) in [(1, "0", 1), (1, "1", 2), (2, "0", 3), (2, "1", 4)] {
+        let partition = dir.path().join(format!("d={partition}"));
+        std::fs::create_dir_all(&partition).expect("partition directory");
+        write_parquet(
+            &ctx,
+            &format!("SELECT CAST({value} AS BIGINT) AS b"),
+            &partition.join(format!("{file}.parquet")),
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE regrouped (b BIGINT, d INT) STORED AS PARQUET \
+             PARTITIONED BY (d) WITH ORDER (b ASC) LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    assert_eq!(
+        answer(
+            &ctx,
+            "SELECT d, count(*) FROM regrouped GROUP BY d ORDER BY d"
+        )
+        .await,
+        Ok(owned(&["1,2", "2,2"]))
+    );
+}
+
+/// spiceai/datafusion#361, a backport of apache/datafusion#25228. A row group of
+/// only `NaN` has no minimum and maximum, and the file was given those of its
+/// other row groups.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_group_without_bounds_leaves_the_bounds_of_the_file_unknown() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("t.parquet");
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            &format!(
+                "COPY (SELECT b FROM (VALUES (1, 1.0::DOUBLE), (2, 2.0::DOUBLE), \
+                 (3, 'NaN'::DOUBLE), (4, 'NaN'::DOUBLE)) v(i, b) ORDER BY i) TO '{}' \
+                 STORED AS PARQUET OPTIONS ('format.max_row_group_size' '2')",
+                path.display()
+            ),
+            &format!(
+                "CREATE EXTERNAL TABLE no_bounds STORED AS PARQUET LOCATION '{}'",
+                path.display()
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer(&ctx, "SELECT max(b) FROM no_bounds").await,
+        Ok(owned(&["NaN"]))
+    );
+}
+
+/// spiceai/datafusion#360 and spiceai/datafusion#361. The bounds of a file that
+/// stores a column as another type than the table were compared without a cast,
+/// or left out. They go through the cast of the scan, so a footer answers `max`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bounds_of_a_file_of_another_type_are_cast() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let ctx = spice_session(|_| {});
+    for (file, rows, r#type) in [("0", "(10), (20)", "BIGINT"), ("1", "(5), (200)", "INT")] {
+        write_parquet(
+            &ctx,
+            &format!("SELECT CAST(b AS {type}) AS b FROM (VALUES {rows}) AS t(b)"),
+            &dir.path().join(format!("{file}.parquet")),
+        )
+        .await;
+    }
+    run_statements(
+        &ctx,
+        &[&format!(
+            "CREATE EXTERNAL TABLE other_type (b BIGINT) STORED AS PARQUET LOCATION '{}/'",
+            dir.path().display()
+        )],
+    )
+    .await;
+    let sql = "SELECT min(b), max(b) FROM other_type";
+    assert_eq!(answer(&ctx, sql).await, Ok(owned(&["5,200"])));
+    let plan = answer(&ctx, &format!("EXPLAIN {sql}"))
+        .await
+        .expect("explain runs")
+        .join("\n");
+    assert!(
+        !plan.contains("DataSourceExec"),
+        "the footers answer the query:\n{plan}"
+    );
+}
+
 /// spiceai/datafusion#326, a backport of apache/datafusion#24891. A spilling
 /// `RepartitionExec` whose spill pool holds two open files read only the
 /// oldest one, so it waited forever, with no error, for a batch that sat in
