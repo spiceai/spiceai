@@ -1,0 +1,97 @@
+# Known failing (#17565).
+name: embeddings-added-to-acceleration
+duration: 23s
+description: >
+  Embeddings added to a column of a dataset that is already accelerated can be
+  searched: by an edit of the watched spicepod when the acceleration is in
+  memory, and after a restart when it is on disk and
+  `on_schema_change: append_new_columns` adds the column. (They cannot. In
+  memory, the acceleration keeps its old columns and `/v1/search` answers 500
+  until a restart. On disk, the column is added, but the stored rows are not
+  embedded, so `/v1/search` answers 200 with no results until a refresh.)
+
+sources:
+  # An OpenAI-compatible embeddings API that gives every text one fixed vector.
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: embeddings-added-to-acceleration
+  embeddings:
+    - from: openai:mock-embedder
+      name: emb
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: in_memory
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: on_disk
+      params: { file_format: csv }
+      on_schema_change: append_new_columns
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,unit testing guide\n"
+  - source-exec:
+      api: |
+        path: /v1/embeddings
+        method: POST
+        headers: { content-type: application/json }
+        body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}], "model": "mock-embedder", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+  - start: {}
+  - query: SELECT id FROM in_memory
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM on_disk
+    expect: { rows: [['1']] }
+
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: 'file://${sources.lake.path}/docs.csv'
+            name: in_memory
+            params: { file_format: csv }
+            acceleration: { enabled: true, engine: cayenne }
+            columns: [{ name: body, embeddings: [{ from: emb, row_id: [id] }] }]
+          - from: 'file://${sources.lake.path}/docs.csv'
+            name: on_disk
+            params: { file_format: csv }
+            on_schema_change: append_new_columns
+            acceleration: { enabled: true, engine: cayenne, mode: file }
+            columns: [{ name: body, embeddings: [{ from: emb, row_id: [id] }] }]
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM in_memory
+    expect: { rows: [['1', '1.0', '0.0']] }
+    eventually: 10s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["in_memory"], "text": "testing", "limit": 2}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 1 } ] }
+
+  - restart: {}
+  # A restart builds the acceleration in memory again, with the column.
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM in_memory
+    expect: { rows: [['1', '1.0', '0.0']] }
+    eventually: 30s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["in_memory"], "text": "testing", "limit": 2}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 1 } ] }
+    eventually: 30s
+  # The one on disk has the column, and no vector in it.
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM on_disk
+    expect: { rows: [['1', '1.0', '0.0']] }
+    eventually: 10s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["on_disk"], "text": "testing", "limit": 2}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 1 } ] }
+  - http: { method: POST, path: /v1/datasets/on_disk/acceleration/refresh, headers: { content-type: application/json }, body: '{}' }
+    expect: { status: 201 }
+  - query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM on_disk
+    expect: { rows: [['1', '1.0', '0.0']] }
+    eventually: 30s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["on_disk"], "text": "testing", "limit": 2}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 1 } ] }
+    eventually: 30s
