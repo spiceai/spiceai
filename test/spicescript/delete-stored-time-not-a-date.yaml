@@ -1,5 +1,5 @@
 name: delete-stored-time-not-a-date
-duration: 6s
+duration: 10s
 description: >
   A DELETE on a writable Cayenne acceleration with ISO 8601 text as the time
   column and a retention period, where INSERT statements have stored rows
