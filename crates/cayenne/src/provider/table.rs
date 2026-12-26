@@ -621,23 +621,12 @@ const MIN_CONSECUTIVE_INLIST_REWRITE_VALUES: usize = 4;
 const MAX_PK_SELECTIVE_INLIST_VALUES: usize = 32;
 /// Upper bound on PK `BETWEEN` span (inclusive) for selective scan fan-out control.
 const MAX_PK_SELECTIVE_RANGE_SPAN: i64 = 32;
-/// Maximum tombstone keys pushed into the Vortex scan predicate as `NOT IN`.
-///
-/// Sized so sparse-to-moderate key-delete sets still get Vortex chunk pruning
-/// (fewer rows decoded) without building an unbounded expression tree. Dense
-/// `MoR` exceeds the bound and falls through to the post-decode deletion filter.
-const MAX_VORTEX_KEY_DELETE_PUSHDOWN: usize = 2048;
-
-/// What a scan planned from a scan view is for, which decides whether it
-/// pushes the keys its tombstones hide into its scan filters as
-/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`) and whether it
-/// stops at a read deadline.
+/// What a scan planned from a scan view is for, which decides how many sorted
+/// runs it may merge and whether it stops at a read deadline.
 #[derive(Debug, Clone)]
 enum ViewScanFor {
-    /// A query. Pushes the hidden keys, so listing and Vortex skip the files
-    /// and chunks they cover, and stops at `read_deadline` when the table
-    /// serves another instance's writes (see
-    /// [`crate::provider::scan::ReadDeadline`]).
+    /// A query. Stops at `read_deadline` when the table serves another
+    /// instance's writes (see [`crate::provider::scan::ReadDeadline`]).
     Query {
         read_deadline: Option<crate::provider::scan::ReadDeadline>,
     },
@@ -647,11 +636,6 @@ enum ViewScanFor {
     /// datalake row in its output would be in the table twice. One that does
     /// not fold the protected snapshots reads the current snapshot alone, and
     /// drops a row there that a key's newer version in one of them replaced.
-    ///
-    /// Leaves every hidden row to the deletion filters: a
-    /// rewrite reads every file anyway, and its filters' `rows_deleted` counts
-    /// are the yield its reclaim records (see [`super::deletion_yield`]): a
-    /// file pruned from the scan would remove rows that no filter counts.
     Rewrite { folds_protected_snapshots: bool },
 }
 
@@ -27245,12 +27229,11 @@ impl CayenneTableProvider {
     /// index only and never clears the durable delete vector, so a key deleted,
     /// absorbed by an earlier checkpoint, pruned, then re-inserted has a durable
     /// delete-only tombstone but no in-memory entry. Without a reinsert record,
-    /// reopen's `load_deletion_vectors_all` reloads that durable tombstone and the
-    /// sequence-blind key-delete pushdown filter hides the just-flushed row —
-    /// silent data loss. So when the table has ANY durable delete file, record
-    /// EVERY flushed PK (the flush is the latest sequence, so any durable
-    /// `delete_sequence < flush_sequence` becomes visible again; a never-deleted
-    /// PK's record is inert — no matching delete vector). With no durable delete
+    /// reopen's `load_deletion_vectors_all` reloads that durable tombstone as a
+    /// delete no re-insert follows. So when the table has ANY durable delete
+    /// file, record EVERY flushed PK (the record is newer than a durable delete
+    /// from before the flush's sequence; a never-deleted PK's record is inert —
+    /// no matching delete vector). With no durable delete
     /// file there is nothing to reload, so only the PKs a live in-memory
     /// tombstone hides are recorded, and delete-free tables keep the
     /// metadata-only-publish fast path.
@@ -27308,12 +27291,10 @@ impl CayenneTableProvider {
         by_delete_seq
     }
 
-    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones that
-    /// still hide a flushed PK, so scans see the flushed rows: otherwise
-    /// listing-time pruning via `vortex_key_delete_pushdown_filter` and the
-    /// runtime `Int64PkDeletionFilterExec` drop them from the new file. The
-    /// durable side is [`Self::flushed_pk_insert_records`], committed with the
-    /// flush before this runs.
+    /// Stamp `insert_seq=flush_sequence` on the live in-memory tombstones of
+    /// flushed PKs that record no later re-insert: the flush wrote the key
+    /// again. The durable side is [`Self::flushed_pk_insert_records`], committed
+    /// with the flush before this runs.
     fn upgrade_flushed_pk_tombstones_in_memory(&self, flushed_pks: &[i64], flush_sequence: i64) {
         let PkDeletionStrategyWithCache::Int64Pk {
             deletion_snapshot, ..
@@ -27920,9 +27901,8 @@ impl CayenneTableProvider {
     ///
     /// - REINSERTED keys (a visible row for the key is in the flushed corpus —
     ///   an upsert supersede, or a delete followed by a re-insert): committed
-    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`), so
-    ///   the flushed row stays visible under `tombstone_visible` and the
-    ///   sequence-blind key-delete pushdown filter.
+    ///   with the reinsert marker (`insert_sequence = snapshot_sequence`): the
+    ///   flush wrote the key again after the delete.
     /// - PURE-DELETE keys (no row in the corpus — absorbed CDC deletes, or
     ///   in-tier rows deleted before the flush): committed DELETE-ONLY. A
     ///   phantom reinsert marker here would flip `tombstone_visible` to true
@@ -56775,8 +56755,7 @@ impl CayenneTableProvider {
         // on a keyed strategy — and ALWAYS for `Int64Pk`, where the flushed
         // PKs additionally feed `flushed_pk_insert_records`: a row
         // re-inserted cleanly (no in-tier tombstone) after an EARLIER
-        // checkpoint's delete-only tombstone would otherwise stay hidden by
-        // the sequence-blind pushdown filter once flushed to a file.
+        // checkpoint's delete-only tombstone has its re-insert recorded too.
         let corpus_keys = if !self.pk_deletion_strategy.is_position_based()
             && (Self::mem_tier_has_tombstones(&snapshot)
                 || matches!(
@@ -57315,13 +57294,10 @@ impl CayenneTableProvider {
                 .await;
                 // Pair every flushed PK with this checkpoint's sequence on any
                 // PRE-EXISTING delete-only tombstone (a re-insert after an
-                // absorbed delete from an earlier checkpoint): the
-                // sequence-blind key-delete pushdown filter treats delete-only
-                // PKs as fully hidden and would prune the just-flushed rows.
-                // Must run AFTER the publish above (its `deletion_snapshot`
-                // store extends the just-published index, not a stale capture)
-                // and BEFORE the listing refresh (the new file must not become
-                // scannable while its PKs are still pushdown-hidden).
+                // absorbed delete from an earlier checkpoint). Must run AFTER
+                // the publish above (its `deletion_snapshot` store extends the
+                // just-published index, not a stale capture) and before
+                // `_fence` is released, which lets scans read the new file.
                 self.upgrade_flushed_pk_tombstones_in_memory(&flushed_pks, sequence_number);
                 self.clear_flushed_mem_tier_state_all_shards(
                     &flushed_counts,
@@ -59950,10 +59926,8 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         capture: &InlineFlushCapture,
     ) -> Result<()> {
-        // After the flush these PKs live in the new file at `sequence_number`.
-        // Any pending tombstone with `insert_seq=None` for one of them would
-        // otherwise make `vortex_key_delete_pushdown_filter` add the PK to its
-        // `pk NOT IN (...)` filter and prune the brand-new file.
+        // After the flush these PKs live in the new file at `sequence_number`,
+        // and a pending tombstone of one of them records that re-insert.
         let flushed_int64_pks = self.flushed_int64_pks(&capture.batches);
         let table_id = self.table_metadata.table_id.clone();
         drop(
@@ -60052,9 +60026,8 @@ impl CayenneTableProvider {
         self.commit_protected_snapshot_with_scan_lock(snapshot_id, sequence_number)
             .await;
         // Pair every PK now in the new file with `sequence_number` on any
-        // pre-existing delete-only tombstone, so listing-time pruning and the
-        // runtime deletion filter stop hiding rows from the just-written file.
-        // Its durable half rode the commit as insert records.
+        // pre-existing delete-only tombstone. Its durable half rode the commit
+        // as insert records.
         self.upgrade_flushed_pk_tombstones_in_memory(&flushed_int64_pks, sequence_number);
         self.clear_flushed_inline_state(capture);
         #[cfg(test)]
@@ -65090,44 +65063,6 @@ impl CayenneTableProvider {
             .iter()
             .any(|expr| pk_selective_in_or_range(expr, pk_name))
     }
-
-    /// Build a Vortex-pushdown tombstone exclusion filter for sparse Int64 PK
-    /// deletes on the main scan path. Rows guaranteed hidden by the deletion
-    /// index are expressed as `pk NOT IN (...)` so Vortex can prune chunks and
-    /// listing can drop non-overlapping files before decode.
-    ///
-    /// The filter reaches every branch of the scan, the cold tier included, and
-    /// a cold file holds the live copy of a key whose newest delete is not newer
-    /// than the file. `newest_cold_sequence` — the highest `max_sequence` among
-    /// the scan's cold files, if it has any — therefore bounds the keys pushed:
-    /// only a key whose newest delete is newer than every cold file is hidden in
-    /// all of them by the cold deletion filter too, so excluding it from every
-    /// branch hides nothing that filter would keep.
-    fn vortex_key_delete_pushdown_filter(
-        &self,
-        deletion_snapshot: &PkDeletionSnapshot,
-        newest_cold_sequence: Option<i64>,
-    ) -> Option<Expr> {
-        let PkDeletionSnapshot::Int64Pk { tombstones } = deletion_snapshot else {
-            return None;
-        };
-        if self.pk_column_indices.len() != 1 {
-            return None;
-        }
-        let pk_name = self
-            .table_metadata
-            .schema
-            .field(self.pk_column_indices[0])
-            .name();
-        super::file_pruning::tombstone_exclusion_filter(
-            pk_name,
-            tombstones,
-            InsertRecordHandling::Apply,
-            None,
-            newest_cold_sequence,
-            MAX_VORTEX_KEY_DELETE_PUSHDOWN,
-        )
-    }
 }
 
 /// A scan built after its table took up a wider schema, projected back to the
@@ -65936,31 +65871,12 @@ impl CayenneTableProvider {
         // row (two `i64` comparisons vs an N-element set probe). See
         // `pk_in_list_vs_range_rewrite` bench.
         let effective_filters = rewritten_scan_filters(filters, retention_keep_filter.as_ref());
-        let mut scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
-        let mem_tier_pruning_filters = scan_filters_owned.clone();
-        let (push_tombstones, read_deadline) = match scan_for {
+        let scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
+        let scan_filters: &[Expr] = &scan_filters_owned;
+        let (is_query, read_deadline) = match scan_for {
             ViewScanFor::Query { read_deadline } => (true, read_deadline),
             ViewScanFor::Rewrite { .. } => (false, None),
         };
-        if push_tombstones
-            && let Some(tombstone_filter) = self.vortex_key_delete_pushdown_filter(
-                &deletion_snapshot,
-                cold_files.as_ref().and_then(|files| {
-                    files
-                        .iter()
-                        .filter(|f| f.file_size_bytes > 0)
-                        .map(|f| f.max_sequence)
-                        .max()
-                }),
-            )
-        {
-            tracing::trace!(
-                table = %self.table_metadata.table_name,
-                "Injected sparse key-delete tombstone exclusion into Vortex scan filters"
-            );
-            scan_filters_owned.push(tombstone_filter);
-        }
-        let scan_filters: &[Expr] = &scan_filters_owned;
         if retention_keep_filter.is_some() {
             tracing::trace!(
                 table = %self.table_metadata.table_name,
@@ -65973,7 +65889,7 @@ impl CayenneTableProvider {
             // Predicate columns and column-indexed statistics must use the
             // same captured schema, including columns added by live evolution.
             &file_statistics_schema,
-            &mem_tier_pruning_filters,
+            scan_filters,
         )?;
         let inlined_batches = self
             .pruned_inlined_batches_with_removal(
@@ -66070,8 +65986,8 @@ impl CayenneTableProvider {
         {
             SortedScanOrdering::Runs {
                 order,
-                // Only a query pushes tombstones; a rewrite merges more runs.
-                max_partitions: if push_tombstones {
+                // A rewrite merges more runs than a query.
+                max_partitions: if is_query {
                     super::sorted_runs::MIN_QUERY_SORTED_RUNS
                 } else {
                     super::sorted_runs::MAX_REWRITE_SORTED_RUNS
@@ -80101,9 +80017,9 @@ mod tests {
     }
 
     /// Composite-key twin of `mem_tier_reinsert_over_stale_insert_tombstone_stays_visible`.
-    /// Composite keys have no sequence-blind pushdown, so the re-inserted key must
-    /// stay visible through checkpoints, a subset merge, the full rewrite that
-    /// folds protected snapshots into the current snapshot, and a restart.
+    /// The re-inserted key must stay visible through checkpoints, a subset merge,
+    /// the full rewrite that folds protected snapshots into the current snapshot,
+    /// and a restart.
     #[tokio::test]
     async fn composite_mem_tier_reinsert_over_stale_insert_tombstone_stays_visible() {
         use arrow::array::Int64Array;
@@ -118844,6 +118760,7 @@ mod tests {
     mod repeated_keys;
     mod replica_read_deadline;
     mod retired_segment_release;
+    mod rows_written_after_delete;
     mod scan_deletes_across_compaction;
     mod scan_statistics_overtaken_by_delete;
     mod small_file_pass_trigger;

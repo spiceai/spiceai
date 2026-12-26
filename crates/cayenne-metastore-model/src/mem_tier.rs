@@ -298,29 +298,26 @@ fn initial_catalog() -> Catalog {
         ..Catalog::default()
     }
 }
-fn scan_rows(state: &State, pushdown: bool) -> Vec<Row> {
+fn scan_rows(state: &State) -> Vec<Row> {
     let mut merged = state.index;
     let tier = tombstones(&state.tier);
     merge(&mut merged, tier);
-    // table.rs:42327,43025 and file_pruning.rs::tombstone_exclusion_filter:
-    // sequence-blind exclusion is shared by main and protected scans.
-    let pushed = |key: usize| !pushdown || merged[key].0 == 0 || merged[key].1 > merged[key].0;
     let mut rows: Vec<Row> = state
         .current
         .iter()
         .filter(|r| {
             let (delete, insert) = merged[r.key];
-            pushed(r.key) && (delete == 0 || (state.snapshots.is_empty() && insert > delete))
+            delete == 0 || (state.snapshots.is_empty() && insert > delete)
         })
         .cloned()
         .collect();
-    // table.rs::apply_partial_deletion_filter ignores reinserts after pushdown.
+    // table.rs::apply_partial_deletion_filter ignores reinserts.
     for snapshot in &state.snapshots {
         rows.extend(
             snapshot
                 .rows
                 .iter()
-                .filter(|r| pushed(r.key) && merged[r.key].0 <= snapshot.sequence)
+                .filter(|r| merged[r.key].0 <= snapshot.sequence)
                 .cloned(),
         );
     }
@@ -333,10 +330,7 @@ fn scan_rows(state: &State, pushdown: bool) -> Vec<Row> {
     rows
 }
 fn visible(state: &State) -> Rows {
-    let mut out: Rows = scan_rows(state, true)
-        .iter()
-        .map(|r| (r.key, r.value))
-        .collect();
+    let mut out: Rows = scan_rows(state).iter().map(|r| (r.key, r.value)).collect();
     out.sort_unstable(); // Deliberately preserve identical physical duplicates.
     out
 }
@@ -888,8 +882,7 @@ impl Model for Protocol {
                 let eligible =
                     pending_min.is_none() || next.snapshots.iter().all(|s| s.sequence <= fence);
                 if clean && eligible {
-                    // Bake scans apply partial deletions WITHOUT the query-only
-                    // sequence-blind pushdown (table.rs:29210).
+                    // Bake scans apply partial deletions.
                     let rows = next
                         .snapshots
                         .iter()
@@ -927,7 +920,7 @@ impl Model for Protocol {
                 next.rewrite = Some(Rewrite {
                     cutoff: state.high,
                     folded: state.snapshots.clone(),
-                    rows: scan_rows(state, false),
+                    rows: scan_rows(state),
                     min_sequence,
                 });
             }
@@ -1331,16 +1324,6 @@ impl Model for Protocol {
                 |_, s: &State| s.rewrite_preserved,
             ),
             Property::sometimes("seal shadow recovered", |_, s: &State| s.recovered_shadow),
-            Property::sometimes("protected survivor excluded by pushdown", |_, s: &State| {
-                let mut index = s.index;
-                merge(&mut index, tombstones(&s.tier));
-                s.snapshots.iter().any(|snapshot| {
-                    snapshot.rows.iter().any(|r| {
-                        let (delete, insert) = index[r.key];
-                        delete > 0 && delete <= snapshot.sequence && insert <= delete
-                    })
-                })
-            }),
         ]
     }
 }
