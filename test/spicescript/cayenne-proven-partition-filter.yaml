@@ -1,5 +1,5 @@
 name: cayenne-proven-partition-filter
-duration: 60s
+duration: 6s
 description: >
   A filter on the partition column that every listed file of a Cayenne scan
   proves true answers as PostgreSQL does, and the scan neither keeps it as a
