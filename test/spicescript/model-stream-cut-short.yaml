@@ -161,7 +161,7 @@ steps:
     expect:
       body-contains: 'half a message'
       body-lacks: 'event: message_stop'
-      body-matches: 'event: error'
+      body-matches: '(?s)event: error.*message is incomplete'
   - http:
       method: POST
       path: /v1/chat/completions
@@ -170,7 +170,7 @@ steps:
     expect:
       body-contains: '"content":"half a message"'
       body-lacks: 'data: \[DONE\]'
-      body-matches: 'event: error'
+      body-matches: '(?s)event: error.*error decoding response body'
 
   # A response the provider ends itself, with its reason.
   - source-exec:
@@ -245,7 +245,7 @@ steps:
         - [responses, r, cut, error decoding response body, error decoding response body, half a response]
         - [ai_completion, r, cut, error decoding response body, error decoding response body, half a response]
         - [ai_completion, claude, cut, message is incomplete, message is incomplete, half a message]
-        - [ai_completion, claude, cut, message is incomplete, message is incomplete, half a message]
+        - [ai_completion, claude, cut, error decoding response body, error decoding response body, half a message]
         - [responses, r, provider failure, marker-reason, marker-reason, half a failure]
         - [responses, r, provider error event, marker-reason, marker-reason, '']
         - [ai_completion, m, after the cuts, null, null, healthy answer]
