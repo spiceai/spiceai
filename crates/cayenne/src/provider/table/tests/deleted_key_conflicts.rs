@@ -349,7 +349,8 @@ impl Table {
                         .await;
                     return applied.expect("apply the change").is_some();
                 }
-                let filter = col("id").eq(lit_i64(READ));
+                // The filter a change batch deletes by.
+                let filter = col("id").in_list(vec![lit_i64(READ)], false);
                 let applied = self.provider.delete_from_cdc_fast(&[filter]).await;
                 return applied.expect("apply the change").is_some();
             }
@@ -461,6 +462,11 @@ async fn a_transaction_that_read_a_deleted_row_conflicts() {
                     );
                     assert!(!table.has(READ).await, "{case}: the row is still there");
                     if indexed_again {
+                        table
+                            .provider
+                            .checkpoint_mem_tier()
+                            .await
+                            .expect("checkpoint");
                         table.provider.clear_cached_pk_keyset();
                         table.provider.warm_pk_index().await.expect("index");
                     }
@@ -664,6 +670,24 @@ async fn a_transaction_begins_once_a_waiting_change_is_visible() {
     let publish = Box::pin(Waiting::Append.publish(&table, after));
     let (token, ()) = tokio::join!(begins, publish);
     assert!(token.staging_clean(), "conflict");
+}
+
+/// Until then, queries read the table from before the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_begins_once_a_batch_is_wholly_visible() {
+    for rows in [Rows::Inline, Rows::Files, Rows::CdcMemory] {
+        let table = Box::pin(Table::create(rows, true, None)).await;
+        let batch = table.provider.show_batch_whole(None).await;
+        assert!(Box::pin(batch.within(table.delete(Deleter::Source))).await);
+        let mut begins = Box::pin(table.provider.transaction_write_token());
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut begins).await;
+        assert!(
+            early.is_err(),
+            "{rows:?}: it began before the batch was visible"
+        );
+        drop(batch);
+        assert!(begins.await.staging_clean(), "{rows:?}: conflict");
+    }
 }
 
 /// A table without a primary key has no index: only its sequence and its count

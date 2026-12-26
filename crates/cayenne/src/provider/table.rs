@@ -1038,7 +1038,7 @@ impl CayenneCdcWrite {
             reserved_live_rows_delta.published(prepared_append.apply_under_barrier().await?);
         // Taken while the append is in flight, so a transaction that begins meets
         // the one or the other.
-        let turn = Arc::new(PublishTurn::take(&table.scope_append_order));
+        let turn = Arc::new(PublishTurn::take(&table.visible_later_order));
         let rows = prepared_append.finish().await?;
         record_cayenne_write_phase(table.table_name(), "publish", publish_start);
         let retention_requested = table.has_retention_delete_filters();
@@ -3160,6 +3160,8 @@ pub struct PartlyVisibleBatch {
     table: String,
     shown_at: Instant,
     _whole: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Ends after `drop` has shown the batch: a transaction that begins waits.
+    _turn: PublishTurn,
 }
 
 tokio::task_local! {
@@ -4779,9 +4781,11 @@ pub struct CayenneTableProvider {
     /// before an earlier one would show the earlier write's new rows beside
     /// the rows they replace. Shared across writer clones.
     publish_order: Arc<PublishOrder>,
-    /// The appends into the current snapshot whose files wait for their record's
-    /// commit. Only a transaction that begins waits for them.
-    scope_append_order: Arc<PublishOrder>,
+    /// What becomes visible after its sequence is drawn, besides the writes of
+    /// `publish_order`: an append into the current snapshot whose files wait for
+    /// their record's commit, and a change batch of several parts
+    /// ([`Self::show_batch_whole`]). Only a transaction that begins waits for them.
+    visible_later_order: Arc<PublishOrder>,
     /// Keys that writes whose publish waits for their scope's commit tombstone,
     /// by hold: the deletion index takes them only at the publish, while a later
     /// upsert must treat them as tombstoned already (a re-insert over a
@@ -18591,7 +18595,7 @@ impl CayenneTableProvider {
             inlined_entries_awaiting_publish: Arc::new(ParkingMutex::new(HashMap::new())),
             held_publishes: Arc::new(tokio::sync::watch::Sender::new(UnpublishedScopes::default())),
             publish_order: Arc::new(PublishOrder::default()),
-            scope_append_order: Arc::new(PublishOrder::default()),
+            visible_later_order: Arc::new(PublishOrder::default()),
             unpublished_key_deletes: Arc::new(ParkingMutex::new(Vec::new())),
             pending_durable_tombstone_flips: Arc::new(ParkingMutex::new(Vec::new())),
             pending_tombstone_deltas: Arc::new(
@@ -21716,7 +21720,7 @@ impl CayenneTableProvider {
             inlined_entries_awaiting_publish: Arc::clone(&self.inlined_entries_awaiting_publish),
             held_publishes: Arc::clone(&self.held_publishes),
             publish_order: Arc::clone(&self.publish_order),
-            scope_append_order: Arc::clone(&self.scope_append_order),
+            visible_later_order: Arc::clone(&self.visible_later_order),
             unpublished_key_deletes: Arc::clone(&self.unpublished_key_deletes),
             pending_durable_tombstone_flips: Arc::clone(&self.pending_durable_tombstone_flips),
             pending_tombstone_deltas: Arc::clone(&self.pending_tombstone_deltas),
@@ -50807,12 +50811,12 @@ impl CayenneTableProvider {
     /// Waits until every write that has taken its turn to publish by now has
     /// published or been abandoned; `false` after [`STAGED_WRITE_DRAIN_TIMEOUT`].
     /// Call it under the write lock, once no staging append is in flight: a write
-    /// takes its turn under that lock or while its append is in flight. Wait
+    /// takes its turn before it, under it, or while its append is in flight. Wait
     /// without the lock: a write may need it again before its record commits.
     pub(crate) fn writes_so_far_published(
         &self,
     ) -> impl std::future::Future<Output = bool> + Send + 'static {
-        let orders = [&self.publish_order, &self.scope_append_order]
+        let orders = [&self.publish_order, &self.visible_later_order]
             .map(|order| (Arc::clone(order), order.next.load(Ordering::Acquire)));
         async move {
             let published = async {
@@ -53964,6 +53968,7 @@ impl CayenneTableProvider {
     pub async fn show_batch_whole(&self, before: Option<BeforeBatch>) -> PartlyVisibleBatch {
         let batches = &self.scan_view_cache.batches;
         let whole = Arc::clone(&batches.whole).write_owned().await;
+        let turn = PublishTurn::take(&self.visible_later_order);
         let write_turnover = self.write_admission.turnover();
         let shown_at = Instant::now();
         {
@@ -53980,6 +53985,7 @@ impl CayenneTableProvider {
             table: self.table_metadata.table_name.clone(),
             shown_at,
             _whole: whole,
+            _turn: turn,
         }
     }
 

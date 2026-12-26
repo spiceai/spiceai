@@ -777,6 +777,8 @@ impl DeletionSink for InlineAwareDeletionSink {
 
         if !inline_rewrite.is_empty() || prepared_file_delete.is_some() {
             self.table.count_keys_left();
+            // Here, not only below: a source's delete by key reports no count.
+            self.table.mark_pk_keyset_occ_degraded();
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
