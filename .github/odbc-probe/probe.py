@@ -182,13 +182,28 @@ def sel(): t0 = time.time(); r = q("select * from p_a order by id", 60); return 
 print("before:", sel()); sh("service postgresql stop"); print("stopped:", sel()); print("stopped again:", sel()); sh("service postgresql start"); time.sleep(3); print("restarted 1:", sel()); print("restarted 2:", sel())
 box = []; t = threading.Thread(target=lambda: box.append(q("select sum(length(v||cast(random() as text))) n from p_big", 120))); t.start(); time.sleep(0.7); sh("su postgres -c \"psql -qc \\\"select pg_terminate_backend(pid) from pg_stat_activity where usename='u'\\\"\""); t.join(); print("backend killed mid-query:", short(box[0], 500))
 print("m_a still answers:", short(q("select count(*) n from m_a")))
-print("\n== BLACKHOLE (paused server: accepts nothing back)")
-pids = sh("pgrep -u postgres").split(); [os.kill(int(p), signal.SIGSTOP) for p in pids]
-r = []; ts = [threading.Thread(target=lambda: r.append(q("select * from p_a", 20))) for _ in range(40)]; [t.start() for t in ts]; time.sleep(3)
-t0 = time.time()
-try: h = urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=10).read().decode()
-except Exception as x: h = repr(x)
-print("health: %s %.2fs" % (h, time.time() - t0)); t0 = time.time(); print("select 1 while 40 queries wait: %s %.1fs" % (short(q("select 1 as x", 15)), time.time() - t0)); t0 = time.time(); print("mariadb dataset: %s %.1fs" % (short(q("select count(*) n from m_a", 15)), time.time() - t0))
-[os.kill(int(p), signal.SIGCONT) for p in pids]; [t.join() for t in ts]; time.sleep(3); print("resumed:", sel())
+print("\n== STALL (PostgreSQL paused; admission unlimited, so only threads can block)")
+sp.terminate(); sp.wait()
+pod = open("spicepod.yaml").read()
+keep = [d for d in DS if re.search(r"name: (p_a|m_a)\n", d)]
+def ask(name, f):
+    t0 = time.time(); r = short(f(), 160); print("   %s: %s %.1fs" % (name, r, time.time() - t0))
+def health():
+    try: return urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=10).read().decode().strip()
+    except Exception as x: return repr(x)
+for waiting in (0, 40):
+    os.makedirs("/tmp/s%d" % waiting); os.chdir("/tmp/s%d" % waiting)
+    open("spicepod.yaml", "w").write("version: v1\nkind: Spicepod\nname: stall\nruntime:\n  query:\n    max_concurrent_queries: 0\ndatasets:\n" + "\n".join(keep) + "\n")
+    log = open("spiced.log", "w")
+    sp = subprocess.Popen(["/probe/spiced", "--http", "127.0.0.1:8090", "--flight", "127.0.0.1:50051", "--metrics", "127.0.0.1:9090"], stdout=log, stderr=log, env={**os.environ, "NO_COLOR": "1"})
+    for _ in range(60):
+        time.sleep(1)
+        if isinstance(q("select count(*) n from p_a", 5), list) and isinstance(q("select count(*) n from m_a", 5), list): break
+    pids = [int(p) for p in sh("pgrep -u postgres").split()]; [os.kill(p, signal.SIGSTOP) for p in pids]
+    ts = [threading.Thread(target=lambda: q("select * from p_a", 25)) for _ in range(waiting)]; [t.start() for t in ts]; time.sleep(3)
+    print("waiting queries: %d, threads of spiced: %s" % (waiting, sh("ls /proc/%d/task | wc -l" % sp.pid)))
+    ask("health", health); ask("select 1", lambda: q("select 1 as x", 10)); ask("MariaDB dataset", lambda: q("select count(*) n from m_a", 10))
+    [os.kill(p, signal.SIGCONT) for p in pids]; [t.join() for t in ts]; time.sleep(2); ask("after resuming, PostgreSQL dataset", lambda: q("select count(*) n from p_a", 20))
+    if waiting == 0: sp.terminate(); sp.wait()
 print("\n== METRICS naming odbc"); m = urllib.request.urlopen("http://127.0.0.1:9090/metrics", timeout=10).read().decode(); print(sorted({x.split("{")[0].split(" ")[0] for x in m.splitlines() if "odbc" in x.lower()}))
 print("spiced alive:", sp.poll() is None); sp.terminate()
