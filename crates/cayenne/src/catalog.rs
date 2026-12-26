@@ -2632,8 +2632,9 @@ pub trait MetadataCatalog: Send + Sync {
 
     /// Forget retired files of `table_id` that are deleted, by key, with their
     /// manifest rows and file statistics, in one commit. Returns `false` and
-    /// commits nothing when the catalog keeps no retirement record or an
-    /// unresolved transaction reserves the table; a later sweep forgets them.
+    /// commits nothing when the catalog keeps no retirement record, an
+    /// unresolved transaction reserves the table, or a change to the table is
+    /// not committed yet; a later sweep forgets them.
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool>;
 
     /// The snapshots of `table_id` a committed record took out of the live set

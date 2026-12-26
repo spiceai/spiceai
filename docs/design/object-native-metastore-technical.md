@@ -2230,7 +2230,10 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   earlier ones resolve through, so here the cascade is required): without the file
   it would resolve to a manifest it never had, and a scan of it would miss
   rows. That is safe, because a query of such a snapshot started before the
-  file was retired, more than T ago. A replaced
+  file was retired, more than T ago. `apply` refuses a record that forgets a
+  file of a snapshot the same record changes or makes live, and the writer
+  commits the forget only while no change to the table is buffered, so the
+  forget is never joined to one. A replaced
   snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a

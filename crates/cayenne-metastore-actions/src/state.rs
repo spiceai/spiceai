@@ -725,6 +725,7 @@ impl DatasetState {
         let before = self.live_keys_before(actions);
         let resolved = self.resolved_actions(actions);
         let sketches = SketchChanges::of(actions.iter().chain(&resolved));
+        self.refuse_forgetting_changed_snapshots(actions, &resolved)?;
         let restored = self.restore_changed_rows(actions, &resolved)?;
         let snapshots_before = self.snapshots_before(actions, &resolved);
         let mut rest = actions;
@@ -899,19 +900,74 @@ impl DatasetState {
         resolved
     }
 
-    /// Restores, as rows, the manifest of every kept replaced snapshot one of
-    /// `actions` adds files to or removes listed files of, and of every one a
-    /// removal of all snapshots' files but some excludes while it resolves
-    /// through a removed one, before any of them apply: the record then changes
-    /// the manifest the snapshot resolves to, or keeps it. Returns them by
-    /// table.
-    fn restore_changed_rows(
-        &mut self,
+    /// Refuses a record that forgets a retired file of a kept snapshot it also
+    /// changes or makes live, or of one resolving through such a file: the
+    /// forget drops that snapshot, so the record would keep it without the
+    /// file, or make it live with no manifest. Taken on the state before the
+    /// record, so the snapshots the record restores as rows count too.
+    fn refuse_forgetting_changed_snapshots(
+        &self,
         actions: &[Action],
         resolved: &[Action],
-    ) -> Result<BTreeMap<String, BTreeMap<Arc<str>, u64>>> {
-        // By table: the first action that asks for a restore, and the
-        // snapshots to restore.
+    ) -> Result<()> {
+        let mut forgets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for action in actions.iter().chain(resolved) {
+            if let Some(Kind::ForgetRetired(a)) = &action.kind {
+                forgets
+                    .entry(a.table_id.as_str())
+                    .or_default()
+                    .extend(a.keys.iter().map(String::as_str));
+            }
+        }
+        if forgets.is_empty() {
+            return Ok(());
+        }
+        let mut changed = self.replaced_to_restore(actions, resolved);
+        for action in actions.iter().chain(resolved) {
+            let (table_id, snapshot) = match &action.kind {
+                Some(Kind::SetGroup(a)) => (&a.table_id, &a.snapshot_id),
+                Some(Kind::SetCurrentSnapshot(a)) => (&a.table_id, &a.snapshot_id),
+                Some(Kind::SetSnapshotDelta(a)) => (&a.table_id, &a.snapshot_id),
+                _ => continue,
+            };
+            changed
+                .entry(table_id.clone())
+                .or_insert_with(|| (action.name(), BTreeSet::new()))
+                .1
+                .insert(Arc::from(snapshot.as_str()));
+        }
+        for (table_id, keys) in forgets {
+            let (Some(table), Some((_, changed))) =
+                (self.tables.get(table_id), changed.get(table_id))
+            else {
+                continue;
+            };
+            let keys: BTreeSet<&str> = keys
+                .into_iter()
+                .filter(|key| table.retired.contains(*key))
+                .collect();
+            let dropped = table.forgotten_with(&keys);
+            if let Some(snapshot) = changed.iter().find(|s| dropped.contains(*s)) {
+                return GuardSnafu {
+                    action: "ForgetRetired",
+                    table_id: table_id.to_string(),
+                    guard: format!(
+                        "snapshot {snapshot}, which the record changes, names no file it forgets"
+                    ),
+                }
+                .fail();
+            }
+        }
+        Ok(())
+    }
+
+    /// By table, the first action asking for a restore and the kept replaced
+    /// snapshots [`Self::restore_changed_rows`] restores.
+    fn replaced_to_restore<'a>(
+        &self,
+        actions: &'a [Action],
+        resolved: &'a [Action],
+    ) -> BTreeMap<String, (&'static str, BTreeSet<Arc<str>>)> {
         let mut wanted: BTreeMap<String, (&'static str, BTreeSet<Arc<str>>)> = BTreeMap::new();
         for action in actions.iter().chain(resolved) {
             let (table_id, snapshots): (&str, Vec<Arc<str>>) = match &action.kind {
@@ -946,6 +1002,21 @@ impl DatasetState {
                 .1
                 .extend(snapshots);
         }
+        wanted
+    }
+
+    /// Restores, as rows, the manifest of every kept replaced snapshot one of
+    /// `actions` adds files to or removes listed files of, and of every one a
+    /// removal of all snapshots' files but some excludes while it resolves
+    /// through a removed one, before any of them apply: the record then changes
+    /// the manifest the snapshot resolves to, or keeps it. Returns them by
+    /// table.
+    fn restore_changed_rows(
+        &mut self,
+        actions: &[Action],
+        resolved: &[Action],
+    ) -> Result<BTreeMap<String, BTreeMap<Arc<str>, u64>>> {
+        let wanted = self.replaced_to_restore(actions, resolved);
         let mut restored = BTreeMap::new();
         for (table_id, (action, snapshots)) in wanted {
             let Some(table) = self.tables.get_mut(&table_id) else {

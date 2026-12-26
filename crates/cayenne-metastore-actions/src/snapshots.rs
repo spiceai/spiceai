@@ -603,13 +603,25 @@ impl TableState {
     /// longer resolves to the manifest it had, and a retired file is live
     /// nowhere, so no other delta resolves to it.
     pub(crate) fn forget_naming(&mut self, forgotten: &BTreeSet<&str>) {
-        let naming: Vec<Arc<str>> = self
-            .replaced
+        let naming: Vec<Arc<str>> = self.naming(forgotten).collect();
+        self.forget_snapshots(naming.iter().map(AsRef::as_ref));
+    }
+
+    /// The kept snapshots whose deltas name one of `forgotten`.
+    fn naming<'a>(&'a self, forgotten: &'a BTreeSet<&str>) -> impl Iterator<Item = Arc<str>> + 'a {
+        self.replaced
             .iter()
             .filter(|(_, delta)| forgotten.iter().any(|path| delta.own.contains_key(*path)))
             .map(|(id, _)| Arc::clone(id))
-            .collect();
-        self.forget_snapshots(naming.iter().map(AsRef::as_ref));
+    }
+
+    /// The kept snapshots [`Self::forget_naming`] would forget for
+    /// `forgotten`: those naming a file, and those resolving through them.
+    pub(crate) fn forgotten_with(&self, forgotten: &BTreeSet<&str>) -> BTreeSet<Arc<str>> {
+        let naming: BTreeSet<Arc<str>> = self.naming(forgotten).collect();
+        let selected: BTreeSet<&str> = naming.iter().map(AsRef::as_ref).collect();
+        let through = self.resolving_through(&selected);
+        naming.into_iter().chain(through).collect()
     }
 }
 

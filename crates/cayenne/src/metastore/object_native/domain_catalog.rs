@@ -1696,8 +1696,11 @@ impl MetadataCatalog for Domain {
         }
         let mut inner = self.inner.take().await;
         // A reserved table refuses every change until its transaction resolves,
-        // and a refused record stops the whole log; the next sweep forgets them.
-        if inner.reserved(table_id) {
+        // and a refused record stops the whole log. A buffered change to the
+        // table would join this forget in one record, which `apply` refuses
+        // when the change touches a snapshot the forget drops. The next sweep
+        // forgets them.
+        if inner.reserved(table_id) || inner.has_uncommitted(table_id) {
             return Ok(false);
         }
         let retired = &inner.table(table_id)?.retired;
