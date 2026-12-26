@@ -39,6 +39,7 @@ use crate::{
 use app::App;
 use runtime_acceleration::CayenneAccelerationDemand;
 use runtime_acceleration::acceleration::{RefreshMode, unset_refresh_mode_for_connector};
+use runtime_acceleration::change_sink::batching::cdc_buffer_budget_bytes;
 use runtime_metrics as metrics;
 use spicepod::component::caching::CacheKeyType;
 use spicepod::component::runtime::Runtime as SpicepodRuntime;
@@ -483,7 +484,19 @@ impl RuntimeBuilder {
         // The segment cache is installed process-wide before a Cayenne table added
         // through DDL can initialize, but an initially non-Cayenne Spicepod has no
         // user-visible segment cache to report at startup.
-        let cayenne_configured = cayenne_configured_for_startup_log(self.app.as_ref());
+        let cluster_role = role.cluster_role();
+        // What the engine is configured with also decides where each acceleration
+        // is placed, so the memory budgets below classify against the same config.
+        let engine_config = data_accelerator_api::EngineConfig {
+            runtime_params: &spicepod_rt.params,
+            state: spicepod_rt.state.as_ref(),
+            cluster_role: cluster_role.as_ref(),
+            scan_cache_budget_bytes: scan_cache_budget_bytes(
+                crate::resource_monitor::get_total_memory(),
+            ),
+        };
+        let cayenne_configured =
+            cayenne_configured_for_startup_log(self.app.as_ref(), &engine_config);
         install_segment_cache(cayenne_segment_cache_mb, cayenne_configured);
         let query_footer_cache_mb = cayenne_footer_cache_mb.or_else(|| {
             cayenne_configured
@@ -494,14 +507,7 @@ impl RuntimeBuilder {
         // it, so it is registered before a catalog can be added through DDL or a
         // Spicepod reload.
         if let Some(engine) = &accelerator_engine {
-            engine.configure(&data_accelerator_api::EngineConfig {
-                runtime_params: &spicepod_rt.params,
-                state: spicepod_rt.state.as_ref(),
-                cluster_role: role.cluster_role().as_ref(),
-                scan_cache_budget_bytes: scan_cache_budget_bytes(
-                    crate::resource_monitor::get_total_memory(),
-                ),
-            });
+            engine.configure(&engine_config);
         }
         let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
 
@@ -526,7 +532,7 @@ impl RuntimeBuilder {
             cayenne_workload,
             compaction_memory_fraction,
             dedicated_thread_pools_enabled,
-        } = plan_cayenne_memory_budgets(self.app.as_ref(), &spicepod_rt.params);
+        } = plan_cayenne_memory_budgets(self.app.as_ref(), &engine_config);
 
         // Estimate the off-pool per-table Cayenne cache reservation, summed over
         // every enabled Cayenne table. The DataFusion builder reduces the
@@ -534,9 +540,17 @@ impl RuntimeBuilder {
         // CDC base already reserves, or in full on the standard base, which reserves
         // no such slice — so the query pool + the in-memory tier + the per-table
         // caches stay within host RAM as the table count grows.
+        //
+        // CDC tunables resolve once here, so the estimate counts the burst limits
+        // the tables run with. Reads `cdc_*` knobs from `runtime.params`; missing
+        // or rejected values fall back to the matching `SPICE_CDC_*` env var, then
+        // to defaults, with a warning for rejected explicit values.
+        let cdc_config =
+            crate::accelerated::refresh_task::changes::cdc_config_from_params(&spicepod_rt.params);
         let cayenne_reservation_bytes = estimate_cayenne_reservation_bytes(
             self.app.as_ref(),
-            &spicepod_rt.params,
+            &engine_config,
+            &cdc_config,
             query_footer_cache_mb,
         );
 
@@ -554,14 +568,9 @@ impl RuntimeBuilder {
             .is_some_and(sql_results_cache_warmup_enabled);
         let io_runtime = self.io_runtime.clone().unwrap_or_else(|| Handle::current());
 
-        // Resolve CDC tunables once at startup so the per-envelope hot path
-        // doesn't pay map lookup or spicepod-traversal cost. Reads
-        // `cdc_*` knobs from `runtime.params`; missing or rejected values
-        // fall back to the matching `SPICE_CDC_*` env var, then to defaults,
-        // with a warning for rejected explicit values.
-        crate::accelerated::refresh_task::changes::set_cdc_config(
-            crate::accelerated::refresh_task::changes::cdc_config_from_params(&spicepod_rt.params),
-        );
+        // Install the CDC tunables resolved above, so the per-envelope hot path
+        // doesn't pay map lookup or spicepod-traversal cost.
+        crate::accelerated::refresh_task::changes::set_cdc_config(cdc_config);
 
         // Create resource monitor early so it can be passed to DataFusion
         let resource_monitor = crate::resource_monitor::ResourceMonitor::new();
@@ -1361,16 +1370,22 @@ pub fn warm_global_rayon_pool() {
 /// This enumerates component kinds by hand because it runs *before* initialization,
 /// against the Spicepod — the pre-init counterpart of the `AccelerationSource`
 /// trait that datasets and views both implement once components exist.
-fn cayenne_workload(app: Option<&Arc<app::App>>) -> CayenneWorkload {
+fn cayenne_workload(
+    app: Option<&Arc<app::App>>,
+    config: &data_accelerator_api::EngineConfig<'_>,
+) -> CayenneWorkload {
     let Some(app) = app else {
         return CayenneWorkload::default();
     };
-    cayenne_accelerations(app).fold(CayenneWorkload::default(), |workload, (accel, profile)| {
-        workload.with_acceleration(CayenneAccelerationDemand {
-            uses_cdc_tier: profile.uses_cdc_tier,
-            needs_compaction: compacts_into_carved_pool(&accel, profile),
-        })
-    })
+    cayenne_accelerations(app, config).fold(
+        CayenneWorkload::default(),
+        |workload, (accel, profile, _)| {
+            workload.with_acceleration(CayenneAccelerationDemand {
+                uses_cdc_tier: profile.uses_cdc_tier,
+                needs_compaction: compacts_into_carved_pool(&accel, profile),
+            })
+        },
+    )
 }
 
 /// Whether an enabled Cayenne acceleration can compact into the carved compaction
@@ -1403,10 +1418,13 @@ fn compacts_into_carved_pool(
 /// An accelerated catalog counts once, not once per table: how many tables it
 /// discovers is unknowable before the connector connects. The count is a log line
 /// about which configuration earned the carve, not a table census.
-fn count_compaction_eligible_accelerations(app: Option<&Arc<app::App>>) -> usize {
+fn count_compaction_eligible_accelerations(
+    app: Option<&Arc<app::App>>,
+    config: &data_accelerator_api::EngineConfig<'_>,
+) -> usize {
     app.map_or(0, |app| {
-        cayenne_accelerations(app)
-            .filter(|(accel, profile)| compacts_into_carved_pool(accel, *profile))
+        cayenne_accelerations(app, config)
+            .filter(|(accel, profile, _)| compacts_into_carved_pool(accel, *profile))
             .count()
     })
 }
@@ -1439,9 +1457,10 @@ struct CayenneMemoryBudgetPlan {
 /// absent or dedicated thread pools are disabled.
 fn plan_cayenne_memory_budgets(
     app: Option<&Arc<app::App>>,
-    params: &HashMap<String, String>,
+    config: &data_accelerator_api::EngineConfig<'_>,
 ) -> CayenneMemoryBudgetPlan {
-    let cayenne_workload = cayenne_workload(app);
+    let params = config.runtime_params;
+    let cayenne_workload = cayenne_workload(app, config);
     let dedicated_thread_pools_enabled = !matches!(
         params.get("dedicated_thread_pool").map(String::as_str),
         Some("disabled")
@@ -1460,7 +1479,7 @@ fn plan_cayenne_memory_budgets(
     // off — that is reported where the pools themselves are.
     if cayenne_workload.is_configured() && dedicated_thread_pools_enabled {
         if compaction_memory_fraction.is_some() {
-            let eligible_accelerations = count_compaction_eligible_accelerations(app);
+            let eligible_accelerations = count_compaction_eligible_accelerations(app, config);
             tracing::info!(
                 eligible_accelerations,
                 "Reserving the Cayenne compaction memory pool: {eligible_accelerations} acceleration(s) can compact into it."
@@ -1501,8 +1520,11 @@ fn reads_from_cayenne_catalog(app: &Arc<app::App>) -> bool {
 /// acceleration of its own (see [`reads_from_cayenne_catalog`]), so gating the
 /// startup log on [`CayenneWorkload::is_configured`] alone would suppress it for
 /// a catalog-only pod even though that pod installs and uses the cache.
-fn cayenne_configured_for_startup_log(app: Option<&Arc<app::App>>) -> bool {
-    cayenne_workload(app).is_configured() || app.is_some_and(reads_from_cayenne_catalog)
+fn cayenne_configured_for_startup_log(
+    app: Option<&Arc<app::App>>,
+    config: &data_accelerator_api::EngineConfig<'_>,
+) -> bool {
+    cayenne_workload(app, config).is_configured() || app.is_some_and(reads_from_cayenne_catalog)
 }
 
 /// Every enabled Cayenne acceleration in `app`, paired with its RESOLVED write
@@ -1528,12 +1550,14 @@ fn cayenne_configured_for_startup_log(app: Option<&Arc<app::App>>) -> bool {
 ///
 /// The yielded acceleration is therefore owned for a catalog and borrowed for the
 /// two component kinds that declare one directly.
-fn cayenne_accelerations(
-    app: &Arc<app::App>,
+fn cayenne_accelerations<'a>(
+    app: &'a Arc<app::App>,
+    config: &'a data_accelerator_api::EngineConfig<'a>,
 ) -> impl Iterator<
     Item = (
-        std::borrow::Cow<'_, spicepod::acceleration::Acceleration>,
+        std::borrow::Cow<'a, spicepod::acceleration::Acceleration>,
         data_accelerator_api::SpicepodWriteProfile,
+        Option<&'a str>,
     ),
 > {
     use std::borrow::Cow;
@@ -1547,6 +1571,7 @@ fn cayenne_accelerations(
                 dataset.acceleration.as_ref().map(Cow::Borrowed),
                 connector_unset_refresh_mode(&dataset.from),
                 Some(spicepod_dataset_source(&dataset.from)),
+                false,
             )
         })
         .chain(app.views.iter().map(|view| {
@@ -1554,6 +1579,7 @@ fn cayenne_accelerations(
                 view.acceleration.as_ref().map(Cow::Borrowed),
                 RefreshMode::Full,
                 None,
+                false,
             )
         }))
         .chain(app.catalogs.iter().map(|catalog| {
@@ -1564,18 +1590,39 @@ fn cayenne_accelerations(
                 )
             });
             // The expansion always names a `refresh_mode` (catalog acceleration
-            // requires one), so this fallback is never consulted.
-            (converted, RefreshMode::Changes, None)
+            // requires one), so this fallback is never consulted. Its tables read
+            // from the catalog's connector, which decides what they buffer upstream
+            // of the change sink.
+            (
+                converted,
+                RefreshMode::Changes,
+                Some(runtime_component::catalog::CatalogSpec::provider(
+                    &catalog.from,
+                ))
+                .filter(|provider| !provider.is_empty()),
+                true,
+            )
         }))
-        .filter_map(|(accel, unset, connector)| accel.map(|accel| (accel, unset, connector)))
-        .filter(|(accel, _, _)| {
+        .filter_map(|(accel, unset, connector, catalog)| {
+            accel.map(|accel| (accel, unset, connector, catalog))
+        })
+        .filter(|(accel, _, _, _)| {
             accel.enabled && accel.engine_name().eq_ignore_ascii_case("cayenne")
         })
-        .filter_map(|(accel, unset, connector)| {
+        .filter_map(move |(accel, unset, connector, catalog)| {
             // The engine classifies; this only enumerates. Filtered rather than
             // defaulted: a build with no Cayenne engine linked declares no Cayenne
             // workload, which is exactly what the budget should see.
-            cayenne_write_profile(&accel, unset, connector).map(|profile| (accel, profile))
+            let mut profile = cayenne_write_profile(&accel, unset, connector, config)?;
+            // A catalog's tables are discovered after startup, so startup cannot
+            // count their buffers one by one. A catalog that writes small batches
+            // keeps the tier's reservation wherever its tables are. That reserves
+            // memory but bounds nothing: each discovered table in the state
+            // location still gets its own buffer budget, outside the tier.
+            if catalog && profile.writes_small_batches() {
+                profile.uses_cdc_tier = true;
+            }
+            Some((accel, profile, connector))
         })
 }
 
@@ -1588,6 +1635,7 @@ pub(crate) fn cayenne_write_profile(
     acceleration: &spicepod::acceleration::Acceleration,
     unset_refresh_mode: RefreshMode,
     connector: Option<&str>,
+    config: &data_accelerator_api::EngineConfig<'_>,
 ) -> Option<data_accelerator_api::SpicepodWriteProfile> {
     data_accelerator_api::DATA_ACCELERATOR_REGISTRATIONS
         .iter()
@@ -1597,6 +1645,7 @@ pub(crate) fn cayenne_write_profile(
                 acceleration,
                 unset_refresh_mode,
                 connector,
+                config,
             )
         })
 }
@@ -1618,9 +1667,9 @@ pub(crate) fn cayenne_write_profile(
 /// * The **scan caches** (predicate positions and per-file aggregate states) are
 ///   process-wide too, and counted once beside the segment cache at
 ///   [`scan_cache_budget_bytes`], under the same gate.
-/// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
-///   table on the in-memory CDC tier (the small-write profile) populates, so they
-///   are counted only for those.
+/// * The **PK keyset and change buffer** are write-path state that only a table that
+///   streams changes (the small-write profile) populates, so they are counted only
+///   for those. See [`change_buffer_reservation_bytes`] for the buffer.
 /// * The **inline memtable** holds inlined writes until a flush on every profile
 ///   that inlines writes and keeps them across writes (small writes, and appends
 ///   to a `sink` dataset), so it is counted for those.
@@ -1648,14 +1697,14 @@ pub(crate) fn cayenne_write_profile(
 /// catalogs did — reserves nothing at all for a pod built entirely on one.
 fn estimate_cayenne_reservation_bytes(
     app: Option<&Arc<app::App>>,
-    runtime_params: &HashMap<String, String>,
+    config: &data_accelerator_api::EngineConfig<'_>,
+    cdc: &crate::accelerated::refresh_task::changes::CdcConfig,
     footer_cache_mb: Option<usize>,
 ) -> u64 {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
     // Auto-derived per-table cap fractions (mirror of the accelerator's autotune).
     const KEYSET_CACHE_HOST_FRACTION: u64 = 32; // ~1/32 host, clamped [256 MiB, 8 GiB]
-    const DEFAULT_COALESCE_BYTES: u64 = 128 * MIB;
     const DEFAULT_INLINE_BYTES: u64 = 8 * MIB;
 
     // Parse the first matching key as a trimmed u64 (params may carry whitespace,
@@ -1670,14 +1719,10 @@ fn estimate_cayenne_reservation_bytes(
         return 0;
     };
     let total_memory = crate::resource_monitor::get_total_memory();
-    // Global CDC coalesce-buffer size (default 128 MiB); a per-dataset
-    // `cdc_max_coalesced_bytes` overlays it per table (see `cdc_config_overlay`).
-    let global_coalesce_bytes =
-        parse_u64(runtime_params, &["cdc_max_coalesced_bytes"]).unwrap_or(DEFAULT_COALESCE_BYTES);
 
     let mut total: u64 = 0;
     let mut has_cayenne_acceleration = false;
-    for (accel, profile) in cayenne_accelerations(app) {
+    for (accel, profile, connector) in cayenne_accelerations(app, config) {
         has_cayenne_acceleration = true;
         let params = accel
             .params
@@ -1722,11 +1767,11 @@ fn estimate_cayenne_reservation_bytes(
             total = total.saturating_add(inline);
         }
 
-        if !profile.uses_cdc_tier {
+        if !profile.writes_small_batches() {
             continue;
         }
-        // Write-path state below: only a small-write (CDC-profile) table populates
-        // the keyset or the coalesce buffer.
+        // Write-path state below: only a table that writes small batches populates
+        // the keyset or coalesces its writes.
         //
         // MB-valued cache params -> bytes; else the accelerator's auto host-fraction cap.
         let keyset = parse_u64(
@@ -1737,10 +1782,17 @@ fn estimate_cayenne_reservation_bytes(
             || (total_memory / KEYSET_CACHE_HOST_FRACTION).clamp(256 * MIB, 8 * GIB),
             |mb| mb.saturating_mul(MIB),
         );
-        // Per-dataset coalesce override wins over the global (mirrors cdc_config_overlay).
-        let coalesce =
-            parse_u64(&params, &["cdc_max_coalesced_bytes"]).unwrap_or(global_coalesce_bytes);
-        total = total.saturating_add(keyset).saturating_add(coalesce);
+        // The burst limit the dataset runs with: its own `cdc_max_coalesced_bytes`
+        // over the resolved global one, as its CDC lane resolves it.
+        let coalesce = u64::try_from(
+            crate::accelerated::refresh_task::changes::dataset_max_coalesced_bytes(cdc, &params),
+        )
+        .unwrap_or(u64::MAX);
+        total = total
+            .saturating_add(keyset)
+            .saturating_add(change_buffer_reservation_bytes(
+                coalesce, profile, connector,
+            ));
     }
 
     // Scan-path caches: the segment cache and the scan caches are process-wide,
@@ -1764,6 +1816,48 @@ fn estimate_cayenne_reservation_bytes(
             }));
     }
     total
+}
+
+/// The bytes one table that writes small batches holds before writing them, given
+/// its burst limit `max_coalesced_bytes`, counted against the estimate on the same
+/// decode-free scale the burst limit uses.
+///
+/// - One coalesced burst, unless the table streams changes off the in-memory CDC
+///   tier. On the tier, the tier itself is budgeted host-wide, outside this
+///   reservation.
+/// - A change stream off the tier (a table in `runtime.state.location`, which
+///   commits each burst before serving it) instead holds up to the change sink's
+///   whole buffer budget ([`cdc_buffer_budget_bytes`]): the sink holds the source
+///   back at that bound.
+///
+/// A change stream from PostgreSQL adds its replication member's mailbox, which
+/// buffers upstream of the sink, bounded by its own byte limit.
+fn change_buffer_reservation_bytes(
+    max_coalesced_bytes: u64,
+    profile: data_accelerator_api::SpicepodWriteProfile,
+    connector: Option<&str>,
+) -> u64 {
+    if !profile.streams_changes() {
+        return max_coalesced_bytes;
+    }
+    let sink = if profile.uses_cdc_tier {
+        max_coalesced_bytes
+    } else {
+        let burst = usize::try_from(max_coalesced_bytes).unwrap_or(usize::MAX);
+        u64::try_from(cdc_buffer_budget_bytes(burst)).unwrap_or(u64::MAX)
+    };
+    // A dataset names the connector `postgres`; a catalog names it `pg`.
+    let from_postgres = connector.is_some_and(|connector| {
+        connector.eq_ignore_ascii_case("postgres")
+            || connector.eq_ignore_ascii_case(runtime_component::catalog::POSTGRES_PROVIDER_PREFIX)
+    });
+    let mailbox = if from_postgres {
+        u64::try_from(data_components::postgres_replication::shared::member_mailbox_max_bytes())
+            .unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+    sink.saturating_add(mailbox)
 }
 
 fn parse_f64_runtime_param(params: &HashMap<String, String>, key: &str) -> Option<f64> {
@@ -2020,6 +2114,140 @@ mod test {
     }
 
     use super::*;
+    use crate::accelerated::refresh_task::changes::CdcConfig;
+    use data_accelerator_api::SpicepodWriteProfile;
+
+    /// The engine config a runtime outside a cluster builds from `params`.
+    fn engine_config(params: &HashMap<String, String>) -> data_accelerator_api::EngineConfig<'_> {
+        data_accelerator_api::EngineConfig {
+            runtime_params: params,
+            state: None,
+            cluster_role: None,
+            scan_cache_budget_bytes: 0,
+        }
+    }
+
+    /// A change stream in `runtime.state.location` commits each burst before serving
+    /// it, so the pod reserves its change buffer, not the in-memory CDC tier. A pod
+    /// with another table still on the tier keeps the tier, and a cluster keeps its
+    /// tables off the location.
+    #[test]
+    fn a_change_stream_in_the_state_location_reserves_its_buffer_not_the_tier() {
+        use spicepod::acceleration::{Mode, RefreshMode};
+
+        const MIB: u64 = 1024 * 1024;
+        let vnext = HashMap::from([(CAYENNE_VNEXT_PARAM.to_string(), "enabled".to_string())]);
+        let file_cdc = (
+            "cayenne",
+            true,
+            Mode::File,
+            Some(RefreshMode::Changes),
+            None,
+        );
+        let memory_cdc = (
+            "cayenne",
+            true,
+            Mode::Memory,
+            Some(RefreshMode::Changes),
+            None,
+        );
+
+        let located = cayenne_budget_app(vec![file_cdc.clone()], 0);
+        let workload = cayenne_workload(Some(&located), &engine_config(&vnext));
+        assert!(
+            !workload.uses_cdc_tier(),
+            "the only change stream is in the state location, so no tier is reserved"
+        );
+        assert!(workload.needs_compaction());
+        assert!(
+            cayenne_workload(Some(&located), &engine_config(&HashMap::new())).uses_cdc_tier(),
+            "without `cayenne_vnext` the same pod keeps the tier"
+        );
+        let executor = data_accelerator_api::EngineConfig {
+            cluster_role: Some(&runtime_component::ClusterRole::Executor),
+            ..engine_config(&vnext)
+        };
+        assert!(
+            cayenne_workload(Some(&located), &executor).uses_cdc_tier(),
+            "a cluster executor keeps its tables off the state location"
+        );
+
+        // Mixed: a memory-mode change stream stays on the tier beside a located one.
+        let mixed = cayenne_budget_app(vec![file_cdc, memory_cdc], 0);
+        assert!(cayenne_workload(Some(&mixed), &engine_config(&vnext)).uses_cdc_tier());
+
+        // A catalog in the state location keeps the tier: startup cannot count the
+        // tables it discovers, so their buffers are covered host-wide.
+        let catalog = catalog_test_app(test_catalog(Some((
+            spicepod::acceleration::Mode::File,
+            &[],
+        ))));
+        assert!(
+            cayenne_workload(Some(&catalog), &engine_config(&vnext)).uses_cdc_tier(),
+            "a located catalog keeps the tier's reservation"
+        );
+
+        // The located stream's reservation is its tier reservation (one 128 MiB burst)
+        // plus the rest of the sink's buffer budget (a second burst). Its `dummy`
+        // source has no replication mailbox.
+        assert_eq!(
+            estimate_cayenne_reservation_bytes(
+                Some(&located),
+                &engine_config(&vnext),
+                &CdcConfig::default(),
+                None,
+            ) - estimate_cayenne_reservation_bytes(
+                Some(&located),
+                &engine_config(&HashMap::new()),
+                &CdcConfig::default(),
+                None,
+            ),
+            128 * MIB,
+        );
+        // The reservation follows a per-dataset burst limit: 2 x 32 MiB.
+        let located_stream = SpicepodWriteProfile {
+            small_writes: data_accelerator_api::SmallWrites::ChangeStream,
+            uses_cdc_tier: false,
+            ..SpicepodWriteProfile::default()
+        };
+        let tier_stream = SpicepodWriteProfile {
+            uses_cdc_tier: true,
+            ..located_stream
+        };
+        let frequent_append = SpicepodWriteProfile {
+            small_writes: data_accelerator_api::SmallWrites::Batches,
+            ..located_stream
+        };
+        assert_eq!(
+            change_buffer_reservation_bytes(32 * MIB, located_stream, None),
+            64 * MIB
+        );
+        assert_eq!(
+            change_buffer_reservation_bytes(32 * MIB, tier_stream, None),
+            32 * MIB
+        );
+        let mailbox = u64::try_from(
+            data_components::postgres_replication::shared::member_mailbox_max_bytes(),
+        )
+        .expect("fits");
+        assert!(mailbox > 0);
+        for connector in ["postgres", "pg"] {
+            assert_eq!(
+                change_buffer_reservation_bytes(32 * MIB, located_stream, Some(connector)),
+                64 * MIB + mailbox,
+                "a PostgreSQL source ('{connector}') adds its member mailbox"
+            );
+            assert_eq!(
+                change_buffer_reservation_bytes(32 * MIB, tier_stream, Some(connector)),
+                32 * MIB + mailbox,
+            );
+        }
+        assert_eq!(
+            change_buffer_reservation_bytes(32 * MIB, frequent_append, Some("postgres")),
+            32 * MIB,
+            "a table that only appends often coalesces one burst and streams no changes"
+        );
+    }
 
     /// A query's output preview is built only when something records it.
     #[test]
@@ -2090,7 +2318,12 @@ mod test {
                 .build(),
         );
         assert_eq!(
-            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new(), Some(300)),
+            estimate_cayenne_reservation_bytes(
+                Some(&app),
+                &engine_config(&HashMap::new()),
+                &CdcConfig::default(),
+                Some(300),
+            ),
             0,
             "a pod with no Cayenne table reserves nothing, segment cache included"
         );
@@ -2119,7 +2352,8 @@ mod test {
 
         // A `changes` table also holds the CDC write path: the keyset cache (set
         // explicitly to 64 MiB so the figure does not depend on the host), the
-        // default 128 MiB coalesce buffer and the default 8 MiB inline memtable.
+        // default 128 MiB coalesce buffer, the default 8 MiB inline memtable, and
+        // its PostgreSQL replication member's mailbox upstream of the sink.
         let mut changes = dataset_with_cayenne("changes", None);
         let acceleration = changes
             .acceleration
@@ -2132,7 +2366,14 @@ mod test {
                 .collect(),
         ));
         let changes = Arc::new(app::AppBuilder::new("test").with_dataset(changes).build());
-        assert_cayenne_reservation(&changes, inline_admission + 64 * MIB + 128 * MIB + 8 * MIB);
+        let mailbox = u64::try_from(
+            data_components::postgres_replication::shared::member_mailbox_max_bytes(),
+        )
+        .expect("the mailbox bound fits in u64");
+        assert_cayenne_reservation(
+            &changes,
+            inline_admission + 64 * MIB + 128 * MIB + 8 * MIB + mailbox,
+        );
     }
 
     /// Asserts the reservation for `app` is `write_path` plus the process-wide
@@ -2142,7 +2383,12 @@ mod test {
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
         let scan_caches = scan_cache_budget_bytes(crate::resource_monitor::get_total_memory());
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
-        let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new(), Some(300));
+        let estimate = estimate_cayenne_reservation_bytes(
+            Some(app),
+            &engine_config(&HashMap::new()),
+            &CdcConfig::default(),
+            Some(300),
+        );
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         let footer_cache = 300 * 1024 * 1024;
         let expected = write_path + scan_caches + footer_cache;
@@ -2237,7 +2483,12 @@ mod test {
             "a `from: cayenne` catalog must be recognized"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new(), None) > 0
+            estimate_cayenne_reservation_bytes(
+                Some(&app),
+                &engine_config(&HashMap::new()),
+                &CdcConfig::default(),
+                None,
+            ) > 0
                 || vortex_datafusion::process_segment_cache_capacity_bytes().is_none(),
             "a catalog-only pod reserves the shared cache when one is installed"
         );
@@ -2378,7 +2629,11 @@ mod test {
         use spicepod::component::view::View;
 
         let configured = |datasets: Vec<Dataset>, views: Vec<View>| {
-            cayenne_workload(Some(&cayenne_test_app(datasets, views))).is_configured()
+            cayenne_workload(
+                Some(&cayenne_test_app(datasets, views)),
+                &engine_config(&HashMap::new()),
+            )
+            .is_configured()
         };
         let dataset_with = |engine: &str, enabled: bool| {
             cayenne_test_dataset("ds", cayenne_test_accel(engine, enabled))
@@ -2426,7 +2681,7 @@ mod test {
             vec![view_with("duckdb", true)]
         ));
         assert!(!configured(vec![], vec![]));
-        assert!(!cayenne_workload(None).is_configured());
+        assert!(!cayenne_workload(None, &engine_config(&HashMap::new())).is_configured());
     }
 
     /// The two host-resource decisions the workload drives must key off the refresh
@@ -2449,7 +2704,10 @@ mod test {
                 .enumerate()
                 .map(|(i, a)| cayenne_test_dataset(&format!("ds{i}"), a))
                 .collect();
-            cayenne_workload(Some(&cayenne_test_app(datasets, vec![])))
+            cayenne_workload(
+                Some(&cayenne_test_app(datasets, vec![])),
+                &engine_config(&HashMap::new()),
+            )
         };
 
         // Full refresh only: neither the CDC tier nor compaction is reachable.
@@ -2521,7 +2779,10 @@ mod test {
     fn cayenne_workload_honors_connector_unset_refresh_defaults() {
         let workload_for = |from: &str| {
             let ds = cayenne_test_dataset_from(from, "ds", cayenne_test_accel("cayenne", true));
-            cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
+            cayenne_workload(
+                Some(&cayenne_test_app(vec![ds], vec![])),
+                &engine_config(&HashMap::new()),
+            )
         };
 
         // `debezium` and `cdc` resolve an unset mode to `changes`.
@@ -2552,7 +2813,10 @@ mod test {
         let mut explicit_full = cayenne_test_accel("cayenne", true);
         explicit_full.refresh_mode = Some(spicepod::acceleration::RefreshMode::Full);
         let ds = cayenne_test_dataset_from("debezium:topic", "ds", explicit_full);
-        let w = cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])));
+        let w = cayenne_workload(
+            Some(&cayenne_test_app(vec![ds], vec![])),
+            &engine_config(&HashMap::new()),
+        );
         assert!(
             !w.uses_cdc_tier() && !w.needs_compaction(),
             "an explicit refresh_mode: full overrides the connector's changes default"
@@ -2573,7 +2837,10 @@ mod test {
                 ..cayenne_test_accel("cayenne", true)
             };
             let ds = cayenne_test_dataset_from(from, "ds", accel);
-            cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
+            cayenne_workload(
+                Some(&cayenne_test_app(vec![ds], vec![])),
+                &engine_config(&HashMap::new()),
+            )
         };
 
         for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
@@ -2773,7 +3040,10 @@ mod test {
         use spicepod::acceleration::{Mode, RefreshMode};
 
         let count = |datasets, views| {
-            count_compaction_eligible_accelerations(Some(&cayenne_budget_app(datasets, views)))
+            count_compaction_eligible_accelerations(
+                Some(&cayenne_budget_app(datasets, views)),
+                &engine_config(&HashMap::new()),
+            )
         };
 
         // Every refresh mode that accumulates files, in a file mode. First the
@@ -2977,10 +3247,21 @@ mod test {
         // Views are counted too, but a view can only be `refresh_mode: full` today, so
         // a view-only pod is Cayenne-configured with nothing eligible.
         let view_only = cayenne_budget_app(vec![], 2);
-        assert!(cayenne_workload(Some(&view_only)).is_configured());
-        assert_eq!(count_compaction_eligible_accelerations(Some(&view_only)), 0);
+        assert!(
+            cayenne_workload(Some(&view_only), &engine_config(&HashMap::new())).is_configured()
+        );
+        assert_eq!(
+            count_compaction_eligible_accelerations(
+                Some(&view_only),
+                &engine_config(&HashMap::new())
+            ),
+            0
+        );
 
-        assert_eq!(count_compaction_eligible_accelerations(None), 0);
+        assert_eq!(
+            count_compaction_eligible_accelerations(None, &engine_config(&HashMap::new())),
+            0
+        );
     }
 
     /// A Spicepod catalog, accelerated into Cayenne or (with no `acceleration`
@@ -2993,7 +3274,7 @@ mod test {
             Catalog, CatalogAcceleration, CatalogAccelerationEngine, CatalogRefreshMode,
         };
 
-        let mut catalog = Catalog::new("postgres:my_catalog".to_string(), "pg".to_string());
+        let mut catalog = Catalog::new("pg:my_catalog".to_string(), "pg".to_string());
         let Some((mode, params)) = acceleration else {
             return catalog;
         };
@@ -3070,20 +3351,36 @@ mod test {
             let catalog = catalog_app(mode.clone(), &params);
             let dataset = dataset_app(mode.clone(), &params);
             assert_eq!(
-                cayenne_workload(Some(&catalog)),
-                cayenne_workload(Some(&dataset)),
+                cayenne_workload(Some(&catalog), &engine_config(&HashMap::new())),
+                cayenne_workload(Some(&dataset), &engine_config(&HashMap::new())),
                 "an accelerated catalog must be classified exactly as the tables it creates ({mode:?})"
             );
             assert_eq!(
-                count_compaction_eligible_accelerations(Some(&catalog)),
-                count_compaction_eligible_accelerations(Some(&dataset)),
+                count_compaction_eligible_accelerations(
+                    Some(&catalog),
+                    &engine_config(&HashMap::new())
+                ),
+                count_compaction_eligible_accelerations(
+                    Some(&dataset),
+                    &engine_config(&HashMap::new())
+                ),
                 "{mode:?}"
             );
             // The catalog's own accelerator params reach the budget, so a per-table
             // cap the catalog sets is the cap the reservation is sized against.
             assert_eq!(
-                estimate_cayenne_reservation_bytes(Some(&catalog), &HashMap::new(), None),
-                estimate_cayenne_reservation_bytes(Some(&dataset), &HashMap::new(), None),
+                estimate_cayenne_reservation_bytes(
+                    Some(&catalog),
+                    &engine_config(&HashMap::new()),
+                    &CdcConfig::default(),
+                    None,
+                ),
+                estimate_cayenne_reservation_bytes(
+                    Some(&dataset),
+                    &engine_config(&HashMap::new()),
+                    &CdcConfig::default(),
+                    None,
+                ),
                 "{mode:?}"
             );
         }
@@ -3092,7 +3389,7 @@ mod test {
         // a catalog always streams changes, so it always reaches the CDC tier, and it
         // earns the carve exactly when its storage mode produces files.
         let memory = catalog_app(Mode::Memory, &[]);
-        let memory_workload = cayenne_workload(Some(&memory));
+        let memory_workload = cayenne_workload(Some(&memory), &engine_config(&HashMap::new()));
         assert!(memory_workload.is_configured());
         assert!(
             memory_workload.uses_cdc_tier(),
@@ -3103,24 +3400,38 @@ mod test {
             "mode: memory never writes a Vortex file for compaction to consolidate"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(Some(&memory), &HashMap::new(), None) > 0,
+            estimate_cayenne_reservation_bytes(
+                Some(&memory),
+                &engine_config(&HashMap::new()),
+                &CdcConfig::default(),
+                None,
+            ) > 0,
             "a catalog-only pod holds off-pool Cayenne caches, so the query pool must be reduced for them"
         );
 
         let file = catalog_app(Mode::File, &[]);
-        assert!(cayenne_workload(Some(&file)).needs_compaction());
-        assert_eq!(count_compaction_eligible_accelerations(Some(&file)), 1);
+        assert!(cayenne_workload(Some(&file), &engine_config(&HashMap::new())).needs_compaction());
         assert_eq!(
-            plan_cayenne_memory_budgets(Some(&file), &HashMap::new()).compaction_memory_fraction,
+            count_compaction_eligible_accelerations(Some(&file), &engine_config(&HashMap::new())),
+            1
+        );
+        assert_eq!(
+            plan_cayenne_memory_budgets(Some(&file), &engine_config(&HashMap::new()))
+                .compaction_memory_fraction,
             Some(DEFAULT_COMPACTION_MEMORY_FRACTION),
             "a file-mode catalog compacts, so it carves the compaction pool"
         );
 
         // A catalog without an `acceleration` block configures no Cayenne at all.
         let plain = catalog_test_app(test_catalog(None));
-        assert!(!cayenne_workload(Some(&plain)).is_configured());
+        assert!(!cayenne_workload(Some(&plain), &engine_config(&HashMap::new())).is_configured());
         assert_eq!(
-            estimate_cayenne_reservation_bytes(Some(&plain), &HashMap::new(), None),
+            estimate_cayenne_reservation_bytes(
+                Some(&plain),
+                &engine_config(&HashMap::new()),
+                &CdcConfig::default(),
+                None,
+            ),
             0
         );
     }
@@ -3143,7 +3454,10 @@ mod test {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect();
-            plan_cayenne_memory_budgets(Some(&cayenne_budget_app(datasets, views)), &params)
+            plan_cayenne_memory_budgets(
+                Some(&cayenne_budget_app(datasets, views)),
+                &engine_config(&params),
+            )
         };
 
         // Full-refresh Cayenne: configured (it still runs Cayenne queries), but it
@@ -3274,16 +3588,19 @@ mod test {
     async fn memory_mode_cdc_pod_installs_the_mem_tier_budget_without_a_compaction_runtime() {
         use spicepod::acceleration::{Mode, RefreshMode};
 
-        let workload = cayenne_workload(Some(&cayenne_budget_app(
-            vec![(
-                "cayenne",
-                true,
-                Mode::Memory,
-                Some(RefreshMode::Changes),
-                None,
-            )],
-            0,
-        )));
+        let workload = cayenne_workload(
+            Some(&cayenne_budget_app(
+                vec![(
+                    "cayenne",
+                    true,
+                    Mode::Memory,
+                    Some(RefreshMode::Changes),
+                    None,
+                )],
+                0,
+            )),
+            &engine_config(&HashMap::new()),
+        );
         assert!(
             workload.uses_cdc_tier(),
             "a memory-mode CDC table holds its whole dataset in the tier"

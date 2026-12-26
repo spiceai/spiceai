@@ -968,7 +968,10 @@ pub trait DataAccelerator: Send + Sync {
     /// connector, which the caller resolves because only it knows the `from:` value (see
     /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`), and
     /// `connector` is that connector's name (`sink`, `postgres`, …), or `None` for an
-    /// acceleration with no `from:` of its own (a catalog's).
+    /// acceleration with no `from:` of its own (a view's; a catalog passes its own).
+    /// `config` is the runtime configuration the engine is built with, which decides
+    /// where a table is placed (in `runtime.state.location` or not) and so how its
+    /// writes are held.
     ///
     /// Asked of the engine rather than recomputed by the runtime so the budget cannot
     /// disagree with the tables it is budgeting for: the same classification configures
@@ -978,6 +981,7 @@ pub trait DataAccelerator: Send + Sync {
         _acceleration: &spicepod::acceleration::Acceleration,
         _unset_refresh_mode: runtime_acceleration::acceleration::RefreshMode,
         _connector: Option<&str>,
+        _config: &EngineConfig<'_>,
     ) -> Option<SpicepodWriteProfile> {
         None
     }
@@ -1629,6 +1633,34 @@ impl TuningTargets {
     }
 }
 
+/// Whether an acceleration's writes arrive continuously as small batches, which the
+/// table keys against a primary-key keyset and coalesces in memory before writing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SmallWrites {
+    /// Writes arrive in whole refreshes.
+    #[default]
+    None,
+    /// A cache or a frequent append, which writes through the append path.
+    Batches,
+    /// A source's change stream (`refresh_mode: changes`), which the change sink
+    /// buffers per table until each burst is published.
+    ChangeStream,
+}
+
+impl SpicepodWriteProfile {
+    /// Writes arrive continuously as small batches, of either kind.
+    #[must_use]
+    pub fn writes_small_batches(&self) -> bool {
+        self.small_writes != SmallWrites::None
+    }
+
+    /// The small batches are a source's change stream.
+    #[must_use]
+    pub fn streams_changes(&self) -> bool {
+        self.small_writes == SmallWrites::ChangeStream
+    }
+}
+
 /// How an engine's writes accumulate for one acceleration, classified from the Spicepod
 /// *before* initialization.
 ///
@@ -1639,8 +1671,12 @@ impl TuningTargets {
 /// runtime's. This type is the boundary between the two.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpicepodWriteProfile {
-    /// Writes arrive continuously and land in an in-memory tier first, so the table
-    /// demands host memory beyond its files.
+    /// Whether, and how, writes arrive continuously as small batches.
+    pub small_writes: SmallWrites,
+    /// The small batches land in an in-memory tier first, so the table demands host
+    /// memory beyond its files. Only for a table with [`SmallWrites`]; false for one
+    /// that commits each coalesced burst before serving it, whose change stream the
+    /// sink bounds per table instead.
     pub uses_cdc_tier: bool,
     /// Files accumulate across writes, so a background compactor has something to
     /// consolidate. A whole-table replace discards what the previous refresh wrote and

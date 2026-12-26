@@ -24,7 +24,9 @@ use cache::Caching;
 use data_components::cdc::{self, ChangesStream};
 use datafusion::error::{DataFusionError, Result};
 use futures::{FutureExt, Stream, StreamExt};
-use runtime_acceleration::change_sink::batching::{CdcIngress, CoalescingLimits};
+use runtime_acceleration::change_sink::batching::{
+    BufferCharge, CdcIngress, CoalescingLimits, cdc_buffer_budget_bytes,
+};
 use runtime_acceleration::change_sink::{
     ChangeBatch, DurabilityObserver, Recovery, StorageDurability, Submission, WriteOptions,
     WriteReceipt,
@@ -67,7 +69,7 @@ fn cdc_item_budget_bytes(item: &ChangeStreamItem) -> usize {
 
 /// `first` plus whatever else `stream` has ready right now, without waiting,
 /// as one [`cdc::prebuild_offloaded`] group of at most `max_envelopes`
-/// envelopes and [`PREBUILD_GROUP_MAX_BYTES`]; whether the stream ended while
+/// envelopes and `max_bytes` (at most [`PREBUILD_GROUP_MAX_BYTES`]); whether the stream ended while
 /// gathering; and the next source item, which must follow the group in source
 /// order: an envelope that would push the group over the byte budget, or the
 /// panic that ended the source.
@@ -80,6 +82,7 @@ pub(super) fn take_ready_group<S>(
     first: ChangeStreamItem,
     stream: &mut S,
     max_envelopes: usize,
+    max_bytes: usize,
 ) -> (Vec<ChangeStreamItem>, bool, Option<SourceItem>)
 where
     S: Stream<Item = SourceItem> + Unpin,
@@ -92,7 +95,8 @@ where
     if !needs_build {
         return (group, false, None);
     }
-    while group.len() < max_envelopes && bytes < PREBUILD_GROUP_MAX_BYTES {
+    let max_bytes = max_bytes.min(PREBUILD_GROUP_MAX_BYTES);
+    while group.len() < max_envelopes && bytes < max_bytes {
         match stream.next().now_or_never() {
             Some(Some(Ok(item))) => {
                 let item_bytes = cdc_item_budget_bytes(&item);
@@ -100,7 +104,7 @@ where
                 // each under the budget must not form an over-budget group; the
                 // overflowing one starts the next group. An individually
                 // oversized envelope is allowed only when alone.
-                if bytes.saturating_add(item_bytes) > PREBUILD_GROUP_MAX_BYTES {
+                if bytes.saturating_add(item_bytes) > max_bytes {
                     return (group, false, Some(Ok(item)));
                 }
                 bytes = bytes.saturating_add(item_bytes);
@@ -188,15 +192,29 @@ impl RefreshTask {
         self.set_refresh_status(sql.as_deref(), status::ComponentStatus::Refreshing)
             .await;
         let sink = self.change_sink().await;
-        let ingress = Arc::new(CdcIngress::new(
-            &dataset_name,
-            Arc::new(self.cdc_policy()),
-            CoalescingLimits {
-                max_inputs: config.max_coalesced_envelopes,
-                max_bytes: config.max_coalesced_bytes,
-                max_age: Duration::from_millis(config.max_coalesce_age_ms),
-            },
-        ));
+        // A table that commits each burst before serving it (one in the state
+        // location) holds its changes until that commit lands, so the bytes it
+        // buffers are bounded (`cdc_buffer_budget_bytes`, which startup reserves
+        // for each such dataset) and a burst beyond that holds the source back.
+        // The budget belongs to the sink, so a restarted stream shares it with
+        // its predecessor's unpublished bursts. Elsewhere the in-memory CDC tier
+        // bounds what is held.
+        let buffer_budget = sink
+            .capabilities()
+            .coalesces_while_publishing
+            .then(|| sink.buffer_budget(cdc_buffer_budget_bytes(config.max_coalesced_bytes)));
+        let ingress = Arc::new(
+            CdcIngress::new(
+                &dataset_name,
+                Arc::new(self.cdc_policy()),
+                CoalescingLimits {
+                    max_inputs: config.max_coalesced_envelopes,
+                    max_bytes: config.max_coalesced_bytes,
+                    max_age: Duration::from_millis(config.max_coalesce_age_ms),
+                },
+            )
+            .with_buffer_budget(buffer_budget),
+        );
         let observer = sink.capabilities().deferred_durability.then(|| {
             let observer = Arc::new(SourceDurabilityObserver::new(
                 dataset_name.clone(),
@@ -236,6 +254,13 @@ impl RefreshTask {
         let mut held: Option<cdc::ChangeEnvelope> = None;
         let mut built: VecDeque<ChangeStreamItem> = VecDeque::new();
         let mut carried: Option<SourceItem> = None;
+        // The buffer charge taken for the envelopes in `built`: each takes its
+        // share into `held_charge` when it becomes `held`, and keeps it until it
+        // is admitted or consumed some other way. What remains when `built`
+        // empties (the shares of envelopes a snapshot consumed) is released when
+        // the loop next reads past it, or when an envelope cannot draw its share.
+        let mut built_charge = BufferCharge::default();
+        let mut held_charge: Option<BufferCharge> = None;
         let mut source_ended = false;
         // Set once the acceleration declines the snapshot bulk append, so the rest
         // of that snapshot takes the sink without probing storage per envelope.
@@ -339,6 +364,9 @@ impl RefreshTask {
             let mut admission = None;
             // A reload replaces the acceleration, so it waits for every accepted
             // write to publish; changes received meanwhile apply after it.
+            // The share of `built_charge` that an envelope taken from `built`
+            // carries into `held`.
+            let mut built_share: Option<BufferCharge> = None;
             let event = if !reloads.is_empty() && held.is_none() {
                 if pending.is_empty() {
                     let Some(reloaded) = self.reload_served_partitions(&mut context).await else {
@@ -374,6 +402,10 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
+                        // The snapshot consumes `held`. It may also consume the
+                        // front of `built`; the rest keeps its charge, and what the
+                        // consumed envelopes held is released once `built` is empty.
+                        held_charge = None;
                         match self
                             .consume_snapshot(
                                 envelope,
@@ -416,31 +448,60 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
-                        if !self.consume_rebuild(&mut context, envelope, &ingress).await {
+                        if !self
+                            .consume_rebuild(&mut context, envelope, held_charge.take(), &ingress)
+                            .await
+                        {
                             break;
                         }
                         continue;
                     }
                     Event::Published(await_front(&mut pending).await)
                 } else {
-                    // reserve does not own `held`. Losing this select race to a
-                    // completion cannot drop source rows or their committer.
+                    // Neither wait owns `held`. Losing this select race to a
+                    // completion cannot drop source rows or their committer, and
+                    // drops any buffer charge or queue slot taken so far.
+                    // An envelope built ahead already holds its share of its
+                    // group's charge in `held_charge`, which stays there if this
+                    // wait loses the race.
+                    let bytes = envelope.encoded_len();
+                    let prepaid = held_charge.is_some();
+                    let reserve = async {
+                        let charge = if prepaid {
+                            BufferCharge::default()
+                        } else {
+                            ingress.reserve_buffer(bytes).await?
+                        };
+                        let permit = sink.reserve().await?;
+                        Ok::<_, DataFusionError>((charge, permit))
+                    };
                     tokio::select! {
                         biased;
                         result = await_front(&mut pending) => Event::Published(result),
-                        permit = sink.reserve() => {
-                            admission = Some(permit);
+                        reserved = reserve => {
+                            admission = Some(reserved);
                             Event::Admission
                         }
                     }
                 }
             } else if let Some(item) = built.pop_front() {
+                built_share =
+                    built_charge.split(ingress.buffer_charge_bytes(cdc_item_budget_bytes(&item)));
+                // An envelope the pool cannot cover (one a snapshot read into
+                // `built` uncharged) reserves on its own, and the pool is released
+                // so it cannot hold room that envelope waits for.
+                if built_share.is_none() {
+                    built_charge = BufferCharge::default();
+                }
                 Event::Built(item)
             } else if let Some(item) = carried.take() {
+                built_charge = BufferCharge::default();
                 Event::Source(Some(item))
             } else if source_ended || retained >= metadata_limit {
+                built_charge = BufferCharge::default();
                 Event::Published(await_front(&mut pending).await)
             } else {
+                built_charge = BufferCharge::default();
                 let receive_start = Instant::now();
                 tokio::select! {
                     biased;
@@ -458,24 +519,60 @@ impl RefreshTask {
                 // the build overlaps that apply instead of adding to the next one.
                 // An idle or lingering sink builds its burst in one handoff, so
                 // envelopes then go to it unbuilt.
+                //
+                // On a lane with a buffer budget, the group stays within the room
+                // the budget has left, so the rows built ahead are rows the budget
+                // can admit: an envelope that does not fit waits for room unbuilt,
+                // like any other input, instead of being pulled and built past the
+                // bound.
                 Event::Source(Some(Ok(Ok(envelope))))
-                    if ingress.is_applying() && !envelope.is_materialized() =>
+                    if ingress.is_applying()
+                        && !envelope.is_materialized()
+                        && ingress
+                            .buffer_room()
+                            .is_none_or(|room| room >= envelope.encoded_len()) =>
                 {
                     let room = metadata_limit
                         .saturating_sub(retained)
                         .clamp(1, PREBUILD_GROUP_MAX_ENVELOPES);
-                    let (group, ended, next) = take_ready_group(Ok(envelope), &mut source, room);
+                    let max_bytes = ingress
+                        .buffer_room()
+                        .map_or(PREBUILD_GROUP_MAX_BYTES, |bytes| {
+                            bytes.min(PREBUILD_GROUP_MAX_BYTES)
+                        });
+                    let (group, ended, next) =
+                        take_ready_group(Ok(envelope), &mut source, room, max_bytes);
                     source_ended |= ended;
                     carried = next;
-                    built.extend(cdc::prebuild_offloaded(group).await);
+                    // Charge the group before building it, so its rows hold their
+                    // room from the moment they are built.
+                    let group_bytes = group
+                        .iter()
+                        .map(|item| ingress.buffer_charge_bytes(cdc_item_budget_bytes(item)))
+                        .fold(0_usize, usize::saturating_add);
+                    let charge = match ingress.reserve_buffer(group_bytes).await {
+                        Ok(charge) => charge,
+                        Err(error) => {
+                            change_not_stored = true;
+                            self.source_error(&context, &error).await;
+                            break;
+                        }
+                    };
+                    // The build owns the charge while it runs, so a stream stopped
+                    // during the build does not release room its rows still hold.
+                    let (group, charge) = cdc::prebuild_offloaded(group, charge).await;
+                    if let Some(charge) = charge {
+                        built_charge.merge(charge);
+                    }
+                    built.extend(group);
                     continue;
                 }
                 event => event,
             };
             let result: Result<bool> = match event {
                 Event::Admission => {
-                    let permit = match admission {
-                        Some(Ok(permit)) => permit,
+                    let (charge, permit) = match admission {
+                        Some(Ok(reserved)) => reserved,
                         Some(Err(error)) => {
                             change_not_stored = true;
                             self.source_error(&context, &error).await;
@@ -493,6 +590,7 @@ impl RefreshTask {
                     let Some(envelope) = held.take() else {
                         continue;
                     };
+                    let charge = held_charge.take().unwrap_or(charge);
                     let timestamp = (!envelope.is_heartbeat())
                         .then(|| envelope.source_commit_ts_ms())
                         .flatten();
@@ -506,7 +604,7 @@ impl RefreshTask {
                         delete_batch_size: config.delete_subbatch_max.max(1),
                     };
                     match permit.submit_with_position(
-                        ChangeBatch::cdc_rows(rows, Arc::clone(&ingress)),
+                        ChangeBatch::cdc_rows(rows, Arc::clone(&ingress), charge),
                         options,
                         position_write(committer.as_ref()),
                     ) {
@@ -584,6 +682,7 @@ impl RefreshTask {
                             }
                         }
                     } else {
+                        held_charge = built_share.take();
                         held = Some(envelope);
                     }
                     Ok(true)
@@ -795,6 +894,7 @@ impl RefreshTask {
         &self,
         context: &mut ApplyContext<'_>,
         envelope: cdc::ChangeEnvelope,
+        prepaid: Option<BufferCharge>,
         ingress: &Arc<CdcIngress>,
     ) -> bool {
         if !self.prepare_rebuild(context).await {
@@ -847,6 +947,19 @@ impl RefreshTask {
             delete_batch_size: self.cdc_delete_subbatch_max(),
         };
         let sink = self.change_sink().await;
+        let rows = cdc::LazyChangeBatch::ready(batch);
+        // An envelope built ahead brings the charge it was built under.
+        let reserved = match prepaid {
+            Some(charge) => Ok(charge),
+            None => ingress.reserve_buffer(rows.encoded_len()).await,
+        };
+        let charge = match reserved {
+            Ok(charge) => charge,
+            Err(error) => {
+                self.source_error(context, &error).await;
+                return false;
+            }
+        };
         let permit = match sink.reserve().await {
             Ok(permit) => permit,
             Err(error) => {
@@ -855,7 +968,7 @@ impl RefreshTask {
             }
         };
         let submission = match permit.submit_with_position(
-            ChangeBatch::cdc_rows(cdc::LazyChangeBatch::ready(batch), Arc::clone(ingress)),
+            ChangeBatch::cdc_rows(rows, Arc::clone(ingress), charge),
             options,
             position_write(committer.as_ref()),
         ) {

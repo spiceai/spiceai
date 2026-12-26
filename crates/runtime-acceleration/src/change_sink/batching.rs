@@ -310,6 +310,118 @@ impl CoalescingBurst for AppendBurst {
     }
 }
 
+/// The most bytes of CDC input a lane with a buffer budget holds before its
+/// write: the burst being written plus what is queued and coalescing behind it.
+///
+/// Twice the burst limit, so one full burst can coalesce while the previous one
+/// is written. The runtime reserves this much memory for each such lane, so
+/// the bound and the reservation come from this one function.
+#[must_use]
+pub const fn cdc_buffer_budget_bytes(max_coalesced_bytes: usize) -> usize {
+    let burst = if max_coalesced_bytes == 0 {
+        1
+    } else {
+        max_coalesced_bytes
+    };
+    burst.saturating_mul(2)
+}
+
+/// Bytes of one CDC input charged against its lane's buffer budget, released
+/// when dropped. The owner holds the charges of a burst until the burst is
+/// published, so queued, coalescing, applying and committing input all count.
+///
+/// A lane without a budget, and an input of no bytes, get an empty charge.
+#[derive(Debug, Default)]
+pub struct BufferCharge {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl BufferCharge {
+    /// The bytes this charge holds against its lane's budget.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.permit
+            .as_ref()
+            .map_or(0, tokio::sync::OwnedSemaphorePermit::num_permits)
+    }
+
+    /// Whether this charge holds nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.permit.is_none()
+    }
+
+    /// Moves `bytes` of this charge into a charge of their own, or returns
+    /// `None`, leaving this charge as it was, when it holds fewer.
+    pub fn split(&mut self, bytes: usize) -> Option<Self> {
+        if bytes == 0 {
+            return Some(Self::default());
+        }
+        let permit = self.permit.as_mut()?.split(bytes)?;
+        if self
+            .permit
+            .as_ref()
+            .is_some_and(|rest| rest.num_permits() == 0)
+        {
+            self.permit = None;
+        }
+        Some(Self {
+            permit: Some(permit),
+        })
+    }
+
+    /// Adds `other`, a charge against the same budget, to this one.
+    pub fn merge(&mut self, other: Self) {
+        match (&mut self.permit, other.permit) {
+            (Some(permit), Some(other)) => permit.merge(other),
+            (permit @ None, other) => *permit = other,
+            (Some(_), None) => {}
+        }
+    }
+}
+
+/// The bytes of CDC input a table may hold until it is published.
+///
+/// One table's change sink hands every lane it feeds the same budget
+/// (`ChangeSink::buffer_budget`), so a changes stream that restarts while the
+/// previous stream's bursts are still publishing waits for their room instead
+/// of taking a second budget. Clones share one budget.
+///
+/// The bound counts input at its source's size estimate, the scale the burst
+/// limit uses, not the decoded Arrow arrays or the write's working memory. A
+/// budget is clamped to `u32::MAX` bytes, the most one semaphore acquisition
+/// can take; the configurable burst limit stays far below it.
+#[derive(Debug, Clone)]
+pub struct CdcBufferBudget {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    bytes: usize,
+}
+
+impl CdcBufferBudget {
+    /// A budget of `bytes` ([`cdc_buffer_budget_bytes`]), at least one byte.
+    #[must_use]
+    pub fn new(bytes: usize) -> Self {
+        let bytes = bytes.clamp(1, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(bytes)),
+            bytes,
+        }
+    }
+
+    /// The bytes the budget can charge right now without waiting. Only charges
+    /// taken since can make the answer smaller.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// The budget's size in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// One source lane's policy, limits, and owner-maintained queue accounting.
 /// Identity is a coalescing boundary; independent sources need distinct handles.
 ///
@@ -324,6 +436,9 @@ pub struct CdcIngress {
     labels: [KeyValue; 1],
     queued: parking_lot::Mutex<(usize, usize)>,
     applying: AtomicBool,
+    /// Bytes of input this lane may hold until it is published, when bounded
+    /// ([`Self::with_buffer_budget`]).
+    buffer: Option<CdcBufferBudget>,
 }
 
 impl std::fmt::Debug for CdcIngress {
@@ -347,7 +462,67 @@ impl CdcIngress {
             labels: [KeyValue::new("dataset", dataset.to_string())],
             queued: parking_lot::Mutex::new((0, 0)),
             applying: AtomicBool::new(false),
+            buffer: None,
         }
+    }
+
+    /// Bound the bytes of input this lane holds until it is published by
+    /// `budget`: [`Self::reserve_buffer`] then waits for room, which
+    /// back-pressures the source. `None` leaves the lane unbounded by bytes.
+    #[must_use]
+    pub fn with_buffer_budget(mut self, budget: Option<CdcBufferBudget>) -> Self {
+        self.buffer = budget;
+        self
+    }
+
+    /// The lane's buffer budget in bytes, if it has one.
+    #[must_use]
+    pub fn buffer_budget(&self) -> Option<usize> {
+        self.buffer.as_ref().map(CdcBufferBudget::bytes)
+    }
+
+    /// The bytes [`Self::reserve_buffer`] charges for an input of `bytes`: all
+    /// of them, at most the whole budget, and none on a lane without a budget.
+    #[must_use]
+    pub fn buffer_charge_bytes(&self, bytes: usize) -> usize {
+        self.buffer
+            .as_ref()
+            .map_or(0, |budget| bytes.min(budget.bytes))
+    }
+
+    /// The bytes the lane's buffer budget can charge right now without waiting,
+    /// if it has a budget. Only charges taken since can make the answer smaller.
+    #[must_use]
+    pub fn buffer_room(&self) -> Option<usize> {
+        self.buffer.as_ref().map(CdcBufferBudget::room)
+    }
+
+    /// Wait until the lane's buffer budget has room for `bytes` of input, and
+    /// charge them. An input larger than the whole budget is charged the whole
+    /// budget, so it waits for every earlier input to be published and is then
+    /// admitted alone. A lane without a budget returns an empty charge at once.
+    ///
+    /// Cancelling the wait charges nothing.
+    ///
+    /// # Errors
+    /// Returns an error if the budget's semaphore is closed, which this lane
+    /// never does.
+    pub async fn reserve_buffer(&self, bytes: usize) -> Result<BufferCharge> {
+        let Some(budget) = &self.buffer else {
+            return Ok(BufferCharge::default());
+        };
+        if bytes == 0 {
+            return Ok(BufferCharge::default());
+        }
+        // `CdcBufferBudget::new` keeps the budget within `u32`.
+        let charge = u32::try_from(bytes.min(budget.bytes)).unwrap_or(u32::MAX);
+        let permit = Arc::clone(&budget.semaphore)
+            .acquire_many_owned(charge)
+            .await
+            .map_err(|_| DataFusionError::Internal("The CDC buffer budget was closed".into()))?;
+        Ok(BufferCharge {
+            permit: Some(permit),
+        })
     }
 
     /// Whether the owner is applying a burst from this lane. The producer
@@ -572,6 +747,16 @@ impl CdcBurst {
         }
         self.inputs.push(rows);
         ControlFlow::Continue(())
+    }
+
+    /// The buffer charges of every input in the burst, which the owner holds
+    /// until the burst is published, so the lane's budget counts the burst
+    /// while it is prepared, written and committed.
+    pub fn take_buffer_charges(&mut self) -> Vec<BufferCharge> {
+        self.inputs
+            .iter_mut()
+            .map(CdcRows::take_buffer_charge)
+            .collect()
     }
 
     /// Decode every input before classification or mutation. Deferred sources

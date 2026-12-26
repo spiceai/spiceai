@@ -5583,6 +5583,7 @@ impl DataAccelerator for CayenneAccelerator {
         acceleration: &spicepod::acceleration::Acceleration,
         unset_refresh_mode: runtime_acceleration::acceleration::RefreshMode,
         connector: Option<&str>,
+        config: &data_accelerator_api::EngineConfig<'_>,
     ) -> Option<data_accelerator_api::SpicepodWriteProfile> {
         // The contract is `None` unless the acceleration uses this engine. The runtime
         // enumerates Cayenne accelerations before asking, so this is the implementation
@@ -5595,8 +5596,26 @@ impl DataAccelerator for CayenneAccelerator {
         let profile =
             RefreshWriteProfile::from_spicepod(acceleration, unset_refresh_mode, connector);
         let (_, inline_max_bytes, inline_max_buffer_bytes) = profile.inline_admission_caps();
+        // In the state location every apply commits before its rows are served, so the
+        // in-memory tier never holds rows there (see `DataPlacement::StateLocation`).
+        let in_state_location = spicepod_places_in_state_location(acceleration, config);
+        let refresh_mode = acceleration
+            .refresh_mode
+            .as_ref()
+            .map_or(unset_refresh_mode, |mode| {
+                runtime_acceleration::acceleration::RefreshMode::from(mode.clone())
+            });
         Some(data_accelerator_api::SpicepodWriteProfile {
-            uses_cdc_tier: profile.uses_cdc_tier(),
+            // Only a `changes` stream feeds the change sink's CDC lane; a cache or a
+            // frequent append writes through the append path.
+            small_writes: match (profile.uses_cdc_tier(), refresh_mode) {
+                (false, _) => data_accelerator_api::SmallWrites::None,
+                (true, runtime_acceleration::acceleration::RefreshMode::Changes) => {
+                    data_accelerator_api::SmallWrites::ChangeStream
+                }
+                (true, _) => data_accelerator_api::SmallWrites::Batches,
+            },
+            uses_cdc_tier: profile.uses_cdc_tier() && !in_state_location,
             needs_compaction: profile.needs_compaction(),
             inlines_small_writes: profile.inlines_small_writes(),
             inline_max_bytes,
@@ -7376,6 +7395,29 @@ fn data_in_state_location(catalog: &dyn cayenne::MetadataCatalog, stored_path: &
         .is_some_and(|native| native.holds_data_at(stored_path))
 }
 
+/// Whether a Spicepod acceleration opens in `runtime.state.location`, with the
+/// object-native metastore, predicted before any component exists.
+///
+/// It does when it is a file acceleration and `runtime.params.cayenne_vnext` is
+/// enabled outside a cluster, the rule [`CayenneAccelerator::metastore_type_for`]
+/// applies when the dataset opens. The one exception there, a `refresh_mode:
+/// disabled` dataset an earlier release kept on SQLite, writes no change stream,
+/// so it never asks this question. An invalid `cayenne_vnext` value refuses the
+/// dataset when it opens; until then it is read as disabled, which keeps the
+/// larger in-memory tier reservation.
+fn spicepod_places_in_state_location(
+    acceleration: &spicepod::acceleration::Acceleration,
+    config: &data_accelerator_api::EngineConfig<'_>,
+) -> bool {
+    use spicepod::acceleration::Mode;
+
+    matches!(
+        acceleration.mode(),
+        Mode::File | Mode::FileCreate | Mode::FileUpdate
+    ) && config.cluster_role.is_none()
+        && cayenne::vnext_enabled(config.runtime_params).unwrap_or(false)
+}
+
 /// Whether a dataset's data files are in the state location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocationPlacement {
@@ -8687,6 +8729,13 @@ mod tests {
     #[test]
     fn the_write_profile_is_answered_only_for_a_cayenne_acceleration() {
         let accelerator = CayenneAccelerator::new();
+        let params = HashMap::new();
+        let config = data_accelerator_api::EngineConfig {
+            runtime_params: &params,
+            state: None,
+            cluster_role: None,
+            scan_cache_budget_bytes: 0,
+        };
         let named = |engine: Option<&str>| spicepod::acceleration::Acceleration {
             engine: engine.map(ToString::to_string),
             mode: Some(spicepod::acceleration::Mode::File),
@@ -8695,19 +8744,19 @@ mod tests {
 
         assert!(
             accelerator
-                .spicepod_write_profile(&named(Some("cayenne")), RefreshMode::Full, None)
+                .spicepod_write_profile(&named(Some("cayenne")), RefreshMode::Full, None, &config)
                 .is_some(),
             "the engine must classify its own acceleration"
         );
         assert!(
             accelerator
-                .spicepod_write_profile(&named(Some("CAYENNE")), RefreshMode::Full, None)
+                .spicepod_write_profile(&named(Some("CAYENNE")), RefreshMode::Full, None, &config)
                 .is_some(),
             "the engine name is matched the way the runtime matches it: case-insensitively"
         );
         assert!(
             accelerator
-                .spicepod_write_profile(&named(None), RefreshMode::Full, None)
+                .spicepod_write_profile(&named(None), RefreshMode::Full, None, &config)
                 .is_some(),
             "an acceleration that names no engine uses Cayenne, the default engine"
         );
@@ -8715,11 +8764,143 @@ mod tests {
         for other in [Some("duckdb"), Some("arrow"), Some("sqlite")] {
             assert!(
                 accelerator
-                    .spicepod_write_profile(&named(other), RefreshMode::Full, None)
+                    .spicepod_write_profile(&named(other), RefreshMode::Full, None, &config)
                     .is_none(),
                 "engine {other:?} is not Cayenne, so this engine must not classify it"
             );
         }
+    }
+
+    /// A change stream reaches the in-memory CDC tier only where the dataset is not
+    /// placed in the state location: there each burst commits before it is served, so
+    /// the startup budget must not reserve the tier for it. Every other way the dataset
+    /// avoids the location keeps the tier.
+    #[test]
+    fn a_change_stream_in_the_state_location_does_not_use_the_cdc_tier() {
+        use runtime_component::ClusterRole;
+        use spicepod::acceleration::Mode;
+
+        let accelerator = CayenneAccelerator::new();
+        let profile = |mode: Mode, vnext: Option<&str>, cluster_role: Option<&ClusterRole>| {
+            let params: HashMap<String, String> = vnext.map_or_default(|value| {
+                HashMap::from([("cayenne_vnext".to_string(), value.to_string())])
+            });
+            let config = data_accelerator_api::EngineConfig {
+                runtime_params: &params,
+                state: None,
+                cluster_role,
+                scan_cache_budget_bytes: 0,
+            };
+            let acceleration = spicepod::acceleration::Acceleration {
+                engine: Some("cayenne".to_string()),
+                mode: Some(mode),
+                refresh_mode: Some(spicepod::acceleration::RefreshMode::Changes),
+                ..Default::default()
+            };
+            accelerator
+                .spicepod_write_profile(
+                    &acceleration,
+                    RefreshMode::Changes,
+                    Some("postgres"),
+                    &config,
+                )
+                .expect("the engine classifies its own acceleration")
+        };
+
+        for mode in [Mode::File, Mode::FileCreate, Mode::FileUpdate] {
+            let located = profile(mode.clone(), Some("enabled"), None);
+            assert!(located.streams_changes(), "{mode:?}: still a change stream");
+            assert!(
+                !located.uses_cdc_tier,
+                "{mode:?} in the state location commits each burst, so it has no tier"
+            );
+        }
+
+        // Not in the state location: the tier stays.
+        let kept = [
+            ("memory mode", profile(Mode::Memory, Some("enabled"), None)),
+            ("vnext unset", profile(Mode::File, None, None)),
+            (
+                "vnext disabled",
+                profile(Mode::File, Some("disabled"), None),
+            ),
+            ("invalid vnext", profile(Mode::File, Some("yes"), None)),
+            (
+                "cluster executor",
+                profile(Mode::File, Some("enabled"), Some(&ClusterRole::Executor)),
+            ),
+            (
+                "cluster scheduler",
+                profile(Mode::File, Some("enabled"), Some(&ClusterRole::Scheduler)),
+            ),
+        ];
+        for (case, kept) in kept {
+            assert!(kept.streams_changes(), "{case}: still a change stream");
+            assert!(
+                kept.uses_cdc_tier,
+                "{case}: not in the state location, so it keeps the tier"
+            );
+        }
+
+        // A cache and a frequent append write small batches, but through paths other
+        // than the change sink's CDC lane, so they stream no changes.
+        let params = HashMap::from([("cayenne_vnext".to_string(), "enabled".to_string())]);
+        let config = data_accelerator_api::EngineConfig {
+            runtime_params: &params,
+            state: None,
+            cluster_role: None,
+            scan_cache_budget_bytes: 0,
+        };
+        for (case, refresh_mode, interval) in [
+            (
+                "caching",
+                spicepod::acceleration::RefreshMode::Caching,
+                None,
+            ),
+            (
+                "frequent append",
+                spicepod::acceleration::RefreshMode::Append,
+                Some("1s".to_string()),
+            ),
+        ] {
+            let small = accelerator
+                .spicepod_write_profile(
+                    &spicepod::acceleration::Acceleration {
+                        engine: Some("cayenne".to_string()),
+                        mode: Some(Mode::File),
+                        refresh_mode: Some(refresh_mode),
+                        refresh_check_interval: interval,
+                        ..Default::default()
+                    },
+                    RefreshMode::Full,
+                    Some("postgres"),
+                    &config,
+                )
+                .expect("the engine classifies its own acceleration");
+            assert!(small.writes_small_batches(), "{case}: small batches");
+            assert!(!small.streams_changes(), "{case}: no change stream");
+            assert!(!small.uses_cdc_tier, "{case}: in the state location");
+        }
+
+        // A full refresh streams nothing, wherever it is placed.
+        let full = accelerator
+            .spicepod_write_profile(
+                &spicepod::acceleration::Acceleration {
+                    engine: Some("cayenne".to_string()),
+                    mode: Some(Mode::File),
+                    ..Default::default()
+                },
+                RefreshMode::Full,
+                None,
+                &data_accelerator_api::EngineConfig {
+                    runtime_params: &params,
+                    state: None,
+                    cluster_role: None,
+                    scan_cache_budget_bytes: 0,
+                },
+            )
+            .expect("the engine classifies its own acceleration");
+        assert!(!full.streams_changes() && !full.uses_cdc_tier);
     }
 
     #[tokio::test]
