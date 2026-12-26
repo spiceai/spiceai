@@ -546,6 +546,9 @@
           "404": {
             "description": "Dataset not registered for CDC ingest"
           },
+          "409": {
+            "description": "Another instance writes the dataset; send the push to it"
+          },
           "501": {
             "description": "CDC ingest requires the debezium feature in this build"
           },
@@ -665,6 +668,17 @@
               }
             }
           },
+          "400": {
+            "description": "The request has more than 2048 inputs, or input that the model, or every target of a route, cannot take",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "`input` has 2049 items, and a request may embed at most 2048. Split the input across requests."
+              }
+            }
+          },
           "404": {
             "description": "Model not found",
             "content": {
@@ -675,6 +689,17 @@
                 "example": {
                   "error": "model not found"
                 }
+              }
+            }
+          },
+          "429": {
+            "description": "The model's provider, or every target of a route, refused the request with a rate limit",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Embedding rate limit exceeded. All models in model router 'embed' failed: 'local' Embedding rate limit exceeded. Rate limit reached."
               }
             }
           },
@@ -700,7 +725,7 @@
           "Datasets"
         ],
         "summary": "Ingest OTLP logs over HTTP",
-        "description": "OpenTelemetry Protocol (OTLP/HTTP) logs receiver. Accepts protobuf or JSON\n`ExportLogsServiceRequest` bodies, optionally gzip-compressed, and stores every log record\nin the datasets with `otlp_logs: all`, like the gRPC receiver on the Flight port.",
+        "description": "OpenTelemetry Protocol (OTLP/HTTP) logs receiver. Accepts protobuf or JSON\n`ExportLogsServiceRequest` bodies, optionally gzip-compressed, and stores every log record\nin the `from: otlp:logs` datasets, like the gRPC receiver on the Flight port.",
         "operationId": "post_otlp_logs",
         "requestBody": {
           "description": "OTLP ExportLogsServiceRequest",
@@ -741,7 +766,7 @@
             "description": "Unsupported Content-Type or Content-Encoding"
           },
           "501": {
-            "description": "No dataset stores OpenTelemetry logs (`otlp_logs: all`)"
+            "description": "No dataset stores OpenTelemetry logs (`from: otlp:logs`)"
           },
           "503": {
             "description": "Failed to write to a logs dataset; retry the export"
@@ -755,13 +780,13 @@
           "mcp"
         ],
         "summary": "Open an MCP server-to-client SSE stream",
-        "description": "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. The `Mcp-Session-Id` header must identify an existing legacy session.",
+        "description": "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. The `Mcp-Session-Id` header must identify an existing legacy session that the caller's principal created.",
         "operationId": "mcp_stream",
         "parameters": [
           {
             "name": "Mcp-Session-Id",
             "in": "header",
-            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             "required": false
           }
         ],
@@ -776,7 +801,7 @@
             "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
           },
           "404": {
-            "description": "Unknown or expired `Mcp-Session-Id`."
+            "description": "Unknown or expired `Mcp-Session-Id`, or a session that another principal created."
           }
         }
       },
@@ -815,7 +840,7 @@
           {
             "name": "Mcp-Session-Id",
             "in": "header",
-            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             "required": false
           }
         ],
@@ -836,7 +861,7 @@
             "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Configure `runtime.allowed_hosts` or `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin. A concrete Origin list 403s a mismatched `Origin`."
           },
           "404": {
-            "description": "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request."
+            "description": "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request. A session that another principal created is unknown to the caller."
           },
           "413": {
             "description": "Payload too large. Maximum allowed size is 32 MiB."
@@ -854,7 +879,7 @@
           {
             "name": "Mcp-Session-Id",
             "in": "header",
-            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+            "description": "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             "required": false
           }
         ],
@@ -869,7 +894,7 @@
             "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
           },
           "404": {
-            "description": "Unknown or already-terminated `Mcp-Session-Id`."
+            "description": "Unknown or already-terminated `Mcp-Session-Id`, or a session that another principal created."
           }
         }
       }
@@ -2930,6 +2955,61 @@
         }
       }
     },
+    "/v1/traces": {
+      "post": {
+        "tags": [
+          "Datasets"
+        ],
+        "summary": "Ingest OTLP traces over HTTP",
+        "description": "OpenTelemetry Protocol (OTLP/HTTP) traces receiver. Accepts protobuf or JSON\n`ExportTraceServiceRequest` bodies, optionally gzip-compressed, and stores every span in the\n`from: otlp:traces` datasets, like the gRPC receiver on the Flight port.",
+        "operationId": "post_otlp_traces",
+        "requestBody": {
+          "description": "OTLP ExportTraceServiceRequest",
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "application/x-protobuf": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Every span was stored, or the export was a partial success"
+          },
+          "400": {
+            "description": "Invalid body, or every span was rejected"
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "Write access required"
+          },
+          "413": {
+            "description": "Body too large"
+          },
+          "415": {
+            "description": "Unsupported Content-Type or Content-Encoding"
+          },
+          "501": {
+            "description": "No dataset stores OpenTelemetry traces (`from: otlp:traces`)"
+          },
+          "503": {
+            "description": "Failed to write to a traces dataset; retry the export"
+          }
+        }
+      }
+    },
     "/v1/workers": {
       "get": {
         "tags": [
@@ -3167,6 +3247,75 @@
           },
           "503": {
             "description": "The model failed to load"
+          }
+        }
+      }
+    },
+    "/v1development/profiles": {
+      "post": {
+        "tags": [
+          "Datasets"
+        ],
+        "summary": "Ingest OTLP profiles over HTTP",
+        "description": "OpenTelemetry Protocol (OTLP/HTTP) profiles receiver, for OTLP Profiles development\nversion 1. Accepts protobuf or JSON `ExportProfilesServiceRequest` bodies, optionally\ngzip-compressed, and stores every sample observation in the `from: otlp:profiles`\ndatasets, like the gRPC receiver on the Flight port. An export declares its development\nversion in the `OTLP-Profiles-Development-Version` header; one without the header is\nversion 1.",
+        "operationId": "post_otlp_profiles",
+        "parameters": [
+          {
+            "name": "OTLP-Profiles-Development-Version",
+            "in": "header",
+            "description": "The OTLP Profiles development version of the export. Only `1` is read; an export without the header is version 1.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "OTLP ExportProfilesServiceRequest",
+          "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "application/x-protobuf": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Every profile was stored, or the export was a partial success"
+          },
+          "400": {
+            "description": "Invalid body, an unsupported development version, or every profile was rejected"
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "403": {
+            "description": "Write access required"
+          },
+          "413": {
+            "description": "Body too large"
+          },
+          "415": {
+            "description": "Unsupported Content-Type or Content-Encoding"
+          },
+          "501": {
+            "description": "No dataset stores OpenTelemetry profiles (`from: otlp:profiles`)"
+          },
+          "503": {
+            "description": "Failed to write to a profiles dataset; retry the export"
           }
         }
       }
@@ -4141,6 +4290,13 @@
               "null"
             ],
             "description": "An optional name for the participant. Provides the model information to differentiate between participants of the same role."
+          },
+          "reasoning_content": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reasoning the model produced for this message, as an earlier response gave it in\n[`ChatCompletionResponseMessage::reasoning_content`]. Not part of the `OpenAI` API: a\nclient of a reasoning model sends it back so that the model's chat template can render it.\nAbsent when `None`, so it is never `null` on the wire."
           },
           "refusal": {
             "type": [
@@ -7370,7 +7526,7 @@
               "string",
               "null"
             ],
-            "description": "An optional error message describing why the dataset entered an error state.\nOnly populated when `status=true`, the dataset status is `Error`, and an error message was recorded.\nThis value is intended for user-visible display."
+            "description": "An optional message explaining a dataset error or why a replicated dataset is still loading.\nOnly populated when `status=true` and a message was recorded.\nThis value is intended for user-visible display."
           },
           "from": {
             "type": "string",
@@ -7416,6 +7572,13 @@
                 "type": "null"
               }
             ]
+          },
+          "writer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instance that writes the dataset's acceleration, by its instance ID\n(`SPICE_INSTANCE_ID`, which defaults to the host name). With several\ninstances on one state location this is the one instance writing the\ndataset; otherwise it is this instance. Only included when\n`status=true`, for an accelerated dataset whose writer is known.\nOmitted on a read replica."
           }
         }
       },
@@ -11426,6 +11589,28 @@
             "type": "string",
             "description": "The source from which the model was loaded (e.g., `openai`, `spiceai`)"
           },
+          "placement": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelPlacement",
+                "description": "On a cluster scheduler, with `status=true`: each rank of the placement of a model the\nexecutors run, with the executor that holds it and its state. Absent for a model this\nnode runs itself."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "route": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelRouteInfo",
+                "description": "For a model that routes each request to one of its targets: how it picks a target, and\nits targets. Absent for a model that is not a route."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "status": {
             "oneOf": [
               {
@@ -11470,6 +11655,101 @@
           "supports_responses_api": {
             "type": "boolean",
             "description": "Whether this model supports the Responses API"
+          }
+        }
+      },
+      "ModelPlacement": {
+        "type": "object",
+        "description": "Where a cluster's executors run a model, rank by rank. Rank 0 serves the model's requests.",
+        "required": [
+          "ranks"
+        ],
+        "properties": {
+          "ranks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelRank"
+            }
+          }
+        }
+      },
+      "ModelRank": {
+        "type": "object",
+        "description": "One rank of a model's placement.",
+        "required": [
+          "rank",
+          "status"
+        ],
+        "properties": {
+          "executor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The executor that holds the rank. Absent when no executor reports holding it."
+          },
+          "rank": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "description": "`ready`, `initializing`, `error`, or `missing` when no executor reports holding the rank."
+          }
+        }
+      },
+      "ModelRouteInfo": {
+        "type": "object",
+        "description": "How a route picks a target, and its targets.",
+        "required": [
+          "strategy",
+          "targets"
+        ],
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "description": "The selection strategy is `fallback`, `weighted`, `round_robin` or `lowest_latency`."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelRouteTarget"
+            },
+            "description": "The route's targets, in the order the Spicepod lists them."
+          }
+        }
+      },
+      "ModelRouteTarget": {
+        "type": "object",
+        "description": "One model a route sends requests to.",
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The name of the target model."
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/String",
+                "description": "The status of the target model. Present only when `status=true`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "weight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The target's weight. Present for the `weighted` strategy only.",
+            "minimum": 0
           }
         }
       },
