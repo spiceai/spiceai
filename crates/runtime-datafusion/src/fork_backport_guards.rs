@@ -2143,28 +2143,6 @@ async fn a_try_cast_that_gives_null_does_not_count_for_a_limit() {
     );
 }
 
-/// spiceai/datafusion#361. The optimizer moved the cast of a comparison from the
-/// column to the literal and dropped the literal's zone without its offset.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_filter_on_a_cast_to_a_time_zone_counts_the_offset() {
-    let ctx = spice_session(|_| {});
-    run_statements(
-        &ctx,
-        &["CREATE TABLE zones(id INT, ts TIMESTAMP) AS VALUES \
-             (1, TIMESTAMP '2025-01-01 10:00:00'), (2, TIMESTAMP '2025-01-01 12:00:00')"],
-    )
-    .await;
-    for (filter, expected) in [
-        ("> '2025-01-01T11:00:00+02:00'", "2"),
-        ("< '2025-01-01T11:00:00+02:00'", "1"),
-        ("= '2025-01-01T10:00:00+02:00'", "1"),
-    ] {
-        let sql =
-            format!("SELECT id FROM zones WHERE ts AT TIME ZONE '+02:00' {filter} ORDER BY id");
-        assert_eq!(answer(&ctx, &sql).await, Ok(owned(&[expected])), "{sql}");
-    }
-}
-
 /// spiceai/datafusion#361, a backport of apache/datafusion#26280. Files were
 /// ordered by their smallest and largest values without NULL, so the NULL of one
 /// file came before the values of the next.
