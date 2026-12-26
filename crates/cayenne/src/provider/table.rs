@@ -107763,7 +107763,8 @@ mod tests {
     /// the cutoff, as the wide type. A scan reads the rows of both types and
     /// shows ids 2, 3, 5, 6 and 7: the filter of the wide type keeps the rows of
     /// the file that stores the narrow one, and id 7, a `Date64` of the cutoff's
-    /// day, is one no bound in whole days keeps.
+    /// day, is one no bound in whole days keeps. A scan that projects answers
+    /// as the scan of every column does ([`projecting_scans_that_differ`]).
     ///
     /// An epoch column counts in a unit its narrow type holds the year 2020
     /// in ([`epoch_unit_seconds`]): its rows are thirty units before and
@@ -107783,24 +107784,6 @@ mod tests {
 
         const CUTOFF_SECONDS: i64 = 1_577_871_000;
         const THIRTY_DAYS: i64 = 30 * 86_400;
-
-        /// Writes `batch` to a table that keeps its rows in `kept_in`.
-        async fn write(provider: &CayenneTableProvider, kept_in: RowsKeptIn, batch: RecordBatch) {
-            if kept_in == RowsKeptIn::Memory {
-                let bytes = batch.get_array_memory_size() as u64;
-                provider
-                    .write_batches_memory_mode(
-                        vec![batch],
-                        bytes,
-                        false,
-                        &crate::provider::on_conflict::OnConflictDeletions::default(),
-                    )
-                    .await
-                    .expect("rows written to memory");
-            } else {
-                insert_batch(provider, batch).await;
-            }
-        }
 
         /// `seconds` of the unix epoch as a column of `time`, an epoch column
         /// in units of `unit` seconds.
@@ -107986,7 +107969,7 @@ mod tests {
                         .await;
                         let narrow_schema = Arc::clone(&provider.table_metadata.schema);
                         let wide_schema = schema_with_time_column(wide);
-                        write(
+                        write_batch_kept_in(
                             &provider,
                             kept_in,
                             RecordBatch::try_new(
@@ -108012,7 +107995,7 @@ mod tests {
                             .evolve_schema_live(&plan)
                             .await
                             .expect("time column widened");
-                        write(
+                        write_batch_kept_in(
                             &provider,
                             kept_in,
                             RecordBatch::try_new(
@@ -108067,6 +108050,12 @@ mod tests {
                                 "{name}: a scan reads and shows {scan:?}, not {files} files and [2, 3, 5, 6, 7]"
                             ));
                         }
+                        wrong.extend(
+                            projecting_scans_that_differ(&provider)
+                                .await
+                                .into_iter()
+                                .map(|differs| format!("{name}: {differs}")),
+                        );
                         let count = counted(&provider).await;
                         if count != Ok(5) {
                             wrong.push(format!("{name}: a DELETE of every row counts {count:?}"));
@@ -108102,6 +108091,322 @@ mod tests {
             "{} failures of {} tables: {wrong:#?}",
             wrong.len(),
             allowed.len() * 10
+        );
+    }
+
+    /// A column is added while a table with a retention period is open. From
+    /// the first statement after it, a query that names the new column, alone
+    /// or with others, in a filter or in none, a count of the rows and a
+    /// `DELETE` statement by the new column answer as they do once the table
+    /// is opened again, and a scan that projects answers as a scan of every
+    /// column does, wherever the table keeps its rows.
+    ///
+    /// Wherever the incoming schema has the new column the table appends it,
+    /// and no column is dropped while a table is open, so one added column is
+    /// every case `classify` allows.
+    ///
+    /// The cutoff is 2020-01-01T09:30:00Z. Before the column `w` is added the
+    /// table takes id 1 (thirty days before the cutoff), id 2 (thirty days
+    /// after it) and id 3 (no time). After it the table takes ids 4, 5 and 6
+    /// the same way, with `w` 40, 50 and none, and id 7, two hours after the
+    /// cutoff, with `w` 70. A scan shows ids 2, 3, 5, 6 and 7.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queries_and_a_delete_statement_agree_after_a_column_is_added() {
+        use arrow::array::{Int64Array, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_expr::{col, lit};
+        use util::session_state::with_statement_delete;
+
+        const CUTOFF_SECONDS: i64 = 1_577_871_000;
+        const THIRTY_DAYS: i64 = 30 * 86_400;
+
+        type Rows = Vec<Vec<Option<String>>>;
+
+        /// The rows `query` answers with, each value as text, in order.
+        async fn answered(
+            query: datafusion_common::Result<datafusion::dataframe::DataFrame>,
+        ) -> std::result::Result<Rows, String> {
+            match query {
+                Ok(query) => query
+                    .collect()
+                    .await
+                    .map(|batches| rows_as_text(&batches))
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        fn row(values: &[Option<i64>]) -> Vec<Option<String>> {
+            values
+                .iter()
+                .map(|value| value.map(|value| value.to_string()))
+                .collect()
+        }
+
+        let time = DataType::Timestamp(TimeUnit::Second, None);
+        let narrow_schema = schema_with_time_column(&time);
+        let added = Arc::new(Field::new("w", DataType::Int64, true));
+        let mut wide_fields = narrow_schema.fields().to_vec();
+        wide_fields.push(Arc::clone(&added));
+        let wide_schema: SchemaRef = Arc::new(Schema::new(wide_fields));
+        let no_constraint = EvolutionContext {
+            constraint_columns: &[],
+        };
+        for at in 0..=narrow_schema.fields().len() {
+            let mut fields = narrow_schema.fields().to_vec();
+            fields.insert(at, Arc::clone(&added));
+            let SchemaEvolution::Widening(plan) =
+                classify(&narrow_schema, &Schema::new(fields), &no_constraint)
+            else {
+                panic!("a nullable column added at place {at} must be a widening");
+            };
+            assert_eq!(
+                plan.evolved_schema, wide_schema,
+                "a column added at place {at} is appended"
+            );
+        }
+        assert!(
+            matches!(
+                classify(&wide_schema, &narrow_schema, &no_constraint),
+                SchemaEvolution::Incompatible { .. }
+            ),
+            "no column is dropped while a table is open"
+        );
+
+        let now_nanos = (CUTOFF_SECONDS + 3600) * 1_000_000_000;
+        let (before, after, later) = (
+            CUTOFF_SECONDS - THIRTY_DAYS,
+            CUTOFF_SECONDS + THIRTY_DAYS,
+            CUTOFF_SECONDS + 7200,
+        );
+        // The rows a scan shows: the id and the new column.
+        let shown = [
+            (2, None),
+            (3, None),
+            (5, Some(50)),
+            (6, None),
+            (7, Some(70)),
+        ];
+        let mut wrong = Vec::new();
+        for key in [FixedCutoffKey::None, FixedCutoffKey::Upsert] {
+            for kept_in in [RowsKeptIn::Files, RowsKeptIn::Inline, RowsKeptIn::Memory] {
+                for reopened in [false, true] {
+                    if kept_in == RowsKeptIn::Memory && reopened {
+                        continue;
+                    }
+                    let name = format!("added_{key:?}_{kept_in:?}_{reopened}").to_lowercase();
+                    let ctx = SessionContext::new();
+                    let (provider, catalog, _dir) = create_table_with_a_fixed_cutoff_in(
+                        &name,
+                        time.clone(),
+                        None,
+                        now_nanos,
+                        ctx.runtime_env(),
+                        match kept_in {
+                            RowsKeptIn::Memory => VortexConfig {
+                                memory_mode: true,
+                                cdc_mem_tier_shards: 1,
+                                ..VortexConfig::default()
+                            },
+                            kept_in => rows_inline_or_in_files(kept_in == RowsKeptIn::Inline),
+                        },
+                        key,
+                    )
+                    .await;
+                    write_batch_kept_in(
+                        &provider,
+                        kept_in,
+                        RecordBatch::try_new(
+                            Arc::clone(&narrow_schema),
+                            vec![
+                                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                                Arc::new(TimestampSecondArray::from(vec![
+                                    Some(before),
+                                    Some(after),
+                                    None,
+                                ])),
+                            ],
+                        )
+                        .expect("rows before the column"),
+                    )
+                    .await;
+                    let SchemaEvolution::Widening(plan) = classify(
+                        &narrow_schema,
+                        &wide_schema,
+                        &EvolutionContext {
+                            constraint_columns: &provider.table_metadata.primary_key,
+                        },
+                    ) else {
+                        panic!("{name}: an added column must be a widening");
+                    };
+                    provider
+                        .evolve_schema_live(&plan)
+                        .await
+                        .expect("column added");
+                    write_batch_kept_in(
+                        &provider,
+                        kept_in,
+                        RecordBatch::try_new(
+                            Arc::clone(&wide_schema),
+                            vec![
+                                Arc::new(Int64Array::from(vec![4, 5, 6, 7])),
+                                Arc::new(TimestampSecondArray::from(vec![
+                                    Some(before),
+                                    Some(after),
+                                    None,
+                                    Some(later),
+                                ])),
+                                Arc::new(Int64Array::from(vec![Some(40), Some(50), None, Some(70)])),
+                            ],
+                        )
+                        .expect("rows with the column"),
+                    )
+                    .await;
+                    let provider = Arc::new(if reopened {
+                        drop(provider);
+                        CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+                            .with_time_retention_filter_builder(
+                                crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                                    "t",
+                                    3600,
+                                    &wide_schema,
+                                    None,
+                                )
+                                .expect("retention builder")
+                                .at(now_nanos),
+                            )
+                            .open(&name)
+                            .await
+                            .expect("opened again")
+                    } else {
+                        provider
+                    });
+
+                    wrong.extend(
+                        projecting_scans_that_differ(&provider)
+                            .await
+                            .into_iter()
+                            .map(|differs| format!("{name}: {differs}")),
+                    );
+                    let table = || ctx.read_table(Arc::clone(&provider) as Arc<dyn TableProvider>);
+                    let every_column: std::result::Result<Rows, String> = answered(table())
+                        .await
+                        .map(|rows| {
+                            rows.into_iter()
+                                .map(|row| vec![row[0].clone(), row[2].clone()])
+                                .collect()
+                        });
+                    let queries: [(&str, datafusion_common::Result<_>, Rows); 6] = [
+                        (
+                            "the id and the new column of every column",
+                            table(),
+                            shown.iter().map(|(id, w)| row(&[Some(*id), *w])).collect(),
+                        ),
+                        (
+                            "the new column",
+                            table().and_then(|rows| rows.select_columns(&["w"])),
+                            shown.iter().map(|(_, w)| row(&[*w])).collect(),
+                        ),
+                        (
+                            "the id and the new column",
+                            table().and_then(|rows| rows.select_columns(&["id", "w"])),
+                            shown.iter().map(|(id, w)| row(&[Some(*id), *w])).collect(),
+                        ),
+                        (
+                            "the new column and the id",
+                            table().and_then(|rows| rows.select_columns(&["w", "id"])),
+                            shown.iter().map(|(id, w)| row(&[*w, Some(*id)])).collect(),
+                        ),
+                        (
+                            "the ids with no value in the new column",
+                            table()
+                                .and_then(|rows| rows.filter(col("w").is_null()))
+                                .and_then(|rows| rows.select_columns(&["id"])),
+                            vec![row(&[Some(2)]), row(&[Some(3)]), row(&[Some(6)])],
+                        ),
+                        (
+                            "the ids where the new column is over 45",
+                            table()
+                                .and_then(|rows| rows.filter(col("w").gt(lit(45_i64))))
+                                .and_then(|rows| rows.select_columns(&["id"])),
+                            vec![row(&[Some(5)]), row(&[Some(7)])],
+                        ),
+                    ];
+                    for (at, (asked, query, mut expected)) in queries.into_iter().enumerate() {
+                        expected.sort();
+                        let answer = if at == 0 {
+                            every_column.clone()
+                        } else {
+                            answered(query).await
+                        };
+                        if answer != Ok(expected.clone()) {
+                            wrong.push(format!(
+                                "{name}: a query of {asked} answers {answer:?}, not {expected:?}"
+                            ));
+                        }
+                    }
+                    for (asked, query, expected) in [
+                        ("every row", table(), 5),
+                        (
+                            "the rows with a value in the new column",
+                            table().and_then(|rows| rows.filter(col("w").is_not_null())),
+                            2,
+                        ),
+                    ] {
+                        let count = match query {
+                            Ok(query) => query.count().await.map_err(|error| error.to_string()),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        if count != Ok(expected) {
+                            wrong.push(format!(
+                                "{name}: a count of {asked} answers {count:?}, not {expected}"
+                            ));
+                        }
+                    }
+
+                    // The statement removes the rows with no value in the new
+                    // column, id 1 among them, which the period hides.
+                    let statement = SessionContext::new_with_config(with_statement_delete(
+                        SessionConfig::new(),
+                    ));
+                    let counted = match provider
+                        .delete_from(&statement.state(), vec![col("w").is_null()])
+                        .await
+                    {
+                        Ok(plan) => collect(plan, statement.task_ctx())
+                            .await
+                            .map(|batches| update_count(&batches))
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    if counted != Ok(3) {
+                        wrong.push(format!(
+                            "{name}: DELETE WHERE w IS NULL counts {counted:?}, not 3"
+                        ));
+                    }
+                    let scan = scan_ids(&provider).await;
+                    if scan != vec![5, 7] {
+                        wrong.push(format!(
+                            "{name}: a scan shows {scan:?} after the DELETE, not [5, 7]"
+                        ));
+                    }
+                    let stored = if kept_in == RowsKeptIn::Memory {
+                        ids_held_in_memory(&provider)
+                    } else {
+                        stored_ids(&catalog, &name, &ctx).await
+                    };
+                    if stored != vec![4, 5, 7] {
+                        wrong.push(format!(
+                            "{name}: the DELETE leaves {stored:?}, not [4, 5, 7]"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} failures of 10 tables: {wrong:#?}",
+            wrong.len()
         );
     }
 
@@ -110179,6 +110484,15 @@ mod tests {
             ],
         )
         .expect("batch");
+        write_batch_kept_in(provider, kept_in, batch).await;
+    }
+
+    /// Writes `batch` to a table that keeps its rows in `kept_in`.
+    async fn write_batch_kept_in(
+        provider: &CayenneTableProvider,
+        kept_in: RowsKeptIn,
+        batch: RecordBatch,
+    ) {
         if kept_in == RowsKeptIn::Memory {
             let bytes = batch.get_array_memory_size() as u64;
             provider
@@ -110193,6 +110507,107 @@ mod tests {
         } else {
             insert_batch(provider, batch).await;
         }
+    }
+
+    /// The rows of `batches`, each value as text or none, in order.
+    fn rows_as_text(batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
+        let options = arrow::util::display::FormatOptions::default();
+        let mut rows = Vec::new();
+        for batch in batches {
+            let texts: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    arrow::util::display::ArrayFormatter::try_new(column.as_ref(), &options)
+                        .expect("a column with a text form")
+                })
+                .collect();
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .zip(&texts)
+                        .map(|(column, text)| {
+                            column.is_valid(row).then(|| text.value(row).to_string())
+                        })
+                        .collect(),
+                );
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// Each scan of `provider` that projects and does not answer as its scan
+    /// of every column does: with the types and the rows of the columns it
+    /// asks for, in any order. The scans ask for no column, for each column,
+    /// for each two in both orders, and for every column in order and
+    /// reversed.
+    async fn projecting_scans_that_differ(provider: &CayenneTableProvider) -> Vec<String> {
+        type Scanned = (Vec<DataType>, Vec<Vec<Option<String>>>);
+        async fn scanned(
+            provider: &CayenneTableProvider,
+            projection: Option<&Vec<usize>>,
+        ) -> std::result::Result<Scanned, String> {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .scan(&ctx.state(), projection, &[], None)
+                .await
+                .map_err(|error| error.to_string())?;
+            let types = plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect();
+            let batches = collect(plan, ctx.task_ctx())
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok((types, rows_as_text(&batches)))
+        }
+
+        let (types, rows) = match scanned(provider, None).await {
+            Ok(every_column) => every_column,
+            Err(error) => return vec![format!("a scan of every column fails: {error}")],
+        };
+        let columns = types.len();
+        let mut projections = vec![Vec::new()];
+        for first in 0..columns {
+            projections.push(vec![first]);
+            projections.extend(
+                (0..columns)
+                    .filter(|second| *second != first)
+                    .map(|second| vec![first, second]),
+            );
+        }
+        projections.push((0..columns).collect());
+        projections.push((0..columns).rev().collect());
+        projections.sort();
+        projections.dedup();
+
+        let mut differ = Vec::new();
+        for projection in &projections {
+            let mut expected: Vec<Vec<Option<String>>> = rows
+                .iter()
+                .map(|row| projection.iter().map(|&column| row[column].clone()).collect())
+                .collect();
+            expected.sort();
+            let expected: std::result::Result<Scanned, String> = Ok((
+                projection
+                    .iter()
+                    .map(|&column| types[column].clone())
+                    .collect(),
+                expected,
+            ));
+            let projected = scanned(provider, Some(projection)).await;
+            if projected != expected {
+                differ.push(format!(
+                    "a scan of the columns at {projection:?} answers {projected:?}, not {expected:?}"
+                ));
+            }
+        }
+        differ
     }
 
     /// A `DELETE` statement removes every row it matches and counts those a
