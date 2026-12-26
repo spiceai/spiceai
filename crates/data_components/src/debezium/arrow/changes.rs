@@ -18,7 +18,7 @@ use crate::{
     arrow::struct_builder::StructBuilder,
     cdc::{ChangeBatch, changes_schema},
     debezium::{
-        arrow::{ColumnDefaults, downcast_builder, timestamp_semantic_types},
+        arrow::{ColumnDefaults, column_source_types, downcast_builder},
         change_event::{ChangeEvent, Op, Schema as DebeziumSchema},
     },
     schema_projection::SchemaProjection,
@@ -30,7 +30,8 @@ use arrow::{
 use snafu::prelude::*;
 use std::sync::Arc;
 
-/// The Debezium semantic types of the table's timestamp columns, resolved once
+/// What an event's schema says about the source fields of the table's
+/// timestamp and float columns (see [`column_source_types`]), resolved once
 /// for each distinct event schema. Events with an identical schema share one
 /// allocation (see `ChangeEvent::schema`), so consecutive events usually reuse
 /// the last resolution without reading their schema.
@@ -51,7 +52,7 @@ impl<'a> SemanticTypes<'a> {
                 _ => false,
             };
         if !reusable {
-            self.types = timestamp_semantic_types(fields, change.row_fields());
+            self.types = column_source_types(fields, change.row_fields(), change.before_fields());
             self.schema = schema;
             self.resolved = true;
         }
@@ -85,7 +86,11 @@ pub fn to_change_batch_with_defaults(
     defaults: &ColumnDefaults,
 ) -> super::Result<ChangeBatch> {
     let schema = changes_schema(table_schema);
-
+    let semantic_types = column_source_types(
+        table_schema.fields(),
+        change.row_fields(),
+        change.before_fields(),
+    );
     let mut struct_builder = StructBuilder::from_fields(schema.fields().clone(), 1);
 
     append_change_event(
@@ -94,7 +99,7 @@ pub fn to_change_batch_with_defaults(
         primary_key,
         change,
         projection,
-        &timestamp_semantic_types(table_schema.fields(), change.row_fields()),
+        &semantic_types,
         defaults,
     )?;
 
@@ -135,7 +140,6 @@ pub fn vector_to_change_batch_with_defaults(
     defaults: &ColumnDefaults,
 ) -> super::Result<ChangeBatch> {
     let schema = changes_schema(table_schema);
-
     let mut struct_builder = StructBuilder::from_fields(schema.fields().clone(), changes.len());
     let mut semantic_types = SemanticTypes::default();
 
@@ -275,6 +279,19 @@ fn append_change_row(
                         .context(super::InvalidChangeEventSchemaSnafu {
                             reason: "data field appears more than once",
                         })?;
+                // A delete applied by primary key acts on its key, so the
+                // image must carry the key. Every other column of the image
+                // is read too, like the row of any other event: an image the
+                // table cannot read may be the image of another table, whose
+                // key is not this one, so it never goes by its key alone.
+                if op == Op::Delete.as_str() && !primary_key.is_empty() {
+                    super::ensure_delete_has_its_key(
+                        &change_data,
+                        &data_struct_builder.fields(),
+                        primary_key,
+                        defaults,
+                    )?;
+                }
                 super::append_value_to_struct_builder_with_defaults(
                     change_data,
                     data_struct_builder,
@@ -461,14 +478,538 @@ mod tests {
             serde_json::Value::Null,
         );
 
-        let batch = to_change_batch(&orders_schema(), &["id".to_string()], &change, None)
-            .expect("change batch");
+        for primary_key in [vec!["id".to_string()], vec![]] {
+            let batch = to_change_batch(&orders_schema(), &primary_key, &change, None)
+                .expect("change batch");
 
+            assert_eq!(batch.record.num_rows(), 1);
+            assert_eq!(batch.op(0).to_string(), "d");
+            assert_eq!(batch.primary_keys(0), primary_key);
+            let data = batch.data(0);
+            assert_eq!(id_of(&data), Some(1));
+            assert_eq!(name_of(&data), Some("old".to_string()));
+        }
+    }
+
+    /// A table with a required key, and a required and a nullable column of
+    /// each kind a delete's before image has been seen to carry.
+    fn accounts_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("name", DataType::Utf8, false),
+            ArrowField::new("balance", DataType::Float64, false),
+            ArrowField::new("open", DataType::Boolean, false),
+            ArrowField::new(
+                "at",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, None),
+                false,
+            ),
+            ArrowField::new("price", DataType::Decimal128(10, 2), false),
+            ArrowField::new(
+                "tags",
+                DataType::List(Arc::new(ArrowField::new("item", DataType::Utf8, true))),
+                false,
+            ),
+            ArrowField::new("note", DataType::Utf8, true),
+            ArrowField::new("ratio", DataType::Float32, true),
+        ]))
+    }
+
+    /// Each column of a row of `batch` with its value as Arrow prints it, to
+    /// compare every column of the row at once. A NULL prints as `NULL`.
+    fn row_values(batch: &ChangeBatch, row: usize) -> Vec<(String, String)> {
+        use arrow::util::display::{ArrayFormatter, FormatOptions};
+
+        let data = batch.data(row);
+        let options = FormatOptions::default().with_null("NULL");
+        data.schema()
+            .fields()
+            .iter()
+            .zip(data.columns())
+            .map(|(field, column)| {
+                let formatter =
+                    ArrayFormatter::try_new(column.as_ref(), &options).expect("a formatter");
+                (field.name().clone(), formatter.value(0).to_string())
+            })
+            .collect()
+    }
+
+    fn values(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(column, value)| ((*column).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// What `change` decodes to as one event and as one of a batch: the row it
+    /// carries, or the kind of error that refuses it.
+    fn decoded_alone_and_in_a_batch(
+        schema: &SchemaRef,
+        pk: &[String],
+        change: &ChangeEvent,
+    ) -> [Result<Vec<(String, String)>, &'static str>; 2] {
+        [
+            to_change_batch(schema, pk, change, None),
+            vector_to_change_batch(schema, pk, &[change], None),
+        ]
+        .map(|batch| {
+            batch
+                .map(|batch| row_values(&batch, 0))
+                .map_err(|err| err.kind())
+        })
+    }
+
+    /// A delete is read like any other event: its key, and every other column
+    /// of its before image. An image with a value its column is not read from
+    /// refuses the delete and never panics, whether the value is of the wrong
+    /// type or a `null` for a required column. The delete does not go by its
+    /// key alone: an image the table cannot read may be the image of another
+    /// table, whose key is not this one.
+    #[test]
+    fn a_delete_whose_before_image_cannot_be_read_is_refused() {
+        let schema = accounts_schema();
+        let pk = ["id".to_string()];
+        let before_images = [
+            // A `null` for every required column.
+            (
+                serde_json::json!({"id": 7, "name": null, "balance": null, "open": null,
+                    "at": null, "price": null, "tags": null, "note": null, "ratio": null}),
+                "null_in_required_column",
+            ),
+            // A value of the wrong type in every other column.
+            (
+                serde_json::json!({"id": 7, "name": 5, "balance": "75.25", "open": "yes",
+                    "at": "not a time", "price": true, "tags": "a,b", "note": {"a": 1},
+                    "ratio": [1.5]}),
+                "column_type_mismatch",
+            ),
+            // One value of the wrong type, in a nullable column, among values
+            // that can be read.
+            (
+                serde_json::json!({"id": 7, "name": "n", "balance": 1.5, "open": true,
+                    "at": "2026-12-23T06:00:00Z", "price": 12.5, "tags": ["a"], "note": 5,
+                    "ratio": 0.5}),
+                "column_type_mismatch",
+            ),
+            // An element of the wrong type inside an array.
+            (
+                serde_json::json!({"id": 7, "name": "n", "balance": 1.5, "open": true,
+                    "at": "2026-12-23T06:00:00Z", "price": 12.5, "tags": ["a", 5], "note": null,
+                    "ratio": null}),
+                "column_type_mismatch",
+            ),
+        ];
+        for (before, refusal) in before_images {
+            let change = event("d", before.clone(), serde_json::Value::Null);
+            assert_eq!(
+                decoded_alone_and_in_a_batch(&schema, &pk, &change),
+                [Err(refusal), Err(refusal)],
+                "{before}"
+            );
+        }
+    }
+
+    /// The image a Debezium connector sent for `DELETE FROM ck WHERE version =
+    /// 40000` after its source widened `version` to an integer and made the
+    /// primary key `(id, version)`, read with the table's earlier schema, where
+    /// `version` is a `smallint` and the key is `id`. The source still has the
+    /// row `(7, 1)`, which a delete by `id` alone would remove, so the value
+    /// `version` cannot hold must refuse the delete.
+    #[test]
+    fn a_delete_from_a_table_whose_key_changed_does_not_go_by_the_earlier_key() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("version", DataType::Int16, false),
+        ]));
+        let pk = ["id".to_string()];
+        let change = event(
+            "d",
+            serde_json::json!({"id": 7, "version": 40000}),
+            serde_json::Value::Null,
+        );
+
+        let err = to_change_batch(&schema, &pk, &change, None)
+            .expect_err("a version its column cannot hold must refuse the delete");
+
+        assert!(
+            matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "version"),
+            "{err:?}"
+        );
+        assert_eq!(
+            decoded_alone_and_in_a_batch(&schema, &pk, &change),
+            [Err("column_type_mismatch"), Err("column_type_mismatch")]
+        );
+        // A delete of a row this table holds is carried whole.
+        let change = event(
+            "d",
+            serde_json::json!({"id": 8, "version": 2}),
+            serde_json::Value::Null,
+        );
+        let row = values(&[("id", "8"), ("version", "2")]);
+        assert_eq!(
+            decoded_alone_and_in_a_batch(&schema, &pk, &change),
+            [Ok(row.clone()), Ok(row)]
+        );
+    }
+
+    /// A before image that can be read is carried whole: what a connector
+    /// sends under the default replica identity (the key and a placeholder for
+    /// each required column), and a row's values under `REPLICA IDENTITY
+    /// FULL`, a float that is not finite among them.
+    #[test]
+    fn a_keyed_delete_whose_before_image_can_be_read_carries_it_whole() {
+        let schema = accounts_schema();
+        let pk = ["id".to_string()];
+        let placeholders = serde_json::json!({"id": 8, "name": "", "balance": 0.0, "open": false,
+            "at": "1970-01-01T00:00:00Z", "price": "AA==", "tags": [], "note": null,
+            "ratio": null});
+        let full = serde_json::json!({"id": 9, "name": "n", "balance": "NaN", "open": true,
+            "at": "2026-12-23T06:00:00Z", "price": 12.5, "tags": ["a", null], "note": "x",
+            "ratio": "-Infinity"});
+        let [placeholders, full] =
+            [placeholders, full].map(|before| event("d", before, serde_json::Value::Null));
+
+        let batch = vector_to_change_batch(&schema, &pk, &[&placeholders, &full], None)
+            .expect("two deletes decode");
+
+        assert_eq!(batch.record.num_rows(), 2);
+        for row in 0..2 {
+            assert_eq!(batch.op(row).to_string(), "d");
+            assert_eq!(batch.primary_keys(row), pk);
+        }
+        assert_eq!(
+            row_values(&batch, 0),
+            values(&[
+                ("id", "8"),
+                ("name", ""),
+                ("balance", "0.0"),
+                ("open", "false"),
+                ("at", "1970-01-01T00:00:00"),
+                ("price", "0.00"),
+                ("tags", "[]"),
+                ("note", "NULL"),
+                ("ratio", "NULL"),
+            ])
+        );
+        assert_eq!(
+            row_values(&batch, 1),
+            values(&[
+                ("id", "9"),
+                ("name", "n"),
+                ("balance", "NaN"),
+                ("open", "true"),
+                ("at", "2026-12-23T06:00:00"),
+                ("price", "12.50"),
+                ("tags", "[a, NULL]"),
+                ("note", "x"),
+                ("ratio", "-inf"),
+            ])
+        );
+        for (row, change) in [&placeholders, &full].into_iter().enumerate() {
+            let alone = to_change_batch(&schema, &pk, change, None).expect("a delete decodes");
+            assert_eq!(row_values(&alone, 0), row_values(&batch, row));
+        }
+    }
+
+    /// A batch is refused by its first event that cannot be read. Here that
+    /// is the delete, and not the create after it. Decoded alone, as an event
+    /// read from Kafka is, each is refused by its own value.
+    #[test]
+    fn a_batch_is_refused_by_a_delete_whose_image_cannot_be_read() {
+        let schema = accounts_schema();
+        let pk = ["id".to_string()];
+        let readable = event(
+            "d",
+            serde_json::json!({"id": 8, "name": "", "balance": 0.0, "open": false,
+                "at": "1970-01-01T00:00:00Z", "price": "AA==", "tags": []}),
+            serde_json::Value::Null,
+        );
+        let delete = event(
+            "d",
+            serde_json::json!({"id": 7, "name": 5, "balance": 0.0, "open": false,
+                "at": "1970-01-01T00:00:00Z", "price": "AA==", "tags": []}),
+            serde_json::Value::Null,
+        );
+        let create = event(
+            "c",
+            serde_json::Value::Null,
+            serde_json::json!({"id": 8, "name": "n", "balance": "75.25", "open": true,
+                "at": "2026-12-23T06:00:00Z", "price": 12.5, "tags": []}),
+        );
+        let refused_by = |result: crate::debezium::arrow::Result<ChangeBatch>| match result {
+            Err(Error::ColumnTypeMismatch { column, .. }) => column,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(batch) => panic!("decoded {} rows", batch.record.num_rows()),
+        };
+
+        assert_eq!(
+            refused_by(vector_to_change_batch(
+                &schema,
+                &pk,
+                &[&readable, &delete, &create],
+                None
+            )),
+            "name"
+        );
+        assert_eq!(
+            refused_by(to_change_batch(&schema, &pk, &delete, None)),
+            "name"
+        );
+        assert_eq!(
+            refused_by(to_change_batch(&schema, &pk, &create, None)),
+            "balance"
+        );
+    }
+
+    /// The key is what a delete acts on, so a key its column cannot hold
+    /// refuses the delete: the wrong row, or no row, would be deleted.
+    #[test]
+    fn a_keyed_delete_whose_key_its_column_cannot_hold_is_refused() {
+        let schema = accounts_schema();
+        let pk = ["id".to_string()];
+        let cases = [
+            serde_json::json!({"id": "7", "name": "n"}),
+            serde_json::json!({"id": 7.5, "name": "n"}),
+            serde_json::json!({"id": 4_294_967_296_i64, "name": "n"}),
+        ];
+        for before in cases {
+            let change = event("d", before.clone(), serde_json::Value::Null);
+            let err = to_change_batch(&schema, &pk, &change, None)
+                .expect_err("a delete whose key cannot be read must fail");
+            assert!(
+                matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "id"),
+                "{before}: {err:?}"
+            );
+        }
+
+        // Each column of a compound key is read.
+        let pk = ["id".to_string(), "name".to_string()];
+        let change = event(
+            "d",
+            serde_json::json!({"id": 7, "name": 5}),
+            serde_json::Value::Null,
+        );
+        let err = to_change_batch(&schema, &pk, &change, None)
+            .expect_err("a delete whose second key column cannot be read must fail");
+        assert!(
+            matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "name"),
+            "{err:?}"
+        );
+    }
+
+    /// No kind of key carries a delete alone. Every image here has a number
+    /// for the text column `code`, and a key its column is read from.
+    #[test]
+    fn a_delete_whose_image_cannot_be_read_is_refused_whatever_its_key() {
+        use arrow::datatypes::TimeUnit;
+
+        for (key, sent) in [
+            (DataType::Int16, serde_json::json!(7)),
+            (
+                DataType::Int64,
+                serde_json::json!(9_007_199_254_740_993_i64),
+            ),
+            (DataType::Utf8, serde_json::json!("1.249")),
+            (DataType::Boolean, serde_json::json!(true)),
+            (DataType::Date32, serde_json::json!(19_900)),
+            (DataType::Decimal128(10, 2), serde_json::json!(1.24)),
+            (DataType::Float64, serde_json::json!(1.5)),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                serde_json::json!("2026-12-23T06:00:00Z"),
+            ),
+            (DataType::Binary, serde_json::json!("fA==")),
+        ] {
+            let schema: SchemaRef = Arc::new(Schema::new(vec![
+                ArrowField::new("id", key.clone(), false),
+                ArrowField::new("code", DataType::Utf8, true),
+            ]));
+            let change = event(
+                "d",
+                serde_json::json!({ "id": sent, "code": 7 }),
+                serde_json::Value::Null,
+            );
+            let err = to_change_batch(&schema, &["id".to_string()], &change, None)
+                .expect_err("a delete with a value its column cannot hold must fail");
+            assert!(
+                matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "code"),
+                "{key}: {err:?}"
+            );
+        }
+    }
+
+    /// A delete applied by primary key names its row by the key, so its key
+    /// is never a NULL. A key column that is null, or absent where the column
+    /// would be NULL or has no default, refuses the delete, whether or not
+    /// the rest of the image can be read. A required key column that is absent
+    /// takes its declared default, as it does in a create: an event from
+    /// before the column joined the table does not carry it, and the rows of
+    /// that time hold the default.
+    #[test]
+    fn a_keyed_delete_that_does_not_carry_its_key_is_refused() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int64, true),
+            ArrowField::new("region", DataType::Utf8, false),
+            ArrowField::new("amount", DataType::Float64, true),
+        ]));
+        let declared: Vec<crate::debezium::change_event::Field> =
+            serde_json::from_value(serde_json::json!([
+                {"type": "int64", "optional": false, "default": 0, "field": "id"},
+                {"type": "string", "optional": false, "default": "default", "field": "region"},
+            ]))
+            .expect("row fields");
+        let defaults: ColumnDefaults = crate::debezium::arrow::column_defaults(&declared);
+        let refusal = |pk: &[&str], before: serde_json::Value| {
+            let pk: Vec<String> = pk.iter().map(ToString::to_string).collect();
+            let change = event("d", before.clone(), serde_json::Value::Null);
+            let err = to_change_batch_with_defaults(&schema, &pk, &change, None, &defaults)
+                .expect_err("a delete that does not carry its key must fail");
+            match err {
+                Error::DeleteKeyNotCarried { column } => column,
+                other => panic!("{before}: {other:?}"),
+            }
+        };
+
+        for before in [
+            // The rest of the image can be read.
+            serde_json::json!({"region": "eu", "amount": 1.5}),
+            serde_json::json!({"id": null, "region": "eu", "amount": 1.5}),
+            // The rest of the image cannot be read either.
+            serde_json::json!({"region": "eu", "amount": "wrong"}),
+            serde_json::json!({"id": null, "region": 5, "amount": "wrong"}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(refusal(&["id"], before), "id");
+        }
+        // Each column of a compound key, in the order of the key. `region` is
+        // required: a null refuses the delete, and so does its absence when
+        // it has no default.
+        assert_eq!(
+            refusal(
+                &["id", "region"],
+                serde_json::json!({"id": 7, "region": null})
+            ),
+            "region"
+        );
+        let compound = ["id".to_string(), "region".to_string()];
+        let change = event("d", serde_json::json!({"id": 7}), serde_json::Value::Null);
+        let err = to_change_batch(&schema, &compound, &change, None)
+            .expect_err("a required key column without a default must be carried");
+        assert!(
+            matches!(&err, Error::DeleteKeyNotCarried { column } if column == "region"),
+            "{err:?}"
+        );
+        // With its default, a create and a delete from before `region` joined
+        // the table name the same row.
+        for op in ["c", "d"] {
+            let (before, after) = if op == "d" {
+                (serde_json::json!({"id": 7}), serde_json::Value::Null)
+            } else {
+                (serde_json::Value::Null, serde_json::json!({"id": 7}))
+            };
+            let batch = to_change_batch_with_defaults(
+                &schema,
+                &compound,
+                &event(op, before, after),
+                None,
+                &defaults,
+            )
+            .expect("an absent required key column takes its default");
+            assert_eq!(
+                row_values(&batch, 0),
+                values(&[("id", "7"), ("region", "default"), ("amount", "NULL")]),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            refusal(
+                &["id", "region"],
+                serde_json::json!({"region": null, "amount": "wrong"})
+            ),
+            "id"
+        );
+
+        // The message names the column and what to send.
+        let change = event(
+            "d",
+            serde_json::json!({"amount": 1.5}),
+            serde_json::Value::Null,
+        );
+        let err = to_change_batch(&schema, &["id".to_string()], &change, None)
+            .expect_err("a delete that does not carry its key must fail");
+        assert_eq!(err.kind(), "delete_key_not_carried");
+        assert_eq!(
+            err.to_string(),
+            "column 'id' is a primary key column, but a delete event carries no value for it in `before`. A delete is applied by its primary key, so send every primary key column in `before`. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+        );
+        assert_eq!(
+            err.skip_cause(),
+            "delete_key_not_carried: column 'id' is a primary key column, but a delete event carries no value for it in `before`"
+        );
+
+        // Another event's absent column still takes its default or a NULL.
+        let pk = ["id".to_string()];
+        let change = event("c", serde_json::Value::Null, serde_json::json!({"id": 7}));
+        let batch = to_change_batch_with_defaults(&schema, &pk, &change, None, &defaults)
+            .expect("a create takes the default of an absent required column");
+        assert_eq!(
+            row_values(&batch, 0),
+            values(&[("id", "7"), ("region", "default"), ("amount", "NULL")])
+        );
+        // A delete that carries its key is still refused by a value of its
+        // image that cannot be read, also when a key column it does not carry
+        // takes its default.
+        let change = event(
+            "d",
+            serde_json::json!({"id": 7, "amount": "wrong"}),
+            serde_json::Value::Null,
+        );
+        for pk in [&pk[..], &compound[..]] {
+            let err = to_change_batch_with_defaults(&schema, pk, &change, None, &defaults)
+                .expect_err("the image cannot be read");
+            assert!(
+                matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "amount"),
+                "{pk:?}: {err:?}"
+            );
+        }
+    }
+
+    /// Without a primary key a delete matches on the whole row, so every
+    /// column of the before image is read and can refuse it.
+    #[test]
+    fn a_keyless_delete_reads_the_whole_before_image() {
+        let change = event(
+            "d",
+            serde_json::json!({"id": 7, "name": 5}),
+            serde_json::Value::Null,
+        );
+        let err = to_change_batch(&orders_schema(), &[], &change, None)
+            .expect_err("a keyless delete with a value its column cannot hold must fail");
+        assert_eq!(err.kind(), "column_type_mismatch", "{err}");
+    }
+
+    /// A keyed update is applied from its after image alone, so nothing in its
+    /// before image can refuse it. A keyless update deletes the row its before
+    /// image describes, so every column of that image is read.
+    #[test]
+    fn an_update_reads_its_before_image_only_without_a_primary_key() {
+        let change = event(
+            "u",
+            serde_json::json!({"id": "wrong", "name": 5}),
+            serde_json::json!({"id": 1, "name": "new"}),
+        );
+
+        let batch = to_change_batch(&orders_schema(), &["id".to_string()], &change, None)
+            .expect("a keyed update does not read its before image");
         assert_eq!(batch.record.num_rows(), 1);
-        assert_eq!(batch.op(0).to_string(), "d");
+        assert_eq!(batch.op(0).to_string(), "u");
         let data = batch.data(0);
         assert_eq!(id_of(&data), Some(1));
-        assert_eq!(name_of(&data), Some("old".to_string()));
+        assert_eq!(name_of(&data), Some("new".to_string()));
+
+        let err = to_change_batch(&orders_schema(), &[], &change, None)
+            .expect_err("a keyless update with a before image its columns cannot hold must fail");
+        assert_eq!(err.kind(), "column_type_mismatch", "{err}");
     }
 
     /// Without a before-image a delete has no key to delete by. Emitting an
@@ -838,6 +1379,152 @@ mod tests {
         serde_json::from_value(value).expect("valid change event")
     }
 
+    /// An event's own schema says whether a string in a float column names a
+    /// float: `"NaN"` from a source field that is a `double` is stored as the
+    /// float, and from one that is a `string` it is refused as text.
+    #[test]
+    fn a_float_name_is_read_by_what_the_event_schema_says_of_its_source_field() {
+        use arrow::array::AsArray;
+
+        let table: SchemaRef = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("amount", DataType::Float64, true),
+        ]));
+        let pk = ["id".to_string()];
+        let row_fields = |amount: &str| {
+            serde_json::json!([
+                {"type": "int64", "optional": false, "field": "id"},
+                {"type": amount, "optional": true, "field": "amount"},
+            ])
+        };
+        let after = serde_json::json!({"id": 1, "amount": "NaN"});
+
+        let from_double = apps_event(&row_fields("double"), &after);
+        let from_string = apps_event(&row_fields("string"), &after);
+        let batch = vector_to_change_batch(&table, &pk, &[&from_double], None)
+            .expect("a double source field carries the string");
+        let stored = batch
+            .data(0)
+            .column(1)
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .clone();
+        assert!(stored.value(0).is_nan() && stored.null_count() == 0);
+
+        // Each event of a batch is read by its own schema.
+        for events in [vec![&from_string], vec![&from_double, &from_string]] {
+            let err = vector_to_change_batch(&table, &pk, &events, None)
+                .expect_err("a string source field carries text");
+            assert!(
+                matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "amount"),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// A float is read from either image, so a float name is refused when
+    /// either image's struct in the event's schema says the source field is
+    /// not a float. Debezium declares one row struct for both images; an
+    /// envelope from another producer may describe only `before`, or describe
+    /// the two differently.
+    #[test]
+    fn a_float_name_is_refused_when_either_image_of_the_schema_says_no_float() {
+        let table: SchemaRef = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("amount", DataType::Float64, true),
+        ]));
+        let pk = ["id".to_string()];
+        let image = |name: &str, amount: &str| {
+            serde_json::json!({"field": name, "type": "struct", "optional": true, "fields": [
+                {"type": "int64", "optional": false, "field": "id"},
+                {"type": amount, "optional": true, "field": "amount"},
+            ]})
+        };
+        let event = |images: &[serde_json::Value], op: &str| -> ChangeEvent {
+            let row = serde_json::json!({"id": 1, "amount": "NaN"});
+            let (before, after) = if op == "d" {
+                (row, serde_json::Value::Null)
+            } else {
+                (serde_json::Value::Null, row)
+            };
+            serde_json::from_value(serde_json::json!({
+                "schema": {"type": "struct", "optional": false, "fields": images},
+                "payload": {"before": before, "after": after, "op": op, "ts_ms": 0},
+            }))
+            .expect("valid change event")
+        };
+
+        let floats = [
+            vec![image("before", "double")],
+            vec![image("after", "double")],
+            vec![image("before", "double"), image("after", "double")],
+        ];
+        for images in &floats {
+            for op in ["c", "d"] {
+                let decoded = decoded_alone_and_in_a_batch(&table, &pk, &event(images, op));
+                let row = Ok(values(&[("id", "1"), ("amount", "NaN")]));
+                assert_eq!(decoded, [row.clone(), row], "{op} with {images:?}");
+            }
+        }
+
+        let not_floats = [
+            vec![image("before", "string")],
+            vec![image("after", "string")],
+            vec![image("before", "string"), image("after", "double")],
+            vec![image("before", "double"), image("after", "string")],
+        ];
+        for images in &not_floats {
+            for op in ["c", "d"] {
+                let change = event(images, op);
+                for err in [
+                    to_change_batch(&table, &pk, &change, None)
+                        .expect_err("one image says the source field is a string"),
+                    vector_to_change_batch(&table, &pk, &[&change], None)
+                        .expect_err("one image says the source field is a string"),
+                ] {
+                    assert!(
+                        matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "amount"),
+                        "{op} with {images:?}: {err:?}"
+                    );
+                }
+            }
+        }
+
+        // Each event of a batch is read by its own schema, also when two
+        // schemas differ only in their `before` struct.
+        let read = event(&floats[2], "d");
+        let refused = event(&not_floats[2], "d");
+        for events in [vec![&read, &refused], vec![&refused, &read]] {
+            let err = vector_to_change_batch(&table, &pk, &events, None)
+                .expect_err("one event's before struct says the source field is a string");
+            assert!(
+                matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "amount"),
+                "{err:?}"
+            );
+        }
+        let batch = vector_to_change_batch(&table, &pk, &[&read, &read], None)
+            .expect("both events' structs say the source field is a double");
+        assert_eq!(
+            row_values(&batch, 1),
+            values(&[("id", "1"), ("amount", "NaN")])
+        );
+
+        // Nor does one event's schema refuse a float name in the next: a
+        // number from a field the first schema calls a string is read, and
+        // the second event is read by its own schema.
+        let mut number = event(&not_floats[2], "d");
+        number.payload.before = Some(serde_json::json!({"id": 2, "amount": 1.5}));
+        let batch = vector_to_change_batch(&table, &pk, &[&number, &read], None)
+            .expect("the second event's struct says the source field is a double");
+        assert_eq!(
+            row_values(&batch, 0),
+            values(&[("id", "2"), ("amount", "1.5")])
+        );
+        assert_eq!(
+            row_values(&batch, 1),
+            values(&[("id", "1"), ("amount", "NaN")])
+        );
+    }
+
     /// `ALTER TABLE apps ADD COLUMN flag boolean NOT NULL DEFAULT false`
     /// rewrites no row, so a row unchanged since keeps its older change event,
     /// which has no `flag`. The table schema comes from the newest event, where
@@ -895,6 +1582,105 @@ mod tests {
             })
             .collect();
         assert_eq!(flags, vec![false, true]);
+    }
+
+    /// A declared default is a value of the source field that declares it. An
+    /// event from before a `NOT NULL` column was added takes the default, and
+    /// a default that spells a float's name is that float only when the field
+    /// is a float: the text default `'Infinity'` of a source string column is
+    /// no float for a column the dataset declares `float64`, as the same text
+    /// in an event is not.
+    #[test]
+    fn a_default_that_names_a_float_is_read_by_the_field_that_declares_it() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Float64Type;
+
+        let table = |amount: DataType| -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                ArrowField::new("id", DataType::Int64, false),
+                ArrowField::new("amount", amount, false),
+            ]))
+        };
+        let floats = DataType::List(Arc::new(ArrowField::new("item", DataType::Float64, true)));
+        let old_fields = serde_json::json!([{"type": "int64", "optional": false, "field": "id"}]);
+        let old = apps_event(&old_fields, &serde_json::json!({"id": 1}));
+        let pk = ["id".to_string()];
+        let decode = |amount: &DataType, declared: serde_json::Value| {
+            let declared: Vec<crate::debezium::change_event::Field> =
+                serde_json::from_value(serde_json::json!([declared])).expect("a row field");
+            let defaults = crate::debezium::arrow::column_defaults(&declared);
+            let schema = table(amount.clone());
+            let alone = to_change_batch_with_defaults(&schema, &pk, &old, None, &defaults);
+            let batched =
+                vector_to_change_batch_with_defaults(&schema, &pk, &[&old], None, &defaults);
+            assert_eq!(
+                alone.as_ref().map(|_| ()).map_err(ToString::to_string),
+                batched.as_ref().map(|_| ()).map_err(ToString::to_string),
+                "one event alone and in a batch"
+            );
+            batched
+        };
+
+        for (source, read) in [
+            ("double", true),
+            ("float", true),
+            ("string", false),
+            ("bytes", false),
+        ] {
+            let declared = serde_json::json!(
+                {"type": source, "optional": false, "default": "Infinity", "field": "amount"});
+            let decoded = decode(&DataType::Float64, declared);
+            if read {
+                let batch = decoded.expect("the default of a float field");
+                let stored = batch
+                    .data(0)
+                    .column(1)
+                    .as_primitive::<Float64Type>()
+                    .value(0);
+                assert_eq!(stored.to_bits(), f64::INFINITY.to_bits(), "{source}");
+            } else {
+                let err = decoded.expect_err("the default of a field that is no float");
+                assert!(
+                    matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "amount"),
+                    "{source}: {err:?}"
+                );
+            }
+        }
+
+        // The elements of a default array are read by the array's elements.
+        for (items, read) in [("double", true), ("string", false)] {
+            let declared = serde_json::json!({"type": "array", "optional": false,
+                "items": {"type": items, "optional": true}, "default": ["NaN"], "field": "amount"});
+            let decoded = decode(&floats, declared);
+            if read {
+                let batch = decoded.expect("the default of an array of floats");
+                let stored = batch.data(0).column(1).as_list::<i32>().value(0);
+                assert!(stored.as_primitive::<Float64Type>().value(0).is_nan());
+            } else {
+                let err = decoded.expect_err("the default of an array of strings");
+                assert!(
+                    matches!(&err, Error::ColumnTypeMismatch { column, .. } if column == "amount"),
+                    "{err:?}"
+                );
+            }
+        }
+
+        // A text column keeps a text default that spells the name, and a
+        // float column a default that is a number.
+        let text = serde_json::json!(
+            {"type": "string", "optional": false, "default": "Infinity", "field": "amount"});
+        let batch = decode(&DataType::Utf8, text).expect("a text default of a text column");
+        assert_eq!(
+            row_values(&batch, 0),
+            values(&[("id", "1"), ("amount", "Infinity")])
+        );
+        let number = serde_json::json!(
+            {"type": "double", "optional": false, "default": 1.5, "field": "amount"});
+        let batch = decode(&DataType::Float64, number).expect("a number default");
+        assert_eq!(
+            row_values(&batch, 0),
+            values(&[("id", "1"), ("amount", "1.5")])
+        );
     }
 
     /// The Kafka changes stream decodes each event on its own, so the

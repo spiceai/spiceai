@@ -132,9 +132,22 @@ pub(crate) async fn post(
     Extension(llms): Extension<Arc<RwLock<LLMChatCompletionsModelStore>>>,
     Extension(capabilities): Extension<Arc<RwLock<CapabilityStore>>>,
     Extension(status): Extension<Arc<RuntimeStatus>>,
+    zero_data_retention: Option<Extension<spicepod::component::runtime::ZeroDataRetention>>,
     headers: HeaderMap,
     Json(req): Json<CreateChatCompletionRequest>,
 ) -> Response {
+    let zero_data_retention = zero_data_retention.map_or_default(|Extension(mode)| mode);
+    if super::refuses_store(zero_data_retention, req.store) {
+        return openai_error_to_response(
+            &req.model,
+            OpenAIError::ApiError(async_openai::error::ApiError {
+                message: super::ZERO_RETENTION_STORE_REFUSAL.to_string(),
+                r#type: Some("invalid_request_error".to_string()),
+                param: Some("store".to_string()),
+                code: Some("invalid_value".to_string()),
+            }),
+        );
+    }
     let context = RequestContext::current(AsyncMarker::new().await);
 
     let span = tracing::span!(
@@ -158,7 +171,7 @@ pub(crate) async fn post(
                 if req.stream.unwrap_or_default() {
                     let include_stream_events = headers.get(SPICE_COMPLETION_PROGRESS_HEADER)
                         .is_some_and(|v| v == HeaderValue::from_static("enabled"));
-                    handle_streaming(&model, req, include_stream_events).instrument(span_clone).await
+                    handle_streaming(&model, req, include_stream_events, zero_data_retention).instrument(span_clone).await
                 } else {
                     let cancelled = scopeguard::guard(&span_clone, record_chat_cancellation);
                     let result = model.chat_request(req).await;
@@ -188,9 +201,9 @@ pub(crate) async fn post(
                         }
                         Err(e) => {
                             tracing::error!(target: "task_history", parent: &span_clone, "{e}");
-                            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {e}");
+                            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(zero_data_retention, &e));
 
-                            openai_error_to_response(e)
+                            openai_error_to_response(&model_id, e)
                         }
                     }
                 }
@@ -218,6 +231,7 @@ async fn handle_streaming(
     model: &Arc<dyn Chat>,
     req: CreateChatCompletionRequest,
     include_stream_events: bool,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 ) -> Response {
     let span = Span::current();
     // Spice always requests usage from the provider; only forward it if the client did.
@@ -235,9 +249,12 @@ async fn handle_streaming(
         let mut events = match get_event_stream() {
             Ok(o) => o,
             Err(e) => {
-                return openai_error_to_response(OpenAIError::StreamError(Box::new(
-                    StreamError::EventStream(format!("An error occurred in reading progress: {e}")),
-                )));
+                return openai_error_to_response(
+                    &req.model,
+                    OpenAIError::StreamError(Box::new(StreamError::EventStream(format!(
+                        "An error occurred in reading progress: {e}"
+                    )))),
+                );
             }
         };
 
@@ -257,15 +274,16 @@ async fn handle_streaming(
     }
 
     let cancelled = scopeguard::guard(&span, record_chat_cancellation);
+    let model_id = req.model.clone();
     let result = model.chat_stream(req).await;
     scopeguard::ScopeGuard::into_inner(cancelled);
     let mut stream = match result {
         Ok(stream) => stream,
         Err(e) => {
             tracing::error!(target: "task_history", parent: &span, "{e}");
-            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {e}");
+            tracing::error!(target: "runtime::http::v1::chat", "Error from v1/chat: {}", super::loggable_model_error(zero_data_retention, &e));
 
-            return openai_error_to_response(e);
+            return openai_error_to_response(&model_id, e);
         }
     };
 
@@ -296,6 +314,7 @@ async fn handle_streaming(
         time::Duration::from_secs(KEEP_ALIVE_INTERVAL),
         span,
         include_usage,
+        zero_data_retention,
     )
 }
 
@@ -344,6 +363,7 @@ fn create_sse_response(
     keep_alive_interval: Duration,
     span: Span,
     include_usage: bool,
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 ) -> Response {
     Sse::new(Box::pin(stream! {
         let mut chat_output = String::new();
@@ -379,7 +399,7 @@ fn create_sse_response(
                     yield Ok::<Event, Infallible>(event);
                 },
                 Err(e) => {
-                    tracing::error!(target: "runtime::http::v1::chat", "Error encountered in chat completion stream: {e}");
+                    tracing::error!(target: "runtime::http::v1::chat", "Error encountered in chat completion stream: {}", super::loggable_model_error(zero_data_retention, &e));
                     yield Ok(to_openai_error_event(e.to_string()));
                     errored = true;
                     break;
@@ -438,12 +458,15 @@ fn evaluate_only_chat_response(model_id: &str) -> Response {
         model: model_id.to_string(),
     }
     .to_string();
-    openai_error_to_response(OpenAIError::ApiError(async_openai::error::ApiError {
-        message,
-        r#type: Some("invalid_request_error".to_string()),
-        param: Some("model".to_string()),
-        code: Some("invalid_request_error".to_string()),
-    }))
+    openai_error_to_response(
+        model_id,
+        OpenAIError::ApiError(async_openai::error::ApiError {
+            message,
+            r#type: Some("invalid_request_error".to_string()),
+            param: Some("model".to_string()),
+            code: Some("invalid_request_error".to_string()),
+        }),
+    )
 }
 
 /// The HTTP status an `OpenAI` API error answers with.
@@ -463,8 +486,11 @@ pub(crate) fn api_error_status(api_error: &async_openai::error::ApiError) -> Sta
 
 /// Converts `OpenAI` errors to HTTP responses
 /// Preserve the original `OpenAI` error structure to maintain compatibility with `OpenAI` documentation
+///
+/// An error that did not come from the model's endpoint has no such structure. Its body is the
+/// one the API documents for a 500, `{"error": "..."}`.
 #[must_use]
-pub fn openai_error_to_response(e: OpenAIError) -> Response {
+pub fn openai_error_to_response(model: &str, e: OpenAIError) -> Response {
     match e {
         OpenAIError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         OpenAIError::ApiError(api_error) => {
@@ -479,8 +505,36 @@ pub fn openai_error_to_response(e: OpenAIError) -> Response {
 
             (status_code, Json(error_response)).into_response()
         }
-        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        e => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": unanswered_message(model, &e) })),
+        )
+            .into_response(),
     }
+}
+
+/// What a client is told when a model's endpoint gave no answer to pass on.
+///
+/// The runtime log has the whole error. It can name the endpoint's address, which a client of
+/// this runtime may not know, so the message leaves the error's own text out.
+fn unanswered_message(model: &str, e: &OpenAIError) -> String {
+    let cause = match e {
+        OpenAIError::Reqwest(e) if e.is_timeout() => "the model's endpoint did not answer in time",
+        OpenAIError::Reqwest(e) if e.is_connect() => "Spice could not reach the model's endpoint",
+        OpenAIError::Reqwest(_) => {
+            "the connection to the model's endpoint failed before its answer was complete"
+        }
+        OpenAIError::JSONDeserialize(..) => {
+            "the model's endpoint sent a response that Spice could not read"
+        }
+        _ => {
+            return "An internal server error occurred while processing the chat completion."
+                .to_string();
+        }
+    };
+    format!(
+        "Failed to run model '{model}': {cause}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+    )
 }
 
 #[cfg(test)]
@@ -577,6 +631,7 @@ mod tests {
             Extension(llms),
             Extension(capabilities),
             Extension(RuntimeStatus::new()),
+            None,
             headers,
             Json(req_payload),
         )
@@ -648,7 +703,12 @@ mod tests {
             .build(),
         );
         let mut body = context
-            .scope(super::handle_streaming(&model, req, false))
+            .scope(super::handle_streaming(
+                &model,
+                req,
+                false,
+                spicepod::component::runtime::ZeroDataRetention::Disabled,
+            ))
             .await
             .into_body();
         sender
@@ -709,6 +769,7 @@ mod tests {
             Extension(Arc::new(RwLock::new(store))),
             Extension(Arc::new(RwLock::new(HashMap::new()))),
             Extension(RuntimeStatus::new()),
+            None,
             HeaderMap::new(),
             Json(req_payload),
         )
@@ -795,11 +856,66 @@ mod tests {
         ] {
             let described = format!("{error:?}");
             assert_eq!(
-                openai_error_to_response(error).status(),
+                openai_error_to_response("m", error).status(),
                 status,
                 "{described}"
             );
         }
+    }
+
+    async fn error_body(error: OpenAIError) -> (StatusCode, serde_json::Value) {
+        let response = openai_error_to_response("m", error);
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body is read")
+            .to_bytes();
+        (status, serde_json::from_slice(&body).expect("a JSON body"))
+    }
+
+    /// The client is told which model failed and why, in the body the API documents for a 500,
+    /// and not the address of the endpoint.
+    #[tokio::test]
+    async fn an_endpoint_without_an_answer_is_named_by_its_model() {
+        // A port that was free a moment ago, so that nothing listens on it.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let refused = reqwest::Client::new()
+            .get(format!("http://{address}/v1"))
+            .send()
+            .await
+            .expect_err("nothing listens on the port");
+        assert_eq!(
+            error_body(OpenAIError::Reqwest(refused)).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"})
+            )
+        );
+
+        let unreadable = serde_json::from_str::<serde_json::Value>("<html>").expect_err("not JSON");
+        assert_eq!(
+            error_body(OpenAIError::JSONDeserialize(
+                unreadable,
+                "<html>".to_string()
+            ))
+            .await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "Failed to run model 'm': the model's endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"})
+            )
+        );
+
+        assert_eq!(
+            error_body(OpenAIError::FileReadError("/etc/private".to_string())).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "An internal server error occurred while processing the chat completion."})
+            )
+        );
     }
 
     #[tokio::test]
@@ -859,6 +975,7 @@ mod tests {
             Extension(llms),
             Extension(capabilities),
             Extension(RuntimeStatus::new()),
+            None,
             HeaderMap::new(),
             Json(req_payload),
         )
@@ -886,6 +1003,65 @@ mod tests {
         );
     }
 
+    /// Under zero retention a request that asks the provider to store it is refused before any
+    /// model sees it.
+    #[tokio::test]
+    async fn zero_retention_refuses_store_true() {
+        use spicepod::component::runtime::ZeroDataRetention;
+        for (mode, store, expected) in [
+            (
+                ZeroDataRetention::Enabled,
+                Some(true),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ZeroDataRetention::Enabled,
+                Some(false),
+                StatusCode::NOT_FOUND,
+            ),
+            (ZeroDataRetention::Enabled, None, StatusCode::NOT_FOUND),
+            (
+                ZeroDataRetention::Disabled,
+                Some(true),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let mut req: CreateChatCompletionRequest = serde_json::from_value(json!({
+                "model": "absent",
+                "messages": [{"role": "user", "content": "secret-value"}]
+            }))
+            .expect("request payload");
+            req.store = store;
+            let response = post(
+                Extension(Arc::new(RwLock::new(LLMChatCompletionsModelStore::new()))),
+                Extension(Arc::new(RwLock::new(HashMap::new()))),
+                Extension(RuntimeStatus::new()),
+                Some(Extension(mode)),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await;
+            let code = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let body = String::from_utf8(body.to_vec()).expect("utf-8 body");
+            assert_eq!(code, expected, "{mode:?} store={store:?}: {body}");
+            if expected == StatusCode::BAD_REQUEST {
+                assert!(
+                    body.contains(
+                        "The runtime refuses store: true, because runtime.zero_data_retention is enabled."
+                    ),
+                    "{body}"
+                );
+                assert!(body.contains("\"param\":\"store\""), "{body}");
+            }
+        }
+    }
+
     async fn post_to_absent_model(status: Arc<RuntimeStatus>) -> (axum::http::StatusCode, String) {
         let llms = Arc::new(RwLock::new(LLMChatCompletionsModelStore::new()));
         let capabilities = Arc::new(RwLock::new(HashMap::new()));
@@ -899,6 +1075,7 @@ mod tests {
             Extension(llms),
             Extension(capabilities),
             Extension(status),
+            None,
             HeaderMap::new(),
             Json(req),
         )

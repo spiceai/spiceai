@@ -132,6 +132,11 @@ async fn create(name: &'static str) -> Arc<CayenneTableProvider> {
         .weak_self
         .set(Arc::downgrade(&provider))
         .expect("precondition: nothing set the weak self-reference yet");
+    // No write-driven pass: the last write would start one, which can take the
+    // protected snapshots before the merge these tests run.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
     provider
 }
 

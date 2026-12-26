@@ -198,6 +198,27 @@ impl DataSink for CayenneDataSink {
     }
 }
 
+/// Run `write`, an append that owns its guards, to its end once its commit may
+/// have started, even if the caller is dropped ([`super::finish_when_dropped`]).
+/// An outer hold of the table's write lock (autocommit `UPDATE`) goes with it.
+/// Inside a deferred commit scope the append runs as part of the caller: the
+/// scope's owner commits and publishes it.
+pub(super) async fn run_append<F>(write: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if crate::catalog::commits_deferred() {
+        return write.await;
+    }
+    match super::write_lock_held::held_guard() {
+        Some(outer) => {
+            super::finish_when_dropped::run(super::write_lock_held::scope(outer, write)).await
+        }
+        None => super::finish_when_dropped::run(write).await,
+    }
+}
+
 /// Whether the insert running in `context` must be written as one write, all of
 /// its rows committed or none ([`datafusion_dml::InsertAsOneWrite`]).
 fn inserts_as_one_write(context: &TaskContext) -> bool {
@@ -394,9 +415,8 @@ impl CayenneDataSink {
                 table = self.table.table_name(),
                 "Writing the first load into an empty table as one append"
             );
-            let rows = AppendMutationWriter::new(&self.table, &self.context, context)
-                .into_empty_table()
-                .write(normalized, write_guard)
+            let rows = self
+                .write_all_append(normalized, context, write_guard, true)
                 .await?;
             // The append published the load without feeding the maintained
             // aggregates, which marks them stale; rebuild them from the rows it
@@ -447,9 +467,18 @@ impl CayenneDataSink {
             })
         } else if !crate::catalog::commits_deferred() && !super::write_lock_held::is_held() {
             *committed = true;
-            self.write_all_append_grouped(normalized, context)
-                .await
-                .map(AdmittedWrite::Written)
+            let sink = Self::new(
+                self.table.clone_for_write(),
+                self.overwrite,
+                Arc::clone(&self.schema),
+                Arc::clone(&self.context),
+            );
+            let context = Arc::clone(context);
+            super::finish_when_dropped::run(async move {
+                sink.write_all_append_grouped(normalized, &context).await
+            })
+            .await
+            .map(AdmittedWrite::Written)
         } else {
             // Append path: `write_all_append` uses the existing-staging helpers
             // that assume the caller already holds the write lock. When
@@ -457,7 +486,7 @@ impl CayenneDataSink {
             // take it again (the mutex is not reentrant).
             let write_guard =
                 super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
-            self.write_all_append(normalized, context, write_guard)
+            self.write_all_append(normalized, context, write_guard, false)
                 .await
                 .map(AdmittedWrite::Written)
                 .map_err(Into::into)
@@ -489,7 +518,9 @@ impl CayenneDataSink {
         let rows = crate::catalog::with_grouped_inline(Arc::clone(&grouped), async {
             let write_guard =
                 super::write_lock_held::acquire_or_share(&self.table.write_lock_arc()).await;
-            self.write_all_append(data, context, write_guard).await
+            AppendMutationWriter::new(&self.table, &self.context, context)
+                .write(data, write_guard)
+                .await
         })
         .await;
         let Some(after_commit) = grouped.take() else {
@@ -736,7 +767,7 @@ impl CayenneDataSink {
             let segment_rows = permit
                 .within(async {
                     let rows = self
-                        .write_all_append(segment_stream, context, write_guard)
+                        .write_all_append(segment_stream, context, write_guard, false)
                         .await?;
                     crate::catalog::commit_at_acknowledgement_for(
                         self.table.catalog().as_ref(),
@@ -811,6 +842,9 @@ impl CayenneDataSink {
     /// 6. Sorts and rewrites data if configured
     /// 7. Refreshes the listing table
     ///
+    /// With `into_empty_table`, the caller observed, under `write_guard`, that
+    /// the table holds no rows ([`AppendMutationWriter::into_empty_table`]).
+    ///
     /// # Errors
     ///
     /// Returns an error if the data cannot be inserted.
@@ -819,10 +853,20 @@ impl CayenneDataSink {
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
         write_guard: tokio::sync::OwnedMutexGuard<()>,
+        into_empty_table: bool,
     ) -> super::Result<u64> {
-        AppendMutationWriter::new(&self.table, &self.context, context)
-            .write(data, write_guard)
-            .await
+        let (table, table_context) = (self.table.clone_for_write(), Arc::clone(&self.context));
+        let (task_context, permit) = (Arc::clone(context), self.table.admit_write()?);
+        run_append(async move {
+            let writer = AppendMutationWriter::new(&table, &table_context, &task_context);
+            let writer = if into_empty_table {
+                writer.into_empty_table()
+            } else {
+                writer
+            };
+            permit.within(writer.write(data, write_guard)).await
+        })
+        .await
     }
 
     /// Handles overwrite-mode writes by staging the new snapshot via

@@ -332,11 +332,8 @@ impl Disk {
         };
         copy_dir(&restore.saved, &restore.live);
         let catalog = clone.catalog(false).await;
-        let table_id = catalog
-            .get_table("replay")
-            .await
-            .expect("durable table")
-            .table_id;
+        let metadata = catalog.get_table("replay").await.expect("durable table");
+        let table_id = metadata.table_id;
         let records = catalog
             .get_insert_records(&table_id)
             .await
@@ -440,7 +437,12 @@ impl Disk {
             }
         }
         delete_entries.sort_unstable();
-        let table = open(self, catalog).await;
+        // Copying a file changes its `ETag`, as restoring one in place does.
+        let config = VortexConfig {
+            data_file_digests: matches!(self.backend, Backend::Sqlite),
+            ..metadata.vortex_config
+        };
+        let table = open_with(self, catalog, Some(config)).await;
         table.quiesce().await;
         let current_rows = physical_rows(&table, &table.get_current_snapshot_id()).await;
         let mut protected_rows = Vec::new();
@@ -509,7 +511,19 @@ fn base_path(disk: &Disk) -> String {
     }
 }
 async fn open(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneTableProvider> {
-    let table = builder(disk, catalog).open("replay").await.expect("reopen");
+    open_with(disk, catalog, None).await
+}
+async fn open_with(
+    disk: &Disk,
+    catalog: Arc<dyn MetadataCatalog>,
+    config: Option<VortexConfig>,
+) -> Arc<CayenneTableProvider> {
+    let mut builder = builder(disk, catalog);
+    if let Some(config) = config {
+        let runtime = SessionContext::new().runtime_env();
+        builder = builder.with_context(CayenneContext::new(&config, runtime, "replay"));
+    }
+    let table = builder.open("replay").await.expect("reopen");
     table.install_slot_advancer(Arc::new(Ack::default()));
     Arc::new(table)
 }

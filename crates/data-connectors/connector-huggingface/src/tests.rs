@@ -65,6 +65,8 @@ struct Repo {
     branches: HashMap<String, String>,
     commits: HashMap<String, BTreeMap<String, File>>,
     gated: bool,
+    /// What the refusal of a gated repository says.
+    gate_message: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -441,15 +443,16 @@ async fn hub_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
         ["api", "datasets", owner, name, "paths-info", commit] => {
             // As on the Hub, a gated dataset's paths are described only to an account with
             // access, while its revisions and tree are public.
-            if state
+            if let Some(repo) = state
                 .repos
                 .get(&format!("{owner}/{name}"))
-                .is_some_and(|repo| repo.gated)
+                .filter(|repo| repo.gated)
             {
                 return hub_error(
                     StatusCode::UNAUTHORIZED,
                     "GatedRepo",
-                    "Access to dataset is restricted.",
+                    repo.gate_message
+                        .unwrap_or("Access to dataset is restricted."),
                 );
             }
             let Some(files) = state
@@ -495,7 +498,8 @@ async fn hub_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
                 return hub_error(
                     StatusCode::UNAUTHORIZED,
                     "GatedRepo",
-                    "Access to dataset is restricted.",
+                    repo.gate_message
+                        .unwrap_or("Access to dataset is restricted."),
                 );
             }
             let path = rest.join("/");
@@ -1563,6 +1567,41 @@ async fn access_errors_name_where_the_token_came_from() {
             "Insufficient permissions to access the dataset t (hf). Hugging Face dataset 'o/gated' is gated: accept its access conditions at {gated_url} with the account the token from `HF_TOKEN` belongs to. See: {DOCS}"
         )
     );
+    for (answer, expected) in [
+        (
+            "Your request to access dataset o/gated is awaiting a review from the repo authors.",
+            format!(
+                "its authors have not yet reviewed the access request of the account the token from `HF_TOKEN` belongs to: check the request at {gated_url}"
+            ),
+        ),
+        (
+            "Your request to access dataset o/gated has been rejected by the repo's authors.",
+            format!(
+                "its authors rejected the access request of the account the token from `HF_TOKEN` belongs to: use a token of an account with access to {gated_url}"
+            ),
+        ),
+    ] {
+        gated
+            .0
+            .lock()
+            .repos
+            .get_mut("o/gated")
+            .expect("the repo")
+            .gate_message = Some(answer);
+        assert_eq!(
+            error(&gated, env(), TokenScope::Any).await,
+            format!(
+                "Insufficient permissions to access the dataset t (hf). Hugging Face dataset 'o/gated' is gated, and {expected}. See: {DOCS}"
+            )
+        );
+    }
+    gated
+        .0
+        .lock()
+        .repos
+        .get_mut("o/gated")
+        .expect("the repo")
+        .gate_message = None;
     assert_eq!(
         error(&gated, None, TokenScope::Spicepod).await,
         format!(

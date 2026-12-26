@@ -1,15 +1,14 @@
 name: append-iso-day
-duration: 65s
+duration: 5s
 description: >
-  Known failing (#15542): silent, permanent row loss. Append refresh with a day held
-  as ISO 8601 text ('2031-05-02') as the partition column beside a
-  timestamp time column: the filter for new rows compares the text with the
-  stored maximum written as a full timestamp ('2031-05-02T01:00:00Z'), and
-  '2031-05-02' sorts before it, so every row arriving later on the day of
-  the stored maximum is skipped, and never read again once a later day
-  arrives (rows 3 and 5 here). The same rows load with the day as a `date`
-  column, or with the text as the time column itself
-  (append-time-partition.yaml).
+  Append refresh with a day held as ISO 8601 text ('2031-05-02') as the
+  partition column beside a timestamp time column: every row arriving later
+  on the day of the stored maximum loads (rows 3 and 5 here). The day sorts
+  before the stored maximum written as a full timestamp
+  ('2031-05-02T01:00:00Z'), so a partition bound taken from that maximum
+  skips them, for good once a later day arrives (regression test for
+  #15542). The same rows load with the day as a `date` column, or with the
+  text as the time column itself (append-time-partition.yaml).
 
 sources:
   src: { kind: postgres }

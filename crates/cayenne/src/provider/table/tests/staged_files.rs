@@ -1482,6 +1482,31 @@ async fn an_encoded_batch_commits_on_the_writer_with_its_statistics() {
         "the decoded batch is the batch declared"
     );
     fixture.commit(decoded).await;
+    let committed_files = fixture
+        .provider
+        .snapshot_rows_by_name(&fixture.provider.get_current_snapshot_id())
+        .await
+        .expect("committed files");
+    assert_eq!(committed_files.len(), declared.2.len());
+    assert_eq!(
+        declared
+            .2
+            .iter()
+            .map(|file| file.statistics.as_ref().expect("staged statistics").rows)
+            .sum::<i64>(),
+        10
+    );
+    for file in &declared.2 {
+        let tag = fixture
+            .bucket
+            .head(&fixture.file_key(file))
+            .await
+            .expect("staged object")
+            .e_tag
+            .expect("store ETag");
+        assert_eq!(file.e_tag.as_ref(), Some(&tag));
+        assert_eq!(committed_files[&file.name].e_tag.as_ref(), Some(&tag));
+    }
     let expected = rows_of(staged_ids.iter().copied());
     assert_eq!(
         collect_id_value_pairs(&ctx, &fixture.provider, name).await,
@@ -2761,6 +2786,7 @@ fn redeclared(bytes: &[u8], slice: &str, number: u64) -> StagedBatch {
 /// the store does not hold it.
 async fn stored_size(fixture: &Fixture, relative: &str) -> Option<u64> {
     let key = fixture.file_key(&StagedFile {
+        e_tag: None,
         name: relative.to_string(),
         size: 0,
         statistics: None,
@@ -2824,6 +2850,7 @@ async fn a_refused_declaration_deletes_no_file() {
         .bucket
         .put(
             &fixture.file_key(&StagedFile {
+                e_tag: None,
                 name: staging_log.to_string(),
                 size: 0,
                 statistics: None,
@@ -10952,5 +10979,297 @@ async fn assert_answers_from_five_rows(provider: &CayenneTableProvider, when: &s
     assert!(
         !matches!(served, Some(Precision::Exact(rows)) if rows != 5),
         "a table of 5 rows is served as {served:?} {when}"
+    );
+}
+
+/// A table whose write buffer is behind its flushes takes no more batches
+/// that carry their rows. One flush runs at a time and encodes rows whose
+/// exports were answered already, so batches that carry their rows can
+/// outrun it without bound; written as data files, a batch is encoded before
+/// its exports are answered.
+///
+/// With a flush due at 4 rows and every flush held at its encode step: under
+/// 8 waiting rows a small batch carries its rows; from 8 the table reports no
+/// bound for carried rows and stages a small batch as data files; as its
+/// dataset's writer it still commits a batch that carries its rows until 16
+/// rows wait, then answers with a conflict, which adds no rows; and once the
+/// flushes have moved the rows into data files a small batch carries its
+/// rows again. Every row reads back once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_behind_its_flushes_stages_batches_as_data_files() {
+    const BEHIND: &str =
+        "the dataset's write buffer holds more rows than its flushes have moved into data files";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::keeping_rows_inline_with(
+        "staged_rows_behind",
+        &ctx,
+        VortexConfig {
+            inline_flush_max_rows: 4,
+            ..VortexConfig::default()
+        },
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    // A file batch reads the store's time, which dates the batches after it.
+    let a1 = stage_in_form(provider, &[&[1]], "a", 1, StageAs::Files)
+        .await
+        .expect("stage a1");
+    fixture.commit(a1).await;
+    let mut expected = vec![1_i64];
+
+    let mut hold = provider.hold_inline_flush_encode().await;
+    let mut number = 1_u64;
+    let small: [&[i64]; 4] = [&[100, 101, 102], &[110, 111, 112], &[120], &[130]];
+    for (staged, ids) in small.into_iter().enumerate() {
+        assert!(
+            provider.staged_rows_bound().is_some(),
+            "under 8 waiting rows the table stages rows, with {} waiting",
+            provider.cached_inlined_row_count()
+        );
+        number += 1;
+        let batch = stage_in_form(provider, &[ids], "a", number, StageAs::RowsWhenSmall)
+            .await
+            .expect("stage a small batch");
+        assert!(
+            batch.inline.is_some() && batch.files.is_empty(),
+            "under 8 waiting rows a small batch carries its rows: {batch:?}"
+        );
+        assert_eq!(
+            provider
+                .commit_staged_files(batch)
+                .await
+                .expect("commit the batch"),
+            StagedCommit::Committed {
+                rows: ids.len() as u64
+            }
+        );
+        expected.extend(ids);
+        if staged == 1 {
+            hold.wait_until_encoding()
+                .await
+                .expect("a flush reaches its encode step and is held there");
+            assert_eq!(
+                provider.cached_inlined_row_count(),
+                6,
+                "precondition: the held flush has moved no row"
+            );
+        }
+    }
+    assert_eq!(provider.cached_inlined_row_count(), 8);
+
+    assert!(
+        provider.staged_rows_bound().is_none(),
+        "with 8 rows waiting the table reports no bound for carried rows"
+    );
+    assert_eq!(
+        not_staged_as_rows(stage_in_form(provider, &[&[900]], "a", 99, StageAs::Rows).await),
+        BEHIND
+    );
+    number += 1;
+    let as_files = stage_in_form(
+        provider,
+        &[&[160, 161]],
+        "a",
+        number,
+        StageAs::RowsWhenSmall,
+    )
+    .await
+    .expect("stage a small batch while the buffer is behind");
+    assert!(
+        as_files.inline.is_none() && !as_files.files.is_empty() && as_files.rows == 2,
+        "behind its flushes, the table writes a small batch as data files: {as_files:?}"
+    );
+    fixture.commit(as_files).await;
+    expected.extend([160, 161]);
+
+    // The writer takes carried rows from a stager that cannot see its buffer
+    // until twice as many wait: 8 + 3 * 3 = 17 rows after three batches.
+    for (number, first) in (1_u64..).zip([200_i64, 210, 220]) {
+        let ids = [first, first + 1, first + 2];
+        let batch = rows_batch(provider, &ids, "b", number, Some(STAGED_AT))
+            .await
+            .encode();
+        assert_eq!(
+            commit_encoded(provider, &batch)
+                .await
+                .expect("the writer commits carried rows under 16 waiting rows"),
+            StagedCommit::Committed { rows: 3 }
+        );
+        expected.extend(ids);
+    }
+    assert_eq!(provider.cached_inlined_row_count(), 17);
+    let refused = rows_batch(provider, &[260, 261, 262], "b", 4, Some(STAGED_AT))
+        .await
+        .encode();
+    let error = commit_encoded(provider, &refused)
+        .await
+        .expect_err("the writer refuses carried rows with 16 or more waiting");
+    assert!(
+        matches!(&error, Error::StagedBatchConflict { rows: 3, reason, .. } if reason == BEHIND),
+        "a conflict naming the write buffer, got: {error}"
+    );
+    expected.sort_unstable();
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of(expected.iter().copied()),
+        "a refused batch adds no rows, and every committed row reads back once"
+    );
+
+    drop(hold);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while provider.staged_rows_bound().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released, the flushes move the waiting rows into data files");
+    // A file batch reads the store's time again, for the rows batch after it.
+    number += 1;
+    let dated = stage_in_form(provider, &[&[300]], "a", number, StageAs::Files)
+        .await
+        .expect("stage a file batch");
+    fixture.commit(dated).await;
+    number += 1;
+    let carried = stage_in_form(
+        provider,
+        &[&[310, 311]],
+        "a",
+        number,
+        StageAs::RowsWhenSmall,
+    )
+    .await
+    .expect("stage a small batch after the flushes caught up");
+    assert!(
+        carried.inline.is_some() && carried.files.is_empty(),
+        "caught up, the table stages a small batch carrying its rows again: {carried:?}"
+    );
+    assert_eq!(
+        provider
+            .commit_staged_files(carried)
+            .await
+            .expect("commit the batch"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    expected.extend([300, 310, 311]);
+    expected.sort_unstable();
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of(expected.iter().copied()),
+        "every row reads back once after the flushes"
+    );
+}
+
+/// A table that stages no rows because its write buffer is behind retries a
+/// flush that failed from its rounds of file batches: while it is behind no
+/// batch carries rows to it, so no inline append would raise the signal a
+/// failed flush waits for, and the buffer would stay behind until a restart.
+///
+/// With a flush due at 4 rows and a store that refuses every data file, three
+/// batches leave 8 rows waiting and each flush fails. Once the store takes
+/// data files again nothing has asked for another flush; committing a batch
+/// of data files does, the rows move into a data file, and the table stages
+/// rows again. Every row reads back once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_behind_its_flushes_retries_a_failed_flush_from_file_batches() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::FaultStore;
+
+    fn is_data_file(path: &ObjectStorePath) -> bool {
+        path.as_ref().ends_with(".vortex")
+    }
+
+    let ctx = SessionContext::new();
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::keeping_rows_inline_with(
+        "staged_rows_behind_retry",
+        &ctx,
+        VortexConfig {
+            inline_flush_max_rows: 4,
+            ..VortexConfig::default()
+        },
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    let name = fixture.name;
+    // Staged while the store takes data files, committed after the flushes
+    // failed.
+    let later = stage_in_form(provider, &[&[400, 401]], "f", 1, StageAs::Files)
+        .await
+        .expect("stage a batch of data files");
+    assert!(
+        later.inline.is_none() && !later.files.is_empty(),
+        "precondition: the batch declares files"
+    );
+    let files_before = current_ranges(provider).await.len();
+
+    // Built while the store takes data files: a batch's declaration is
+    // staged as one of no rows first.
+    let carried: [&[i64]; 3] = [&[10, 11, 12], &[20, 21, 22], &[30, 31]];
+    let mut batches = Vec::new();
+    for (number, ids) in (1_u64..).zip(carried) {
+        let batch = rows_batch(provider, ids, "b", number, Some(STAGED_AT)).await;
+        batches.push((batch.encode(), ids.len() as u64));
+    }
+
+    faults.fail_while(Op::Put, is_data_file);
+    faults.fail_while(Op::Create, is_data_file);
+    for (batch, rows) in &batches {
+        assert_eq!(
+            commit_encoded(provider, batch)
+                .await
+                .expect("commit a batch that carries its rows"),
+            StagedCommit::Committed { rows: *rows }
+        );
+    }
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("the flushes that failed have ended");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        8,
+        "precondition: no flush moved a row while the store refused its data file"
+    );
+    assert_eq!(
+        current_ranges(provider).await.len(),
+        files_before,
+        "precondition: no flush wrote a data file"
+    );
+    assert!(
+        provider.staged_rows_bound().is_none(),
+        "precondition: with 8 rows waiting the table stages no rows"
+    );
+    faults.clear_rules();
+
+    assert_eq!(
+        provider
+            .commit_staged_files(later)
+            .await
+            .expect("commit the batch of data files"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while provider.staged_rows_bound().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a round of file batches retries the flush that failed");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        0,
+        "the retried flush moved the waiting rows into a data file"
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        rows_of([10, 11, 12, 20, 21, 22, 30, 31, 400, 401]),
+        "every row reads back once"
     );
 }
