@@ -373,7 +373,6 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::ScalarValue;
     use datafusion_expr::{col, lit};
-    use std::collections::HashMap;
 
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
