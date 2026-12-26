@@ -1,0 +1,531 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A transaction conflicts when a row it read was deleted since it began,
+//! wherever the row was kept and whatever deleted it.
+
+use super::*;
+use crate::metadata::{CdcDurability, ObjectStoreConfig};
+use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::provider::transaction::CayenneTransaction;
+use datafusion_table_providers::util::column_reference::ColumnReference;
+use object_store::memory::InMemory;
+
+const TABLE: &str = "accounts";
+const KEYS: i64 = 20;
+/// The key the transaction reads and that is then deleted.
+const READ: i64 = 4;
+/// A key no row ever had.
+const NEVER: i64 = 50_000;
+/// The key the transaction writes.
+const WRITTEN: i64 = 90_004;
+/// Retention deletes rows with this value.
+const EXPIRED: i64 = -1;
+
+/// Where the rows are when the transaction begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rows {
+    Inline,
+    Files,
+    /// `mode: memory`.
+    Memory,
+    /// Changes of a source that are not in files yet.
+    CdcMemory,
+    Datalake,
+    ObjectNativeInline,
+    ObjectNativeFiles,
+}
+
+const ROWS: [Rows; 7] = [
+    Rows::Inline,
+    Rows::Files,
+    Rows::Memory,
+    Rows::CdcMemory,
+    Rows::Datalake,
+    Rows::ObjectNativeInline,
+    Rows::ObjectNativeFiles,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Deleter {
+    /// A `DELETE` of this key.
+    Client(i64),
+    ClientAll,
+    Retention,
+    /// A change of the source.
+    Source,
+    /// A full refresh whose rows no longer include the key.
+    Overwrite,
+    /// A delete by age, which drops whole files.
+    Age,
+    /// A delete through another handle on the table, then a reload of this one.
+    OtherHandle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Read {
+    Key(i64),
+    /// A read that names no key, such as a sum.
+    All,
+}
+
+/// What else happens before the commit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Nothing,
+    InsertsOther,
+    InsertsAgain,
+    UpdatesOther,
+    DeletesNothing,
+    RetentionFindsNothing,
+}
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]))
+}
+
+async fn delete_through(provider: &CayenneTableProvider, filter: Expr) {
+    let ctx = SessionContext::new();
+    let plan = provider.delete_from(&ctx.state(), vec![filter]).await;
+    Box::pin(collect(plan.expect("plan the delete"), ctx.task_ctx()))
+        .await
+        .expect("delete");
+}
+
+struct Table {
+    /// Keeps a retention pass from running before the transaction has read.
+    _hold: Box<dyn Send + Sync>,
+    rows: Rows,
+    provider: CayenneTableProvider,
+    catalog: Arc<dyn MetadataCatalog>,
+    _dir: TempDir,
+}
+
+impl Table {
+    async fn create(rows: Rows, upsert: bool, deleter: Option<Deleter>) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_str().expect("UTF-8 path").to_string();
+        std::fs::create_dir(dir.path().join("datalake")).expect("datalake directory");
+        let ctx = SessionContext::new();
+        let config = VortexConfig {
+            memory_mode: rows == Rows::Memory,
+            cdc_durability: if rows == Rows::CdcMemory {
+                CdcDurability::Memory
+            } else {
+                CdcDurability::File
+            },
+            inline_max_rows: if matches!(rows, Rows::Inline | Rows::ObjectNativeInline) {
+                1024
+            } else {
+                0
+            },
+            compaction_background_interval_ms: 0,
+            cold_tier_location: (rows == Rows::Datalake).then(|| format!("file://{root}/datalake")),
+            cold_tier_warm_max_files: 1,
+            cold_tier_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        let (catalog, base_path, store): (Arc<dyn MetadataCatalog>, _, _) =
+            if matches!(rows, Rows::ObjectNativeInline | Rows::ObjectNativeFiles) {
+                let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let catalog = ObjectNativeCatalog::open_or_create_at(
+                    Arc::clone(&bucket),
+                    ObjectStorePath::from("state/cayenne/v1/catalog"),
+                    "s3://bucket/state/cayenne/v1",
+                )
+                .await
+                .expect("open the object-native catalog");
+                let folder = new_dataset_folder(TABLE);
+                let url = format!("s3://bucket/{}/{folder}/data", catalog.datasets_prefix());
+                let store = ObjectStoreConfig {
+                    url: url::Url::parse(&url).expect("data url"),
+                    store: bucket,
+                };
+                (Arc::new(catalog), url, Some(store))
+            } else {
+                let catalog = CayenneCatalog::new(format!("sqlite://{root}/cayenne.db"));
+                (
+                    Arc::new(catalog.expect("catalog")),
+                    format!("{root}/data"),
+                    None,
+                )
+            };
+        catalog.init().await.expect("init the catalog");
+        let mut builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(CayenneContext::new(&config, ctx.runtime_env(), TABLE));
+        if deleter == Some(Deleter::Age) {
+            // A period of a century: only the test's own delete runs.
+            let age = crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                "value",
+                3_153_600_000,
+                &schema(),
+                Some(1_000_000_000),
+            );
+            builder = builder.with_time_retention_filter_builder(age.expect("age filter"));
+        }
+        if deleter == Some(Deleter::Retention) {
+            // Such a table keeps no rows inline.
+            builder = builder.with_retention_filters(vec![col("value").eq(lit_i64(EXPIRED))]);
+        }
+        if let Some(store) = store {
+            builder = builder.with_object_store(store);
+        }
+        let key = ColumnReference::new(vec!["id".to_string()]);
+        let provider = builder
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: upsert.then_some(OnConflict::Upsert(key)),
+                base_path,
+                partition_column: None,
+                vortex_config: config,
+            })
+            .await
+            .expect("create the table");
+        provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+        let hold = provider.hold_post_write_maintenance();
+        let table = Self {
+            _hold: Box::new(hold),
+            rows,
+            provider,
+            catalog,
+            _dir: dir,
+        };
+        let rows_of: Vec<(i64, i64)> = (0..KEYS)
+            .map(|id| match deleter {
+                Some(Deleter::Retention | Deleter::Age) if id == READ => (id, EXPIRED),
+                _ => (id, 9),
+            })
+            .collect();
+        let (alone, together): (Vec<_>, Vec<_>) = rows_of
+            .into_iter()
+            .partition(|(id, _)| deleter == Some(Deleter::Age) && *id == READ);
+        table.write(&together).await;
+        if !alone.is_empty() {
+            table.write(&alone).await;
+        }
+        if rows == Rows::Datalake {
+            table
+                .provider
+                .promote_warm_to_cold()
+                .await
+                .expect("move to the datalake");
+        }
+        table
+    }
+
+    async fn write(&self, rows: &[(i64, i64)]) {
+        let (ids, values): (Vec<i64>, Vec<i64>) = rows.iter().copied().unzip();
+        let batch = id_value_batch(schema(), &ids, &values);
+        if self.rows == Rows::CdcMemory {
+            let ctx = SessionContext::new();
+            Box::pin(
+                self.provider
+                    .write_cdc_append_stream(single_batch_stream(batch), &ctx.task_ctx()),
+            )
+            .await
+            .expect("apply the change")
+            .finish()
+            .await
+            .expect("finish the change");
+        } else {
+            Box::pin(insert_batch(&self.provider, batch)).await;
+        }
+    }
+
+    async fn overwrite_without(&self, left_out: i64) {
+        let ids: Vec<i64> = (0..KEYS).filter(|id| *id != left_out).collect();
+        let ctx = SessionContext::new();
+        let batch = id_value_batch(schema(), &ids, &vec![9; ids.len()]);
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None);
+        let plan = self
+            .provider
+            .insert_into(&ctx.state(), input.expect("rows"), InsertOp::Overwrite)
+            .await
+            .expect("plan the overwrite");
+        Box::pin(collect(plan, ctx.task_ctx()))
+            .await
+            .expect("overwrite");
+    }
+
+    async fn update(&self, id: i64) {
+        let ctx = SessionContext::new();
+        let plan = self
+            .provider
+            .update(
+                &ctx.state(),
+                vec![("value".to_string(), lit_i64(77))],
+                vec![col("id").eq(lit_i64(id))],
+            )
+            .await
+            .expect("plan the update");
+        Box::pin(collect(plan, ctx.task_ctx()))
+            .await
+            .expect("update");
+    }
+
+    /// Whether the delete could be done this way.
+    async fn delete(&self, deleter: Deleter) -> bool {
+        match deleter {
+            Deleter::Client(_) | Deleter::ClientAll => {
+                let filter = match deleter {
+                    Deleter::Client(id) => col("id").eq(lit_i64(id)),
+                    _ => datafusion_expr::lit(true),
+                };
+                delete_through(&self.provider, filter).await;
+            }
+            Deleter::Retention => {
+                self.provider
+                    .apply_retention_filters()
+                    .await
+                    .expect("retention");
+            }
+            Deleter::Age => {
+                if self.rows != Rows::Files {
+                    return false;
+                }
+                let filter = col("value").lt(lit_i64(0));
+                let whole_files = std::slice::from_ref(&filter);
+                assert!(self.provider.file_based_deletes_preferred(whole_files));
+                delete_through(&self.provider, filter).await;
+            }
+            Deleter::OtherHandle => {
+                if !matches!(self.rows, Rows::Files | Rows::Datalake) {
+                    return false;
+                }
+                let ctx = SessionContext::new();
+                let other =
+                    CayenneTableProviderBuilder::new(Arc::clone(&self.catalog), ctx.runtime_env())
+                        .open(TABLE)
+                        .await
+                        .expect("open the table again");
+                delete_through(&other, col("id").eq(lit_i64(READ))).await;
+                self.provider.refresh(&other).await.expect("reload");
+            }
+            Deleter::Overwrite => {
+                self.overwrite_without(READ).await;
+            }
+            Deleter::Source => {
+                if self.rows == Rows::CdcMemory {
+                    let applied = self
+                        .provider
+                        .write_cdc_delete_keys_in_memory(&int64_id_batch(&[READ]))
+                        .await;
+                    return applied.expect("apply the change").is_some();
+                }
+                let filter = col("id").eq(lit_i64(READ));
+                let applied = self.provider.delete_from_cdc_fast(&[filter]).await;
+                return applied.expect("apply the change").is_some();
+            }
+        }
+        true
+    }
+
+    /// A transaction that has read `read`.
+    async fn begin(&self, read: Read) -> CayenneTransaction {
+        let table_id = self.provider.table_id().to_string();
+        let txn = CayenneTransaction::new();
+        txn.register(
+            table_id.clone(),
+            self.provider.transaction_write_token().await,
+            self.provider.clone_for_write_operations(),
+        );
+        if let Read::Key(id) = read {
+            let key = self.provider.primary_key_indices().expect("primary key");
+            let converter = self
+                .provider
+                .build_pk_converter(&key.expect("a primary key"))
+                .expect("key converter");
+            let read = pk_digest_set_for_ids(&converter, &[id]);
+            txn.record_read_keys(&table_id, read.iter_with_digest().map(|(digest, _)| digest));
+        } else {
+            txn.mark_footprint_incomplete(&table_id);
+        }
+        txn
+    }
+
+    async fn has(&self, id: i64) -> bool {
+        let rows = scan_id_values(&self.provider).await;
+        rows.iter().any(|(row, _)| *row == id)
+    }
+
+    async fn then(&self, then: Then) {
+        match then {
+            Then::Nothing => {}
+            Then::InsertsOther => self.write(&[(KEYS + 7, 1)]).await,
+            Then::InsertsAgain => self.write(&[(READ, 9)]).await,
+            Then::UpdatesOther => self.update(READ + 1).await,
+            Then::DeletesNothing => {
+                assert!(self.delete(Deleter::Client(NEVER)).await);
+            }
+            Then::RetentionFindsNothing => {
+                assert!(self.delete(Deleter::Retention).await);
+            }
+        }
+    }
+
+    /// Whether `txn`, which also writes a row, commits.
+    async fn commits(&self, txn: CayenneTransaction) -> bool {
+        let table_id = self.provider.table_id();
+        let token = txn.take_token(table_id).expect("a registered table");
+        let batch = id_value_batch(schema(), &[WRITTEN], &[1]);
+        let staged = self
+            .provider
+            .begin_staged_upsert_occ(token, single_batch_stream(batch), 1)
+            .await
+            .expect("stage the upsert");
+        txn.set_staged(table_id, staged);
+        match txn.commit().await {
+            Ok(_) => true,
+            Err(Error::WriteConflict { .. }) => false,
+            Err(error) => panic!("{:?}: unexpected error: {error}", self.rows),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_read_a_deleted_row_conflicts() {
+    let mut committed = Vec::new();
+    let mut cases = 0;
+    for rows in ROWS {
+        for upsert in [false, true] {
+            for deleter in [
+                Deleter::Client(READ),
+                Deleter::ClientAll,
+                Deleter::Retention,
+                Deleter::Source,
+                Deleter::Overwrite,
+                Deleter::Age,
+                Deleter::OtherHandle,
+            ] {
+                for (read, then) in [
+                    (Read::Key(READ), Then::Nothing),
+                    (Read::Key(READ), Then::InsertsOther),
+                    (Read::Key(READ), Then::InsertsAgain),
+                    (Read::All, Then::Nothing),
+                ] {
+                    let table = Box::pin(Table::create(rows, upsert, Some(deleter))).await;
+                    let txn = table.begin(read).await;
+                    if !Box::pin(table.delete(deleter)).await {
+                        continue;
+                    }
+                    let case = format!("{rows:?} upsert={upsert} {deleter:?} {read:?} {then:?}");
+                    assert!(!table.has(READ).await, "{case}: the row is still there");
+                    Box::pin(table.then(then)).await;
+                    cases += 1;
+                    if Box::pin(table.commits(txn)).await {
+                        committed.push(case);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        committed.is_empty(),
+        "{} of {cases} committed without a conflict:\n{}",
+        committed.len(),
+        committed.join("\n")
+    );
+}
+
+/// A key that is not in the table costs a conflict only when keys left it since
+/// the transaction began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_read_an_absent_key_commits() {
+    let mut conflicted = Vec::new();
+    let mut cases = 0;
+    for rows in ROWS {
+        for upsert in [false, true] {
+            for (deleted_before, read) in [(false, NEVER), (true, READ)] {
+                for then in [
+                    Then::Nothing,
+                    Then::InsertsOther,
+                    Then::UpdatesOther,
+                    Then::DeletesNothing,
+                    Then::RetentionFindsNothing,
+                ] {
+                    let retention =
+                        (then == Then::RetentionFindsNothing).then_some(Deleter::Retention);
+                    let table = Box::pin(Table::create(rows, upsert, retention)).await;
+                    if deleted_before {
+                        assert!(table.delete(Deleter::Client(READ)).await);
+                    }
+                    if then == Then::RetentionFindsNothing {
+                        assert!(table.delete(Deleter::Retention).await);
+                    }
+                    // The check needs an index built since the last delete: the one
+                    // an upserting table keeps over a delete compares by table.
+                    table.provider.clear_cached_pk_keyset();
+                    table.write(&[(KEYS + 1, 1)]).await;
+                    let txn = table.begin(Read::Key(read)).await;
+                    Box::pin(table.then(then)).await;
+                    cases += 1;
+                    if !Box::pin(table.commits(txn)).await {
+                        conflicted.push(format!(
+                            "{rows:?} upsert={upsert} deleted_before={deleted_before} {then:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        conflicted.is_empty(),
+        "{} of {cases} conflicted:\n{}",
+        conflicted.len(),
+        conflicted.join("\n")
+    );
+}
+
+/// A change of the source whose record is not committed yet is done, but not
+/// visible: a transaction that begins then still reads the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_that_began_before_a_delete_was_visible_conflicts() {
+    let mut committed = Vec::new();
+    for rows in [Rows::ObjectNativeInline, Rows::ObjectNativeFiles] {
+        for upsert in [false, true] {
+            for then in [Then::Nothing, Then::InsertsOther] {
+                let table = Box::pin(Table::create(rows, upsert, None)).await;
+                let (deleted, after) = crate::catalog::with_same_record_commits(Box::pin(
+                    table.delete(Deleter::Source),
+                ))
+                .await;
+                assert!(deleted);
+                let txn = table.begin(Read::Key(READ)).await;
+                let case = format!("{rows:?} upsert={upsert} {then:?}");
+                assert!(table.has(READ).await, "{case}: the delete is visible");
+                let table_id = table.provider.table_id();
+                let record = table.catalog.commit_pending_for(table_id).await;
+                record.expect("commit the record");
+                Box::pin(after.run()).await;
+                assert!(!table.has(READ).await, "{case}: the row is still there");
+                Box::pin(table.then(then)).await;
+                if Box::pin(table.commits(txn)).await {
+                    committed.push(case);
+                }
+            }
+        }
+    }
+    assert!(
+        committed.is_empty(),
+        "committed without a conflict:\n{}",
+        committed.join("\n")
+    );
+}

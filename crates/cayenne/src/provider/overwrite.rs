@@ -392,6 +392,7 @@ impl PreparedOverwrite {
         // catalog clear and insert already committed together, so the in-memory
         // inline counters must go from "old corpus" to "these rows" without a
         // window in which the new snapshot is paired with an empty inline view.
+        self.table.count_keys_left();
         let discarded_epoch = self
             .table
             .publish_overwrite_snapshot(

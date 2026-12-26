@@ -334,6 +334,7 @@ impl CayenneTransaction {
                 if !p.token.staging_clean()
                     || p.provider.transaction_has_conflict(
                         p.token.stage_seq(),
+                        p.token.keys_left(),
                         &p.footprint,
                         !p.footprint_incomplete,
                         write_set,

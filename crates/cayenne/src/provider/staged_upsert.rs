@@ -44,14 +44,17 @@ use super::table::CayenneTableProvider;
 ///
 /// Captured at transaction **begin** (before the gate read) under a brief
 /// `write_lock` hold, and re-checked at commit under `write_lock`. It is the
-/// per-table sequence high-water plus a "no staging append in flight" bit —
-/// together, everything that changes key liveness on the table either advances
-/// the sequence or sets the staging bit, so an unchanged token at commit proves
-/// no intervening commit touched the table (see the module docs).
+/// per-table sequence high-water, the count of changes that took keys out of the
+/// table and a "no staging append in flight" bit — together, everything that
+/// changes key liveness on the table moves one of them, so an unchanged token at
+/// commit proves no intervening commit touched the table (see the module docs).
 #[derive(Debug, Clone, Copy)]
 pub struct TransactionWriteToken {
     /// The table's sequence high-water at capture (`allocator.next - 1`).
     stage_seq: i64,
+    /// The table's [`CayenneTableProvider::keys_left`] at capture; see
+    /// [`Self::keys_left`].
+    keys_left: u64,
     /// Whether no pipelined staging append was in flight at capture. A staging
     /// append's Stage-B finalize publishes without drawing a sequence, so it is
     /// covered by this bit rather than by `stage_seq`.
@@ -64,6 +67,13 @@ impl TransactionWriteToken {
     #[must_use]
     pub fn stage_seq(&self) -> i64 {
         self.stage_seq
+    }
+
+    /// The table's count of changes that took keys out of it, at capture, or
+    /// `u64::MAX` when a change done by then was not visible yet.
+    #[must_use]
+    pub fn keys_left(&self) -> u64 {
+        self.keys_left
     }
 
     /// Whether no staging append was in flight at capture.
@@ -295,6 +305,7 @@ impl CayenneStagedUpsert {
         if !self.token.staging_clean
             || self.table.transaction_has_conflict(
                 self.token.stage_seq,
+                self.token.keys_left,
                 &footprint,
                 footprint_complete,
                 &self.validated_keys,
@@ -558,8 +569,16 @@ impl CayenneTableProvider {
         let _guard = self.write_lock_arc().lock_owned().await;
         let stage_seq = self.sequence_high_water().await;
         let staging_clean = !self.has_inflight_staging_appends();
+        // A write that waits for its record's commit has done its deletes, but the
+        // transaction still reads those rows: no later count matches this token.
+        let keys_left = if self.has_held_publishes() {
+            u64::MAX
+        } else {
+            self.keys_left()
+        };
         TransactionWriteToken {
             stage_seq,
+            keys_left,
             staging_clean,
         }
     }
