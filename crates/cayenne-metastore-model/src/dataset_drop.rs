@@ -24,17 +24,44 @@ const FOLDERS: usize = 3;
 const MOVES: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Table {
+    /// The log is not created yet.
+    #[default]
+    NoLog,
+    Live,
+    Dropped,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Log {
-    exists: bool,
+    /// The dataset's table on the log.
+    table: Table,
     /// The instance that holds the log's lease.
     holder: usize,
-    /// The log holds the dataset's table.
-    table: bool,
     /// The folder is marked as dropped.
     marked: bool,
     deleted: bool,
     /// Its drop stopped before it unregistered the dataset.
     stopped: bool,
+}
+
+impl Log {
+    fn holds_table(&self) -> bool {
+        self.table == Table::Live
+    }
+
+    fn serves(&self) -> bool {
+        self.holds_table() && !self.deleted
+    }
+}
+
+/// What the schedule so far has shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Failures {
+    /// A deletion removed a folder that held the dataset.
+    lost: bool,
+    /// A drop reported no dataset while the registry named one.
+    missed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -48,10 +75,7 @@ pub(crate) struct State {
     /// A drop whose table is gone and whose unregistration has not run.
     dropping: [Option<usize>; INSTANCES],
     moves: u8,
-    /// Witness: a deletion removed a folder that held the dataset.
-    lost: bool,
-    /// Witness: a drop reported no dataset while the registry named one.
-    missed: bool,
+    failures: Failures,
     /// Witness: a create finished a drop that stopped.
     finished_drop: bool,
     /// Witness: an instance forgot a dropped log it had open.
@@ -105,14 +129,13 @@ impl Model for Protocol {
             route: [Some(0); INSTANCES],
             ..State::default()
         };
-        state.logs[0].exists = true;
-        state.logs[0].table = true;
+        state.logs[0].table = Table::Live;
         vec![state]
     }
 
     fn actions(&self, s: &State, a: &mut Vec<Action>) {
-        for i in 0..INSTANCES {
-            if s.dropping[i].is_some() {
+        for (i, dropping) in s.dropping.iter().enumerate() {
+            if dropping.is_some() {
                 a.extend([Action::Unregister(i), Action::StopDrop(i)]);
             } else {
                 a.push(Action::DropTable(i));
@@ -123,7 +146,7 @@ impl Model for Protocol {
             if log.marked && !log.deleted && s.registered != Some(folder) {
                 a.push(Action::Delete(folder));
             }
-            if log.exists && !log.deleted && s.moves < MOVES {
+            if log.table != Table::NoLog && !log.deleted && s.moves < MOVES {
                 a.push(Action::MoveLog(folder));
             }
         }
@@ -136,12 +159,12 @@ impl Model for Protocol {
         let mut n = s.clone();
         match action {
             Action::DropTable(i) => {
-                let live = |folder: &usize| s.logs[*folder].table && !s.logs[*folder].deleted;
+                let live = |folder: &usize| s.logs[*folder].serves();
                 if let Some(folder) = s.route[i].filter(live) {
                     if s.logs[folder].holder != i {
                         return None;
                     }
-                    n.logs[folder].table = false;
+                    n.logs[folder].table = Table::Dropped;
                     n.dropping[i] = Some(folder);
                 } else {
                     // The drop starts again on the log it finds, or reports none.
@@ -151,7 +174,7 @@ impl Model for Protocol {
                         s.registered.filter(live)
                     };
                     n.route[i] = found;
-                    n.missed |= found.is_none() && s.logs.iter().any(|log| log.table);
+                    n.failures.missed |= found.is_none() && s.logs.iter().any(Log::holds_table);
                 }
             }
             Action::Unregister(i) => {
@@ -165,23 +188,23 @@ impl Model for Protocol {
                 n.dropping[i] = None;
             }
             Action::Delete(folder) => {
-                n.lost |= s.logs[folder].table;
+                n.failures.lost |= s.logs[folder].holds_table();
                 n.logs[folder].deleted = true;
             }
             Action::Create(i) => match (s.route[i], s.registered) {
                 (Some(folder), _) => {
                     let log = s.logs[folder];
-                    if log.table && !log.deleted {
+                    if log.serves() {
                         return None;
                     }
                     if self.has("takes-a-table-again") && log.holder == i && !log.deleted {
-                        n.logs[folder].table = true;
+                        n.logs[folder].table = Table::Live;
                     } else {
                         n.route[i] = None;
                         n.forgot = true;
                     }
                 }
-                (None, Some(folder)) if s.logs[folder].table => n.route[i] = Some(folder),
+                (None, Some(folder)) if s.logs[folder].holds_table() => n.route[i] = Some(folder),
                 (None, Some(folder)) => {
                     if s.registry_holder != i {
                         return None;
@@ -190,14 +213,13 @@ impl Model for Protocol {
                     n.finished_drop |= s.logs[folder].stopped && n.registered.is_none();
                 }
                 (None, None) => {
-                    let folder = s.logs.iter().position(|log| !log.exists)?;
+                    let folder = s.logs.iter().position(|log| log.table == Table::NoLog)?;
                     if s.registry_holder != i {
                         return None;
                     }
                     n.logs[folder] = Log {
-                        exists: true,
                         holder: i,
-                        table: true,
+                        table: Table::Live,
                         ..Log::default()
                     };
                     n.registered = Some(folder);
@@ -218,22 +240,24 @@ impl Model for Protocol {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::always("no deletion removes the dataset", |_, s: &State| !s.lost),
+            Property::always("no deletion removes the dataset", |_, s: &State| {
+                !s.failures.lost
+            }),
             Property::always(
                 "the registry names the log that holds the dataset",
                 |_, s: &State| {
                     s.logs
                         .iter()
                         .enumerate()
-                        .all(|(folder, log)| !log.table || s.registered == Some(folder))
+                        .all(|(folder, log)| !log.holds_table() || s.registered == Some(folder))
                 },
             ),
             Property::always(
                 "a drop reports no dataset only when there is none",
-                |_, s: &State| !s.missed,
+                |_, s: &State| !s.failures.missed,
             ),
             Property::sometimes("a create finishes a drop that stopped", |_, s: &State| {
-                s.finished_drop && s.logs.iter().any(|log| log.table)
+                s.finished_drop && s.logs.iter().any(Log::holds_table)
             }),
             Property::sometimes(
                 "both instances serve the dataset created after one forgot the dropped log",
@@ -261,8 +285,13 @@ impl Model for Protocol {
             ],
             Tone::Actor,
         )];
-        for (folder, log) in state.logs.iter().enumerate().filter(|(_, log)| log.exists) {
-            let tone = match (log.table, log.deleted) {
+        for (folder, log) in state
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, log)| log.table != Table::NoLog)
+        {
+            let tone = match (log.holds_table(), log.deleted) {
                 (true, true) => Tone::Bad,
                 (true, false) => Tone::Live,
                 (false, _) => Tone::Gone,
@@ -271,7 +300,7 @@ impl Model for Protocol {
                 format!("FOLDER {folder}"),
                 vec![
                     format!("held by instance {}", log.holder),
-                    format!("dataset: {}", log.table),
+                    format!("dataset: {}", log.holds_table()),
                     format!("marked: {}, deleted: {}", log.marked, log.deleted),
                 ],
                 tone,
