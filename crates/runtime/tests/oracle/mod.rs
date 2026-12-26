@@ -221,8 +221,8 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
         client.execute(statement, &[])?;
     }
 
-    // The most columns an Oracle table can have by default, types that Spice cannot read, and a view
-    // that takes Oracle 3 seconds to answer.
+    // The most columns an Oracle table can have by default, types that Spice cannot read, and views
+    // that take Oracle 3 seconds, and 300 seconds for the row with ID 1, to answer.
     for statement in [
         "BEGIN EXECUTE IMMEDIATE 'DROP TABLE WIDE'; EXCEPTION WHEN OTHERS THEN \
          IF SQLCODE != -942 THEN RAISE; END IF; END;",
@@ -237,8 +237,10 @@ async fn init_oracle_db(port: u16) -> Result<(), anyhow::Error> {
          IF SQLCODE != -942 THEN RAISE; END IF; END;",
         "CREATE TABLE UNSUPPORTED_TYPES (ID NUMBER(18), YM INTERVAL YEAR TO MONTH, DS INTERVAL DAY TO SECOND, UR UROWID, F BFILE, NAME VARCHAR2(10))",
         "INSERT INTO UNSUPPORTED_TYPES VALUES (1, INTERVAL '1' YEAR, INTERVAL '1' DAY, NULL, NULL, 'kept')",
-        "CREATE OR REPLACE FUNCTION SLOW_NUMBER RETURN NUMBER IS BEGIN DBMS_SESSION.SLEEP(3); RETURN 1; END;",
-        "CREATE OR REPLACE VIEW SLOW_VIEW AS SELECT SLOW_NUMBER() AS ID FROM DUAL",
+        "CREATE OR REPLACE FUNCTION SLOW_NUMBER(SECONDS NUMBER) RETURN NUMBER IS BEGIN DBMS_SESSION.SLEEP(SECONDS); RETURN 1; END;",
+        "CREATE OR REPLACE VIEW SLOW_VIEW AS SELECT SLOW_NUMBER(3) AS ID FROM DUAL",
+        "CREATE OR REPLACE VIEW ENDLESS_VIEW AS SELECT ID, CASE WHEN ID = 1 THEN SLOW_NUMBER(300) ELSE 7 END AS N \
+         FROM (SELECT CAST(LEVEL - 1 AS NUMBER(9)) AS ID FROM DUAL CONNECT BY LEVEL <= 2)",
     ] {
         client.execute(statement, &[])?;
     }
@@ -298,6 +300,7 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
                     port,
                 ))
                 .with_dataset(make_oracle_dataset("\"SLOW_VIEW\"", "slow_view", port))
+                .with_dataset(make_oracle_dataset("\"ENDLESS_VIEW\"", "endless_view", port))
                 .build();
 
             configure_test_datafusion();
@@ -389,6 +392,7 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
             failures.extend(filter_failures(&rt).await);
             failures.extend(schema_failures(&rt).await);
             failures.extend(slow_query_failure(&rt).await);
+            failures.extend(cancelled_query_failure(&rt).await);
 
             running_container.cleanup().await;
 
@@ -592,6 +596,29 @@ async fn slow_query_failure(rt: &Runtime) -> Option<String> {
     match slow.await {
         Ok(table) if table.contains("| 1  |") => None,
         other => Some(format!("slow_view: {other:?}")),
+    }
+}
+
+/// Cancelled queries give their connections back at once. There are as many as the dataset's pool
+/// has connections, each would keep its own for 300 seconds, and a query waits 30 seconds for one.
+async fn cancelled_query_failure(rt: &Runtime) -> Option<String> {
+    let endless = futures::future::join_all((0..10).map(|_| {
+        query_to_table(
+            rt,
+            r#"select "N"::BIGINT as n from endless_view where "ID" = 1"#,
+        )
+    }));
+    if let Ok(results) = tokio::time::timeout(std::time::Duration::from_secs(3), endless).await {
+        return Some(format!("endless_view answered: {results:?}"));
+    }
+    match query_to_table(
+        rt,
+        r#"select "N"::BIGINT as n from endless_view where "ID" = 0"#,
+    )
+    .await
+    {
+        Ok(table) if table.contains("| 7 |") => None,
+        other => Some(format!("after 10 cancelled queries: {other:?}")),
     }
 }
 

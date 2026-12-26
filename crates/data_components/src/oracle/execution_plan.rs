@@ -44,6 +44,7 @@ use datafusion::{
 pub type Result<T, E = super::Error> = std::result::Result<T, E>;
 
 use oracle::Row;
+use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::sync::mpsc::Sender;
 
@@ -321,7 +322,12 @@ fn query_arrow(
     let batches = stream.tx();
     stream.spawn(async move {
         let conn = pool.get_owned().await.map_err(to_datafusion_err)?;
-        tokio::task::spawn_blocking(move || send_rows(&conn, &sql, &schema, &batches))
+        let in_oracle = Arc::new(Mutex::new(false));
+        let _interrupt = InterruptOnDrop {
+            conn: Arc::clone(&conn),
+            in_oracle: Arc::clone(&in_oracle),
+        };
+        tokio::task::spawn_blocking(move || send_rows(&conn, &sql, &schema, &batches, &in_oracle))
             .await
             .context(TaskJoinSnafu)
             .map_err(to_datafusion_err)?
@@ -329,11 +335,46 @@ fn query_arrow(
     stream.build()
 }
 
+/// Stops the call Oracle is working on when the query is cancelled, so that its connection goes back
+/// to the pool then and not when Oracle has finished.
+struct InterruptOnDrop {
+    conn: Arc<oracle::Connection>,
+    in_oracle: Arc<Mutex<bool>>,
+}
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        // The reader clears the flag before it gives the connection back, and waits for this lock to
+        // do so: an interrupt cannot reach the next query on the same connection.
+        let in_oracle = self.in_oracle.lock();
+        if *in_oracle && let Err(e) = self.conn.break_execution() {
+            tracing::debug!("Failed to interrupt a cancelled Oracle query: {e}");
+        }
+    }
+}
+
 fn send_rows(
     conn: &oracle::Connection,
     sql: &str,
     schema: &SchemaRef,
     batches: &Sender<DataFusionResult<RecordBatch>>,
+    in_oracle: &Mutex<bool>,
+) -> DataFusionResult<()> {
+    if batches.is_closed() {
+        return Ok(());
+    }
+    *in_oracle.lock() = true;
+    let result = send_batches(conn, sql, schema, batches, in_oracle);
+    *in_oracle.lock() = false;
+    result
+}
+
+fn send_batches(
+    conn: &oracle::Connection,
+    sql: &str,
+    schema: &SchemaRef,
+    batches: &Sender<DataFusionResult<RecordBatch>>,
+    in_oracle: &Mutex<bool>,
 ) -> DataFusionResult<()> {
     let mut rows = conn
         .statement(sql)
@@ -355,11 +396,13 @@ fn send_rows(
         if chunk.is_empty() {
             return Ok(());
         }
+        *in_oracle.lock() = false;
         let batch = rows_to_arrow(&chunk, schema).map_err(to_datafusion_err)?;
         if batches.blocking_send(Ok(batch)).is_err() {
             // The query was cancelled, or its limit was reached.
             return Ok(());
         }
+        *in_oracle.lock() = true;
     }
 }
 
