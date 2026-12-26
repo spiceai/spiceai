@@ -68,7 +68,7 @@ steps:
     expect:
       body-contains: '"content":"partial "'
       body-lacks: 'data: \[DONE\]'
-      body-matches: 'event: error'
+      body-matches: '(?s)event: error.*error decoding response body'
 
   # Chat Completions, cut between events, after a chunk with no finish_reason.
   - source-exec:
@@ -86,7 +86,7 @@ steps:
     expect:
       body-contains: '"content":"half an "'
       body-lacks: 'data: \[DONE\]'
-      body-matches: 'event: error'
+      body-matches: '(?s)event: error.*error decoding response body'
   - assert-log:
       contains:
         - "Failed to read a streamed answer from the model endpoint '.*/v1/chat/completions', so the answer was cut short. Cause: the endpoint closed the stream before the answer was complete"
@@ -125,7 +125,7 @@ steps:
     expect:
       body-contains: 'half a response'
       body-lacks: 'response.completed'
-      body-matches: 'event: error'
+      body-matches: '(?s)event: error.*error decoding response body'
   - http:
       method: POST
       path: /v1/chat/completions
@@ -134,7 +134,7 @@ steps:
     expect:
       body-contains: '"content":"half a response"'
       body-lacks: 'data: \[DONE\]'
-      body-matches: 'event: error'
+      body-matches: '(?s)event: error.*error decoding response body'
 
   # Messages, cut after a text delta: on the Messages API, and on Chat Completions.
   - source-exec:
@@ -225,24 +225,25 @@ steps:
       json:
         - { pointer: /choices/0/message/content, equals: healthy answer }
 
-  # Each failed request has its reason on both of its tasks, the request and
-  # the model call, with the text that arrived. The answered ones have none.
+  # Each failed request has the error its client got on both of its tasks, the
+  # request and the model call, with the text that arrived. The answered ones
+  # have none.
   - query: >-
       SELECT c.task AS call, p.labels['model'] AS model,
         coalesce(regexp_match(p.input, 'cut mid-event|cut between events|no terminator|provider failure|provider error event|after the cuts|cut')[1], p.input) AS input,
-        coalesce(regexp_match(p.error_message, 'marker-reason|before the answer was complete|message is incomplete')[1], p.error_message) AS request_error,
-        coalesce(regexp_match(c.error_message, 'marker-reason|before the answer was complete|message is incomplete')[1], c.error_message) AS call_error,
+        coalesce(regexp_match(p.error_message, 'marker-reason|error decoding response body|message is incomplete')[1], p.error_message) AS request_error,
+        coalesce(regexp_match(c.error_message, 'marker-reason|error decoding response body|message is incomplete')[1], c.error_message) AS call_error,
         p.captured_output AS output
       FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
       WHERE p.task = 'ai_chat' AND c.task IN ('ai_completion', 'responses') ORDER BY c.start_time
     eventually: 30s
     expect:
       rows:
-        - [ai_completion, m, cut mid-event, before the answer was complete, before the answer was complete, 'partial ']
-        - [ai_completion, m, cut between events, before the answer was complete, before the answer was complete, 'half an ']
+        - [ai_completion, m, cut mid-event, error decoding response body, error decoding response body, 'partial ']
+        - [ai_completion, m, cut between events, error decoding response body, error decoding response body, 'half an ']
         - [ai_completion, m, no terminator, null, null, a whole answer]
-        - [responses, r, cut, before the answer was complete, before the answer was complete, half a response]
-        - [ai_completion, r, cut, before the answer was complete, before the answer was complete, half a response]
+        - [responses, r, cut, error decoding response body, error decoding response body, half a response]
+        - [ai_completion, r, cut, error decoding response body, error decoding response body, half a response]
         - [ai_completion, claude, cut, message is incomplete, message is incomplete, half a message]
         - [ai_completion, claude, cut, message is incomplete, message is incomplete, half a message]
         - [responses, r, provider failure, marker-reason, marker-reason, half a failure]
