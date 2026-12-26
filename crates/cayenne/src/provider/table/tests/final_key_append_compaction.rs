@@ -1686,8 +1686,9 @@ async fn an_append_after_a_subset_rewrite_cancelled_once_its_commit_is_accepted_
 /// land when `lands` (as when a commit's response is lost) or before, and
 /// fails every request after it until it is disarmed: a state location that
 /// stops answering just as it accepts, or refuses, a commit. With `hangs`, a
-/// head write that landed never answers instead, so its caller can be cancelled
-/// once its commit has landed.
+/// head write that landed never answers instead, and single-request reads and
+/// writes after it wait until the store is disarmed, so its caller can be
+/// cancelled once its commit has landed.
 #[derive(Debug)]
 struct LostCommitResponse {
     inner: Arc<dyn ObjectStore>,
@@ -1699,6 +1700,15 @@ struct LostCommitResponse {
 }
 
 impl LostCommitResponse {
+    /// Wait, with `hangs`, until the location answers again; without it, refuse
+    /// what the location does not answer.
+    async fn answered(&self) -> object_store::Result<()> {
+        while self.hangs && self.unanswered().is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        self.unanswered()
+    }
+
     fn unanswered(&self) -> object_store::Result<()> {
         if self.armed.load(Ordering::Acquire) && self.tripped.load(Ordering::Acquire) {
             return Err(object_store::Error::Generic {
@@ -1724,7 +1734,7 @@ impl ObjectStore for LostCommitResponse {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.unanswered()?;
+        self.answered().await?;
         let commits = self.armed.load(Ordering::Acquire) && location.filename() == Some("head");
         if commits && !self.lands {
             self.tripped.store(true, Ordering::Release);
@@ -1761,7 +1771,7 @@ impl ObjectStore for LostCommitResponse {
         location: &ObjectStorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        self.unanswered()?;
+        self.answered().await?;
         self.inner.get_opts(location, options).await
     }
 
@@ -1914,8 +1924,9 @@ impl ObjectStore for FailsHeadReadAfterHeadWrite {
 
 /// A state location that holds a dataset's head write, while `armed`, in
 /// flight past its caller's cancellation, as a request already sent is, and
-/// lands it just after the next read of the head once `lands_on_read` is set:
-/// between a reopen's first read of the head and its takeover.
+/// answers neither a copy its caller sends of it nor a read of the head. The
+/// held write lands just after the next read of the head once `lands_on_read`
+/// is set: between a reopen's first read of the head and its takeover.
 #[derive(Debug)]
 struct LandsWhileReopened {
     inner: Arc<dyn ObjectStore>,
@@ -1961,11 +1972,14 @@ impl ObjectStore for LandsWhileReopened {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        if self.armed.load(Ordering::Acquire)
-            && location.filename() == Some("head")
-            && !self.holding.swap(true, Ordering::AcqRel)
-        {
-            *self.held.lock().expect("the held write") = Some((location.clone(), payload, opts));
+        if self.armed.load(Ordering::Acquire) && location.filename() == Some("head") {
+            {
+                let mut held = self.held.lock().expect("the held write");
+                if !self.holding.load(Ordering::Acquire) {
+                    *held = Some((location.clone(), payload, opts));
+                    self.holding.store(true, Ordering::Release);
+                }
+            }
             return std::future::pending().await;
         }
         self.inner.put_opts(location, payload, opts).await
@@ -1984,6 +1998,12 @@ impl ObjectStore for LandsWhileReopened {
         location: &ObjectStorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        while location.filename() == Some("head")
+            && self.armed.load(Ordering::Acquire)
+            && self.holding.load(Ordering::Acquire)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let read = self.inner.get_opts(location, options).await;
         if location.filename() == Some("head") && self.lands_on_read.swap(false, Ordering::AcqRel) {
             let held = self.held.lock().expect("the held write").take();
@@ -3640,10 +3660,10 @@ async fn a_mem_tier_checkpoint_whose_record_landed_while_the_log_was_reopened_ac
                 })
                 .await
                 .is_ok();
-                store.armed.store(false, Ordering::Release);
-                store.lands_on_read.store(true, Ordering::Release);
                 committing.abort();
                 let cancelled = committing.await.is_err_and(|error| error.is_cancelled());
+                store.lands_on_read.store(true, Ordering::Release);
+                store.armed.store(false, Ordering::Release);
                 let read_back = catalog_read_back(catalog.as_ref(), NAME).await;
                 format!(
                     "held: {held}; cancelled: {cancelled}; read back: {read_back}; landed while reopened: {}",
