@@ -55,7 +55,7 @@ jobs:
           cp ../../target/debug/spiced "$GITHUB_WORKSPACE/.github/odbc-probe/spiced"
         shell: bash -euo pipefail {0}
       - name: Probe
-        run: docker run --rm --name "odbc-probe-fix-$GITHUB_RUN_ID" -v "$PWD/.github/odbc-probe:/probe:ro" ubuntu:26.04 bash /probe/run.sh
+        run: docker run --rm --cpus 4 --name "odbc-probe-fix-$GITHUB_RUN_ID" -v "$PWD/.github/odbc-probe:/probe:ro" ubuntu:26.04 bash /probe/run.sh
   probe:
     if: ${{ github.event.inputs.spiced_commit != '' }}
     environment: ci
@@ -90,4 +90,4 @@ jobs:
           mc cp "spice-minio/artifacts/spiced/linux-x86_64/$SPICED_COMMIT/spiced_odbc_linux_x86_64.tar.gz" s.tgz
           tar -xzf s.tgz -C .github/odbc-probe spiced
       - name: Probe
-        run: docker run --rm --name "odbc-probe-$GITHUB_RUN_ID" -v "$PWD/.github/odbc-probe:/probe:ro" ubuntu:26.04 bash /probe/run.sh
+        run: docker run --rm --cpus 4 --name "odbc-probe-$GITHUB_RUN_ID" -v "$PWD/.github/odbc-probe:/probe:ro" ubuntu:26.04 bash /probe/run.sh
