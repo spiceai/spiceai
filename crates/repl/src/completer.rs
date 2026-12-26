@@ -623,105 +623,106 @@ fn is_word_boundary(ch: char) -> bool {
     }
 }
 
+/// Curated SQL keywords shared between autocomplete and REPL syntax highlighting.
+pub(crate) const SQL_KEYWORDS: &[&str] = &[
+    // Query statements
+    "select",
+    "from",
+    "where",
+    "having",
+    "order",
+    "group",
+    "limit",
+    "offset",
+    "distinct",
+    "union",
+    "intersect",
+    "except",
+    // Join types
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "cross",
+    "outer",
+    "natural",
+    "on",
+    "using",
+    // Boolean operators
+    "and",
+    "or",
+    "not",
+    "in",
+    "exists",
+    "between",
+    "like",
+    "ilike",
+    "is",
+    "null",
+    // Common keywords
+    "as",
+    "asc",
+    "desc",
+    "by",
+    "all",
+    "any",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    // DML statements
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    // DDL statements
+    "create",
+    "alter",
+    "drop",
+    "truncate",
+    "table",
+    "view",
+    "index",
+    "schema",
+    "database",
+    // Constraints and keys
+    "primary",
+    "foreign",
+    "key",
+    "references",
+    "unique",
+    "constraint",
+    "check",
+    "default",
+    // Functions and casts
+    "cast",
+    "extract",
+    "interval",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    // CTEs and subqueries
+    "with",
+    "recursive",
+    // SHOW commands
+    "show",
+    "tables",
+    "schemas",
+    "columns",
+    "databases",
+    // DESCRIBE/EXPLAIN
+    "describe",
+    "explain",
+    "analyze",
+];
+
 /// Filter `DataFusion`'s full keyword list to only include useful autocomplete suggestions
 fn filter_useful_keywords() -> Vec<String> {
-    let useful_keywords = [
-        // Query statements
-        "select",
-        "from",
-        "where",
-        "having",
-        "order",
-        "group",
-        "limit",
-        "offset",
-        "distinct",
-        "union",
-        "intersect",
-        "except",
-        // Join types
-        "join",
-        "inner",
-        "left",
-        "right",
-        "full",
-        "cross",
-        "outer",
-        "natural",
-        "on",
-        "using",
-        // Boolean operators
-        "and",
-        "or",
-        "not",
-        "in",
-        "exists",
-        "between",
-        "like",
-        "ilike",
-        "is",
-        "null",
-        // Common keywords
-        "as",
-        "asc",
-        "desc",
-        "by",
-        "all",
-        "any",
-        "case",
-        "when",
-        "then",
-        "else",
-        "end",
-        // DML statements
-        "insert",
-        "into",
-        "values",
-        "update",
-        "set",
-        "delete",
-        // DDL statements
-        "create",
-        "alter",
-        "drop",
-        "truncate",
-        "table",
-        "view",
-        "index",
-        "schema",
-        "database",
-        // Constraints and keys
-        "primary",
-        "foreign",
-        "key",
-        "references",
-        "unique",
-        "constraint",
-        "check",
-        "default",
-        // Functions and casts
-        "cast",
-        "extract",
-        "interval",
-        "current_date",
-        "current_time",
-        "current_timestamp",
-        // CTEs and subqueries
-        "with",
-        "recursive",
-        // SHOW commands
-        "show",
-        "tables",
-        "schemas",
-        "columns",
-        "databases",
-        // DESCRIBE/EXPLAIN
-        "describe",
-        "explain",
-        "analyze",
-    ];
-
-    useful_keywords.iter().map(|&s| s.to_string()).collect()
+    SQL_KEYWORDS.iter().map(|&s| s.to_string()).collect()
 }
 
 #[cfg(test)]
