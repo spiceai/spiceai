@@ -4,9 +4,10 @@ description: >
   An `anthropic:` model whose `endpoint` is a gateway keeps the gateway's address from its
   clients. While the gateway is down, `/v1/messages`, streamed or not, and
   `/v1/messages/count_tokens` answer 502 with a message that names the model and says what to
-  check, and `runtime.task_history` records the cause with the address. Once the gateway is back
-  the next request succeeds without a restart. A second Spice runtime is the gateway, and a mock
-  server stands in for the provider behind it.
+  check. `runtime.task_history` records the cause of a failed message with the address. While the
+  provider is overloaded, `/v1/chat/completions` answers with the provider's message and type, not
+  with its JSON body. Once the gateway is back the next request succeeds without a restart. A
+  second Spice runtime is the gateway, and a mock server stands in for the provider behind it.
 
 sources:
   provider: { kind: mock-http }
@@ -51,6 +52,34 @@ steps:
       json:
         - { pointer: /content/0/text, equals: gateway-answer }
 
+  # Overloaded: the provider's 529 passes through the gateway.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/messages
+          status: 529
+          headers: { content-type: application/json }
+          body: '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+          times: 2
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /message, equals: Overloaded }
+        - { pointer: /type, equals: overloaded_error }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "stream": true, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      body-contains: 'Anthropic is overloaded and shed the request (Overloaded). Retry with backoff'
+
   - kill-spiced: {}
   - http: *ask
     expect: &unreachable
@@ -75,7 +104,7 @@ steps:
   # The operator still sees which address failed.
   - query: >
       SELECT count(*) > 0 FROM runtime.task_history
-      WHERE error_message LIKE '%could not reach the model%Cause: %http://127.0.0.1:%/v1/messages%'
+      WHERE error_message LIKE '%could not reach the model%Cause: %(http://127.0.0.1:%/v1/messages)%'
     eventually: 20s
     expect: { rows: [[true]] }
 

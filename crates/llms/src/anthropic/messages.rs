@@ -111,12 +111,12 @@ impl AnthropicMessages {
         let url = self.config.url(path);
         let response = self
             .http
-            .post(&url)
+            .post(url)
             .headers(headers)
             .json(&self.body(request))
             .send()
             .await
-            .map_err(|e| self.no_answer(&url, &e))?;
+            .map_err(|e| self.no_answer(&e))?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -125,9 +125,9 @@ impl AnthropicMessages {
         Err(self.explain(MessagesError::from_response(status.as_u16(), &body)))
     }
 
-    /// The error for a request to `url` that got no answer. The address is the operator's to
-    /// know, so only the cause has it.
-    fn no_answer(&self, url: &str, error: &reqwest::Error) -> MessagesError {
+    /// The error for a request that got no answer. `error` names the endpoint's address, which is
+    /// the operator's to know, so only the cause has it.
+    fn no_answer(&self, error: &reqwest::Error) -> MessagesError {
         let reason = if error.is_timeout() {
             "the model's endpoint did not answer in time"
         } else if error.is_connect() {
@@ -139,7 +139,7 @@ impl AnthropicMessages {
             "Failed to {ACTION} with Anthropic model '{}': {reason}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models/anthropic",
             self.model
         ))
-        .with_cause(format!("could not reach {url}: {error}"))
+        .with_cause(redact::redact_message_credentials(&error.to_string()))
         .with_status(502)
     }
 
