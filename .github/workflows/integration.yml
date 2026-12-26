@@ -333,7 +333,7 @@ jobs:
           # source tests, which read the installed DuckDB library.
           # `debezium` compiles the `cdc_ingest` and `cdc_cayenne` Debezium tests, which
           # are gated on it and run nowhere else.
-          FEATURES="postgres,mysql,delta_lake,adbc,spark,databricks,dynamodb,oracle,kafka,debezium,iceberg-write,snapshots,mongodb"
+          FEATURES="postgres,mysql,delta_lake,adbc,spark,databricks,dynamodb,oracle,mssql,kafka,debezium,iceberg-write,snapshots,mongodb"
           if [[ "${INPUT_RUN_ALL_TESTS}" == "true" ]]; then
             FEATURES="${FEATURES},extended_tests"
             echo "Including extended_tests"

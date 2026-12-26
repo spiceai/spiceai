@@ -349,6 +349,14 @@ jobs:
         with:
           keyspace: tpch_sf1
 
+      - name: Setup SQL Server TPC-DS
+        if: ${{ contains(inputs.spicepod_path, 'mssql') && inputs.query_set == 'tpcds' }}
+        uses: $/.github/actions/setup-mssql-tpcds
+        with:
+          scale-factor: ${{ inputs.scale_factor }}
+          database: tpcds_sf${{ inputs.scale_factor }}
+          sa-password: S3cretP@ssw0rd
+
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
       - name: Assume the Databricks Delta role
         id: aws-databricks-delta
@@ -436,6 +444,7 @@ jobs:
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
           MSSQL_TPCH_DB: tpch_sf1
+          MSSQL_TPCDS_DB: tpcds_sf${{ inputs.scale_factor }}
           SPICEAI_BENCHMARK_METRICS_KEY: ${{ secrets.SPICEAI_BENCHMARK_METRICS_KEY }}
           MONGODB_HOST: ${{ vars.TEST_MONGODB_HOST }}
           MONGODB_PASSWORD: ${{ secrets.TEST_MONGODB_PASSWORD }}
@@ -447,3 +456,7 @@ jobs:
           INPUT_READY_WAIT: ${{ inputs.ready_wait }}
           INPUT_QUERY_OVERRIDES: ${{ inputs.query_overrides }}
           INPUT_CONCURRENCY_COUNT: ${{ inputs.concurrency_count }}
+
+      - name: Remove the SQL Server TPC-DS container
+        if: ${{ always() && contains(inputs.spicepod_path, 'mssql') && inputs.query_set == 'tpcds' }}
+        run: docker rm -f mssql-tpcds
