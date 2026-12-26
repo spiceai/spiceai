@@ -56,6 +56,10 @@ for table in $tables; do
   echo "Loaded $table: $loaded rows"
 done
 
+# BULK INSERT reads every empty field as NULL. dsdgen writes a NULL that way too, except in
+# time_dim.t_meal_time, whose empty fields are empty strings.
+sqlcmd -d "$db" -Q "SET NOCOUNT ON; UPDATE time_dim SET t_meal_time = '' WHERE t_meal_time IS NULL;"
+
 # Row counts do not show garbled text.
 expected="$(grep -c "|CÔTE D'IVOIRE|" "$data/customer.dat" || true)"
 loaded="$(sqlcmd -d "$db" -Q "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM customer
