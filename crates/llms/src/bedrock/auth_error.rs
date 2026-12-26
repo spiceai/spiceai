@@ -265,8 +265,8 @@ where
 }
 
 /// Box the failure of a request AWS gave no usable answer to, which the SDK renders as only
-/// `dispatch failure`. The message reaches clients, so it has the operating system's reason and
-/// not the endpoint; the source has the rest.
+/// `dispatch failure`. The message reaches clients, so it has the kind of failure and not its text,
+/// which can name the endpoint; the source has the rest.
 pub(crate) fn explain_no_answer<E, R>(
     err: SdkError<E, R>,
     model_id: &str,
@@ -280,12 +280,13 @@ where
     let reason = std::iter::successors(std::error::Error::source(&err), |&e| e.source())
         .filter_map(|e| e.downcast_ref::<std::io::Error>())
         .last()
-        .map(|e| collapse_whitespace(&e.to_string()))
+        .map(|e| e.kind().to_string())
+        .filter(|kind| !matches!(kind.as_str(), "other error" | "uncategorized error"))
         .or_else(|| timed_out.then(|| "timed out".to_string()));
-    let mut detail = "no answer from Amazon Bedrock".to_string();
-    if let Some(reason) = reason {
-        detail.push_str(&format!(" ({reason})"));
-    }
+    let detail = reason.map_or_else(
+        || "no answer from Amazon Bedrock".to_string(),
+        |reason| format!("no answer from Amazon Bedrock ({reason})"),
+    );
     Box::new(BedrockAuthError {
         model_id: model_id.to_string(),
         detail,
@@ -851,9 +852,11 @@ mod tests {
     #[test]
     fn no_answer_says_why_and_what_to_check() {
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-        let cases: [(SdkError<InvokeModelError, ()>, &str); 2] = [
+        let certificate = std::io::Error::other("not valid for name bedrock.internal.example");
+        let cases: [(SdkError<InvokeModelError, ()>, &str); 3] = [
             (SdkError::timeout_error(refused), "connection refused"),
             (SdkError::timeout_error("no data"), "timed out"),
+            (SdkError::timeout_error(certificate), "timed out"),
         ];
         for (err, reason) in cases {
             assert_eq!(
