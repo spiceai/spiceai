@@ -27,9 +27,10 @@ pub use connector::{
     ObjectVersionType, build_table_parquet_options, file_matches_extension,
     object_store_timeout_message,
 };
+pub use parquet_nan::listing_parquet_format;
 pub use parquet_nan::{
     NanSafeListingPhysicalCodec, decode_nan_safe_listing_parquet_scan,
-    is_nan_safe_listing_parquet_payload, is_nan_safe_listing_parquet_scan, listing_parquet_format,
+    is_nan_safe_listing_parquet_payload, is_nan_safe_listing_parquet_scan,
     wrap_listing_parquet_scans_to_refuse_untrusted_float_filters,
 };
 
