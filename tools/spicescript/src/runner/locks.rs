@@ -50,23 +50,17 @@ pub(super) async fn pause_at_lock(
     locked: bool,
     timeout: Duration,
 ) -> Result<String> {
-    let files = matching_files(pattern)?;
-    ensure!(
-        !files.is_empty(),
-        "no lock file matches '{}'",
-        pattern.display()
-    );
     let deadline = Instant::now() + timeout;
     let mut attempts = 0_u64;
     while Instant::now() < deadline {
         attempts += 1;
         spiced.pause().await?;
-        match wanted_moment(&files, locked).await {
-            Ok(Some(held)) => {
+        match wanted_moment(pattern, locked).await {
+            Ok(Some(Probe { files, held })) => {
                 return Ok(format!(
                     "paused at attempt {attempts}, {}",
                     if held.is_empty() {
-                        format!("none of {} lock files locked", files.len())
+                        format!("none of {files} lock files locked")
                     } else {
                         format!("with {} locked throughout", names(&held))
                     }
@@ -88,21 +82,47 @@ pub(super) async fn pause_at_lock(
     )
 }
 
-/// The locked files among `files`, when that is what was asked for and stays
-/// so; `None` when it is not.
-async fn wanted_moment(files: &[PathBuf], locked: bool) -> Result<Option<Vec<PathBuf>>> {
+/// The files a pattern matched at one moment, and which of them were locked.
+#[derive(Debug, PartialEq, Eq)]
+struct Probe {
+    files: usize,
+    held: Vec<PathBuf>,
+}
+
+/// What a probe found, when that is what was asked for and stays so; `None`
+/// when it is not.
+async fn wanted_moment(pattern: &Path, locked: bool) -> Result<Option<Probe>> {
     tokio::time::sleep(SETTLE).await;
-    let held = locked_files(files)?;
-    if held.is_empty() == locked {
+    let first = probe(pattern).await?;
+    if first.held.is_empty() == locked {
         return Ok(None);
     }
     for _ in 0..CONFIRMATIONS {
         tokio::time::sleep(CONFIRM_EVERY).await;
-        if locked_files(files)? != held {
+        if probe(pattern).await?.held != first.held {
             return Ok(None);
         }
     }
-    Ok(Some(held))
+    Ok(Some(first))
+}
+
+/// Lists the files each time: `spiced` creates a lock file with the first
+/// object it guards, which may be after the search for a moment began.
+async fn probe(pattern: &Path) -> Result<Probe> {
+    let pattern = pattern.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let files = matching_files(&pattern)?;
+        ensure!(
+            !files.is_empty(),
+            "no lock file matches '{}'",
+            pattern.display()
+        );
+        Ok(Probe {
+            held: locked_files(&files)?,
+            files: files.len(),
+        })
+    })
+    .await?
 }
 
 fn names(files: &[PathBuf]) -> String {
@@ -216,28 +236,80 @@ mod tests {
     #[tokio::test]
     async fn a_moment_is_wanted_only_while_the_lock_is_as_asked() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let files = ["a", "b"].map(|name| dir.path().join(name)).to_vec();
-        for file in &files {
+        let pattern = dir.path().join("*#0");
+        let [a, b] = ["a#0", "b#0"].map(|name| dir.path().join(name));
+        let found = |files: usize, held: &[&PathBuf]| {
+            Some(Probe {
+                files,
+                held: held.iter().map(|&file| file.clone()).collect(),
+            })
+        };
+        assert_eq!(
+            wanted_moment(&pattern, false)
+                .await
+                .expect_err("nothing to probe")
+                .to_string(),
+            format!("no lock file matches '{}'", pattern.display())
+        );
+        for file in [&a, &b] {
             std::fs::write(file, "").expect("file");
         }
-        assert_eq!(wanted_moment(&files, true).await.expect("probe"), None);
+        assert_eq!(wanted_moment(&pattern, true).await.expect("probe"), None);
         assert_eq!(
-            wanted_moment(&files, false).await.expect("probe"),
-            Some(Vec::new())
+            wanted_moment(&pattern, false).await.expect("probe"),
+            found(2, &[])
         );
-        let holder = File::open(&files[1]).expect("open");
+        let holder = File::open(&b).expect("open");
         holder.lock().expect("lock");
         assert_eq!(
-            wanted_moment(&files, true).await.expect("probe"),
-            Some(vec![files[1].clone()])
+            wanted_moment(&pattern, true).await.expect("probe"),
+            found(2, &[&b])
         );
-        assert_eq!(wanted_moment(&files, false).await.expect("probe"), None);
+        assert_eq!(wanted_moment(&pattern, false).await.expect("probe"), None);
         // A shared holder counts: it stops an exclusive one too.
         holder.unlock().expect("unlock");
         holder.lock_shared().expect("lock shared");
         assert_eq!(
-            wanted_moment(&files, true).await.expect("probe"),
-            Some(vec![files[1].clone()])
+            wanted_moment(&pattern, true).await.expect("probe"),
+            found(2, &[&b])
+        );
+    }
+
+    /// The lock appears only once the search has begun, on a file that did not
+    /// exist when it did.
+    #[tokio::test]
+    async fn a_lock_file_created_during_the_search_is_found() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let binary = dir.path().join("sleeping-spiced");
+        std::fs::write(&binary, "#!/bin/sh\nexec sleep 60\n").expect("write the stand-in");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in executable");
+        let instance = dir.path().join("instance");
+        std::fs::create_dir(&instance).expect("instance directory");
+        let mut spiced = Spiced::new(binary, instance, std::collections::BTreeMap::new())
+            .expect("create the instance");
+        spiced.start("version: v1\n").expect("start the stand-in");
+
+        let pattern = dir.path().join("*#0");
+        std::fs::write(dir.path().join("a#0"), "").expect("file");
+        let created = dir.path().join("b#0");
+        // `join!` polls the search first, so it begins before the file exists.
+        let (found, _holder) = tokio::join!(
+            pause_at_lock(&mut spiced, &pattern, true, Duration::from_secs(10)),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let holder = File::create(&created).expect("create");
+                holder.lock().expect("lock");
+                holder
+            }
+        );
+        spiced.kill(false).await.expect("kill the stand-in");
+        let found = found.expect("a pause while the new file is locked");
+        assert!(
+            found.ends_with(&format!("with {} locked throughout", created.display())),
+            "{found}"
         );
     }
 }

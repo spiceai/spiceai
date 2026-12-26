@@ -1354,7 +1354,7 @@
       "signature": "1 log problem in <path>",
       "group": "cayenne",
       "with": {
-        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/head': local writes remained busy\"]}",
         "capture": "(?m)^ +(\\S+Z .*)$",
         "cause-capture": "(?m)^ +(\\S+Z .*)$"
       }
@@ -1362,7 +1362,7 @@
     {
       "run": "object-native-writer-paused-in-publication[paused=holding_head]",
       "who": "b",
-      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/head': local writes remained busy\"]}",
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne"
@@ -1391,7 +1391,7 @@
       "signature": "1 log problem in <path>",
       "group": "cayenne",
       "with": {
-        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy\"]}",
         "capture": "(?m)^ +(\\S+Z .*)$",
         "cause-capture": "(?m)^ +(\\S+Z .*)$"
       }
@@ -1399,7 +1399,7 @@
     {
       "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
       "who": "b",
-      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*local writes remained busy\"]}",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy\"]}",
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne"
