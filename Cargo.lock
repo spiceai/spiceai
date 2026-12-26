@@ -12017,6 +12017,7 @@ dependencies = [
  "futures",
  "google-genai",
  "governor",
+ "half",
  "http 1.4.1",
  "http-body-limit",
  "http-egress",

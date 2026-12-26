@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! The llama.cpp engine's integration tests. `load_errors` needs no network and runs in
+//! The llama.cpp engine's integration tests. `ggml` and `load_errors` run offline in
 //! `make nextest`; `model`, `control_tokens`, `deepseek`, `differential`, `distributed`, `exit`,
 //! `greedy`, `harmony` and `inkling` download Qwen3-0.6B (639 MB), `mtp` Qwen3.5-0.8B (550 MB),
 //! `prefix_reuse`, `content_parts` and `system_messages` both, `hf_resolution` two of unsloth's
@@ -37,6 +37,9 @@ mod differential;
 mod distributed;
 mod exit;
 mod fixture;
+mod ggml;
+#[path = "../../llms/tests/ggml_fixture.rs"]
+mod ggml_fixture;
 mod greedy;
 mod harmony;
 mod hf_resolution;

@@ -1,14 +1,12 @@
 name: file-model-load-errors
 duration: 1s
 description: >
-  A `file:` model that cannot load says which file is missing, damaged or in a
-  format Spice cannot run, and `/v1/models` reports it as an error that is not
-  an authentication one. A folder with no weights, safetensors with no
-  `config.json` or `tokenizer.json`, and GGML weights are told what to change
-  and not to report a bug. GGML weights and a `tokenizer_config.json` that is
-  not JSON once crashed the loader and left the model `Initializing`. A load
-  that a new file can clear is retried, so a file that arrives later is found
-  without a restart.
+  A `file:` model that cannot load identifies missing or damaged files.
+  `/v1/models` reports the failure as a model error.
+  A folder without weights, safetensors without config or tokenizer files,
+  and GGML without a chat template each report what to change. A malformed
+  tokenizer configuration must not leave the model initializing. If a file
+  can arrive later, Spice retries the load without a restart.
 
 sources:
   disk: { kind: files }
@@ -22,6 +20,10 @@ spicepod:
     - { from: 'file:${sources.disk.path}/st/', name: no_config }
     - { from: 'file:${sources.disk.path}/late/', name: late }
     - { from: 'file:${sources.disk.path}/ggml/model.ggml', name: ggml }
+    - from: 'file:${sources.disk.path}/ggml/model.ggml'
+      name: damaged_ggml
+      params:
+        chat_template: '{{ messages[0].content }}'
     - { from: 'file:${sources.disk.path}/damaged/', name: damaged }
 
 steps:
@@ -61,7 +63,8 @@ steps:
         - "Failed to load LLM: no_weights\\..* Found no model weights at '[^']*/empty/'\\. Point `from` at a `\\.gguf` or `\\.safetensors` file, or at a folder that holds one\\. See: https://spiceai\\.org/docs/components/models/filesystem$"
         - "Failed to load LLM: no_config\\..* The model weights '[^']*/st/model\\.safetensors' need a `config\\.json`, and the model has none\\. Put `config\\.json` beside the weights and point `from` at their folder, or list it in the model's `files`\\. See: https://spiceai\\.org/docs/components/models/filesystem$"
         - "Failed to load LLM: late\\..* The model weights '[^']*/late/model\\.safetensors' need a `tokenizer\\.json`, and the model has none\\."
-        - "Failed to load LLM: ggml\\..* The model weights '[^']*/ggml/model\\.ggml' are in the GGML format, which Spice cannot run\\. Use a GGUF or safetensors version of the model\\. See: https://spiceai\\.org/docs/components/models/filesystem$"
+        - "Failed to load LLM: ggml\\..* Invalid value for parameter chat_template\\. GGML model '[^']*/ggml/model\\.ggml' has no chat template\\. Set `params\\.chat_template` or supply a `tokenizer_config\\.json` with a chat template in `files`\\.$"
+        - "Failed to load LLM: damaged_ggml\\..* Failed to read GGML model '[^']*/ggml/model\\.ggml': expected a GGML, GGMF v1 or GGJT v1–3 Llama file"
         - "Failed to load LLM: damaged\\."
       lacks:
         - 'weights_path'
@@ -69,7 +72,7 @@ steps:
         - 'ggml\.rs'
     eventually: 30s
 
-  # GGML weights never load, so their load is not retried.
+  # A model pointing at a single GGML file needs a template in its Spicepod.
   - assert-log: { count: { 'Loading model \[ggml\]': 1 } }
 
   - http: { path: /v1/models, query: { status: 'true' } }
@@ -80,6 +83,16 @@ steps:
     expect:
       status: 200
       body-matches: '"id":"damaged"[^{]*"status":"Error"'
+
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches: '"id":"ggml"[^{]*"status":"Error"'
+
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      body-matches: '"id":"damaged_ggml"[^{]*"status":"Error"'
 
   # The tokenizer arrives: the next retry gets past it, and fails on the stand-in files.
   - source-exec:

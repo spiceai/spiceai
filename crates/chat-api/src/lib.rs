@@ -103,11 +103,6 @@ pub enum Error {
     LocalModelFileNotProvided { weights: String, file: &'static str },
 
     #[snafu(display(
-        "The model weights '{weights}' are in the GGML format, which Spice cannot run. Use a GGUF or safetensors version of the model. See: https://spiceai.org/docs/components/models/filesystem"
-    ))]
-    GgmlWeights { weights: String },
-
-    #[snafu(display(
         "Failed to load the model. An error occurred: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
     ))]
     FailedToLoadModel {
@@ -262,7 +257,6 @@ impl Error {
             Self::LocalModelNotFound { .. }
             | Self::LocalModelConfigNotFound { .. }
             | Self::LocalTokenizerNotFound { .. }
-            | Self::GgmlWeights { .. }
             | Self::UnsupportedModelType { .. }
             | Self::UnsupportedArchitecture { .. }
             | Self::ModelNotProvided { .. }

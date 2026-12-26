@@ -28,6 +28,10 @@ mod bedrock_nova_reasoning;
 #[cfg(feature = "local_embed")]
 mod embeddinggemma2;
 #[cfg(feature = "local_llm")]
+mod ggml;
+#[cfg(feature = "local_llm")]
+mod ggml_fixture;
+#[cfg(feature = "local_llm")]
 mod gguf_hf_cache;
 mod list_models_errors;
 #[cfg(feature = "local_embed")]

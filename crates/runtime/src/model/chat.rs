@@ -767,7 +767,7 @@ pub(crate) async fn local_gguf_bytes(
                 token_in_spicepod: true,
                 endpoint: p.hf_endpoint.as_deref(),
             };
-            let files = component.gguf_selectors();
+            let files = component.hf_weight_selectors();
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             let resolved = llms::chat::hf_files::model_architecture(
                 &id,
@@ -870,7 +870,7 @@ pub(crate) async fn local_gguf_footprint(
                 token_in_spicepod: true,
                 endpoint: p.hf_endpoint.as_deref(),
             };
-            let files = component.gguf_selectors();
+            let files = component.hf_weight_selectors();
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             let footprint =
                 llms::chat::hf_files::model_footprint(&id, &files, hub, &component.name)
@@ -940,10 +940,10 @@ async fn huggingface(
         endpoint: params.hf_endpoint.as_deref(),
     };
 
-    // The model's GGUF files, or a GGUF quantization or its folder by name; the download
+    // A GGML weight file, GGUF files, or a GGUF quantization or its folder by name. The download
     // resolves them against the repository, and with none chooses a GGUF repository's
     // quantization.
-    let files = component.gguf_selectors();
+    let files = component.hf_weight_selectors();
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
 
     let chat_template_literal = params.chat_template.as_deref();

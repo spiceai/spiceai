@@ -2353,7 +2353,7 @@ mod tests {
                 // resolution
                 let model = declared_model(&files_entries(&pin));
                 assert_eq!(
-                    model.gguf_selectors(),
+                    model.hf_weight_selectors(),
                     pin,
                     "{fixture}: the Spicepod's `files` keep all of {pin:?}"
                 );
