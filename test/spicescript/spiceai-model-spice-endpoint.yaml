@@ -1,0 +1,295 @@
+# A `spice.ai:` chat model whose endpoint is another Spice runtime, not a mock of one.
+name: spiceai-model-spice-endpoint
+duration: 2s
+description: >
+  An application's Spice runtime uses the chat model of a central Spice runtime,
+  which requires API keys, through `spice.ai:` models. A read-only key is enough.
+  A chat completion, a streamed one and `/v1/responses` return the central model's
+  answer and usage; the system, user and assistant messages arrive as sent. With
+  `tools: auto` the application's runtime runs the `sql` tool over its own dataset,
+  which the central runtime does not have. `ai()` answers all of 12 rows. A refusal by the provider behind the central runtime reaches the
+  client with its status and message, streamed or not, and so does an error it sends in
+  the middle of a streamed answer. A model with a wrong key, or
+  one the central runtime does not serve, does not load, and names why. After the
+  central runtime is killed a request fails with a message that names the model, and once it is back the next one
+  succeeds without a restart of the application's runtime. A mock server stands in
+  only for the provider behind the central runtime.
+
+sources:
+  provider: { kind: mock-http }
+  lake: { kind: files }
+
+# The central runtime: it holds the provider's key and requires API keys of its clients.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spiceai-model-spice-endpoint-central
+  runtime:
+    auth:
+      api-key: { enabled: true, keys: ['admin-key:rw', 'app-key:ro'] }
+  models:
+    - from: openai:gpt-4o-mini
+      name: assistant
+      params: { endpoint: '${sources.provider.url}/v1', openai_api_key: provider-key }
+
+# The application's runtime.
+sidecar:
+  role: server
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: spiceai-model-spice-endpoint-app
+    datasets:
+      - from: 'file://${sources.lake.path}/orders/'
+        name: orders
+        params: { file_format: parquet }
+    models:
+      - from: spice.ai:assistant
+        name: m
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.http_port}', spiceai_api_key: app-key }
+      - from: spiceai/assistant
+        name: with_tools
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.http_port}/v1', spiceai_api_key: app-key, tools: auto }
+      - from: spice.ai:assistant
+        name: wrong_key
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.http_port}', spiceai_api_key: not-a-key }
+      - from: spice.ai:absent
+        name: not_served
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.http_port}', spiceai_api_key: app-key }
+
+defaults:
+  api-key: admin-key
+
+steps:
+  - generate:
+      lake:
+        table: orders
+        rows: 12
+        seed: 3
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+  # The provider's answer, for the load-time checks of both runtimes and every request below.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/chat/completions
+          headers-match: { authorization: Bearer provider-key }
+          headers: { content-type: application/json }
+          body: '{"id":"c-1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"central answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}'
+  # Two of the application's models never load, so wait for each model rather than for `/v1/ready`.
+  - start: { ready: false }
+  - http: { path: /v1/models, query: { status: 'true' } }
+    eventually: 60s
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/id, equals: m }
+        - { pointer: /data/0/status, equals: Ready }
+        - { pointer: /data/1/id, equals: with_tools }
+        - { pointer: /data/1/status, equals: Ready }
+        - { pointer: /data/2/id, equals: wrong_key }
+        - { pointer: /data/2/status, equals: Error }
+        - { pointer: /data/3/id, equals: not_served }
+        - { pointer: /data/3/status, equals: Error }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+  - assert-log:
+      contains:
+        - 'wrong_key.*Unauthorized'
+        - 'not_served.*absent'
+
+  # Every role, not streamed.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}, {"role": "user", "content": "three"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: central answer }
+        - { pointer: /usage/prompt_tokens, equals: 11 }
+        - { pointer: /usage/completion_tokens, equals: 7 }
+        - { pointer: /usage/total_tokens, equals: 18 }
+  - source-query: { provider: json /v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","user"]']] }
+  - source-query: { provider: json /v1/chat/completions /messages/*/content last }
+    expect: { rows: [['["be brief","one","two","three"]']] }
+
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "m", "input": "hello"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /output/0/content/0/text, equals: central answer }
+        - { pointer: /usage/input_tokens, equals: 11 }
+        - { pointer: /usage/output_tokens, equals: 7 }
+
+  # The application's runtime offers its own tools and runs the call over its own rows.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/chat/completions
+          headers-match: { authorization: Bearer provider-key }
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"c-2","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"sql","arguments":"{\"query\": \"SELECT count(*) AS n, sum(id) AS s FROM orders\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "with_tools", "messages": [{"role": "user", "content": "How many orders are there?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: central answer }
+        - { pointer: /usage/prompt_tokens, equals: 28 }
+        - { pointer: /usage/completion_tokens, equals: 16 }
+  # 12 rows, ids 1 to 12.
+  - source-query: { provider: json /v1/chat/completions /messages/3/content last }
+    expect: { rows: [['["{\"columns\":[\"n\",\"s\"],\"rows\":[[12,78]]}"]']] }
+
+  # The provider's rate limit, through both runtimes.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/chat/completions
+          times: 2
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-429 Rate limit reached.","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "limited"}]}'
+    expect: { status: 429, body-contains: marker-429 }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "streamed, limited"}]}'
+    expect: { status: 429, body-contains: marker-429 }
+
+  # A request the provider calls invalid, and a server error.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-400 Unsupported value.","type":"invalid_request_error","param":"temperature","code":"unsupported_value"}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "temperature": 9, "messages": [{"role": "user", "content": "refused"}]}'
+    expect: { status: 400, body-contains: marker-400 }
+  - source-exec:
+      provider:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 503
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-503 Service unavailable.","type":"server_error","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "failed"}]}'
+    expect: { status: 500, body-contains: marker-503 }
+
+  # Killed, then back. The application's runtime is not restarted.
+  - kill-spiced: {}
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "while it is down"}]}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /error, equals: "Failed to run model 'm': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models" }
+  - start: { ready: false }
+    on: upstream
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after it is back"}]}'
+    eventually: 30s
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: central answer }
+
+  # Streamed from here on: the route added last answers first.
+  - source-exec:
+      provider:
+        - |+
+          path: /v1/chat/completions
+          headers-match: { authorization: Bearer provider-key }
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-s","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"streamed "},"finish_reason":null}]}
+
+            data: {"id":"c-s","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}
+
+            data: {"id":"c-s","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":13,"completion_tokens":5,"total_tokens":18}}
+
+            data: [DONE]
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hello"}]}'
+    expect:
+      status: 200
+      body-matches: '(?s)"content":"streamed ".*"content":"answer".*"finish_reason":"stop".*"prompt_tokens":13.*data: \[DONE\]'
+
+  # The provider sends an error in the middle of its answer. Each runtime passes it on.
+  - source-exec:
+      provider:
+        - |+
+          path: /v1/chat/completions
+          headers-match: { authorization: Bearer provider-key }
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-e","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}
+
+            data: {"error":{"message":"marker-stream Overloaded.","type":"server_error","param":null,"code":null}}
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut short"}]}'
+    expect:
+      status: 200
+      body-contains: '{"type":"error","error":{"message":"server_error: marker-stream Overloaded."}}'
+      body-lacks: '\[DONE\]'
+
+  # More rows than the 4 requests a model has in flight at once.
+  - query: SELECT id, ai('row ' || id, 'm') AS a FROM orders ORDER BY id
+    expect:
+      rows:
+        - ['1', streamed answer]
+        - ['2', streamed answer]
+        - ['3', streamed answer]
+        - ['4', streamed answer]
+        - ['5', streamed answer]
+        - ['6', streamed answer]
+        - ['7', streamed answer]
+        - ['8', streamed answer]
+        - ['9', streamed answer]
+        - ['10', streamed answer]
+        - ['11', streamed answer]
+        - ['12', streamed answer]

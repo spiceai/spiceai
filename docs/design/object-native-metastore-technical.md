@@ -110,7 +110,9 @@ The design needs two conditional primitives, which `object_store` and
   `PutMode::Create` remains on the guarded mutable path.
 - **Compare-and-swap on a version** for the head and leases. At open,
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
-  them.
+  them. It sends a write again when the connection is cut before the answer, and
+  reads the probe object back after a refusal to tell whether an earlier copy
+  landed; nothing else writes that object.
 
 Blobs (schemas, statistics, NDV sketches, PK-index objects, cold files'
 statistics and bloom filters) are stored under their table's directory with a
@@ -863,7 +865,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   still the expected one), so a racing or stale writer has no effect.
   `AdvanceSeq` moves the high-water mark forward only.
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
-  digest, and the footer statistics its writer recorded (`FileEntry`).
+  digest, optional ETag from the write, and the footer statistics its writer
+  recorded (`FileEntry`). Reads use `If-Match` when the ETag is present, except
+  on read-only copies or with `cayenne_integrity_checksums: false`.
   `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
   files. A file's statistics live only in its entry: no scan saves any apart
   from it, so they leave with the entry. A file recorded without them (its
@@ -974,7 +978,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   API does not change.
 
 Every guarded operation is actions plus guards in one record: a compaction
-removes its inputs' snapshots and adds its outputs; an overwrite removes every
+removes its inputs' snapshots and adds its outputs, and a full compaction
+replaces the table's statistics with them ([Statistics](#statistics) has the
+one exception); an overwrite removes every
 live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
 clears them together.
@@ -1673,14 +1679,44 @@ hint (`statistics_to_inexact`).
   its state back, and stops reading files once the table quiesces; the next
   wake tries again. A table whose compaction interval is 0 has no
   background wake, and converges only on its next write or open.
-  A compaction marks none of its own files; a subset compaction records no
-  statistics. A full compaction replaces the
-  statistics: it sketches every row it rewrites, plus the rows of any write
-  that lands during it (inline rows and file groups, read again), and
-  publishes the result, which names every file it read or wrote. If it cannot
-  read those late writes, it merges onto the existing record instead, and
-  it reads them after releasing the listing fence, so writes are not held
-  behind the read. A staged append (dual-write, partitioned) records its rows'
+  A subset compaction records no statistics, and marks none of its own files
+  as sketched. A full compaction replaces the
+  statistics in the record that commits it, so a stop never leaves the new
+  snapshot with the statistics of the rows it replaced: it sketches every row
+  it rewrites, and the record names the compaction's own files. Inline rows that
+  land during it are in memory, and the record holds them too. A write that
+  lands during it with files of its own is not read before the commit, which
+  would delay the commit while more writes land; the commit then merges the
+  rewritten rows onto the existing statistics, whose bounds stay wide but
+  hold every row it rewrote; the write's own rows are in the record already, or
+  its file is unsketched and the next open adds them. That record publishes the merged sketches, however little
+  they moved: the compaction's own files hold the rows of any unsketched file it
+  read, and a stop here would otherwise make the next open read them all
+  again. The compaction reads
+  the late files once it has released the fence and replaces the statistics in
+  a second record; if it cannot read them, the commit's record
+  stands. A checkpoint of the in-memory tier commits its snapshot and
+  statistics before it publishes the snapshot in memory; a compaction that
+  commits between the two counts that snapshot among the writes it keeps. The
+  process drops the queued statistics a commit counted once it has published
+  the snapshot in memory. A compaction cancelled before that leaves the
+  commit's outcome unknown; statistics recorded after it, until the table is
+  loaded again, merge onto the stored record rather than the cached one, and
+  their count is not exact, since the commit may hold the same rows. The NDV
+  sketches are uploaded before the compaction takes the listing fence, from the
+  record as it would be then; a statistics record written after that can change
+  them, and the commit uploads those itself. A
+  compaction that keeps no row, or that an overwrite's count has overtaken,
+  records no statistics. Model: `rewrite-statistics-one-record-3-exhaust`, and
+  its controls `rewrite-statistics-after-commit-3-exhaust` (the statistics
+  always follow the commit),
+  `rewrite-statistics-ignores-late-writes-3-exhaust`,
+  `rewrite-statistics-keeps-captured-deltas-3-exhaust` (statistics queued for
+  the rows it read are still added),
+  `rewrite-statistics-exact-after-cancel-3-exhaust` (a count stays exact
+  when queued statistics are recorded after a cancelled compaction) and
+  `rewrite-statistics-published-only-3-exhaust` (it misses the unpublished
+  checkpoint). A staged append (dual-write, partitioned) records its rows'
   statistics once they are visible, as a direct write does. Carrying sketches
   in memory needs the open at the next start to find the unsketched files, so
   a table outside the object-native location publishes every change. The

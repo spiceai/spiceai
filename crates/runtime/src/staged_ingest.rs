@@ -1827,7 +1827,7 @@ pub(crate) mod tests {
             request_signal(&plain).expect("a plain request is read"),
             None
         );
-        for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+        for signal in OtlpSignal::ALL {
             let request = publish_request("d", change(), Some(signal));
             assert_eq!(
                 (request.format, request.signal.as_str()),

@@ -9,8 +9,9 @@
 # throws away the warm cache that is the difference between a sign-off finishing
 # in minutes and one taking hours. The exclusions are therefore tested as
 # closely as the removals: this job's own scratch, this job's own workspace,
-# anything modified inside the threshold, and anything a cargo target directory
-# has not disowned.
+# anything modified inside the threshold, anything a cargo target directory
+# has not disowned, and every tool-cache entry that is not a superseded CodeQL
+# version.
 #
 # No runner and no network: every case is a temporary directory tree with mtimes
 # set to whatever the case needs.
@@ -84,6 +85,16 @@ make_cargo_target() {
   printf '%s\n' \
     'Signature: 8a477f597d28d172789f06886806bc55' \
     '# This file is a cache directory tag created by cargo.' >"$dir/CACHEDIR.TAG"
+}
+
+# One CodeQL tool-cache version, laid out the way codeql-action writes it:
+# `<work>/_tool/CodeQL/<version>/<arch>/` and `<arch>.complete` beside that
+# directory. The marker is what makes a half-removed version look installed.
+make_codeql_version() {
+  local root="$1" version="$2"
+  mkdir -p "$root/_tool/CodeQL/$version/arm64"
+  printf 'bundle\n' >"$root/_tool/CodeQL/$version/arm64/codeql"
+  : >"$root/_tool/CodeQL/$version/arm64.complete"
 }
 
 # Runs one function from the subject in a fresh shell. Sourcing reaches a single
@@ -358,6 +369,94 @@ pass_or_fail "prunes when free space cannot be measured" \
   "$([[ ! -e "$unreadable/repo/target/old.rlib" ]] && echo 1 || echo 0)" \
   "an unreadable df was treated as a healthy host"
 
+echo "default free-space floor"
+
+# A scheduled sweep passes no --free-gib, so DEFAULT_FREE_GIB decides whether
+# stale build output and superseded CodeQL versions come off. 120 GiB is
+# inside the band that floor has to cover; 150 GiB is the floor itself, and a
+# host at the floor keeps its cache. df is stubbed so the case does not
+# depend on how much space this machine happens to have free.
+stub_df_free_gib() {
+  local dir="$1" gib="$2" kib
+  kib=$((10#$gib * 1048576))
+  mkdir -p "$dir"
+  cat >"$dir/df" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+printf '/dev/reclaim-stub 999999999 1 %s 1%% /\n' '${kib}'
+EOF
+  chmod +x "$dir/df"
+}
+
+make_default_floor_root() {
+  local root="$1"
+  mkdir -p "$root/spiceai/spiceai"
+  make_cargo_target "$root/spiceai/spiceai/target"
+  touch "$root/spiceai/spiceai/target/old.rlib"
+  make_codeql_version "$root" "2.9.0"
+  make_codeql_version "$root" "2.25.1"
+  make_codeql_version "$root" "2.25.2"
+  mkdir -p "$root/_tool/node/20.0.0"
+  printf 'node\n' >"$root/_tool/node/20.0.0/node"
+  age_tree "$root" 30
+  # The live workspace stays, whatever its age; touching the checkout keeps
+  # this case about the free-space floor rather than workspace removal.
+  touch "$root/spiceai/spiceai/Cargo.toml"
+}
+
+workflow_file="$script_dir/../.github/workflows/reclaim_runner_disk.yml"
+script_default="$(awk '/^readonly DEFAULT_FREE_GIB=[0-9]+$/ { sub(/^[^=]*=/, ""); print; exit }' "$subject")"
+workflow_default="$(awk '
+  /^[[:space:]]*free_gib:[[:space:]]*$/ { grab=1; next }
+  grab && /^[[:space:]]*default:/ {
+    val=$2
+    gsub(/\047/, "", val)
+    print val
+    exit
+  }
+' "$workflow_file")"
+
+pass_or_fail "the script default free-space floor is 150 GiB" \
+  "$([[ "$script_default" == "150" ]] && echo 1 || echo 0)" \
+  "got: ${script_default:-missing}"
+pass_or_fail "the workflow free_gib input default matches the script default" \
+  "$([[ -n "$script_default" && "$workflow_default" == "$script_default" ]] && echo 1 || echo 0)" \
+  "script: ${script_default:-missing}; workflow: ${workflow_default:-missing}"
+
+df_120="$tmp/df-120"
+stub_df_free_gib "$df_120" 120
+below_default="$tmp/default-floor-below"
+make_default_floor_root "$below_default"
+output="$(env -u RECLAIM_FREE_GIB "PATH=$df_120:$PATH" \
+  "RUNNER_WORKSPACE=$below_default/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$below_default" 2>&1)"
+pass_or_fail "the stubbed df reports 120 GiB, so the default floor is what decides" \
+  "$([[ "$output" == *"free space before: 120 GiB"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 120 GiB free is below the default floor and loses stale build output" \
+  "$([[ ! -e "$below_default/spiceai/spiceai/target/old.rlib" && "$output" == *"below the ${script_default} GiB floor — pruning stale build output"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 120 GiB free also loses a superseded CodeQL version" \
+  "$([[ ! -e "$below_default/_tool/CodeQL/2.9.0" && -f "$below_default/_tool/CodeQL/2.25.2/arm64.complete" && -f "$below_default/_tool/node/20.0.0/node" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+df_150="$tmp/df-150"
+stub_df_free_gib "$df_150" 150
+at_default="$tmp/default-floor-at"
+make_default_floor_root "$at_default"
+output="$(env -u RECLAIM_FREE_GIB "PATH=$df_150:$PATH" \
+  "RUNNER_WORKSPACE=$at_default/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$at_default" 2>&1)"
+pass_or_fail "the stubbed df reports 150 GiB" \
+  "$([[ "$output" == *"free space before: 150 GiB"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 150 GiB free keeps stale build output" \
+  "$([[ -f "$at_default/spiceai/spiceai/target/old.rlib" && "$output" == *"at or above the ${script_default} GiB floor — leaving build output alone"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 150 GiB free keeps a superseded CodeQL version" \
+  "$([[ -d "$at_default/_tool/CodeQL/2.9.0" && "$output" == *"leaving CodeQL tool cache alone"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
 echo "dry run"
 
 dry="$tmp/dryrun"
@@ -417,6 +516,302 @@ result="$(env "RUNNER_WORKSPACE=$clean_sweep/spiceai" \
   bash "$subject" --root "$clean_sweep" --free-gib "$ALWAYS_PRUNE_FLOOR" 2>&1; echo "rc=$?")"
 pass_or_fail "succeeds when everything it found came off" \
   "$([[ "$result" == *"rc=0" ]] && echo 1 || echo 0)" "got: $result"
+
+echo "disk inventory"
+
+inv="$tmp/inventory"
+mkdir -p "$inv/spiceai/spiceai/target" "$inv/_tool" "$inv/_actions" "$inv/_temp" "$inv/spiceio/spiceio/target"
+# Distinct sizes so the ranking has something to order. 200 KiB vs 20 KiB.
+dd if=/dev/zero of="$inv/spiceai/spiceai/target/big.bin" bs=1024 count=200 status=none
+dd if=/dev/zero of="$inv/spiceio/spiceio/target/small.bin" bs=1024 count=20 status=none
+printf 'inventory-secret-token-do-not-print\n' >"$inv/spiceai/spiceai/secret.txt"
+
+output="$(env "RUNNER_WORKSPACE=$inv/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" 2>&1)"
+pass_or_fail "prints df for the work volume" \
+  "$([[ "$output" == *"df for the work volume:"* && "$output" == *"Filesystem"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "prints the work root size" \
+  "$([[ "$output" == *"$inv"* && "$output" == *"KiB"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "names the larger workspace ahead of the smaller one" \
+  "$([[ "$output" == *"largest directories measured:"* && "$output" == *"$inv/spiceai"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "does not print file contents" \
+  "$([[ "$output" != *"inventory-secret-token-do-not-print"* ]] && echo 1 || echo 0)" \
+  "inventory leaked a file's contents: $output"
+pass_or_fail "does not delete anything it measured" \
+  "$([[ -f "$inv/spiceai/spiceai/target/big.bin" && -f "$inv/spiceai/spiceai/secret.txt" ]] && echo 1 || echo 0)" \
+  "inventory removed a file"
+
+# A symlink to a tree outside the work root must not pull that tree's bytes
+# into the reading, and the inventory must not walk through it.
+mkdir -p "$tmp/outside-tree"
+dd if=/dev/zero of="$tmp/outside-tree/huge.bin" bs=1024 count=400 status=none
+ln -s "$tmp/outside-tree" "$inv/linked-outside"
+output="$(env "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" 2>&1)"
+# The parent of the work root is itself a candidate, and `outside-tree` lives
+# there as a real directory, so its path appearing in the parent listing is
+# not a followed symlink. What must not happen is the work root absorbing
+# those bytes, or the inventory naming a file inside the symlink target as
+# if it sat under the work root.
+pass_or_fail "does not follow a symlink out of the inventoried tree" \
+  "$([[ "$output" != *"$inv/linked-outside/huge.bin"* && "$output" != *"$tmp/outside-tree/huge.bin"* ]] && echo 1 || echo 0)" \
+  "inventory walked a symlink target: $output"
+# 400 KiB outside plus ~220 KiB inside: if the symlink were followed the work
+# root would report well above 500 KiB. Stay well below that.
+root_kib="$(printf '%s\n' "$output" | awk -v p="$inv" '$0 ~ p && $0 ~ /KiB/ { print $1; exit }')"
+pass_or_fail "symlink target bytes are not counted in the work root" \
+  "$([[ "$root_kib" =~ ^[0-9]+$ && "$root_kib" -lt 500 ]] && echo 1 || echo 0)" \
+  "work root reported ${root_kib:-no} KiB; got: $output"
+
+# du must be asked not to follow symlinks and not to cross filesystems.
+du_stub="$tmp/du-stub"
+mkdir -p "$du_stub"
+cat >"$du_stub/du" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${DU_ARGS_LOG}"
+# Minimal du -k output so the inventory can finish.
+path="${@: -1}"
+printf '4\t%s\n' "$path"
+EOF
+chmod +x "$du_stub/du"
+du_log="$tmp/du-args.log"
+: >"$du_log"
+env "PATH=$du_stub:$PATH" "DU_ARGS_LOG=$du_log" "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" >/dev/null 2>&1
+pass_or_fail "asks du not to cross filesystems" \
+  "$(grep -q -- '-x' "$du_log" && echo 1 || echo 0)" "du args: $(cat "$du_log")"
+pass_or_fail "asks du not to follow symlinks" \
+  "$(grep -q -- '-P' "$du_log" && echo 1 || echo 0)" "du args: $(cat "$du_log")"
+
+# An unreadable candidate is reported and the rest of the inventory continues.
+# The work root itself is the candidate; a nested directory is measured only
+# as part of its parent's walk.
+unreadable_root="$tmp/locked-root"
+mkdir -p "$unreadable_root/held"
+touch "$unreadable_root/held/file.bin"
+if [[ "$(id -u)" -eq 0 ]]; then
+  # root reads through chmod 000, so fail the walk the same way a permission
+  # error would: du exits non-zero and prints nothing for that path.
+  cat >"$du_stub/du" <<EOF
+#!/usr/bin/env bash
+path="\${@: -1}"
+if [[ "\$path" == "$unreadable_root" ]]; then
+  exit 1
+fi
+printf '4\t%s\n' "\$path"
+EOF
+  chmod +x "$du_stub/du"
+  output="$(env "PATH=$du_stub:$PATH" "RECLAIM_INVENTORY_HOST=0" \
+    bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$unreadable_root" 2>&1)"
+else
+  chmod 000 "$unreadable_root"
+  output="$(env "RECLAIM_INVENTORY_HOST=0" \
+    bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$unreadable_root" 2>&1)"
+  chmod 755 "$unreadable_root"
+fi
+pass_or_fail "reports an unreadable directory and keeps going" \
+  "$([[ "$output" == *"unreadable: $unreadable_root"* && "$output" == *"disk inventory complete"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# A walk that does not finish inside the per-path timeout is abandoned, and
+# the inventory still completes.
+cat >"$du_stub/du" <<'EOF'
+#!/usr/bin/env bash
+sleep 20
+path="${@: -1}"
+printf '4\t%s\n' "$path"
+EOF
+chmod +x "$du_stub/du"
+timeout_started=$SECONDS
+output="$(env "PATH=$du_stub:$PATH" "RECLAIM_INVENTORY_HOST=0" \
+  "RECLAIM_INVENTORY_PATH_TIMEOUT=1" "RECLAIM_INVENTORY_BUDGET_SEC=8" \
+  bash -c 'source "$1"; inventory_disk "$2"' _ "$subject" "$inv" 2>&1)"
+timeout_elapsed=$((SECONDS - timeout_started))
+pass_or_fail "abandons a walk that exceeds the per-path timeout" \
+  "$([[ "$output" == *"timed out measuring:"* && "$output" == *"disk inventory complete"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "the timeout is actually bounded" \
+  "$([[ "$timeout_elapsed" -lt 15 ]] && echo 1 || echo 0)" \
+  "inventory ran ${timeout_elapsed}s against a 1s per-path timeout"
+
+# Host-wide candidates are listed when the work root is an Actions `_work`
+# directory, including paths the current sweep never walks.
+host_root="$tmp/github-runner/_work"
+mkdir -p "$host_root/spiceai"
+output="$(env "RECLAIM_INVENTORY_HOST=1" "HOME=$tmp/fake-home" \
+  bash -c 'source "$1"; inventory_candidate_paths "$2"' _ "$subject" "$host_root" 2>&1)"
+pass_or_fail "lists /var/tmp among host-wide candidates" \
+  "$([[ "$output" == *"/var/tmp"* ]] && echo 1 || echo 0)" "got: $output"
+pass_or_fail "lists the runner diag parent among candidates" \
+  "$([[ "$output" == *"$tmp/github-runner"* ]] && echo 1 || echo 0)" "got: $output"
+
+output="$(env "RECLAIM_INVENTORY_HOST=0" \
+  bash -c 'source "$1"; inventory_candidate_paths "$2"' _ "$subject" "$inv" 2>&1)"
+pass_or_fail "a temp work root does not pull in host-wide candidates" \
+  "$([[ "$output" != *"/var/tmp"* && "$output" == *"$inv"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# Below the floor the sweep prints the inventory; above it, it does not.
+# Dry-run still prints it: the inventory is how a full host is diagnosed.
+inv_run="$tmp/inv-run/_work"
+mkdir -p "$inv_run/spiceai/spiceai"
+touch "$inv_run/spiceai/spiceai/Cargo.toml"
+output="$(env "RUNNER_WORKSPACE=$inv_run/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  "RECLAIM_TEST_SECRET=env-secret-must-not-appear" \
+  bash "$subject" --root "$inv_run" --dry-run --free-gib 999999999 2>&1)"
+pass_or_fail "dry-run below the floor prints the inventory" \
+  "$([[ "$output" == *"disk inventory (read-only)"* && "$output" == *"df for the work volume:"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "dry-run inventory does not print environment values" \
+  "$([[ "$output" != *"env-secret-must-not-appear"* ]] && echo 1 || echo 0)" \
+  "inventory leaked an environment value: $output"
+pass_or_fail "dry-run inventory leaves the workspace in place" \
+  "$([[ -f "$inv_run/spiceai/spiceai/Cargo.toml" ]] && echo 1 || echo 0)" \
+  "dry-run inventory deleted the workspace"
+
+output="$(env "RUNNER_WORKSPACE=$inv_run/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$inv_run" --dry-run --free-gib 0 2>&1)"
+pass_or_fail "above the floor the inventory is skipped" \
+  "$([[ "$output" != *"disk inventory (read-only)"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# An unreadable df is treated as below the floor, matching the prune gate.
+output="$(env "PATH=$stub_dir:$PATH" "RUNNER_WORKSPACE=$inv_run/spiceai" \
+  "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$inv_run" --dry-run --free-gib 100 2>&1)"
+pass_or_fail "prints the inventory when free space cannot be measured" \
+  "$([[ "$output" == *"could not measure free space — printing disk inventory"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+echo "codeql tool cache"
+
+# Four stale versions. Version sort, not lexical sort, decides the newest two:
+# "2.9.0" sorts after "2.25.2" as text and before it as a version.
+codeql_root="$tmp/codeql-root"
+make_codeql_version "$codeql_root" "2.9.0"
+make_codeql_version "$codeql_root" "2.20.0"
+make_codeql_version "$codeql_root" "2.25.1"
+make_codeql_version "$codeql_root" "2.25.2"
+mkdir -p "$codeql_root/_tool/node/20.0.0" "$codeql_root/_tool/protoc/28.0/arm64"
+printf 'node\n' >"$codeql_root/_tool/node/20.0.0/node"
+printf 'protoc\n' >"$codeql_root/_tool/protoc/28.0/arm64/protoc"
+mkdir -p "$codeql_root/_tool/CodeQL/not-a-version/arm64"
+printf 'other\n' >"$codeql_root/_tool/CodeQL/not-a-version/arm64/codeql"
+age_tree "$codeql_root/_tool" 30
+
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$codeql_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "removes a superseded CodeQL version older than the age limit" \
+  "$([[ ! -e "$codeql_root/_tool/CodeQL/2.9.0" && ! -e "$codeql_root/_tool/CodeQL/2.20.0" ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "removes the completion marker with the version directory" \
+  "$([[ ! -e "$codeql_root/_tool/CodeQL/2.9.0/arm64.complete" && ! -e "$codeql_root/_tool/CodeQL/2.20.0/arm64.complete" ]] && echo 1 || echo 0)" \
+  "a marker survived the version it belonged to: $output"
+pass_or_fail "keeps the newest two CodeQL versions by version sort" \
+  "$([[ -f "$codeql_root/_tool/CodeQL/2.25.2/arm64.complete" && -f "$codeql_root/_tool/CodeQL/2.25.1/arm64.complete" ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "prints each removed CodeQL version with its size" \
+  "$([[ "$output" == *"CodeQL 2.9.0"* && "$output" == *"KiB"* && "$output" == *"CodeQL 2.20.0"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "leaves every other tool under _tool alone" \
+  "$([[ -f "$codeql_root/_tool/node/20.0.0/node" && -f "$codeql_root/_tool/protoc/28.0/arm64/protoc" ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "leaves a CodeQL directory whose name is not a version" \
+  "$([[ -f "$codeql_root/_tool/CodeQL/not-a-version/arm64/codeql" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# A superseded version touched inside the age limit stays, even though it is
+# not one of the newest two.
+recent_root="$tmp/codeql-recent"
+make_codeql_version "$recent_root" "2.20.0"
+make_codeql_version "$recent_root" "2.25.1"
+make_codeql_version "$recent_root" "2.25.2"
+age_tree "$recent_root/_tool" 30
+touch "$recent_root/_tool/CodeQL/2.20.0/arm64/codeql"
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$recent_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "keeps a superseded CodeQL version touched within the age limit" \
+  "$([[ -f "$recent_root/_tool/CodeQL/2.20.0/arm64/codeql" && -f "$recent_root/_tool/CodeQL/2.20.0/arm64.complete" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# Dry-run names the version and its size and deletes nothing.
+dry_codeql="$tmp/codeql-dry"
+make_codeql_version "$dry_codeql" "2.9.0"
+make_codeql_version "$dry_codeql" "2.25.1"
+make_codeql_version "$dry_codeql" "2.25.2"
+age_tree "$dry_codeql/_tool" 30
+output="$(env DRY_RUN=1 bash -c 'source "$1"; DRY_RUN=1; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$dry_codeql" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "dry-run prints the CodeQL version and size without removing it" \
+  "$([[ "$output" == *"would remove CodeQL 2.9.0"* && "$output" == *"KiB"* && -d "$dry_codeql/_tool/CodeQL/2.9.0" && -f "$dry_codeql/_tool/CodeQL/2.9.0/arm64.complete" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# Above the floor the cache stays, including versions the age rule would drop.
+above_codeql="$tmp/codeql-above"
+make_codeql_version "$above_codeql" "2.9.0"
+make_codeql_version "$above_codeql" "2.25.1"
+make_codeql_version "$above_codeql" "2.25.2"
+age_tree "$above_codeql/_tool" 30
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$above_codeql" 7 0 2>&1)"
+pass_or_fail "above the floor a superseded CodeQL version stays" \
+  "$([[ -d "$above_codeql/_tool/CodeQL/2.9.0" && "$output" == *"leaving CodeQL"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# A version directory that is a symlink must not take the target with it, and
+# a symlinked CodeQL directory must not be walked at all.
+outside_codeql="$tmp/outside-codeql"
+mkdir -p "$outside_codeql/arm64"
+printf 'outside\n' >"$outside_codeql/arm64/codeql"
+link_root="$tmp/codeql-link"
+make_codeql_version "$link_root" "2.25.1"
+make_codeql_version "$link_root" "2.25.2"
+ln -s "$outside_codeql" "$link_root/_tool/CodeQL/2.9.0"
+age_tree "$link_root/_tool/CodeQL/2.25.1" 30
+age_tree "$link_root/_tool/CodeQL/2.25.2" 30
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$link_root" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "does not follow a CodeQL version symlink out of the work root" \
+  "$([[ -f "$outside_codeql/arm64/codeql" && -L "$link_root/_tool/CodeQL/2.9.0" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+symlink_cache="$tmp/codeql-symlink-cache"
+mkdir -p "$symlink_cache/_tool"
+ln -s "$outside_codeql" "$symlink_cache/_tool/CodeQL"
+output="$(env bash -c 'source "$1"; reclaim_superseded_codeql "$2" "$3" "$4"' \
+  _ "$subject" "$symlink_cache" 7 "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "does not walk a symlinked CodeQL cache directory" \
+  "$([[ -f "$outside_codeql/arm64/codeql" && -L "$symlink_cache/_tool/CodeQL" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+# The full sweep honours the same gate and dry-run, and does not reach a
+# sibling directory outside the work root it was given.
+sweep_codeql="$tmp/codeql-sweep"
+make_codeql_version "$sweep_codeql" "2.9.0"
+make_codeql_version "$sweep_codeql" "2.25.1"
+make_codeql_version "$sweep_codeql" "2.25.2"
+mkdir -p "$sweep_codeql/spiceai/spiceai"
+touch "$sweep_codeql/spiceai/spiceai/Cargo.toml"
+age_tree "$sweep_codeql/_tool" 30
+sibling="$tmp/codeql-sibling"
+make_codeql_version "$sibling" "2.9.0"
+age_tree "$sibling/_tool" 30
+output="$(env "RUNNER_WORKSPACE=$sweep_codeql/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$sweep_codeql" --dry-run --free-gib "$ALWAYS_PRUNE_FLOOR" 2>&1)"
+pass_or_fail "the sweep dry-run reports the superseded CodeQL version" \
+  "$([[ "$output" == *"would remove CodeQL 2.9.0"* && -d "$sweep_codeql/_tool/CodeQL/2.9.0" ]] && echo 1 || echo 0)" \
+  "got: $output"
+env "RUNNER_WORKSPACE=$sweep_codeql/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$sweep_codeql" --free-gib "$ALWAYS_PRUNE_FLOOR" >/dev/null 2>&1
+pass_or_fail "the sweep removes the superseded CodeQL version and its marker" \
+  "$([[ ! -e "$sweep_codeql/_tool/CodeQL/2.9.0" && -f "$sweep_codeql/_tool/CodeQL/2.25.2/arm64.complete" ]] && echo 1 || echo 0)" \
+  "sweep left the superseded version or dropped a kept marker"
+pass_or_fail "the sweep does not remove CodeQL from a directory outside its root" \
+  "$([[ -d "$sibling/_tool/CodeQL/2.9.0" ]] && echo 1 || echo 0)" \
+  "a sibling CodeQL cache was removed"
 
 echo "argument handling"
 

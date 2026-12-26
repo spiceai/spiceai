@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::cluster::model_placement::{ModelPlacement, Taken, forwarded_status, held_model};
-use crate::model::try_to_evaluate_model;
+use crate::model::{try_to_evaluate_model, try_to_route_chat_model};
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
     model::provider_models::get_available_models_hint, status,
@@ -37,6 +37,7 @@ use runtime_tools::options::SpiceToolsOptions;
 use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
 use spicepod::component::model::{Model as SpicepodModel, ModelSource};
+use spicepod::component::route::ModelRoute;
 use telemetry::timing::TimeMeasurement;
 use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -61,6 +62,9 @@ pub enum Error {
         param: &'static str,
         source: http_egress::RedirectRefused,
     },
+
+    #[snafu(display("Failed to load model '{name}'. {problems}"))]
+    InvalidRoute { name: String, problems: String },
 
     /// A model of a [`HostedProvider`] that did not load. The message names the model, the reason,
     /// and what to change.
@@ -412,22 +416,15 @@ impl Runtime {
     ) -> HashMap<String, secrecy::SecretString> {
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
         // This will require handling secrets with `Value` type.
-        let p = m
-            .params
-            .iter()
-            .map(|(k, v)| {
-                let k = k.clone();
-                match v.as_str() {
-                    Some(s) => (k, s.to_string()),
-                    None => (k, v.to_string()),
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        get_params_with_secrets(self.secrets(), &p).await
+        let params = crate::model::provider_params(&m.params);
+        get_params_with_secrets(self.secrets(), &params).await
     }
 
     /// One attempt to load `m`, reported in its status, metrics and logs.
     async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
+        if let Some(route) = &m.route {
+            return self.try_load_route(m, route).await;
+        }
         let source = m.get_source();
         let source_str = source.clone().map_or_default(|s| s.to_string());
         let model = m.clone();
@@ -555,6 +552,100 @@ impl Runtime {
         }
     }
 
+    /// Loads `m`, whose `route` is `route`: a model that sends each request to one of the
+    /// Spicepod's other models. The route checks which of its targets are loaded on each
+    /// request, so it loads at once, before or after its targets.
+    ///
+    /// The route's params, such as its system prompt and tools, apply to each request it
+    /// serves. Its targets serve without their own tools: a target's tool loop would run inside
+    /// an attempt that the route can abandon for the next target.
+    async fn try_load_route(&self, m: &SpicepodModel, route: &ModelRoute) -> Result<(), Error> {
+        let _guard = TimeMeasurement::new(
+            &metrics::models::LOAD_DURATION_MS,
+            &[
+                KeyValue::new("model", m.name.clone()),
+                KeyValue::new("source", source_label(m)),
+            ],
+        );
+        tracing::info!(
+            "Loading model [{}], a route over {}...",
+            m.name,
+            route
+                .targets
+                .iter()
+                .map(|target| format!("[{}]", target.model))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let models = self
+            .read_app()
+            .await
+            .map_or_default(|app| app.models.clone());
+        let entries: Vec<(&str, Option<&ModelRoute>)> = models
+            .iter()
+            .map(|model| (model.name.as_str(), model.route.as_ref()))
+            .collect();
+        let problems = route_problems(RouteSection::Models, &m.name, &m.from, route, &entries);
+        if !problems.is_empty() {
+            let err = Error::InvalidRoute {
+                name: m.name.clone(),
+                problems: problems.join(" "),
+            };
+            metrics::models::LOAD_ERROR.add(1, &[]);
+            self.status.update_model(
+                &m.name,
+                status::ComponentStatus::error_with_message(err.to_string()),
+            );
+            tracing::warn!("{err}");
+            return Err(err);
+        }
+        let router = workers::RouterModel::new(
+            m.name.clone(),
+            route,
+            self.chat_models_without_tools(),
+            self.model_capabilities(),
+        );
+        let params = self.model_params(m).await;
+        let chat =
+            match try_to_route_chat_model(m, &params, Arc::new(self.clone()), Arc::new(router))
+                .await
+            {
+                Ok(chat) => chat,
+                Err(e) => {
+                    let err = Error::FailedToLoadLLM {
+                        name: m.name.clone(),
+                        source: Box::new(e),
+                    };
+                    metrics::models::LOAD_ERROR.add(1, &[]);
+                    self.status.update_model(
+                        &m.name,
+                        status::ComponentStatus::error_with_message(err.to_string()),
+                    );
+                    tracing::warn!("{err}");
+                    return Err(err);
+                }
+            };
+        self.chat_models_without_tools()
+            .write()
+            .await
+            .insert(m.name.clone(), chat.without_tools());
+        self.completion_llms()
+            .write()
+            .await
+            .insert(m.name.clone(), chat.chat);
+        tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
+        metrics::models::COUNT.add(
+            1,
+            &[
+                KeyValue::new("model", m.name.clone()),
+                KeyValue::new("source", source_label(m)),
+            ],
+        );
+        self.status
+            .update_model(&m.name, status::ComponentStatus::Ready);
+        Ok(())
+    }
+
     /// Builds a handler for each capability the model has and registers them, then the
     /// capabilities themselves.
     async fn load_model_handlers(
@@ -613,6 +704,10 @@ impl Runtime {
             // ready reports its limits too. A hosted model's come from its provider's model
             // API, read once per endpoint and kept, so `/v1/models` reads the kept copy.
             let _ = chat.chat.token_limits().await;
+            self.chat_models_without_tools()
+                .write()
+                .await
+                .insert(m.name.clone(), chat.without_tools());
             let completion_llms = self.completion_llms();
             completion_llms
                 .write()
@@ -661,7 +756,7 @@ impl Runtime {
     async fn remove_model(&self, m: &SpicepodModel) {
         // First, so a request never finds the capabilities without the handlers.
         let model_capabilities = self.model_capabilities();
-        let was_loaded = model_capabilities.write().await.remove(&m.name).is_some();
+        let had_capabilities = model_capabilities.write().await.remove(&m.name).is_some();
         if let Some(placements) = self.model_placements() {
             placements.stop_serving(&m.name);
         }
@@ -669,8 +764,12 @@ impl Runtime {
 
         let completion_llms = self.completion_llms();
         let mut llm_map = completion_llms.write().await;
-        llm_map.remove(&m.name);
+        let had_chat_handler = llm_map.remove(&m.name).is_some();
         drop(llm_map);
+        self.chat_models_without_tools()
+            .write()
+            .await
+            .remove(&m.name);
 
         let responses_llms = self.responses_llms();
         let mut responses_map = responses_llms.write().await;
@@ -694,7 +793,8 @@ impl Runtime {
 
         self.model_node_ranks().write().await.remove(&m.name);
 
-        // A model that failed to load was never counted.
+        // Routes register a chat handler without provider capabilities.
+        let was_loaded = had_capabilities || (m.route.is_some() && had_chat_handler);
         if !was_loaded {
             return;
         }
@@ -703,12 +803,11 @@ impl Runtime {
         } else {
             tracing::info!("Model [{}] has been unloaded", m.name);
         }
-        let source_str = m.get_source().map_or_default(|s| s.to_string());
         metrics::models::COUNT.add(
             -1,
             &[
                 KeyValue::new("model", m.name.clone()),
-                KeyValue::new("source", source_str),
+                KeyValue::new("source", source_label(m)),
             ],
         );
     }
@@ -895,7 +994,7 @@ impl Runtime {
         // A load can take minutes: the control stream that brought the placement keeps serving.
         let rt = Arc::clone(self);
         tokio::spawn(async move {
-            rt.update_model(&model).await;
+            rt.update_model(&model, &model).await;
             rt.report_gpus().await;
         });
     }
@@ -934,13 +1033,13 @@ impl Runtime {
             .await;
     }
 
-    async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {
+    async fn update_model(self: &Arc<Self>, current: &SpicepodModel, next: &SpicepodModel) {
         // First, so a load of the old configuration cannot register after it is removed.
-        self.model_loads.stop(&m.name).await;
+        self.model_loads.stop(&current.name).await;
         self.status
-            .update_model(&m.name, status::ComponentStatus::Refreshing);
-        self.remove_model(m).await;
-        self.load_model(m).await;
+            .update_model(&current.name, status::ComponentStatus::Refreshing);
+        self.remove_model(current).await;
+        self.load_model(next).await;
     }
 
     /// Returns the names of the models it loaded or reloaded.
@@ -953,7 +1052,7 @@ impl Runtime {
         for model in &new_app.models {
             if let Some(current_model) = current_app.models.iter().find(|m| m.name == model.name) {
                 if current_model != model {
-                    self.update_model(model).await;
+                    self.update_model(current_model, model).await;
                     loaded.insert(model.name.clone());
                 }
             } else {
@@ -1018,7 +1117,7 @@ impl Runtime {
                     "Reloading model [{}] to apply a change to its tools",
                     model.name
                 );
-                self.update_model(model).await;
+                self.update_model(model, model).await;
             }
         }
     }
@@ -1180,6 +1279,128 @@ impl LoadTasks {
     }
 }
 
+/// The `source` label of `m`'s metrics: its provider, or `route` for a route.
+fn source_label(m: &SpicepodModel) -> String {
+    if m.route.is_some() {
+        "route".to_string()
+    } else {
+        m.get_source().map_or_default(|s| s.to_string())
+    }
+}
+
+/// The section of the Spicepod a route and its targets are in.
+#[derive(Clone, Copy)]
+pub(crate) enum RouteSection {
+    Models,
+    Embeddings,
+}
+
+impl RouteSection {
+    fn component(self) -> &'static str {
+        match self {
+            Self::Models => "Model",
+            Self::Embeddings => "Embedding model",
+        }
+    }
+
+    fn a_target(self) -> &'static str {
+        match self {
+            Self::Models => "a model",
+            Self::Embeddings => "an embedding model",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Models => "models",
+            Self::Embeddings => "embeddings",
+        }
+    }
+}
+
+/// Each problem with `route`, the route of the component `name` in `section`, as a sentence
+/// that says what to change: the route's own problems, a `from` beside it, a target that is not
+/// one of the section's `entries` (each one's name and route, if it is a route), and a chain of
+/// routes that leads back to `name`.
+pub(crate) fn route_problems(
+    section: RouteSection,
+    name: &str,
+    from: &str,
+    route: &ModelRoute,
+    entries: &[(&str, Option<&ModelRoute>)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !from.trim().is_empty() {
+        problems.push(format!(
+            "{} '{name}' sets both from and route. Remove one of them.",
+            section.component()
+        ));
+    }
+    problems.extend(route.problems(name));
+    for target in &route.targets {
+        let target = target.model.trim();
+        if target.is_empty() || target == name {
+            // `ModelRoute::problems` reports these.
+            continue;
+        }
+        if !entries.iter().any(|(entry, _)| *entry == target) {
+            problems.push(format!(
+                "Route '{name}' lists '{target}', which is not {} in this Spicepod. Set the target to the name of a model under {}.",
+                section.a_target(),
+                section.key()
+            ));
+        }
+    }
+    if let Some(path) = route_loop(name, entries) {
+        problems.push(format!(
+            "Route '{name}' leads back to itself through other routes: {}. Remove a target so that no route reaches itself.",
+            path.join(" -> ")
+        ));
+    }
+    problems
+}
+
+/// A chain of routes from `start` through at least one other route back to `start`, if there
+/// is one. A route that lists itself is not reported here: `ModelRoute::problems` reports it.
+fn route_loop(start: &str, entries: &[(&str, Option<&ModelRoute>)]) -> Option<Vec<String>> {
+    let targets_of = |name: &str| -> Vec<String> {
+        entries
+            .iter()
+            .find(|(entry, _)| *entry == name)
+            .and_then(|(_, route)| *route)
+            .map_or_default(|route| {
+                route
+                    .targets
+                    .iter()
+                    .map(|target| target.model.trim().to_string())
+                    .filter(|target| target != name)
+                    .collect()
+            })
+    };
+    let mut visited = HashSet::new();
+    let mut stack: Vec<Vec<String>> = targets_of(start)
+        .into_iter()
+        .map(|target| vec![start.to_string(), target])
+        .collect();
+    while let Some(path) = stack.pop() {
+        let Some(last) = path.last() else {
+            continue;
+        };
+        if last == start {
+            return Some(path);
+        }
+        if !visited.insert(last.clone()) {
+            continue;
+        }
+        for next in targets_of(last) {
+            let mut longer = path.clone();
+            longer.push(next);
+            stack.push(longer);
+        }
+    }
+    None
+}
+
 fn needs_retry(attempt: &Result<(), Error>) -> bool {
     attempt
         .as_ref()
@@ -1192,7 +1413,9 @@ fn is_permanent_model_failure(err: &Error) -> bool {
     match err {
         // Only a new endpoint clears a refused redirect, and a Spicepod change loads the model
         // again.
-        Error::ReferencedPathDoesNotExist { .. } | Error::EndpointRedirectRefused { .. } => true,
+        Error::ReferencedPathDoesNotExist { .. }
+        | Error::EndpointRedirectRefused { .. }
+        | Error::InvalidRoute { .. } => true,
         Error::HostedLoadFailed { configuration, .. } => *configuration,
         Error::FailedToLoadLLM { source, .. } => {
             model_error(source.as_ref()).is_some_and(llms::chat::Error::is_configuration_error)
@@ -1944,6 +2167,280 @@ mod tests {
             "{rejected}"
         );
         assert!(is_permanent_model_failure(&rejected), "{rejected}");
+    }
+
+    /// A model named `name` that routes to `targets`, in order.
+    fn route_model(name: &str, targets: &[&str]) -> SpicepodModel {
+        let mut model = SpicepodModel::new("", name);
+        model.route = Some(ModelRoute {
+            strategy: spicepod::component::route::RouteStrategy::Fallback,
+            timeout: None,
+            targets: targets
+                .iter()
+                .map(|target| spicepod::component::route::RouteTarget {
+                    model: (*target).to_string(),
+                    weight: None,
+                })
+                .collect(),
+        });
+        model
+    }
+
+    fn problems_of(m: &SpicepodModel, models: &[SpicepodModel]) -> Vec<String> {
+        let entries: Vec<(&str, Option<&ModelRoute>)> = models
+            .iter()
+            .map(|model| (model.name.as_str(), model.route.as_ref()))
+            .collect();
+        route_problems(
+            RouteSection::Models,
+            &m.name,
+            &m.from,
+            m.route.as_ref().expect("a route"),
+            &entries,
+        )
+    }
+
+    #[test]
+    fn a_route_over_models_of_the_spicepod_has_no_problems() {
+        let models = [
+            SpicepodModel::new("openai:gpt-4o-mini", "local"),
+            SpicepodModel::new("openai:gpt-4o-mini", "hosted"),
+            route_model("chat", &["local", "hosted"]),
+            // A route over another route, which leads nowhere back.
+            route_model("outer", &["chat", "local"]),
+        ];
+        for m in &models[2..] {
+            assert_eq!(problems_of(m, &models), Vec::<String>::new(), "{}", m.name);
+        }
+    }
+
+    #[test]
+    fn each_problem_of_a_route_is_named() {
+        let mut both = route_model("both", &["local"]);
+        both.from = "openai:gpt-4o-mini".to_string();
+        let models = [
+            SpicepodModel::new("openai:gpt-4o-mini", "local"),
+            both,
+            route_model("typo", &["missing"]),
+            route_model("a", &["b"]),
+            route_model("b", &["c"]),
+            route_model("c", &["local", "a"]),
+            route_model("itself", &["itself"]),
+        ];
+        let one = |name: &str| -> String {
+            let m = models
+                .iter()
+                .find(|m| m.name == name)
+                .expect("a model of the fixture");
+            let problems = problems_of(m, &models);
+            assert_eq!(problems.len(), 1, "{name}: {problems:#?}");
+            problems[0].clone()
+        };
+        assert!(one("both").contains("sets both from and route"));
+        assert!(one("typo").contains("lists 'missing', which is not a model in this Spicepod"));
+        assert!(one("a").contains("a -> b -> c -> a"), "{}", one("a"));
+        assert!(one("c").contains("c -> a -> b -> c"), "{}", one("c"));
+        // A route that lists itself is named once, as a target, not again as a loop.
+        assert!(one("itself").contains("lists itself as a target"));
+    }
+
+    #[tokio::test]
+    async fn a_route_loads_as_a_chat_model_before_its_targets() {
+        let chat = route_model("chat", &["local"]);
+        let rt = runtime_with(chat.clone()).await;
+        rt.try_load_model(&chat)
+            .await
+            .expect_err("`local` is not a model of this Spicepod");
+        assert!(!rt.completion_llms().read().await.contains_key("chat"));
+
+        let app = AppBuilder::new("routes")
+            .with_model(SpicepodModel::new("openai:gpt-4o-mini", "local"))
+            .with_model(chat.clone())
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        rt.try_load_model(&chat).await.expect("the route loads");
+        assert!(rt.completion_llms().read().await.contains_key("chat"));
+        assert!(
+            !rt.completion_llms().read().await.contains_key("local"),
+            "the route loaded before its target"
+        );
+    }
+
+    /// An `OpenAI` provider that answers every chat request and keeps each request's body. It
+    /// answers a streamed request as a stream.
+    #[derive(Default)]
+    struct Recorder {
+        bodies: parking_lot::Mutex<Vec<Value>>,
+    }
+
+    async fn recorded_chat(
+        State(recorder): State<Arc<Recorder>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let stream = body["stream"].as_bool() == Some(true);
+        recorder.bodies.lock().push(body);
+        if !stream {
+            return Json(json!({
+                "id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }))
+            .into_response();
+        }
+        let chunk = |delta: Value, finish_reason: Value, usage: Value| {
+            let chunk = json!({
+                "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                "usage": usage
+            });
+            format!("data: {chunk}\n\n")
+        };
+        let events = [
+            chunk(
+                json!({"role": "assistant", "content": ""}),
+                Value::Null,
+                Value::Null,
+            ),
+            chunk(json!({"content": "ok"}), Value::Null, Value::Null),
+            chunk(
+                json!({}),
+                json!("stop"),
+                json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}),
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            events,
+        )
+            .into_response()
+    }
+
+    /// A model named `name` served by a new [`Recorder`].
+    async fn model_recorded_by(recorder: &Arc<Recorder>, name: &str) -> SpicepodModel {
+        let routes = Router::new()
+            .route("/v1/chat/completions", post(recorded_chat))
+            .with_state(Arc::clone(recorder));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the mock provider");
+        let address = listener.local_addr().expect("mock provider address");
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+        let mut model = SpicepodModel::new("openai:gpt-4o-mini", name);
+        for (key, value) in [
+            ("endpoint", format!("http://{address}/v1")),
+            ("openai_api_key", "test-key".to_string()),
+        ] {
+            model.params.insert(key.to_string(), Value::String(value));
+        }
+        model
+    }
+
+    /// The client calls the route, so the route's params decide the system prompt and the tools
+    /// the client gets, whichever target serves. A target serves without its own tools: its
+    /// tool loop would run inside an attempt that the route can abandon for the next target.
+    #[tokio::test]
+    async fn a_route_serves_its_targets_without_their_tools_and_with_its_own_params() {
+        let recorder = Arc::new(Recorder::default());
+        let mut local = model_recorded_by(&recorder, "local").await;
+        for (key, value) in [
+            ("tools", json!("list_datasets")),
+            ("system_prompt", json!("Be brief.")),
+            ("temperature", json!(0.1)),
+            ("top_p", json!(0.5)),
+        ] {
+            local.params.insert(key.to_string(), value);
+        }
+        let mut plain = route_model("plain", &["local"]);
+        for (key, value) in [
+            ("system_prompt", json!("Answer in French.")),
+            ("temperature", json!(0.7)),
+        ] {
+            plain.params.insert(key.to_string(), value);
+        }
+        let mut with_tools = route_model("with_tools", &["local"]);
+        with_tools.params.insert(
+            "tools".to_string(),
+            Value::String("list_datasets".to_string()),
+        );
+        let app = AppBuilder::new("routes")
+            .with_model(local.clone())
+            .with_model(plain.clone())
+            .with_model(with_tools.clone())
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        Arc::clone(&rt).load_tools().await;
+        for model in [&local, &plain, &with_tools] {
+            rt.try_load_model(model).await.expect("the model loads");
+        }
+        let request: async_openai::types::chat::CreateChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "route",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("a request");
+        let tools_offered = |body: &Value| -> Vec<String> {
+            body["tools"].as_array().map_or_default(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+        };
+
+        for (route, route_prompt, temperature, tools) in [
+            (
+                "plain",
+                Some("Answer in French."),
+                0.7,
+                Vec::<String>::new(),
+            ),
+            ("with_tools", None, 0.1, vec!["list_datasets".to_string()]),
+        ] {
+            let model = rt
+                .completion_llms()
+                .read()
+                .await
+                .get(route)
+                .cloned()
+                .expect("the route serves");
+            let response = model
+                .chat_request(request.clone())
+                .await
+                .expect("local answers");
+            assert_eq!(response.model, route);
+            let body = recorder.bodies.lock().last().cloned().expect("a request");
+            assert_eq!(tools_offered(&body), tools, "{route}: {body}");
+            assert_eq!(
+                (body["temperature"].as_f64(), body["top_p"].as_f64()),
+                (Some(temperature), Some(0.5)),
+                "{route}: {body}"
+            );
+            let system: Vec<&str> = body["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str())
+                .collect();
+            assert_eq!(system.first(), Some(&"Be brief."), "{route}: {body}");
+            if let Some(prompt) = route_prompt {
+                assert_eq!(system.get(1), Some(&prompt), "{route}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_route_with_a_problem_is_not_retried() {
+        let typo = route_model("typo", &["missing"]);
+        let rt = runtime_with(typo.clone()).await;
+        let err = rt.try_load_model(&typo).await.expect_err("no such target");
+        assert!(is_permanent_model_failure(&err), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Failed to load model 'typo'. Route 'typo' lists 'missing', which is not a model in this Spicepod. Set the target to the name of a model under models."
+        );
     }
 
     /// The rank `/v1/models` reports, which also decides whether this node reads the weights,

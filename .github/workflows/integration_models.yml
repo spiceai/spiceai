@@ -91,9 +91,6 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -149,9 +146,6 @@ jobs:
           token: ${{ github.token }}
           bucket: build
           region: us-west-1
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -273,9 +267,6 @@ jobs:
           token: ${{ github.token }}
           bucket: build
           region: us-west-1
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -575,9 +566,6 @@ jobs:
           token: ${{ github.token }}
           bucket: build
           region: us-west-1
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -661,7 +649,6 @@ jobs:
     secrets:
       CI_AWS_BEDROCK_ROLE_ARN: ${{ secrets.CI_AWS_BEDROCK_ROLE_ARN }}
       CI_AWS_PULL_REQUEST_ROLE_ARN: ${{ secrets.CI_AWS_PULL_REQUEST_ROLE_ARN }}
-      SCP_SPICEHQ_SPICEIO_API_KEY: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
       SMB_PASSWORD: ${{ secrets.SMB_PASSWORD }}
     with:
       update_snapshots: ${{ github.event.inputs.update_snapshots }}
@@ -697,9 +684,6 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -750,9 +734,6 @@ jobs:
           token: ${{ github.token }}
           bucket: build
           region: us-west-1
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 

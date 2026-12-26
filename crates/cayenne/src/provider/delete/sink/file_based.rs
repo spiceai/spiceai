@@ -18,7 +18,8 @@ limitations under the License.
 //!
 //! Deletes entire Vortex files whose data is fully expired according to the
 //! retention threshold. Files are eligible for deletion when their per-file
-//! column statistics show `max(retention_col) < threshold`.
+//! column statistics show `max(retention_col) < threshold` and no row with a
+//! NULL in the retention column, which retention keeps.
 //!
 //! Unlike [`CayenneDeletionSink`](super::CayenneDeletionSink), which marks
 //! individual rows as deleted via deletion vectors, this sink physically
@@ -43,7 +44,8 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion_catalog::TableProvider;
-use datafusion_common::ScalarValue;
+use datafusion_common::stats::Precision;
+use datafusion_common::{ColumnStatistics, ScalarValue};
 use datafusion_expr::Expr;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use std::collections::{HashMap, HashSet};
@@ -69,6 +71,27 @@ struct DeletionCheckScanResult {
     files: Vec<(ObjectMeta, Option<usize>)>,
     /// `true` when every file in the table matched — the table is fully expired.
     all_matched: bool,
+}
+
+/// Whether a file's statistics for the retention column prove that retention
+/// removes every row in the file.
+///
+/// The greatest time in the file is before the threshold, and no row has a NULL
+/// time: `max` leaves NULLs out, and retention keeps a row whose time is NULL
+/// (`col < threshold` is not true for it). A file whose NULL count is unknown or
+/// above zero is kept, and reads hide its expired rows.
+fn every_row_is_expired(
+    col_stats: &ColumnStatistics,
+    time_is_nullable: bool,
+    retention_threshold: &ScalarValue,
+) -> bool {
+    let holds_no_null_time =
+        !time_is_nullable || matches!(col_stats.null_count, Precision::Exact(0));
+    holds_no_null_time
+        && col_stats
+            .max_value
+            .get_value()
+            .is_some_and(|max_val| max_val < retention_threshold)
 }
 
 /// File-based deletion sink for time-based retention.
@@ -195,9 +218,11 @@ impl FileBasedDeletionSink {
         let file_groups = list_result.file_groups;
 
         // Find the column index for the retention column
-        let col_idx = listing_table.schema().index_of(retention_col)?;
+        let schema = listing_table.schema();
+        let col_idx = schema.index_of(retention_col)?;
+        let time_is_nullable = schema.field(col_idx).is_nullable();
 
-        // Filter: file is eligible when max(retention_col) < threshold
+        // Filter: file is eligible when every row in it is past the threshold
         let mut total_files: usize = 0;
         let mut eligible = Vec::new();
         for file_group in &file_groups {
@@ -207,8 +232,9 @@ impl FileBasedDeletionSink {
 
                 let dominated = stats
                     .and_then(|s| s.column_statistics.get(col_idx))
-                    .and_then(|col_stats| col_stats.max_value.get_value())
-                    .is_some_and(|max_val| max_val < retention_threshold);
+                    .is_some_and(|col_stats| {
+                        every_row_is_expired(col_stats, time_is_nullable, retention_threshold)
+                    });
                 // No stats → don't delete (safe default via is_some_and returning false)
 
                 if dominated {
@@ -621,5 +647,64 @@ impl FileBasedDeletionSink {
                 self.table_name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn time_stats(max: Option<i64>, null_count: Precision<usize>) -> ColumnStatistics {
+        let mut stats = ColumnStatistics::new_unknown();
+        stats.max_value = max.map_or(Precision::Absent, |value| {
+            Precision::Exact(ScalarValue::Int64(Some(value)))
+        });
+        stats.null_count = null_count;
+        stats
+    }
+
+    #[test]
+    fn a_file_that_may_hold_a_null_time_is_never_removed_whole() {
+        let threshold = ScalarValue::Int64(Some(10));
+        // Every time in the file is before the threshold, and no row lacks one.
+        assert!(every_row_is_expired(
+            &time_stats(Some(9), Precision::Exact(0)),
+            true,
+            &threshold
+        ));
+        // One row has no time. Retention keeps it, so the file stays.
+        assert!(!every_row_is_expired(
+            &time_stats(Some(9), Precision::Exact(1)),
+            true,
+            &threshold
+        ));
+        // An unknown or estimated count proves nothing.
+        assert!(!every_row_is_expired(
+            &time_stats(Some(9), Precision::Absent),
+            true,
+            &threshold
+        ));
+        assert!(!every_row_is_expired(
+            &time_stats(Some(9), Precision::Inexact(0)),
+            true,
+            &threshold
+        ));
+        // A column that cannot hold NULL needs no count.
+        assert!(every_row_is_expired(
+            &time_stats(Some(9), Precision::Absent),
+            false,
+            &threshold
+        ));
+        // A row at the threshold keeps the file, and so does a file with no maximum.
+        assert!(!every_row_is_expired(
+            &time_stats(Some(10), Precision::Exact(0)),
+            true,
+            &threshold
+        ));
+        assert!(!every_row_is_expired(
+            &time_stats(None, Precision::Exact(0)),
+            true,
+            &threshold
+        ));
     }
 }

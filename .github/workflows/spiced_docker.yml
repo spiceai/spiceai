@@ -15,10 +15,6 @@ on:
         description: Published release to build from (for example v2.4.2)
         required: true
         type: string
-      tag_latest:
-        description: Also move the 'latest' tag
-        required: true
-        type: boolean
       spiced_sha256_amd64:
         description: sha256 of the release's spiced_linux_x86_64.tar.gz
         required: true
@@ -174,11 +170,20 @@ jobs:
           name: images-arm64
           path: /tmp/image-arm64-default.tar
 
-  # Pushes the multi-arch image under the version tag, and under 'latest' when
-  # asked. A version tag that already points to another image fails the job.
+  # Pushes the multi-arch image under the version tag, then under 'latest' when
+  # the release is the latest release. A version tag that already points to
+  # another image fails the job.
   publish:
     needs: [setup, build-amd64, build-arm64]
+    # publish_release.py imports `requests`, which this image's python3 has.
     runs-on: ubuntu-24.04
+    # One push job at a time across releases, re-runs included, so no other
+    # release's push job moves `latest` between this job's decision and its
+    # moves. `queue: max` keeps every waiting job instead of cancelling it.
+    concurrency:
+      group: spiced-image-latest-tags
+      cancel-in-progress: false
+      queue: max
     environment: github-publish
     permissions:
       contents: read
@@ -186,7 +191,6 @@ jobs:
       id-token: write
     env:
       REL_VERSION: ${{ needs.setup.outputs.rel_version }}
-      TAG_LATEST: ${{ inputs.tag_latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -234,7 +238,34 @@ jobs:
 
           for repo in ghcr.io/spiceai/spiceai spiceai/spiceai; do
             ./.github/scripts/push_release_image.sh version localhost:5000/spiceai:release "${repo}:${REL_VERSION}"
-            if [ "${TAG_LATEST}" = "true" ]; then
-              ./.github/scripts/push_release_image.sh latest localhost:5000/spiceai:release "${repo}:latest"
-            fi
+          done
+
+      # `latest` follows publish_release.py's is_latest, read from the releases
+      # as they are right before the tags move. "Re-run failed jobs" keeps the
+      # outputs of the jobs it does not re-run, so a decision taken in an
+      # earlier job would move `latest` back to this release after a newer
+      # release had moved it.
+      - name: Decide whether this release moves the latest tags
+        id: latest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 ./.github/scripts/publish_release.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" is-latest
+
+      # Every version tag is pushed by now.
+      - name: Move the latest tags
+        env:
+          LATEST: ${{ steps.latest.outputs.latest }}
+        run: |
+          set -euo pipefail
+          if [ "$LATEST" = false ]; then
+            echo "v${REL_VERSION} is not the latest release, so the latest tags stay where they are."
+            exit 0
+          fi
+          if [ "$LATEST" != true ]; then
+            echo "::error::The latest-tag decision for v${REL_VERSION} is '${LATEST}', not true or false, so it is unknown whether its latest tags move."
+            exit 1
+          fi
+          for repo in ghcr.io/spiceai/spiceai spiceai/spiceai; do
+            ./.github/scripts/push_release_image.sh latest localhost:5000/spiceai:release "${repo}:latest"
           done

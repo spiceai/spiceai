@@ -36,8 +36,6 @@ on:
         required: true
       OPENAI_SERVICE_ACCOUNT_ID:
         required: true
-      SCP_SPICEHQ_SPICEIO_API_KEY:
-        required: true
       SMB_PASSWORD:
         required: true
       SPICE_SECRET_XAI_API_KEY:
@@ -151,9 +149,6 @@ jobs:
           token: ${{ github.token }}
           bucket: build
           region: us-west-1
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
           machine: ${{ runner.name }}
 

@@ -560,6 +560,9 @@
           "description": "Turns adaptive tuning on or off for the whole runtime. `disabled` (default) derives\nCayenne's knobs statically; `enabled` also runs its closed-loop controller.",
           "$ref": "#/$defs/AdaptiveTuning"
         },
+        "zero_data_retention": {
+          "$ref": "#/$defs/ZeroDataRetention"
+        },
         "task_history": {
           "$ref": "#/$defs/TaskHistory"
         },
@@ -1218,6 +1221,14 @@
           "type": "string",
           "const": "enabled"
         }
+      ]
+    },
+    "ZeroDataRetention": {
+      "description": "Whether to prevent the runtime from keeping request content after a response ends.\n\n`disabled` (the default) keeps what task history, traces, logs and caches are\nconfigured to keep. `enabled` keeps no prompts, completions, embedding inputs, tool\narguments or results, search queries, or SQL text: task history and traces keep\nmetadata only, logs stop at INFO, the search and embeddings caches are off, and\na setting that would keep content fails the Spicepod load.\n\nOnly the exact values `disabled` and `enabled` are accepted.",
+      "type": "string",
+      "enum": [
+        "disabled",
+        "enabled"
       ]
     },
     "TaskHistory": {
@@ -4175,7 +4186,7 @@
       ]
     },
     "Model": {
-      "description": "A model definition. The params field is validated based on the model source type specified in 'from'.",
+      "description": "Set from for a model source or route to distribute requests across models.",
       "allOf": [
         {
           "type": "object",
@@ -4225,11 +4236,26 @@
                   "type": "null"
                 }
               ]
+            },
+            "route": {
+              "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+              "$ref": "#/$defs/ModelRoute"
             }
           },
           "required": [
-            "from",
             "name"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "from"
+              ]
+            },
+            {
+              "required": [
+                "route"
+              ]
+            }
           ]
         },
         {
@@ -4238,7 +4264,10 @@
               "from": {
                 "pattern": "^openai:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/OpenaiModel"
@@ -4250,7 +4279,10 @@
               "from": {
                 "pattern": "^azure:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/AzureModel"
@@ -4262,7 +4294,10 @@
               "from": {
                 "pattern": "^file:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/FileModel"
@@ -4274,7 +4309,10 @@
               "from": {
                 "pattern": "^databricks:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/DatabricksModel"
@@ -4286,7 +4324,10 @@
               "from": {
                 "pattern": "^huggingface:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/HuggingfaceModel"
@@ -4298,7 +4339,10 @@
               "from": {
                 "pattern": "^anthropic:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/AnthropicModel"
@@ -4310,7 +4354,10 @@
               "from": {
                 "pattern": "^xai:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/XaiModel"
@@ -4322,7 +4369,10 @@
               "from": {
                 "pattern": "^bedrock:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/BedrockModel"
@@ -4334,7 +4384,10 @@
               "from": {
                 "pattern": "^google:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/GoogleModel"
@@ -4346,7 +4399,10 @@
               "from": {
                 "pattern": "^spiceai:"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/SpiceaiModel"
@@ -4358,7 +4414,10 @@
               "from": {
                 "pattern": "^typesafe($|:.+|/.+)"
               }
-            }
+            },
+            "required": [
+              "from"
+            ]
           },
           "then": {
             "$ref": "#/$defs/TypesafeModel"
@@ -4413,6 +4472,91 @@
         "generationConfig"
       ]
     },
+    "ModelRoute": {
+      "description": "Makes a model a route over other models of the Spicepod. Clients call the route by its name,\nlike any model, and the route sends each request to one of its targets.",
+      "type": "object",
+      "properties": {
+        "strategy": {
+          "description": "How the route picks a target. Default: `fallback`.",
+          "$ref": "#/$defs/RouteStrategy",
+          "default": "fallback"
+        },
+        "timeout": {
+          "description": "The longest each target may take to send its first token, such as `20s`. A target that\ntakes longer is abandoned, and the request goes to the next target. Default: no limit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targets": {
+          "description": "The models the route sends requests to.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RouteTarget"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "targets"
+      ]
+    },
+    "RouteStrategy": {
+      "description": "How a route picks the target that gets a request.",
+      "oneOf": [
+        {
+          "description": "The targets in list order. When one fails, the next one gets the request.",
+          "type": "string",
+          "const": "fallback"
+        },
+        {
+          "description": "A target at random, in proportion to its `weight`. When it fails, the others get the\nrequest in weight order.",
+          "type": "string",
+          "const": "weighted"
+        },
+        {
+          "description": "Each target in turn. When one fails, the next one in turn gets the request.",
+          "type": "string",
+          "const": "round_robin"
+        },
+        {
+          "description": "The target with the lowest recent time to first token, as a moving average. A target\nwith no request for a while gets the next one, so the route sees a target that got\nfaster. When the pick fails, the others get the request from fastest to slowest.",
+          "type": "string",
+          "const": "lowest_latency"
+        }
+      ]
+    },
+    "RouteTarget": {
+      "description": "One model a route sends requests to.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "weight": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model"
+          ]
+        }
+      ]
+    },
     "ComponentOrReference5": {
       "anyOf": [
         {
@@ -4427,10 +4571,15 @@
       "type": "object",
       "properties": {
         "from": {
+          "description": "Where the embedding model comes from, such as `openai:text-embedding-3-small`. Set this\nor `route`, not both.",
           "type": "string"
         },
         "name": {
           "type": "string"
+        },
+        "route": {
+          "description": "Makes the embedding model a route over other embedding models of the Spicepod. Every\ntarget must be the same model, served from another place: vectors from different models\nare not comparable. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         },
         "files": {
           "type": "array",
@@ -4467,8 +4616,19 @@
       },
       "additionalProperties": false,
       "required": [
-        "from",
         "name"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "from"
+          ]
+        },
+        {
+          "required": [
+            "route"
+          ]
+        }
       ]
     },
     "ComponentOrReference6": {
@@ -4707,14 +4867,10 @@
           "type": "object",
           "additionalProperties": true
         },
-        "load_balance": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/LoadBalanceParams"
-            },
-            {
-              "type": "null"
-            }
+        "model": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "sql": {
@@ -4733,65 +4889,56 @@
       "additionalProperties": false,
       "required": [
         "name"
-      ]
-    },
-    "LoadBalanceParams": {
-      "type": "object",
-      "properties": {
-        "routing": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RouterConfig"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "sql": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sql"
+          ],
+          "not": {
+            "required": [
+              "model"
+            ]
           }
-        }
-      }
-    },
-    "RouterConfig": {
-      "anyOf": [
-        {
-          "type": "object",
-          "properties": {
-            "from": {
-              "type": "string"
-            },
-            "order": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            }
-          },
-          "required": [
-            "from",
-            "order"
-          ]
         },
         {
-          "type": "object",
           "properties": {
-            "from": {
-              "type": "string"
+            "model": {
+              "type": "string",
+              "pattern": "\\S"
             },
-            "weight": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
+            "cron": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "prompt": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              "required": [
+                "prompt"
+              ]
             }
           },
           "required": [
-            "from",
-            "weight"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "from": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "from"
-          ]
+            "model",
+            "cron",
+            "params"
+          ],
+          "not": {
+            "required": [
+              "sql"
+            ]
+          }
         }
       ]
     },
@@ -22548,6 +22695,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -22615,6 +22766,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -22682,6 +22837,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -22749,6 +22908,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -22816,6 +22979,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -22883,6 +23050,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -22950,6 +23121,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -23017,6 +23192,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -23084,6 +23263,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -23151,6 +23334,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -23218,6 +23405,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [
@@ -23573,6 +23764,10 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Makes the model a route over other models of the Spicepod. Set this or `from`, not both.",
+          "$ref": "#/$defs/ModelRoute"
         }
       },
       "required": [

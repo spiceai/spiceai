@@ -1,0 +1,170 @@
+name: model-router-unloaded-target
+duration: 10s
+description: >
+  A route passes over a target that did not load, with each strategy. Here the
+  target `local` does not load at first: its provider refuses every request
+  with HTTP 500, so the runtime keeps retrying it in the background. A fallback
+  route answers from its next target, `hosted`, with and without streaming. A
+  weighted route answers from `hosted` although `local` has 100 times its
+  weight, and a round robin route answers from `hosted` on each turn. A route
+  whose only target did not load says so. Once `local`'s provider answers,
+  `local` loads in the background and the weighted route sends it requests,
+  with no restart. A mock server stands in for both providers, one path each.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-router-unloaded-target
+  models:
+    - from: openai:gpt-4o-mini
+      name: local
+      params: { endpoint: '${sources.api.url}/local/v1', openai_api_key: test }
+    - from: openai:gpt-4o-mini
+      name: hosted
+      params: { endpoint: '${sources.api.url}/hosted/v1', openai_api_key: test }
+    - name: chat
+      route: { targets: [local, hosted] }
+    - name: only-local
+      route: { targets: [local] }
+    - name: weighted
+      route:
+        strategy: weighted
+        targets: [{ model: local, weight: 100 }, { model: hosted, weight: 1 }]
+    - name: round-robin
+      route: { strategy: round_robin, targets: [local, hosted] }
+    - name: only-local-weighted
+      route: { strategy: weighted, targets: [local] }
+    - name: only-local-round-robin
+      route: { strategy: round_robin, targets: [local] }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"local is down","type":"server_error","param":null,"code":null}}'
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by hosted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /hosted/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  # `local` stays in error, so the runtime never reports ready. `hosted` loads in the background.
+  - start: { ready: false }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+    eventually: 30s
+
+  - source-exec:
+      api:
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      body-contains: 'streamed by hosted'
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "only-local", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      body-contains: "No model in model router 'only-local' is loaded"
+
+  - source-exec:
+      api:
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c3","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by hosted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /hosted/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - &weighted
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "weighted", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+        - { pointer: /model, equals: weighted }
+  - *weighted
+  - *weighted
+
+  # Two requests in a row: a round robin over both targets turns to `local` on one of them.
+  - &round-robin
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "round-robin", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+        - { pointer: /model, equals: round-robin }
+  - *round-robin
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "only-local-weighted", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      body-contains: "No model in model router 'only-local-weighted' is loaded"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "only-local-round-robin", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      body-contains: "No model in model router 'only-local-round-robin' is loaded"
+
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c4","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by local"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /local/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c4\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c4\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by local\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "weighted", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+    eventually: 90s

@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP/HTTP routes: `POST /v1/metrics`, `POST /v1/logs` and `POST /v1/traces`. The receiver
-//! they share with the gRPC services on the Flight port is [`runtime::otlp_receiver`].
+//! OTLP/HTTP routes: `POST /v1/metrics`, `POST /v1/logs`, `POST /v1/traces` and
+//! `POST /v1development/profiles`. The receiver they share with the gRPC services on the
+//! Flight port is [`runtime::otlp_receiver`].
 
 use std::sync::Arc;
 
@@ -23,10 +24,11 @@ use axum::{Extension, body::Bytes, http::HeaderMap, response::Response};
 
 use runtime::opentelemetry::Service as MetricsIngestService;
 use runtime::opentelemetry_logs::LogsIngestService;
+use runtime::opentelemetry_profiles::ProfilesIngestService;
 use runtime::opentelemetry_traces::TracesIngestService;
 use runtime::otlp_receiver::handle;
 pub(crate) use runtime::otlp_receiver::{
-    LOGS_PATH, METRICS_PATH, TRACES_PATH, encode_layer_errors,
+    LOGS_PATH, METRICS_PATH, PROFILES_PATH, TRACES_PATH, encode_layer_errors,
 };
 
 /// Ingest OTLP metrics over HTTP
@@ -130,6 +132,48 @@ pub(crate) async fn post_logs(
 ))]
 pub(crate) async fn post_traces(
     Extension(service): Extension<Arc<TracesIngestService>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(service.as_ref(), &headers, body).await
+}
+
+/// Ingest OTLP profiles over HTTP
+///
+/// OpenTelemetry Protocol (OTLP/HTTP) profiles receiver, for OTLP Profiles development
+/// version 1. Accepts protobuf or JSON `ExportProfilesServiceRequest` bodies, optionally
+/// gzip-compressed, and stores every sample observation in the `from: otlp:profiles`
+/// datasets, like the gRPC receiver on the Flight port. An export declares its development
+/// version in the `OTLP-Profiles-Development-Version` header; one without the header is
+/// version 1.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post,
+    path = "/v1development/profiles",
+    operation_id = "post_otlp_profiles",
+    tag = "Datasets",
+    params(
+        ("OTLP-Profiles-Development-Version" = Option<String>, Header, description = "The OTLP Profiles development version of the export. Only `1` is read; an export without the header is version 1."),
+    ),
+    request_body(
+        description = "OTLP ExportProfilesServiceRequest",
+        content(
+            (Vec<u8> = "application/x-protobuf"),
+            (serde_json::Value = "application/json"),
+        )
+    ),
+    responses(
+        (status = 200, description = "Every profile was stored, or the export was a partial success"),
+        (status = 400, description = "Invalid body, an unsupported development version, or every profile was rejected"),
+        (status = 401, description = "Missing or invalid API key"),
+        (status = 403, description = "Write access required"),
+        (status = 413, description = "Body too large"),
+        (status = 415, description = "Unsupported Content-Type or Content-Encoding"),
+        (status = 501, description = "No dataset stores OpenTelemetry profiles (`from: otlp:profiles`)"),
+        (status = 503, description = "Failed to write to a profiles dataset; retry the export"),
+    )
+))]
+pub(crate) async fn post_profiles(
+    Extension(service): Extension<Arc<ProfilesIngestService>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {

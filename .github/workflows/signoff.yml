@@ -493,9 +493,6 @@ jobs:
           # SPICEIO_SPILL_BYTES as a plain integer and an unparseable value
           # falls back to the 64 GiB default.
           spill-bytes: '8589934592'
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 

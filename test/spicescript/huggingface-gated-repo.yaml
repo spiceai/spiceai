@@ -1,0 +1,133 @@
+name: huggingface-gated-repo
+duration: 3s
+description: >
+  A gated Hugging Face repository that refuses a model or a dataset says what
+  the account the token belongs to has to do. The Hub answers every such
+  refusal with the same `GatedRepo` error code and tells them apart in
+  `x-error-message` alone. An account that has not asked for access is told to
+  accept the access conditions. One whose request the authors have not
+  reviewed yet is told that, and not to accept conditions it already accepted;
+  one they rejected is told to use another account. Spice keeps asking the Hub while the
+  request is pending, as the message says.
+
+sources:
+  hub: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-gated-repo
+  models:
+    - from: huggingface:huggingface.co/o/new
+      name: new
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: huggingface:huggingface.co/o/pending
+      name: pending
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: huggingface:huggingface.co/o/rejected
+      name: rejected
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+  datasets:
+    - from: hf://datasets/o/pending/a.parquet
+      name: pending_data
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+
+steps:
+  # The texts are the ones huggingface.co answers with.
+  - source-exec:
+      hub:
+        - |
+          path: /api/models/o/new/revision/main
+          headers: { content-type: application/json }
+          body: '{"sha":"1111111111111111111111111111111111111111","lastModified":"2026-01-01T00:00:00.000Z","siblings":[{"rfilename":"tokenizer.json","size":2,"blobId":"4444444444444444444444444444444444444444"},{"rfilename":"config.json","size":2,"blobId":"2222222222222222222222222222222222222222"},{"rfilename":"model.safetensors","size":2,"blobId":"3333333333333333333333333333333333333333"}]}'
+        - |
+          path: /o/new/resolve/1111111111111111111111111111111111111111/config.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access." }
+          body: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access."
+        - |
+          path: /o/new/resolve/1111111111111111111111111111111111111111/model.safetensors
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access." }
+          body: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access."
+        - |
+          path: /o/new/resolve/1111111111111111111111111111111111111111/model.safetensors.index.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access." }
+          body: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access."
+        - |
+          path: /o/new/resolve/1111111111111111111111111111111111111111/tokenizer.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access." }
+          body: "Access to model o/new is restricted and you are not in the authorized list. Visit https://huggingface.co/o/new to ask for access."
+        - |
+          path: /api/models/o/pending/revision/main
+          headers: { content-type: application/json }
+          body: '{"sha":"1111111111111111111111111111111111111111","lastModified":"2026-01-01T00:00:00.000Z","siblings":[{"rfilename":"tokenizer.json","size":2,"blobId":"4444444444444444444444444444444444444444"},{"rfilename":"config.json","size":2,"blobId":"2222222222222222222222222222222222222222"},{"rfilename":"model.safetensors","size":2,"blobId":"3333333333333333333333333333333333333333"}]}'
+        - |
+          path: /o/pending/resolve/1111111111111111111111111111111111111111/config.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/pending is awaiting a review from the repo authors." }
+          body: "Your request to access model o/pending is awaiting a review from the repo authors."
+        - |
+          path: /o/pending/resolve/1111111111111111111111111111111111111111/model.safetensors
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/pending is awaiting a review from the repo authors." }
+          body: "Your request to access model o/pending is awaiting a review from the repo authors."
+        - |
+          path: /o/pending/resolve/1111111111111111111111111111111111111111/model.safetensors.index.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/pending is awaiting a review from the repo authors." }
+          body: "Your request to access model o/pending is awaiting a review from the repo authors."
+        - |
+          path: /o/pending/resolve/1111111111111111111111111111111111111111/tokenizer.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/pending is awaiting a review from the repo authors." }
+          body: "Your request to access model o/pending is awaiting a review from the repo authors."
+        - |
+          path: /api/models/o/rejected/revision/main
+          headers: { content-type: application/json }
+          body: '{"sha":"1111111111111111111111111111111111111111","lastModified":"2026-01-01T00:00:00.000Z","siblings":[{"rfilename":"tokenizer.json","size":2,"blobId":"4444444444444444444444444444444444444444"},{"rfilename":"config.json","size":2,"blobId":"2222222222222222222222222222222222222222"},{"rfilename":"model.safetensors","size":2,"blobId":"3333333333333333333333333333333333333333"}]}'
+        - |
+          path: /o/rejected/resolve/1111111111111111111111111111111111111111/config.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/rejected has been rejected by the repo's authors." }
+          body: "Your request to access model o/rejected has been rejected by the repo's authors."
+        - |
+          path: /o/rejected/resolve/1111111111111111111111111111111111111111/model.safetensors
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/rejected has been rejected by the repo's authors." }
+          body: "Your request to access model o/rejected has been rejected by the repo's authors."
+        - |
+          path: /o/rejected/resolve/1111111111111111111111111111111111111111/model.safetensors.index.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/rejected has been rejected by the repo's authors." }
+          body: "Your request to access model o/rejected has been rejected by the repo's authors."
+        - |
+          path: /o/rejected/resolve/1111111111111111111111111111111111111111/tokenizer.json
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access model o/rejected has been rejected by the repo's authors." }
+          body: "Your request to access model o/rejected has been rejected by the repo's authors."
+        - |
+          path: /api/datasets/o/pending/revision/main
+          headers: { content-type: application/json }
+          body: '{"sha":"1111111111111111111111111111111111111111","lastModified":"2026-01-01T00:00:00.000Z","siblings":[{"rfilename":"a.parquet","size":2,"blobId":"2222222222222222222222222222222222222222"}]}'
+        - |
+          path: /api/datasets/o/pending/paths-info/1111111111111111111111111111111111111111
+          method: POST
+          status: 403
+          headers: { x-error-code: GatedRepo, x-error-message: "Your request to access dataset o/pending is awaiting a review from the repo authors." }
+          body: "Your request to access dataset o/pending is awaiting a review from the repo authors."
+  - start: { ready: false }
+  # The second request is Spice trying again, as the message for a pending request says it does.
+  - source-query: { hub: count /o/pending/resolve/1111111111111111111111111111111111111111/config.json }
+    expect: { rows: [['2']] }
+    eventually: 20s
+  - assert-log:
+      contains:
+        - "Failed to load LLM: new\\. Failed to initialize LLM model: Failed to download '[a-z.]+' for model 'new' from Hugging Face repo 'o/new' \\(revision 'main'\\): the repo is gated\\. Accept its access conditions at http://[^ ]+/o/new with the account the token from `hf_token` belongs to\\."
+        - "Failed to load LLM: pending\\. Failed to initialize LLM model: Failed to download '[a-z.]+' for model 'pending' from Hugging Face repo 'o/pending' \\(revision 'main'\\): the repo is gated, and its authors have not yet reviewed the access request of the account the token from `hf_token` belongs to\\. Spice retries the download; check the request at http://[^ ]+/o/pending\\."
+        - "Failed to load LLM: rejected\\. Failed to initialize LLM model: Failed to download '[a-z.]+' for model 'rejected' from Hugging Face repo 'o/rejected' \\(revision 'main'\\): the repo is gated, and its authors rejected the access request of the account the token from `hf_token` belongs to\\. Use a token of an account with access to http://[^ ]+/o/rejected\\."
+        - "Hugging Face dataset 'o/pending' is gated, and its authors have not yet reviewed the access request of the account `hf_token` belongs to: check the request at http://[^ ]+/datasets/o/pending\\."
+      lacks:
+        - "[Aa]ccept its access conditions at http://[^ ]+/o/(pending|rejected) "

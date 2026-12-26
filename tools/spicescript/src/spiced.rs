@@ -76,6 +76,9 @@ pub struct Spiced {
     extra_args: Vec<String>,
     /// The datasets the spicepod of the latest start declares.
     declared_datasets: Vec<String>,
+    /// For an executor, which reads no Spicepod: the scheduler Spicepod's
+    /// `runtime.zero_data_retention`, passed as an override, as the operator passes it.
+    executor_data_retention: Option<String>,
     /// Flight SQL clients kept by session name, for statements that share one.
     sessions: std::collections::HashMap<
         String,
@@ -160,6 +163,50 @@ fn container_user(rootless: bool, uid: u32, gid: u32) -> String {
 /// An HTTP response: its status, its headers (names lowercased) and its body.
 pub type HttpResponse = (u16, Vec<(String, String)>, String);
 
+/// An HTTP response with its body both as text and as the bytes received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    /// The headers, their names lowercased.
+    pub headers: Vec<(String, String)>,
+    /// The body as text: decoded in the charset its `content-type` names, UTF-8 when it
+    /// names none, without a byte-order mark, and with a byte that is not text as U+FFFD.
+    pub text: String,
+    /// The body as received.
+    pub bytes: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    /// The response of `status` and `headers` whose body is `bytes`, sent as
+    /// `content_type`.
+    ///
+    /// A response reads its body once, as text or as bytes. The text is read from a
+    /// response rebuilt around the bytes, so it is the text the one received gives.
+    pub(crate) async fn received(
+        status: u16,
+        headers: Vec<(String, String)>,
+        content_type: Option<reqwest::header::HeaderValue>,
+        bytes: bytes::Bytes,
+    ) -> Result<Self> {
+        let mut rebuilt = http::Response::new(bytes.clone());
+        if let Some(content_type) = content_type {
+            rebuilt
+                .headers_mut()
+                .insert(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let text = reqwest::Response::from(rebuilt)
+            .text()
+            .await
+            .context("failed to read the response body as text")?;
+        Ok(Self {
+            status,
+            headers,
+            text,
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
 /// Which API key a request presents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -207,6 +254,7 @@ impl Spiced {
             child: None,
             flight_client: None,
             declared_datasets: Vec::new(),
+            executor_data_retention: None,
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()?,
@@ -408,6 +456,19 @@ impl Spiced {
         Ok(())
     }
 
+    /// For an executor: start it with the scheduler Spicepod's `runtime.zero_data_retention`, as the
+    /// operator does. An executor reads no Spicepod, and must run with its scheduler's mode.
+    pub fn set_executor_data_retention(&mut self, scheduler_spicepod_yaml: &str) {
+        self.executor_data_retention = yaml::from_str::<serde_json::Value>(scheduler_spicepod_yaml)
+            .ok()
+            .and_then(|spicepod| {
+                spicepod
+                    .pointer("/runtime/zero_data_retention")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|mode| format!("zero_data_retention={mode}"))
+            });
+    }
+
     /// Writes the spicepod and starts `spiced`; does not wait for readiness.
     pub fn start(&mut self, spicepod_yaml: &str) -> Result<()> {
         if self.is_running() {
@@ -460,6 +521,11 @@ impl Spiced {
             .args(["--flight", &format!("{host}:{}", self.flight)])
             .args(["--metrics", &format!("{host}:{}", self.metrics)])
             .args(["--open_telemetry", &format!("{host}:{}", self.otel)])
+            .args(
+                self.executor_data_retention
+                    .iter()
+                    .flat_map(|value| ["--set-runtime", value.as_str()]),
+            )
             .args(&self.extra_args)
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -1222,10 +1288,11 @@ impl Spiced {
         method: &str,
         path: &str,
         headers: &[(String, String)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
         key: &Key,
     ) -> Result<HttpResponse> {
-        self.http_request(method, path, headers, body, key)?.await
+        let response = self.http_request(method, path, headers, body, key)?.await?;
+        Ok((response.status, response.headers, response.text))
     }
 
     /// [`Self::http`]'s request, owning everything it needs, so it can be
@@ -1235,9 +1302,9 @@ impl Spiced {
         method: &str,
         path: &str,
         headers: &[(String, String)],
-        body: Option<&str>,
+        body: Option<&[u8]>,
         key: &Key,
-    ) -> Result<impl std::future::Future<Output = Result<HttpResponse>> + Send + 'static> {
+    ) -> Result<impl std::future::Future<Output = Result<RawHttpResponse>> + Send + 'static> {
         let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.http);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("'{method}' is not an HTTP method"))?;
@@ -1250,7 +1317,7 @@ impl Spiced {
             request = request.header(name, value);
         }
         if let Some(body) = body {
-            request = request.body(body.to_string());
+            request = request.body(body.to_vec());
         }
         Ok(async move {
             let response = request.send().await?;
@@ -1265,11 +1332,15 @@ impl Spiced {
                     )
                 })
                 .collect();
-            let body = response
-                .text()
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .cloned();
+            let bytes = response
+                .bytes()
                 .await
                 .context("connection lost while reading the response body")?;
-            Ok((status, headers, body))
+            RawHttpResponse::received(status, headers, content_type, bytes).await
         })
     }
 

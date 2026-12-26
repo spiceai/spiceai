@@ -190,6 +190,10 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
         None
     }
 
+    fn unix_timestamp_scale(&self) -> Option<u128> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
