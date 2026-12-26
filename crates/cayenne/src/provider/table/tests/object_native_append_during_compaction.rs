@@ -87,6 +87,10 @@ struct Shape {
     /// a protected snapshot of its own. The seed is compacted into the current
     /// snapshot.
     upsert: bool,
+    /// A retention period of a hundred years over `v`, read as seconds since
+    /// the epoch. It hides no row, and a `DELETE` statement then counts, of
+    /// the rows it removes, those a scan shows.
+    period: bool,
     /// Keeps small writes inline. The seed is flushed into the current
     /// snapshot.
     inline: bool,
@@ -144,7 +148,19 @@ impl Placed {
             vortex_config.cold_tier_gc_interval_ms = 300_000;
             vortex_config.cold_tier_background_interval_ms = 3_600_000;
         }
-        let provider = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
+        let mut builder = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx);
+        if shape.period {
+            builder = builder.with_time_retention_filter_builder(
+                crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+                    "v",
+                    100 * 365 * 24 * 3600,
+                    &schema(),
+                    Some(1_000_000_000),
+                )
+                .expect("a retention period over `v`"),
+            );
+        }
+        let provider = builder
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: schema(),
@@ -1372,6 +1388,7 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             datalake: true,
             upsert: matches!(late, LateWrite::ResolvedAppend),
             inline: matches!(late, LateWrite::Inline),
+            period: false,
         },
     )
     .await;
@@ -1462,6 +1479,7 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             datalake: true,
             upsert: true,
             inline: false,
+            period: false,
         },
     )
     .await;
@@ -1496,16 +1514,20 @@ async fn open_replacement(placed: &Placed) -> CayenneTableProvider {
     let provider = &placed.provider;
     provider.quiesce().await;
     let ctx = SessionContext::new();
-    Placed::builder(
+    let mut builder = Placed::builder(
         &placed.bucket,
         &placed.data_url,
         Arc::clone(&provider.catalog),
         &ctx,
     )
-    .with_snapshot_dir_pins(provider.snapshot_dir_pins())
-    .open(placed.name)
-    .await
-    .expect("open the replacement over the pins")
+    .with_snapshot_dir_pins(provider.snapshot_dir_pins());
+    if let Some(period) = provider.time_retention_filter_builder.clone() {
+        builder = builder.with_time_retention_filter_builder(period);
+    }
+    builder
+        .open(placed.name)
+        .await
+        .expect("open the replacement over the pins")
 }
 
 /// A stream of `batch` alone.
@@ -1528,6 +1550,18 @@ async fn try_delete(
     collect(plan, ctx.task_ctx()).await
 }
 
+/// [`try_delete`] as a SQL `DELETE` statement runs it.
+async fn try_delete_statement(
+    provider: &CayenneTableProvider,
+    filter: Expr,
+) -> datafusion::error::Result<Vec<RecordBatch>> {
+    let ctx = SessionContext::new_with_config(util::session_state::with_statement_delete(
+        datafusion::prelude::SessionConfig::new(),
+    ));
+    let plan = provider.delete_from(&ctx.state(), vec![filter]).await?;
+    collect(plan, ctx.task_ctx()).await
+}
+
 /// A provider opened over another's pins, as a reload's replacement is, takes
 /// the table over before it reads it: the provider it replaces writes no
 /// more. A `DELETE` that provider begins while the replacement's pass runs,
@@ -1541,6 +1575,7 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_move
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_vs_datalake",
         ReplacementPass::Datalake,
+        false,
     )
     .await;
 }
@@ -1550,6 +1585,20 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_rewr
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_vs_rewrite",
         ReplacementPass::Rewrite(ReplacementRewrite::Full),
+        false,
+    )
+    .await;
+}
+
+/// The same of a `DELETE` statement on a table with a retention period,
+/// which counts the rows it removes that a scan shows: it is refused before
+/// it counts or removes a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_statement_on_the_replaced_provider_of_a_table_with_a_period_is_refused() {
+    delete_on_the_replaced_provider_during_a_replacements_pass(
+        "replaced_delete_statement_with_a_period",
+        ReplacementPass::Rewrite(ReplacementRewrite::Full),
+        true,
     )
     .await;
 }
@@ -1559,6 +1608,7 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_subs
     delete_on_the_replaced_provider_during_a_replacements_pass(
         "replaced_delete_vs_subset",
         ReplacementPass::Rewrite(ReplacementRewrite::Subset),
+        false,
     )
     .await;
 }
@@ -1566,11 +1616,13 @@ async fn a_delete_on_the_replaced_provider_is_refused_during_a_replacements_subs
 async fn delete_on_the_replaced_provider_during_a_replacements_pass(
     name: &'static str,
     pass: ReplacementPass,
+    period: bool,
 ) {
     let placed = Placed::seeded_with(
         name,
         Shape {
             datalake: matches!(pass, ReplacementPass::Datalake),
+            period,
             ..Shape::default()
         },
     )
@@ -1594,11 +1646,13 @@ async fn delete_on_the_replaced_provider_during_a_replacements_pass(
         *replacement.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
                 let table = deleting.lock().take().expect("the DELETE runs once");
-                let result = try_delete(
-                    &table,
-                    datafusion::prelude::col("id").lt(datafusion::prelude::lit(deleted_below)),
-                )
-                .await;
+                let filter =
+                    datafusion::prelude::col("id").lt(datafusion::prelude::lit(deleted_below));
+                let result = if period {
+                    try_delete_statement(&table, filter).await
+                } else {
+                    try_delete(&table, filter).await
+                };
                 *deleted.lock() = Some(result);
             })
         }));
