@@ -69,8 +69,10 @@ enum Deleter {
     Source,
     /// A full refresh whose rows no longer include the key.
     Overwrite,
-    /// A delete by age, which drops whole files.
+    /// The retention check's delete by age, which drops whole files.
     Age,
+    /// A `DELETE` statement with the filter of [`Self::Age`], which removes rows.
+    StatementByAge,
     /// A delete through another handle on the table, then a reload of this one.
     OtherHandle,
     /// The same, but this handle takes the delete over by recovery.
@@ -94,6 +96,7 @@ enum Then {
     DeletesNothing,
     RetentionFindsNothing,
     AgeFindsNothing,
+    StatementByAgeFindsNothing,
 }
 
 fn schema() -> SchemaRef {
@@ -104,7 +107,10 @@ fn schema() -> SchemaRef {
 }
 
 async fn delete_through(provider: &CayenneTableProvider, filter: Expr) {
-    let ctx = SessionContext::new();
+    delete_in(&SessionContext::new(), provider, filter).await;
+}
+
+async fn delete_in(ctx: &SessionContext, provider: &CayenneTableProvider, filter: Expr) {
     let plan = provider.delete_from(&ctx.state(), vec![filter]).await;
     Box::pin(collect(plan.expect("plan the delete"), ctx.task_ctx()))
         .await
@@ -185,7 +191,8 @@ impl Table {
         catalog.init().await.expect("init the catalog");
         let mut builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
             .with_context(CayenneContext::new(&config, ctx.runtime_env(), TABLE));
-        if deleter == Some(Deleter::Age) {
+        let by_age = matches!(deleter, Some(Deleter::Age | Deleter::StatementByAge));
+        if by_age {
             // A period of a century: only the test's own delete runs.
             let age = crate::TimeRetentionFilterBuilder::try_new_with_unix_scale(
                 "value",
@@ -224,13 +231,16 @@ impl Table {
             catalog,
             _dir: dir,
         };
-        // A delete by age drops whole files, so its row gets a file of its own.
+        // The retention check's delete by age drops whole files, so the row of a
+        // delete by age gets a file of its own.
         let (alone, together): (Vec<_>, Vec<_>) = (0..KEYS)
             .map(|id| match deleter {
-                Some(Deleter::Retention | Deleter::Age) if id == READ => (id, EXPIRED),
+                Some(Deleter::Retention | Deleter::Age | Deleter::StatementByAge) if id == READ => {
+                    (id, EXPIRED)
+                }
                 _ => (id, 9),
             })
-            .partition(|(id, _)| deleter == Some(Deleter::Age) && *id == READ);
+            .partition(|(id, _)| by_age && *id == READ);
         table.write(&together).await;
         if !alone.is_empty() {
             table.write(&alone).await;
@@ -311,14 +321,33 @@ impl Table {
                     .await
                     .expect("retention");
             }
-            Deleter::Age => {
+            Deleter::Age | Deleter::StatementByAge => {
                 if self.rows != Rows::Files {
                     return false;
                 }
                 let filter = col("value").lt(lit_i64(0));
-                let whole_files = std::slice::from_ref(&filter);
-                assert!(self.provider.file_based_deletes_preferred(whole_files));
-                delete_through(&self.provider, filter).await;
+                let by_age = std::slice::from_ref(&filter);
+                // Only the retention check's delete drops whole files. A statement
+                // with the same filter removes rows.
+                assert!(
+                    self.provider
+                        .file_based_deletes_preferred(DeletionRequestSource::TimeRetention, by_age)
+                );
+                assert!(
+                    !self
+                        .provider
+                        .file_based_deletes_preferred(DeletionRequestSource::User, by_age)
+                );
+                if deleter == Deleter::Age {
+                    let retention_check = SessionContext::new_with_config(
+                        util::session_state::with_time_retention_delete(
+                            datafusion::prelude::SessionConfig::new(),
+                        ),
+                    );
+                    delete_in(&retention_check, &self.provider, filter).await;
+                } else {
+                    delete_through(&self.provider, filter).await;
+                }
             }
             Deleter::OtherHandle | Deleter::Recovery => {
                 if !matches!(self.rows, Rows::Files | Rows::Datalake) {
@@ -416,6 +445,9 @@ impl Table {
             Then::AgeFindsNothing => {
                 assert!(self.delete(Deleter::Age).await);
             }
+            Then::StatementByAgeFindsNothing => {
+                assert!(self.delete(Deleter::StatementByAge).await);
+            }
         }
     }
 
@@ -451,6 +483,7 @@ async fn a_transaction_that_read_a_deleted_row_conflicts() {
                 Deleter::Source,
                 Deleter::Overwrite,
                 Deleter::Age,
+                Deleter::StatementByAge,
                 Deleter::OtherHandle,
                 Deleter::Recovery,
             ] {
@@ -512,6 +545,7 @@ async fn a_transaction_that_read_an_absent_key_commits() {
                     Then::DeletesNothing,
                     Then::RetentionFindsNothing,
                     Then::AgeFindsNothing,
+                    Then::StatementByAgeFindsNothing,
                 ] {
                     // Without an upsert it rewrites the inline rows, and does not
                     // name their keys.
@@ -522,7 +556,10 @@ async fn a_transaction_that_read_an_absent_key_commits() {
                     let deleter = match then {
                         Then::RetentionFindsNothing => Some(Deleter::Retention),
                         Then::AgeFindsNothing if rows == Rows::Files => Some(Deleter::Age),
-                        Then::AgeFindsNothing => continue,
+                        Then::StatementByAgeFindsNothing if rows == Rows::Files => {
+                            Some(Deleter::StatementByAge)
+                        }
+                        Then::AgeFindsNothing | Then::StatementByAgeFindsNothing => continue,
                         _ => None,
                     };
                     let table = Box::pin(Table::create(rows, upsert, deleter)).await;
@@ -856,20 +893,38 @@ async fn a_transaction_that_read_a_table_without_a_key_conflicts() {
 /// lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_that_waited_for_the_write_lock_conflicts() {
-    for upsert in [false, true] {
-        let table = Box::pin(Table::create(Rows::Files, upsert, Some(Deleter::Age))).await;
-        let txn = table.begin(Read::Key(READ)).await;
-        let degraded = Arc::clone(&table.provider.pk_keyset_occ_degraded);
-        let writer = table.provider.write_lock_arc().lock_owned().await;
-        let indexed_again = async {
-            while !degraded.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-            degraded.store(false, Ordering::Release);
-            drop(writer);
-        };
-        let (deleted, ()) = tokio::join!(table.delete(Deleter::Age), indexed_again);
-        assert!(deleted && !table.has(READ).await);
-        assert!(!Box::pin(table.commits(txn)).await, "upsert={upsert}");
+    for deleter in [Deleter::Age, Deleter::StatementByAge] {
+        for upsert in [false, true] {
+            let table = Box::pin(Table::create(Rows::Files, upsert, Some(deleter))).await;
+            let txn = table.begin(Read::Key(READ)).await;
+            let degraded = Arc::clone(&table.provider.pk_keyset_occ_degraded);
+            let writer = table.provider.write_lock_arc().lock_owned().await;
+            let began = Instant::now();
+            // The retention check's delete marks the keys before its turn at the
+            // write lock, and is waited for. A delete that marks them inside its
+            // turn has half a second to reach the lock.
+            let indexed_again = async {
+                while !degraded.load(Ordering::Acquire)
+                    && (deleter == Deleter::Age || began.elapsed() < Duration::from_millis(500))
+                {
+                    tokio::task::yield_now().await;
+                }
+                degraded.store(false, Ordering::Release);
+                drop(writer);
+            };
+            let (deleted, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(table.delete(deleter), indexed_again)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{deleter:?} upsert={upsert}: the delete did not finish"));
+            assert!(
+                deleted && !table.has(READ).await,
+                "{deleter:?} upsert={upsert}"
+            );
+            assert!(
+                !Box::pin(table.commits(txn)).await,
+                "{deleter:?} upsert={upsert}"
+            );
+        }
     }
 }
