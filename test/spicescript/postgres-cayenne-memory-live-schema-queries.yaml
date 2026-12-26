@@ -6,7 +6,8 @@ description: >
   answer before and after; PostgreSQL supplies the final rows and types.
   A dataset with a retention period whose time column is widened, from
   integer to bigint epoch seconds, keeps answering with the rows the period
-  shows, under CDC in memory and in files and under a full refresh.
+  shows, under CDC in memory and in files and under a full refresh. Its
+  retention check keeps deleting the expired rows a table holds in memory.
 sources:
   src: { kind: postgres }
 spicepod:
@@ -40,6 +41,9 @@ spicepod:
         retention_check_enabled: false
     - { <<: *kept, from: postgres:public.kept_file, name: kept_file, acceleration: { <<: *kept_acceleration, mode: file } }
     - { <<: *kept, from: postgres:public.kept_full, name: kept_full, acceleration: { <<: *kept_acceleration, mode: file, refresh_mode: full } }
+    # The same in memory with the retention check on: it deletes the expired
+    # rows, which the table keeps in memory as the type they arrived with.
+    - { <<: *kept, from: postgres:public.checked_memory, name: checked_memory, acceleration: { <<: *kept_acceleration, retention_check_enabled: true, retention_check_interval: 1s } }
 defaults:
   expect: { oracle: src }
 steps:
@@ -57,6 +61,8 @@ steps:
         INSERT INTO kept_file SELECT * FROM kept_memory;
         CREATE TABLE kept_full (LIKE kept_memory INCLUDING ALL);
         INSERT INTO kept_full SELECT * FROM kept_memory;
+        CREATE TABLE checked_memory (LIKE kept_memory INCLUDING ALL);
+        INSERT INTO checked_memory SELECT * FROM kept_memory;
   - start: {}
   - query: SELECT * FROM w
   - explain: &read_seed_rows |
@@ -139,11 +145,18 @@ steps:
     eventually: 30s
   - query: SELECT (SELECT count(*) FROM kept_memory) AS memory, (SELECT count(*) FROM kept_file) AS file, (SELECT count(*) FROM kept_full) AS full_refresh
     expect: { rows: [['2', '2', '2']] }
+  # A retention check deletes id 1, the expired row of the narrow type.
+  - query: &checked_memory_shown SELECT id FROM checked_memory ORDER BY id
+    oracle-sql: &checked_memory_oracle SELECT id FROM checked_memory WHERE ts >= extract(epoch FROM now()) - 3600 OR ts IS NULL ORDER BY id
+    eventually: 30s
+  - assert-log: { contains: ['Evicted 1 records for checked_memory'] }
+    eventually: 30s
   - source-exec:
       src:
         - ALTER TABLE kept_memory ALTER COLUMN ts TYPE bigint
         - ALTER TABLE kept_file ALTER COLUMN ts TYPE bigint
         - ALTER TABLE kept_full ALTER COLUMN ts TYPE bigint
+        - ALTER TABLE checked_memory ALTER COLUMN ts TYPE bigint
         - |
           INSERT INTO kept_memory VALUES
             (4, extract(epoch FROM now())::bigint - 86400),
@@ -152,6 +165,7 @@ steps:
             (7, extract(epoch FROM now())::bigint + 3600)
         - INSERT INTO kept_file SELECT * FROM kept_memory WHERE id > 3
         - INSERT INTO kept_full SELECT * FROM kept_memory WHERE id > 3
+        - INSERT INTO checked_memory SELECT * FROM kept_memory WHERE id > 3
   - refresh: kept_full
   - query: *kept_memory_shown
     oracle-sql: *kept_memory_oracle
@@ -168,3 +182,14 @@ steps:
     expect: { rows: [['Int64', '5']] }
   - query: SELECT arrow_typeof(ts) AS kind, count(*) AS n FROM kept_full GROUP BY arrow_typeof(ts)
     expect: { rows: [['Int64', '5']] }
+  # The table still keeps ids 2 and 3 in memory as the narrow type. A retention
+  # check after the widening reads them and deletes id 4, the expired row of
+  # the wide type: a second check that deletes one row, and none that fails.
+  - query: *checked_memory_shown
+    oracle-sql: *checked_memory_oracle
+    eventually: 30s
+  - query: SELECT arrow_typeof(ts) AS kind, count(*) AS n FROM checked_memory GROUP BY arrow_typeof(ts)
+    expect: { rows: [['Int64', '5']] }
+  - assert-log: { count: { 'Evicted 1 records for checked_memory': '>=2' } }
+    eventually: 30s
+  - assert-log: { lacks: ['Error running retention check'] }
