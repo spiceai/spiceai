@@ -401,19 +401,21 @@ impl Drop for CancelOnDrop {
             return;
         }
         let (conn, calls) = (Arc::clone(&self.conn), Arc::clone(&self.calls));
-        // An interrupt that arrives just before the call it is meant for has no effect, so it is
-        // repeated until the reader has left.
-        let interrupt = move || {
+        // Not on a blocking thread: stalled queries can hold all of those. `break_execution` only
+        // sends the interrupt and does not wait for Oracle.
+        let interrupt = async move {
+            // An interrupt that arrives just before the call it is meant for has no effect, so it is
+            // repeated until the reader has left.
             while calls.interrupt(|| {
                 if let Err(e) = conn.break_execution() {
                     tracing::debug!("Failed to interrupt a cancelled Oracle query: {e}");
                 }
             }) {
-                std::thread::sleep(INTERRUPT_INTERVAL);
+                tokio::time::sleep(INTERRUPT_INTERVAL).await;
             }
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(interrupt);
+            runtime.spawn(interrupt);
         }
     }
 }
