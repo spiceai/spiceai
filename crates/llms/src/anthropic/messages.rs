@@ -111,24 +111,36 @@ impl AnthropicMessages {
         let url = self.config.url(path);
         let response = self
             .http
-            .post(&url)
+            .post(url)
             .headers(headers)
             .json(&self.body(request))
             .send()
             .await
-            .map_err(|e| {
-                MessagesError::api(format!(
-                    "Failed to {ACTION} with Anthropic model '{}': could not reach {url}: {e}",
-                    self.model
-                ))
-                .with_status(502)
-            })?;
+            .map_err(|e| self.no_answer(&e))?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
         let body = http_body_limit::read_prefix(response, self.max_response_bytes).await;
         Err(self.explain(MessagesError::from_response(status.as_u16(), &body)))
+    }
+
+    /// The error for a request that got no answer. `error` names the endpoint's address, which is
+    /// the operator's to know, so only the cause has it.
+    fn no_answer(&self, error: &reqwest::Error) -> MessagesError {
+        let reason = if error.is_timeout() {
+            "the model's endpoint did not answer in time"
+        } else if error.is_connect() {
+            "Spice could not reach the model's endpoint"
+        } else {
+            "the connection to the model's endpoint failed before it answered"
+        };
+        MessagesError::api(format!(
+            "Failed to {ACTION} with Anthropic model '{}': {reason}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models/anthropic",
+            self.model
+        ))
+        .with_cause(redact::redact_message_credentials(&error.to_string()))
+        .with_status(502)
     }
 
     /// `error` with the message for a model Anthropic does not serve, which names the model and
@@ -432,6 +444,72 @@ mod tests {
                 answer.len() - 1
             )
         );
+    }
+
+    /// A connection that fails before, or partway through, an answer: the client is told so
+    /// without the endpoint's address.
+    #[rstest]
+    #[case::before_the_answer(
+        "",
+        true,
+        "the connection to the model's endpoint failed before it answered"
+    )]
+    #[case::in_the_body(
+        "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{",
+        false,
+        "Failed to read Anthropic's answer for model 'model'"
+    )]
+    #[case::in_the_stream(
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nevent\r\n",
+        true,
+        "Failed to read Anthropic's stream for model 'model'"
+    )]
+    #[tokio::test]
+    async fn a_failed_connection_is_reported_without_the_endpoint_address(
+        #[case] answer: &'static str,
+        #[case] stream: bool,
+        #[case] expected: &str,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port to listen on");
+        let address = listener.local_addr().expect("the listener's address");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let messages = AnthropicMessages {
+            http: reqwest::Client::new(),
+            max_response_bytes: usize::MAX,
+            config: HostedModelConfig::from_url(&format!("http://{address}")),
+            model: "model".to_string(),
+            model_from_default: false,
+            endpoint_from_default: false,
+        };
+
+        let request = MessagesRequest::new(Map::new());
+        let error = if stream {
+            match messages.create_stream(request).await {
+                Ok(events) => events
+                    .collect::<Vec<_>>()
+                    .await
+                    .pop()
+                    .expect("the stream reports the failure")
+                    .expect_err("the stream fails"),
+                Err(error) => error,
+            }
+        } else {
+            messages
+                .create(request)
+                .await
+                .expect_err("the answer is cut short")
+        };
+        assert!(error.message.contains(expected), "{}", error.message);
+        assert!(!error.message.contains("127.0.0.1"), "{}", error.message);
     }
 
     const SMALL_EVENT: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";

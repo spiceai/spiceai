@@ -1,0 +1,118 @@
+name: anthropic-endpoint-down
+duration: 10s
+description: >
+  An `anthropic:` model whose `endpoint` is a gateway keeps the gateway's address from its
+  clients. While the gateway is down, `/v1/messages`, streamed or not, and
+  `/v1/messages/count_tokens` answer 502 with a message that names the model and says what to
+  check. `runtime.task_history` records the cause of a failed message with the address. While the
+  provider is overloaded, `/v1/chat/completions` answers with the provider's message and type, not
+  with its JSON body. Once the gateway is back the next request succeeds without a restart. A
+  second Spice runtime is the gateway, and a mock server stands in for the provider behind it.
+
+sources:
+  provider: { kind: mock-http }
+
+# The gateway.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: anthropic-endpoint-down-gateway
+  models:
+    - from: anthropic:claude-sonnet-4-6
+      name: claude-sonnet-4-6
+      params: { endpoint: '${sources.provider.url}/v1', anthropic_api_key: provider-key }
+
+# The application's runtime.
+sidecar:
+  role: server
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: anthropic-endpoint-down-app
+    models:
+      - from: anthropic:claude-sonnet-4-6
+        name: claude
+        params: { endpoint: 'http://127.0.0.1:${instance.http_port}/v1', anthropic_api_key: gateway-key }
+
+steps:
+  - source-exec:
+      provider:
+        - |
+          path: /v1/messages
+          headers: { content-type: application/json }
+          body: '{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"gateway-answer"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}'
+  - start: {}
+  - http: &ask
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "max_tokens": 64, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /content/0/text, equals: gateway-answer }
+
+  # Overloaded: the provider's 529 passes through the gateway.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/messages
+          status: 529
+          headers: { content-type: application/json }
+          body: '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+          times: 2
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 500
+      json:
+        - { pointer: /message, equals: Overloaded }
+        - { pointer: /type, equals: overloaded_error }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "stream": true, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect:
+      status: 200
+      body-contains: 'Anthropic is overloaded and shed the request (Overloaded). Retry with backoff'
+
+  - kill-spiced: {}
+  - http: *ask
+    expect: &unreachable
+      status: 502
+      json:
+        - { pointer: /error/type, equals: api_error }
+        - { pointer: /error/message, equals: "Failed to answer a Messages API request with Anthropic model 'claude-sonnet-4-6': Spice could not reach the model's endpoint. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models/anthropic" }
+      body-lacks: '127\.0\.0\.1'
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "Say hello."}]}'
+    expect: *unreachable
+  - http:
+      method: POST
+      path: /v1/messages/count_tokens
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "messages": [{"role": "user", "content": "Count me."}]}'
+    expect: *unreachable
+
+  # The operator still sees which address failed.
+  - query: >
+      SELECT count(*) > 0 FROM runtime.task_history
+      WHERE error_message LIKE '%could not reach the model%Cause: %(http://127.0.0.1:%/v1/messages)%'
+    eventually: 20s
+    expect: { rows: [[true]] }
+
+  - start: { ready: false }
+    on: upstream
+  - http: *ask
+    eventually: 20s
+    expect:
+      status: 200
+      json:
+        - { pointer: /content/0/text, equals: gateway-answer }
