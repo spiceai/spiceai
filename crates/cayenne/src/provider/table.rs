@@ -62894,30 +62894,31 @@ impl CayenneTableProvider {
             .config_options()
             .optimizer
             .preserve_file_partitions;
-        let (file_groups, grouped_by_partition, partition_split_points) =
-            if threshold > 0 && !request.options.listing.table_partition_cols.is_empty() {
-                let (grouped, split_points) = file_group
-                    .group_by_partition_values_with_split_points(request.options.target_partitions);
-                if grouped.len() >= threshold {
-                    (grouped, true, split_points)
-                } else {
-                    let all_files = grouped
-                        .into_iter()
-                        .flat_map(FileGroup::into_inner)
-                        .collect::<Vec<_>>();
-                    (
-                        FileGroup::new(all_files).split_files(request.options.target_partitions),
-                        false,
-                        vec![],
-                    )
-                }
+        let group_by_partition =
+            threshold > 0 && !request.options.listing.table_partition_cols.is_empty();
+        let mut partition_split_points = vec![];
+        let (file_groups, grouped_by_partition) = if group_by_partition {
+            let (grouped, split_points) = file_group
+                .group_by_partition_values_with_split_points(request.options.target_partitions);
+            if grouped.len() >= threshold {
+                partition_split_points = split_points;
+                (grouped, true)
             } else {
+                let all_files = grouped
+                    .into_iter()
+                    .flat_map(FileGroup::into_inner)
+                    .collect::<Vec<_>>();
                 (
-                    file_group.split_files(request.options.target_partitions),
+                    FileGroup::new(all_files).split_files(request.options.target_partitions),
                     false,
-                    vec![],
                 )
-            };
+            }
+        } else {
+            (
+                file_group.split_files(request.options.target_partitions),
+                false,
+            )
+        };
 
         let (file_groups, statistics) = compute_all_files_statistics(
             file_groups,
