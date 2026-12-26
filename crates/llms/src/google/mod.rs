@@ -115,12 +115,15 @@ pub fn to_completion_usage(usage_metadata: &UsageMetadata) -> CompletionUsage {
     // Google counts cached and audio tokens in `promptTokenCount` and `candidatesTokenCount`, and
     // the tokens of tool results and thoughts apart from both.
     CompletionUsage {
-        prompt_tokens: usage_metadata.prompt_token_count
-            + usage_metadata
+        prompt_tokens: usage_metadata.prompt_token_count.saturating_add(
+            usage_metadata
                 .tool_use_prompt_token_count
                 .unwrap_or_default(),
-        completion_tokens: usage_metadata.candidates_token_count.unwrap_or_default()
-            + usage_metadata.thoughts_token_count.unwrap_or_default(),
+        ),
+        completion_tokens: usage_metadata
+            .candidates_token_count
+            .unwrap_or_default()
+            .saturating_add(usage_metadata.thoughts_token_count.unwrap_or_default()),
         total_tokens: usage_metadata.total_token_count,
         prompt_tokens_details,
         completion_tokens_details,
@@ -141,7 +144,8 @@ pub(super) fn openai_error(error: google_genai::Error) -> OpenAIError {
             param: None,
             code: None,
         }),
-        google_genai::Error::HttpError { source } => OpenAIError::Reqwest(source),
+        // The address holds the project's ID, which a client of this runtime may not know.
+        google_genai::Error::HttpError { source } => OpenAIError::Reqwest(source.without_url()),
         google_genai::Error::JsonError { source } => {
             OpenAIError::JSONDeserialize(source, String::new())
         }

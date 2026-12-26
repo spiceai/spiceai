@@ -82,7 +82,28 @@ pub enum Part {
         thought_signature: Option<String>,
     },
     /// A kind of part this client does not know, kept as it was sent.
+    #[serde(deserialize_with = "unknown_part")]
     Other(serde_json::Value),
+}
+
+/// Reads a part that is none of the known kinds. One that is, but could not be read, is an error:
+/// taken as unknown, a function call would be lost without a trace.
+fn unknown_part<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Value, D::Error> {
+    let part = serde_json::Value::deserialize(deserializer)?;
+    for kind in [
+        "text",
+        "inlineData",
+        "fileData",
+        "functionCall",
+        "functionResponse",
+    ] {
+        if part.get(kind).is_some() {
+            return Err(serde::de::Error::custom(format!("invalid `{kind}` part")));
+        }
+    }
+    Ok(part)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

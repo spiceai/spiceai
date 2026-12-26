@@ -65,6 +65,7 @@ impl Chat for Google {
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<ChatCompletionResponseStream, OpenAIError> {
+        let candidates = req.n.map_or(1, u32::from);
         let google_req = convert_to_google_request(req)?;
 
         let stream = self
@@ -73,7 +74,9 @@ impl Chat for Google {
             .await
             .map_err(openai_error)?;
 
-        Ok(Box::pin(convert_google_stream_to_openai(stream)))
+        Ok(Box::pin(convert_google_stream_to_openai(
+            stream, candidates,
+        )))
     }
 
     async fn chat_request(
@@ -114,7 +117,6 @@ fn convert_to_google_request(
 ) -> Result<GenerateContentRequest, OpenAIError> {
     let CreateChatCompletionRequest {
         messages,
-        prompt_cache_key,
         reasoning_effort,
         tools,
         tool_choice,
@@ -128,6 +130,8 @@ fn convert_to_google_request(
         frequency_penalty,
         presence_penalty,
         response_format,
+        // `prompt_cache_key` among the rest: Gemini's `cachedContent` names a resource that Spice's
+        // own credentials can read, so a client must not choose it.
         ..
     } = req;
 
@@ -182,12 +186,6 @@ fn convert_to_google_request(
     };
     if generation_config != GenerationConfig::default() {
         google_req = google_req.with_generation_config(generation_config);
-    }
-
-    // OpenAI's `prompt_cache_key` is any string, and only a hint. Gemini's `cachedContent` names a
-    // resource, and a name that does not exist fails the request.
-    if let Some(name) = prompt_cache_key.filter(|key| key.contains("cachedContents/")) {
-        google_req = google_req.with_cached_content(name);
     }
 
     if let Some((tool, config)) = convert_tools(tools.unwrap_or_default(), tool_choice)? {
@@ -661,9 +659,13 @@ struct StreamState {
     model: String,
     /// How many tools each candidate has called, by its index.
     calls: HashMap<u32, u32>,
-    /// Gemini repeats the running usage in every chunk. `OpenAI` sends it once, after the answer,
-    /// and Spice counts a request and its tokens each time a chunk carries it.
+    /// How many candidates have not finished yet.
+    unfinished: u32,
+    /// The latest usage. Gemini repeats the running usage in every chunk, but Spice counts a request
+    /// and its tokens each time a chunk carries it, so it is sent once: with the last candidate's
+    /// finish, or else at the end of the stream.
     usage: Option<CompletionUsage>,
+    usage_sent: bool,
     failed: bool,
 }
 
@@ -702,18 +704,26 @@ impl StreamState {
         if let Some(model) = response.model_version {
             self.model = model;
         }
-        if let Some(usage) = &response.usage_metadata {
-            self.usage = Some(to_completion_usage(usage));
-        }
+        let usage = response.usage_metadata.as_ref().map(to_completion_usage);
 
         let choices = (0..)
             .zip(response.candidates)
             .map(|(place, candidate)| self.convert_candidate(place, candidate))
             .collect::<Result<Vec<_>, _>>()?;
+        let finished = choices.iter().filter(|c| c.finish_reason.is_some()).count();
+        self.unfinished = self
+            .unfinished
+            .saturating_sub(u32::try_from(finished).unwrap_or(u32::MAX));
+        let final_usage = usage
+            .clone()
+            .filter(|_| self.unfinished == 0 && !choices.is_empty() && !self.usage_sent);
+        self.usage_sent |= final_usage.is_some();
+        self.usage = usage.or(self.usage.take());
+
         if choices.is_empty() {
             return Ok(Vec::new());
         }
-        let (first, second) = split_reasoning(self.chunk(choices, None)?);
+        let (first, second) = split_reasoning(self.chunk(choices, final_usage)?);
         Ok(std::iter::once(first).chain(second).collect())
     }
 
@@ -766,15 +776,20 @@ impl StreamState {
 
 fn convert_google_stream_to_openai(
     stream: Pin<Box<dyn Stream<Item = google_genai::Result<GenerateContentResponse>> + Send>>,
+    candidates: u32,
 ) -> impl Stream<Item = Result<CreateChatCompletionStreamResponse, OpenAIError>> {
+    let state = StreamState {
+        unfinished: candidates,
+        ..StreamState::default()
+    };
     stream
         .map(Some)
         .chain(futures::stream::iter([None]))
-        .scan(StreamState::default(), |state, item| {
+        .scan(state, |state, item| {
             let chunks = match item {
                 Some(Ok(response)) => state.convert(response),
                 Some(Err(e)) => Err(openai_error(e)),
-                None if state.failed => Ok(Vec::new()),
+                None if state.failed || state.usage_sent => Ok(Vec::new()),
                 None => match state.usage.take() {
                     Some(usage) => state
                         .chunk(Vec::new(), Some(usage))
@@ -845,30 +860,6 @@ mod tests {
     use async_openai::types::chat::{
         ChatCompletionRequestUserMessageArgs, CreateChatCompletionRequest,
     };
-
-    #[test]
-    fn only_the_name_of_cached_content_is_sent_as_cached_content() {
-        let name = "projects/p/locations/global/cachedContents/schema-cache";
-        let request = |key: &str| CreateChatCompletionRequest {
-            messages: vec![
-                ChatCompletionRequestUserMessageArgs::default()
-                    .content("What did the cached context say?")
-                    .build()
-                    .expect("user message should build")
-                    .into(),
-            ],
-            prompt_cache_key: Some(key.to_string()),
-            ..CreateChatCompletionRequest::default()
-        };
-
-        let sent = |key| {
-            convert_to_google_request(request(key))
-                .expect("the request converts")
-                .cached_content
-        };
-        assert_eq!(sent(name).as_deref(), Some(name));
-        assert_eq!(sent("tenant-1"), None);
-    }
 
     fn request_with_effort(reasoning_effort: Option<ReasoningEffort>) -> GenerateContentRequest {
         convert_to_google_request(CreateChatCompletionRequest {
@@ -952,7 +943,7 @@ mod tests {
         .expect("a response");
 
         let streamed: Vec<CreateChatCompletionStreamResponse> =
-            convert_google_stream_to_openai(Box::pin(futures::stream::iter(chunks)))
+            convert_google_stream_to_openai(Box::pin(futures::stream::iter(chunks)), 1)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()

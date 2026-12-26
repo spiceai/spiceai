@@ -162,7 +162,7 @@ async fn the_request_settings_are_sent() {
         "frequency_penalty": 0.5,
         "presence_penalty": -0.25,
         "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}},
-        "prompt_cache_key": "tenant-1"
+        "prompt_cache_key": "projects/p/locations/global/cachedContents/c"
     }))
     .await;
     assert_eq!(
@@ -526,19 +526,79 @@ async fn usage_counts_each_token_once_and_a_stream_reports_it_once() {
         .expect("a completion");
     assert_eq!(as_json(completion.usage), expected);
 
-    let chunks: Vec<_> = stream(&[
-        with_usage(usage(1, 7)),
-        with_usage(usage(3, 7)),
-        with_usage(usage(5, 7)),
-    ])
-    .await
-    .into_iter()
-    .collect::<Result<_, _>>()
-    .expect("the stream ends well");
-    assert_eq!(chunks.len(), 4);
-    assert!(chunks[..3].iter().all(|chunk| chunk.usage.is_none()));
-    assert!(chunks[3].choices.is_empty());
-    assert_eq!(as_json(chunks[3].usage.clone()), expected);
+    let running = |candidates| {
+        let mut reply = with_usage(usage(candidates, 7));
+        reply["candidates"][0]
+            .as_object_mut()
+            .expect("a candidate")
+            .remove("finishReason");
+        reply
+    };
+    // Usage comes with the finish, where a round of tool calls reads it, or in a chunk after it.
+    let late = json!({"usageMetadata": usage(5, 7)});
+    for (events, finish) in [
+        (vec![running(1), running(3), with_usage(usage(5, 7))], 2),
+        (vec![running(1), answer(&json!([{"text": "ok"}])), late], 1),
+    ] {
+        let chunks: Vec<_> = stream(&events)
+            .await
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .expect("the stream ends well");
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks[..2].iter().all(|chunk| chunk.usage.is_none()));
+        assert!(chunks[finish].choices[0].finish_reason.is_some());
+        assert_eq!(as_json(chunks[2].usage.clone()), expected);
+    }
+}
+
+/// With `n` answers, the first to finish is not the end.
+#[tokio::test]
+async fn usage_follows_the_last_of_several_candidates() {
+    let finish = |index: u32, total: u32| {
+        json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP",
+                "index": index
+            }],
+            "usageMetadata": {"totalTokenCount": total}
+        })
+    };
+    let server = vertex(200, &Value::Null, &[finish(1, 4), finish(0, 9)]).await;
+    let mut chat = hi();
+    chat.n = Some(2);
+    let chunks: Vec<_> = model(&server)
+        .chat_stream(chat)
+        .await
+        .expect("a stream")
+        .map(|chunk| chunk.expect("a chunk"))
+        .map(|chunk| (chunk.choices[0].index, chunk.usage.map(|u| u.total_tokens)))
+        .collect()
+        .await;
+    assert_eq!(chunks, [(1, None), (0, Some(9))]);
+}
+
+/// An unknown kind of part is passed over. A function call that cannot be read is an error, never an
+/// answer without the call.
+#[tokio::test]
+async fn a_malformed_function_call_part_is_an_error() {
+    let unknown = json!([{"executableCode": {"code": "1"}}, {"text": "ok"}]);
+    let completion = complete(answer(&unknown)).await.expect("a completion");
+    assert_eq!(completion.choices[0].message.content.as_deref(), Some("ok"));
+
+    let malformed = answer(&json!([{"functionCall": {"name": "weather", "args": "bad"}}]));
+    let mut chunks = stream(std::slice::from_ref(&malformed)).await;
+    assert_eq!(chunks.len(), 1);
+    for error in [
+        complete(malformed).await.map(|_| ()),
+        chunks.remove(0).map(|_| ()),
+    ] {
+        assert!(
+            matches!(error, Err(OpenAIError::JSONDeserialize(..))),
+            "{error:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -585,7 +645,10 @@ async fn a_refusal_keeps_its_status_and_message() {
 async fn an_unreachable_endpoint_is_a_connection_error() {
     let model = model_at("http://127.0.0.1:1".to_string());
     match model.chat_request(hi()).await {
-        Err(OpenAIError::Reqwest(error)) => assert!(error.is_connect(), "{error}"),
+        Err(OpenAIError::Reqwest(error)) => {
+            assert!(error.is_connect(), "{error}");
+            assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+        }
         other => panic!("expected a connection error, got {other:?}"),
     }
 }
