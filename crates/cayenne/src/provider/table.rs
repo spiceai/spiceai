@@ -11451,12 +11451,15 @@ impl CayenneTableProvider {
     /// afterwards nothing of this table can still land, and a table that
     /// replaces it holds every change that committed. Returns whether it did:
     /// `false` for a table outside the object-native location, for one whose
-    /// writes were never suspended for a late lease renewal since it opened
-    /// (its failures are not the location's), and once its state stays
-    /// unreadable for a writer lease's duration: no table can replace this
-    /// one safely until then, so it stays fenced.
+    /// writes were neither suspended for a late lease renewal nor ended by a
+    /// takeover since it opened (its failures are not the location's), and
+    /// once its state stays unreadable for a writer lease's duration: no table
+    /// can replace this one safely until then, so it stays fenced.
     pub async fn settle_before_replacement(&self) -> bool {
-        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
+        if !self.data_in_object_native_location()
+            || !(self.table_writes.suspended_since_bound()
+                || self.table_writes.opened_before_takeover())
+        {
             return false;
         }
         let deadline =

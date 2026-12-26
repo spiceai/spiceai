@@ -369,6 +369,94 @@ pass_or_fail "prunes when free space cannot be measured" \
   "$([[ ! -e "$unreadable/repo/target/old.rlib" ]] && echo 1 || echo 0)" \
   "an unreadable df was treated as a healthy host"
 
+echo "default free-space floor"
+
+# A scheduled sweep passes no --free-gib, so DEFAULT_FREE_GIB decides whether
+# stale build output and superseded CodeQL versions come off. 120 GiB is
+# inside the band that floor has to cover; 150 GiB is the floor itself, and a
+# host at the floor keeps its cache. df is stubbed so the case does not
+# depend on how much space this machine happens to have free.
+stub_df_free_gib() {
+  local dir="$1" gib="$2" kib
+  kib=$((10#$gib * 1048576))
+  mkdir -p "$dir"
+  cat >"$dir/df" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+printf '/dev/reclaim-stub 999999999 1 %s 1%% /\n' '${kib}'
+EOF
+  chmod +x "$dir/df"
+}
+
+make_default_floor_root() {
+  local root="$1"
+  mkdir -p "$root/spiceai/spiceai"
+  make_cargo_target "$root/spiceai/spiceai/target"
+  touch "$root/spiceai/spiceai/target/old.rlib"
+  make_codeql_version "$root" "2.9.0"
+  make_codeql_version "$root" "2.25.1"
+  make_codeql_version "$root" "2.25.2"
+  mkdir -p "$root/_tool/node/20.0.0"
+  printf 'node\n' >"$root/_tool/node/20.0.0/node"
+  age_tree "$root" 30
+  # The live workspace stays, whatever its age; touching the checkout keeps
+  # this case about the free-space floor rather than workspace removal.
+  touch "$root/spiceai/spiceai/Cargo.toml"
+}
+
+workflow_file="$script_dir/../.github/workflows/reclaim_runner_disk.yml"
+script_default="$(awk '/^readonly DEFAULT_FREE_GIB=[0-9]+$/ { sub(/^[^=]*=/, ""); print; exit }' "$subject")"
+workflow_default="$(awk '
+  /^[[:space:]]*free_gib:[[:space:]]*$/ { grab=1; next }
+  grab && /^[[:space:]]*default:/ {
+    val=$2
+    gsub(/\047/, "", val)
+    print val
+    exit
+  }
+' "$workflow_file")"
+
+pass_or_fail "the script default free-space floor is 150 GiB" \
+  "$([[ "$script_default" == "150" ]] && echo 1 || echo 0)" \
+  "got: ${script_default:-missing}"
+pass_or_fail "the workflow free_gib input default matches the script default" \
+  "$([[ -n "$script_default" && "$workflow_default" == "$script_default" ]] && echo 1 || echo 0)" \
+  "script: ${script_default:-missing}; workflow: ${workflow_default:-missing}"
+
+df_120="$tmp/df-120"
+stub_df_free_gib "$df_120" 120
+below_default="$tmp/default-floor-below"
+make_default_floor_root "$below_default"
+output="$(env -u RECLAIM_FREE_GIB "PATH=$df_120:$PATH" \
+  "RUNNER_WORKSPACE=$below_default/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$below_default" 2>&1)"
+pass_or_fail "the stubbed df reports 120 GiB, so the default floor is what decides" \
+  "$([[ "$output" == *"free space before: 120 GiB"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 120 GiB free is below the default floor and loses stale build output" \
+  "$([[ ! -e "$below_default/spiceai/spiceai/target/old.rlib" && "$output" == *"below the ${script_default} GiB floor — pruning stale build output"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 120 GiB free also loses a superseded CodeQL version" \
+  "$([[ ! -e "$below_default/_tool/CodeQL/2.9.0" && -f "$below_default/_tool/CodeQL/2.25.2/arm64.complete" && -f "$below_default/_tool/node/20.0.0/node" ]] && echo 1 || echo 0)" \
+  "got: $output"
+
+df_150="$tmp/df-150"
+stub_df_free_gib "$df_150" 150
+at_default="$tmp/default-floor-at"
+make_default_floor_root "$at_default"
+output="$(env -u RECLAIM_FREE_GIB "PATH=$df_150:$PATH" \
+  "RUNNER_WORKSPACE=$at_default/spiceai" "RECLAIM_INVENTORY_HOST=0" \
+  bash "$subject" --root "$at_default" 2>&1)"
+pass_or_fail "the stubbed df reports 150 GiB" \
+  "$([[ "$output" == *"free space before: 150 GiB"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 150 GiB free keeps stale build output" \
+  "$([[ -f "$at_default/spiceai/spiceai/target/old.rlib" && "$output" == *"at or above the ${script_default} GiB floor — leaving build output alone"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+pass_or_fail "a host with 150 GiB free keeps a superseded CodeQL version" \
+  "$([[ -d "$at_default/_tool/CodeQL/2.9.0" && "$output" == *"leaving CodeQL tool cache alone"* ]] && echo 1 || echo 0)" \
+  "got: $output"
+
 echo "dry run"
 
 dry="$tmp/dryrun"
