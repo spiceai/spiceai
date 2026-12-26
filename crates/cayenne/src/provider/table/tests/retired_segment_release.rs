@@ -1808,10 +1808,18 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
     let before = retired().await;
     assert!(!before.is_empty(), "precondition: the merge retired files");
 
+    let settled = provider.hold_compaction().await;
+    // The first pass starts the files' timers and is not due: it would run the
+    // hooks with nothing deleted, so they are installed after it.
+    provider.sweep_retired_files_now().await;
+    // Set once the change is buffered, so the second hook records only a pass
+    // that ran the first.
+    let buffered = Arc::new(AtomicBool::new(false));
     {
         let catalog = Arc::clone(&provider.catalog);
         let table_id = table_id.clone();
         let schema = Arc::clone(&provider.table_metadata.schema);
+        let buffered = Arc::clone(&buffered);
         *provider.test_before_forget_retired_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
                 crate::catalog::with_deferred_commits(
@@ -1819,6 +1827,7 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
                 )
                 .await
                 .expect("buffer a change to the table");
+                buffered.store(true, Ordering::Release);
             })
         }));
     }
@@ -1827,8 +1836,12 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
         let catalog = Arc::clone(&provider.catalog);
         let table_id = table_id.clone();
         let after_deletes = Arc::clone(&after_deletes);
+        let buffered = Arc::clone(&buffered);
         *provider.test_after_retired_deletes_hook.lock() = Some(Box::new(move || {
             Box::pin(async move {
+                if !buffered.load(Ordering::Acquire) {
+                    return;
+                }
                 catalog
                     .commit_pending()
                     .await
@@ -1841,8 +1854,6 @@ async fn a_forget_deferred_by_a_buffered_change_is_retried_after_it_commits() {
         }));
     }
 
-    let settled = provider.hold_compaction().await;
-    provider.sweep_retired_files_now().await;
     provider.elapse_data_file_retention();
     provider.sweep_retired_files_now().await;
     drop(settled);
