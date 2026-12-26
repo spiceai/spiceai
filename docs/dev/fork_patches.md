@@ -119,8 +119,8 @@ own section below — a count here would be one more thing to keep true by hand.
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
 | [datafusion](#datafusion) | `a9d2e906f651394d189cf162c204973fb15176bb` | `spiceai-56` |
 | [datafusion-ballista](#datafusion-ballista) | `ac39fd8a29832a739766a18b89ae1840196b6e54` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-ballista#81) |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `2f2718eee669587e198c191ff2487d464b5c9392` | `sgrebnov/spiceai-56-update` (TEMPORARY: spiceai/datafusion-federation#100) |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `ee41fd31d282a47b44006a3430a4df0ba20ec82b` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `f1e0272ca9dd032dc2f2d4b43430afa4d5691832` | `sgrebnov/spiceai-56` (TEMPORARY: the branch is to be renamed `spiceai-56`) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `4b4a40385516f5fc095262ffbcbbf86e5688e666` | `sgrebnov/spiceai-56-patches` (TEMPORARY: spiceai/datafusion-table-providers#151) |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad` | `spiceai-0.11.0-df-56` |
@@ -711,9 +711,9 @@ Between `07f67f0` and `a5bec92` (also #151), it builds its `duckdb` features aga
 this workspace does not enable them.
 Between `1f12127` and `d97152b` (spiceai/datafusion-federation#98), `datafusion-federation` moves to DataFusion 56 and
 adds the federation rows at the end of the table.
-Between `735f5e9` and `2f2718e` (spiceai/datafusion-federation#100), it decodes a string column into a list or struct of
+Between `735f5e9` and `f1e0272` (the merge of spiceai/datafusion-federation#100), it decodes a string column into a list or struct of
 any item type Arrow's JSON reader supports (the last federation row of the table).
-Between `f4f17be` and `ee41fd3` (also spiceai/datafusion-table-providers#151), `datafusion-table-providers` moves its
+Between `f4f17be` and `4b4a403` (also spiceai/datafusion-table-providers#151), `datafusion-table-providers` moves its
 federation pin to match, its Python package to the `datafusion` 56 package, and its ClickHouse pool asks the server for
 LZ4 responses; this workspace builds neither the Python package nor that pool.
 

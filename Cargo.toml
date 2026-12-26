@@ -311,7 +311,7 @@ datafusion-datasource = "56.1.0"
 datafusion-datasource-csv = "56.1.0"
 datafusion-execution = "56.1.0"
 datafusion-expr = "56.1.0"
-datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "2f2718eee669587e198c191ff2487d464b5c9392", features = ["sql"] } # branch: sgrebnov/spiceai-56-update TEMPORARY: spiceai/datafusion-federation#100
+datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "f1e0272ca9dd032dc2f2d4b43430afa4d5691832", features = ["sql"] } # branch: sgrebnov/spiceai-56 TEMPORARY: the branch is to be renamed spiceai-56
 datafusion-functions = "56.1.0"
 datafusion-functions-aggregate = "56.1.0"
 datafusion-functions-aggregate-common = "56.1.0"
@@ -327,7 +327,7 @@ datafusion-proto-common = "56.1.0"
 datafusion-pruning = "56.1.0"
 datafusion-spark = "56.1.0"
 datafusion-substrait = "56.1.0"
-datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "ee41fd31d282a47b44006a3430a4df0ba20ec82b" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-table-providers#151
+datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "4b4a40385516f5fc095262ffbcbbf86e5688e666" } # branch: sgrebnov/spiceai-56-patches TEMPORARY: spiceai/datafusion-table-providers#151
 delta_kernel = { version = "0.30.1", features = ["arrow-60", "internal-api"] }
 delta_kernel_default_engine = { version = "0.30.1", default-features = false, features = [
     "arrow-60",
