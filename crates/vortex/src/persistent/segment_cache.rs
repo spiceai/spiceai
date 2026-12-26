@@ -56,6 +56,40 @@ type StoreKey = Arc<str>;
 /// coalescing ceiling — are trimmed on the blocking pool instead.
 const INLINE_TRIM_MAX_BYTES: usize = 256 * 1024;
 
+/// Heap one cache entry holds besides its segment's bytes: the buffer's shared
+/// backing record and Moka's per-entry bookkeeping (the entry, its eviction
+/// queue node, and its share of the hash table). Measured at 317-335 bytes;
+/// rounded up so the weight does not fall below the heap an entry holds.
+/// `the_weight_covers_the_heap_each_cached_segment_holds` checks this against
+/// the allocator.
+///
+/// Segments under small-batch writes average a few hundred bytes, so leaving
+/// this out lets the cache hold several times its budget.
+const ENTRY_OVERHEAD_BYTES: usize = 384;
+
+/// The weight Moka evicts on: the heap one cached segment holds.
+///
+/// `put` stores only buffers made by [`trim_to_owned`], whose allocation is the
+/// segment's length plus `alignment` bytes of slack to align the start within.
+fn entry_weight(buffer: &ByteBuffer) -> u32 {
+    let bytes = buffer
+        .len()
+        .saturating_add(buffer.alignment().as_usize())
+        .saturating_add(ENTRY_OVERHEAD_BYTES);
+    u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
+/// Copies `segment` into an allocation of its own, aligned to the segment's
+/// own alignment.
+///
+/// Not `ByteBuffer::copy_from_aligned`: that over-aligns to 256 bytes and so
+/// adds 256 bytes of slack to every allocation, which for a segment of a few
+/// hundred bytes is most of its memory. Decode needs only the segment's own
+/// alignment, which is all the reader guarantees for an uncached read too.
+fn trim_to_owned(segment: &ByteBuffer) -> ByteBuffer {
+    ByteBuffer::copy_from_preferred_aligned(segment.as_slice(), segment.alignment(), None)
+}
+
 /// How long retirement waits for the puts registered before the retirement mark
 /// to finish, across the whole batch, before it enumerates keys.
 ///
@@ -483,9 +517,7 @@ impl SharedSegmentCache {
             cache: Cache::builder()
                 .name("vortex-datafusion-segment-cache")
                 .max_capacity(max_capacity_bytes)
-                .weigher(|_, buffer: &ByteBuffer| {
-                    u32::try_from(buffer.len().min(u32::MAX as usize)).unwrap_or(u32::MAX)
-                })
+                .weigher(|_, buffer: &ByteBuffer| entry_weight(buffer))
                 .build_with_hasher(SegmentCacheHasher::default()),
             path_states: track_retirement.then(|| Arc::new(DashMap::default())),
             capacity_bytes: max_capacity_bytes,
@@ -959,22 +991,17 @@ impl SegmentCache for PathSegmentCache {
         // the slice's length. Caching a view would therefore let one small
         // segment pin its whole block, and — worse — the overshoot would grow as
         // eviction proceeded, because dropping some slices frees nothing until
-        // the last one goes. Copying makes the weight the true resident size, so
-        // `max_capacity` bounds real memory.
+        // the last one goes. Copying gives each entry an allocation whose size
+        // `entry_weight` knows, so `max_capacity` bounds real memory.
         //
         // Only small copies run inline. A segment can reach the 16 MiB coalescing
         // ceiling, and copying that on a runtime worker would hold it far past the
         // ~100µs an async task may go without yielding, delaying unrelated
         // queries; anything above the threshold goes to the blocking pool.
         let buffer = if buffer.len() <= INLINE_TRIM_MAX_BYTES {
-            ByteBuffer::copy_from_aligned(buffer.as_slice(), buffer.alignment())
+            trim_to_owned(&buffer)
         } else {
-            let alignment = buffer.alignment();
-            match tokio::task::spawn_blocking(move || {
-                ByteBuffer::copy_from_aligned(buffer.as_slice(), alignment)
-            })
-            .await
-            {
+            match tokio::task::spawn_blocking(move || trim_to_owned(&buffer)).await {
                 // Re-check retirement: this arm awaited, so a retirement marked
                 // while the copy ran is covered by neither check above, and the
                 // drain in `invalidate_paths` only waits for this put while its
@@ -1482,8 +1509,8 @@ mod tests {
         shared.run_pending_tasks().await;
         assert_eq!(
             shared.cache.weighted_size(),
-            SEGMENT_BYTES as u64,
-            "the accounted weight is the segment, and now so is the resident size"
+            u64::from(entry_weight(&cached)),
+            "the cache weighs the trimmed copy it holds, not the 16 MiB block"
         );
     }
 
@@ -1749,11 +1776,14 @@ mod tests {
             MetricType::COUNTER,
             1,
         );
+        // The gauge reports the cache's weight, which charges each entry its
+        // per-entry overhead on top of its bytes.
+        let first_weight = entry_weight(&ByteBuffer::from(vec![1_u8, 2, 3, 4]));
         first.assert_value(
             "cayenne_segment_cache_weighted_bytes",
             "active",
             MetricType::GAUGE,
-            4,
+            first_weight,
         );
         first.assert_value(
             "cayenne_segment_cache_entries",
@@ -1801,7 +1831,7 @@ mod tests {
             "cayenne_segment_cache_weighted_bytes",
             "active",
             MetricType::GAUGE,
-            7,
+            first_weight + entry_weight(&ByteBuffer::from(vec![5_u8, 6, 7])),
         );
         second.assert_value(
             "cayenne_segment_cache_entries",
@@ -2522,5 +2552,167 @@ mod tests {
             !states.contains_key(&keeper),
             "the keeper's registration must still go when its last opener drops"
         );
+    }
+
+    /// Counts, per thread, the bytes requested from the allocator and not yet
+    /// returned. Per thread so concurrent tests in this binary do not disturb a
+    /// measurement taken on a current-thread runtime.
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+
+        fn add(delta: isize) {
+            // `try_with`: the allocator runs while thread-locals are torn down.
+            let _ = LIVE.try_with(|live| live.set(live.get() + delta));
+        }
+
+        pub(super) fn live() -> isize {
+            LIVE.with(Cell::get)
+        }
+
+        pub(super) struct Counting;
+
+        // SAFETY: delegates every call to `System` and only adds bookkeeping.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                // SAFETY: forwarded unchanged.
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    add(layout.size().cast_signed());
+                }
+                ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: forwarded unchanged.
+                unsafe { System.dealloc(ptr, layout) };
+                add(-layout.size().cast_signed());
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                // SAFETY: forwarded unchanged.
+                let ptr = unsafe { System.alloc_zeroed(layout) };
+                if !ptr.is_null() {
+                    add(layout.size().cast_signed());
+                }
+                ptr
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                // SAFETY: forwarded unchanged.
+                let new = unsafe { System.realloc(ptr, layout, new_size) };
+                if !new.is_null() {
+                    add(new_size.cast_signed() - layout.size().cast_signed());
+                }
+                new
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Counting = Counting;
+    }
+
+    /// Segment shapes the reader hands to `put`: a slice of one coalesced read
+    /// block, at the alignment of the segment's first array buffer. The sizes
+    /// span the ~300 B average seen under small-batch write load up to near the
+    /// largest size `put` copies inline, which keeps every allocation on the
+    /// measuring thread.
+    const MEASURED_SHAPES: [(usize, usize, usize); 5] = [
+        // (segment bytes, alignment, segments)
+        (64, 1, 4_096),
+        (304, 8, 4_096),
+        (1_000, 16, 2_048),
+        (4_096, 64, 1_024),
+        // Enough entries that the hash table's growth is spread over them as
+        // it is in a full cache, rather than charged to a handful.
+        (64 * 1024, 8, 512),
+    ];
+
+    /// Heap a measurement may see that no entry owns: a hash-table resize, or
+    /// a batch of deferred frees left by an earlier shape's cache. Paid once,
+    /// not per entry, so it is allowed once per measurement.
+    const ONE_OFF_ALLOCATION_BYTES: u64 = 8 * 1024;
+
+    /// The cache evicts on the weight its weigher reports, so a weight below
+    /// the heap an entry holds lets the cache hold a multiple of its budget
+    /// (spiceai/spiceai#17374). This holds the weight to the heap that
+    /// populating the cache actually took from the allocator, for each shape.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_weight_covers_the_heap_each_cached_segment_holds() {
+        let mut measured = Vec::new();
+        for (segment_bytes, alignment, segments) in MEASURED_SHAPES {
+            let alignment = vortex::buffer::Alignment::new(alignment);
+            // Segments start at aligned offsets in the file, as the writer pads them.
+            let stride = segment_bytes.next_multiple_of(alignment.as_usize());
+            let block = ByteBuffer::copy_from_aligned(
+                vec![3_u8; stride * segments],
+                vortex::buffer::Alignment::new(64),
+            );
+            let sources: Vec<ByteBuffer> = (0..segments)
+                .map(|i| {
+                    block
+                        .slice_unaligned(i * stride..i * stride + segment_bytes)
+                        .aligned(alignment)
+                })
+                .collect();
+
+            let shared =
+                SharedSegmentCache::new(1 << 40, true, format!("weight-vs-heap-{segment_bytes}"));
+            let cache = shared.for_path(test_store(), Path::from("measured.vortex"));
+            // Allocate what the cache builds once, on first use, so the
+            // measurement below is what each entry adds.
+            let warm = shared.for_path(test_store(), Path::from("warm-up.vortex"));
+            for i in 0..64_u32 {
+                warm.put(SegmentId::from(i), ByteBuffer::from(vec![0_u8; 8]))
+                    .await
+                    .expect("put should not error");
+            }
+            settle_cache_bookkeeping(&shared).await;
+            let warm_weight = shared.cache.weighted_size();
+
+            let before = heap::live();
+            for (i, source) in sources.iter().enumerate() {
+                let id = SegmentId::from(u32::try_from(i).expect("segment index fits u32"));
+                cache
+                    .put(id, source.clone())
+                    .await
+                    .expect("put should not error");
+            }
+            settle_cache_bookkeeping(&shared).await;
+            let held = u64::try_from(heap::live() - before).expect("populating grows the heap");
+            let weight = shared.cache.weighted_size() - warm_weight;
+            assert_eq!(
+                shared.cache.entry_count(),
+                segments as u64 + 64,
+                "every segment is resident, so the measurement covers each of them"
+            );
+            eprintln!(
+                "{segment_bytes} B segments at {alignment}: weight {} B/entry, heap {} B/entry",
+                weight / segments as u64,
+                held / segments as u64,
+            );
+            measured.push((segment_bytes, segments, weight, held));
+            drop(sources);
+        }
+
+        for (segment_bytes, segments, weight, held) in measured {
+            assert!(
+                weight + ONE_OFF_ALLOCATION_BYTES >= held,
+                "{segments} cached {segment_bytes} B segments weigh {weight} B but hold {held} B \
+                 of heap, so the cache can hold {}% of its budget",
+                held * 100 / weight.max(1),
+            );
+            // Bound the over-charge too, so the weight cannot pass by being
+            // arbitrarily large and leave the budget mostly unused.
+            assert!(
+                weight <= held + held / 4,
+                "{segments} cached {segment_bytes} B segments weigh {weight} B but hold only \
+                 {held} B of heap: the weigher over-charges by more than 25%",
+            );
+        }
     }
 }

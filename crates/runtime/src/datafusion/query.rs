@@ -3388,7 +3388,20 @@ pub(super) fn safe_to_reoptimize(plan: &LogicalPlan) -> bool {
                         | Expr::Cast(_)
                         | Expr::TryCast(_)
                         | Expr::IsNull(_)
-                        | Expr::IsNotNull(_) => true,
+                        | Expr::IsNotNull(_)
+                        // Built-in operators: the walk checks their operands.
+                        | Expr::Between(_)
+                        | Expr::InList(_)
+                        | Expr::Like(_)
+                        | Expr::SimilarTo(_)
+                        | Expr::Not(_)
+                        | Expr::Negative(_)
+                        | Expr::IsTrue(_)
+                        | Expr::IsFalse(_)
+                        | Expr::IsUnknown(_)
+                        | Expr::IsNotTrue(_)
+                        | Expr::IsNotFalse(_)
+                        | Expr::IsNotUnknown(_) => true,
                         Expr::ScalarFunction(f) => {
                             let implementation = f.func.inner();
                             implementation
@@ -4504,6 +4517,52 @@ mod tests {
             [Some(0)]
         );
 
+        // `BETWEEN` is planned again like the `>=`/`<=` form it is rewritten to
+        // (regression test for #17494).
+        *published.current.write() = Arc::clone(&narrow);
+        let between = QueryBuilder::new(
+            "SELECT count(*) FILTER (WHERE id BETWEEN 1 AND 2 AND CAST(k AS DOUBLE) = 1.5) AS n FROM w",
+            Arc::clone(&df),
+        )
+        .build()
+        .run()
+        .await
+        .expect("plan BETWEEN again across widening");
+        let result_schema = between.data.schema();
+        let batches: Vec<RecordBatch> = between.data.try_collect().await.expect("BETWEEN answer");
+        let row = arrow::compute::concat_batches(&result_schema, &batches).expect("one row");
+        assert_eq!(
+            row.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("matching rows")
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(1)]
+        );
+
+        // A query that cannot be planned again fails with the retryable error.
+        *published.current.write() = Arc::clone(&narrow);
+        let err = QueryBuilder::new(
+            "SELECT count(*) FILTER (WHERE abs(k) > 0) AS n FROM w",
+            Arc::clone(&df),
+        )
+        .build()
+        .run()
+        .await
+        .expect_err("a function outside the replanning list is not planned again");
+        let Error::UnableToExecuteQuery { source } = &err else {
+            panic!("expected a query execution error, got {err:?}");
+        };
+        assert!(
+            crate::datafusion::error::is_schema_changed_during_planning(source),
+            "{source:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Failed to execute query: External error: Table 'w' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+        );
+
         *published.current.write() = narrow;
         let allowlist = ResolvedTableAwareAllowlist::with_defaults(
             crate::datafusion::SPICE_DEFAULT_CATALOG,
@@ -4616,6 +4675,48 @@ mod tests {
                     plan.display_indent_schema(),
                 );
             }
+        }
+    }
+
+    /// Built-in operators whose operands are all on the replanning list can be
+    /// planned again; a function outside the list in an operand still cannot.
+    #[tokio::test]
+    async fn builtin_operators_can_be_planned_again() {
+        let ctx = SessionContext::new();
+        ctx.register_batch(
+            "w",
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+                ("s", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
+            ])
+            .expect("rows"),
+        )
+        .expect("table");
+        let state = ctx.state();
+        for (sql, safe) in [
+            (
+                "SELECT count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200) = 200 AS all_rows, count(*) = count(DISTINCT id) AS unique_ids FROM w",
+                true,
+            ),
+            ("SELECT id FROM w WHERE id NOT BETWEEN 1 AND 2", true),
+            (
+                "SELECT id FROM w WHERE id IN (1, 2) AND id NOT IN (3)",
+                true,
+            ),
+            (
+                "SELECT id FROM w WHERE s LIKE 'a%' OR s NOT ILIKE 'B%' OR s SIMILAR TO 'c'",
+                true,
+            ),
+            ("SELECT -id FROM w WHERE NOT (id = 1)", true),
+            (
+                "SELECT id FROM w WHERE (id = 1) IS TRUE OR (id = 2) IS NOT FALSE OR (id = 3) IS UNKNOWN",
+                true,
+            ),
+            ("SELECT id FROM w WHERE abs(id) BETWEEN 1 AND 2", false),
+            ("SELECT id FROM w WHERE id IN (abs(-1))", false),
+        ] {
+            let plan = state.create_logical_plan(sql).await.expect("logical plan");
+            assert_eq!(safe_to_reoptimize(&plan), safe, "{sql}");
         }
     }
 

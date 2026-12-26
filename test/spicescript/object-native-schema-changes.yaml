@@ -94,15 +94,12 @@ steps:
 
   # Queries keep running on every instance across the schema changes below:
   # each answer, before or after a change, holds each of the 200 original rows,
-  # which no step deletes, and every row once, with no error. The range is
-  # written with `>=` and `<=`: the same query with `BETWEEN` fails on the
-  # writer while the schema changes (#17494,
-  # `known-failing/schema-evolution/object-native-in-flight-between.yaml`).
-  # Once #17494 is fixed, write the range with `BETWEEN` here and delete that
-  # script, which this one makes redundant.
+  # which no step deletes, and every row once, with no error. The range uses
+  # `BETWEEN`, which the runtime must plan again across a schema change as it
+  # does `>=` and `<=` (#17494).
   - background:
       id: in-flight
-      query: SELECT count(DISTINCT id) FILTER (WHERE id >= 1 AND id <= 200) = 200 AS all_rows, count(*) = count(DISTINCT id) AS unique_ids FROM t
+      query: SELECT count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200) = 200 AS all_rows, count(*) = count(DISTINCT id) AS unique_ids FROM t
       expect: { all_rows: 'true', unique_ids: 'true' }
       every: 100ms
     only: [a, b, c]

@@ -1097,7 +1097,13 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
                     SpiceExternalError::PartitionsUnavailable { message } => {
                         Status::unavailable(message)
                     }
+                    SpiceExternalError::SchemaChangedDuringPlanning { .. } => {
+                        Status::unavailable(e.to_string())
+                    }
                 }
+            } else if e.is::<crate::datafusion::error::ScanSchemaChanged>() {
+                // A retry plans the query against the new schema.
+                Status::unavailable(e.to_string())
             } else if let Some(err) = e.downcast_ref::<FlightClientError>() {
                 match err {
                     FlightClientError::ConnectionReset { source } => {
@@ -2376,6 +2382,36 @@ mod tests {
             (status.code(), status.message()),
             (tonic::Code::Unavailable, message)
         );
+    }
+
+    /// A table that changed schema while the query was planned is `Unavailable`,
+    /// which clients retry, not `InvalidArgument` (#17494).
+    #[test]
+    fn a_schema_change_during_planning_is_unavailable() {
+        let status = handle_datafusion_error(&DataFusionError::External(
+            SpiceExternalError::schema_changed_during_planning("t".to_string()),
+        ));
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                tonic::Code::Unavailable,
+                "Table 't' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+            )
+        );
+        let status = handle_datafusion_error(&DataFusionError::External(Box::new(
+            crate::datafusion::error::ScanSchemaChanged {
+                table: "t".to_string(),
+                column: "v".to_string(),
+                old_type: DataType::Int32,
+                new_type: DataType::Int64,
+                old_nullable: true,
+                new_nullable: true,
+                planned: Arc::new(Schema::empty()),
+                captured: Arc::new(Schema::empty()),
+                origin: None,
+            },
+        )));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
     /// Only an Arrow failure on the values the query computes is the client's; one

@@ -116669,6 +116669,108 @@ mod tests {
         );
     }
 
+    /// A transaction that supersedes an inline row and commits while a one-shard
+    /// checkpoint runs must leave one row for the key. The checkpoint writes the
+    /// inline rows it read to a file and then removes every inline tombstone. A
+    /// commit that published inside that window would lose its tombstone, and the
+    /// old row would stay live beside its replacement (#16903).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_transaction_commit_during_a_checkpoint_leaves_one_row_per_key() {
+        type CommitTask = tokio::task::JoinHandle<Result<crate::TransactionCommit>>;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_sharded_cdc_upsert_table_with_cap(
+            "txn_commit_during_checkpoint",
+            ctx.runtime_env(),
+            1,
+            0,
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        apply_upsert_burst(&ctx, &provider, Arc::clone(&schema), &[(100, 1)]).await;
+        insert_batch_with_context(
+            &ctx,
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[7], &[1]),
+        )
+        .await;
+        let inline_rows: usize = provider
+            .read_inlined_batches()
+            .await
+            .expect("read the inline corpus")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(inline_rows, 1, "precondition: id 7 is in the inline corpus");
+
+        // Stage the upsert of id 7 before the checkpoint, so that only its commit
+        // can fall inside the checkpoint's window.
+        let txn = crate::CayenneTransaction::new();
+        let token = provider.transaction_write_token().await;
+        txn.register(
+            provider.table_id().to_owned(),
+            token,
+            provider.clone_for_write_operations(),
+        );
+        let staged = provider
+            .begin_staged_upsert_occ(
+                token,
+                single_batch_stream(id_value_batch(Arc::clone(&schema), &[7], &[2])),
+                1,
+            )
+            .await
+            .expect("stage the upsert of id 7");
+        txn.set_staged(provider.table_id(), staged);
+
+        // At `CkCapture` the checkpoint has read the inline corpus and its
+        // tombstones. Start the commit there and give it time to publish.
+        let txn = Arc::new(ParkingMutex::new(Some(txn)));
+        let commit_task: Arc<ParkingMutex<Option<CommitTask>>> = Arc::new(ParkingMutex::new(None));
+        {
+            let txn = Arc::clone(&txn);
+            let commit_task = Arc::clone(&commit_task);
+            *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+                let txn = (step == "CkCapture").then(|| txn.lock().take()).flatten();
+                let commit_task = Arc::clone(&commit_task);
+                Box::pin(async move {
+                    let Some(txn) = txn else { return };
+                    let task = tokio::spawn(async move { txn.commit().await });
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !task.is_finished() && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    *commit_task.lock() = Some(task);
+                })
+            }));
+        }
+        let checkpointed =
+            tokio::time::timeout(Duration::from_secs(60), provider.checkpoint_mem_tier())
+                .await
+                .expect("the checkpoint completes")
+                .expect("the checkpoint succeeds");
+        *provider.test_mem_tier_step_hook.lock() = None;
+        assert!(
+            checkpointed > 0,
+            "the checkpoint wrote the captured rows to a file"
+        );
+        let commit = commit_task
+            .lock()
+            .take()
+            .expect("the checkpoint reached `CkCapture` and started the commit");
+        let committed = match commit.await.expect("the commit task does not panic") {
+            Ok(_) => true,
+            Err(Error::WriteConflict { .. }) => false,
+            Err(other) => panic!("the commit succeeds or conflicts, got: {other}"),
+        };
+
+        let expected_id_7 = if committed { (7, 2) } else { (7, 1) };
+        assert_eq!(
+            scan_id_values(&provider).await,
+            vec![expected_id_7, (100, 1)],
+            "id 7 must have exactly one row: the upserted one if the commit succeeded, \
+             the old one if it conflicted"
+        );
+    }
+
     /// The table-wide index is a Bloom once the keyset outgrows its budget (the
     /// form `order_line` runs in at CH-benCH SF-100, where a discard reports
     /// `kind=bloom, reason=invalidated`). A Bloom carries no row locations, so an

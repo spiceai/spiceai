@@ -22,6 +22,13 @@ limitations under the License.
 //! against a token captured before its gate read. Conflicting writes fail with
 //! [`Error::WriteConflict`].
 //!
+//! Commit also holds the mem-tier checkpoint lock from before that check until
+//! publication. A checkpoint reads the inline corpus and its tombstones, writes
+//! the visible inline rows to a file, then removes every inline row and
+//! tombstone. A commit that wrote an inline tombstone inside that window would
+//! lose it, and the row it hid would stay live in the file beside its
+//! replacement (#16903).
+//!
 //! Snapshot visibility and deletion metadata commit in one catalog transaction.
 //! The protected snapshot's sequence exceeds its deletion sequence so replacement
 //! rows survive their own tombstones. The listing fence covers publication of
@@ -280,11 +287,19 @@ impl CayenneStagedUpsert {
         // transaction began, it must abort and retry. Keys not in the footprint
         // are unaffected, so disjoint-key transactions commit concurrently.
         let write_guard = self.table.write_lock_arc().lock_owned().await;
+        // Taken before the conflict check below, so that a checkpoint either
+        // completed before it (and the check sees the rows it moved) or starts
+        // after this publication.
+        let checkpoint_guard = self
+            .table
+            .lock_mem_tier_checkpoint_for_durable_write()
+            .await;
         // The commit runs until this drops (`super::hand_over`); refused, the
         // staged files go as on a conflict.
         let permit = match self.table.admit_write() {
             Ok(permit) => permit,
             Err(error) => {
+                drop(checkpoint_guard);
                 drop(write_guard);
                 cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
                 return Err(error);
@@ -301,6 +316,7 @@ impl CayenneStagedUpsert {
                 current_high_water,
             )
         {
+            drop(checkpoint_guard);
             drop(write_guard);
             cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
             return Err(Error::WriteConflict {
@@ -313,7 +329,7 @@ impl CayenneStagedUpsert {
             table: self.table,
             _write_guard: write_guard,
             _held_write_lock: super::write_lock_held::held_guard(),
-            _checkpoint_guard: None,
+            _checkpoint_guard: checkpoint_guard,
             snapshot_id: self.new_snapshot_id,
             rows: self.row_count,
             stats: self.stats,
