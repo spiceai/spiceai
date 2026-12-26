@@ -579,6 +579,29 @@ async fn usage_follows_the_last_of_several_candidates() {
     assert_eq!(chunks, [(1, None), (0, Some(9))]);
 }
 
+/// An empty response, or a stream that stops before a finish reason, is never a complete answer.
+#[tokio::test]
+async fn a_missing_or_unfinished_answer_is_an_error() {
+    let no_answer = "Gemini sent a response without an answer. Send the request again.";
+    let cut_short = "Gemini's answer ended before it was complete. Send the request again.";
+    let usage_only = json!({"usageMetadata": {"promptTokenCount": 1, "totalTokenCount": 1}});
+    for reply in [json!({}), usage_only.clone()] {
+        assert_eq!(refused(complete(reply).await).message, no_answer);
+    }
+
+    let unfinished =
+        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "par"}]}}]});
+    for (events, chunks_before, message) in [
+        (vec![], 0, no_answer),
+        (vec![usage_only], 0, no_answer),
+        (vec![unfinished], 1, cut_short),
+    ] {
+        let mut chunks = stream(&events).await;
+        assert_eq!(chunks.len(), chunks_before + 1);
+        assert_eq!(refused(chunks.remove(chunks_before)).message, message);
+    }
+}
+
 /// An unknown kind of part is passed over. A function call that cannot be read is an error, never an
 /// answer without the call.
 #[tokio::test]

@@ -45,7 +45,7 @@ use google_genai::types::{
     ThinkingConfig, Tool, ToolConfig,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::SystemTime;
 
@@ -54,6 +54,9 @@ use super::Google;
 // This is a dummy thought signature that is used to skip thought signature validation.
 // ref: https://ai.google.dev/gemini-api/docs/thought-signatures#faqs
 const DUMMY_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+const NO_ANSWER: &str = "Gemini sent a response without an answer. Send the request again.";
+const CUT_SHORT: &str = "Gemini's answer ended before it was complete. Send the request again.";
 
 #[async_trait]
 impl Chat for Google {
@@ -597,10 +600,9 @@ fn convert_google_response_to_openai(
     response: GenerateContentResponse,
     model: &str,
 ) -> Result<CreateChatCompletionResponse, OpenAIError> {
-    if response.candidates.is_empty()
-        && let Some(blocked) = blocked_prompt(response.prompt_feedback.as_ref())
-    {
-        return Err(blocked);
+    if response.candidates.is_empty() {
+        return Err(blocked_prompt(response.prompt_feedback.as_ref())
+            .unwrap_or_else(|| openai_api_error(NO_ANSWER)));
     }
 
     let id = response
@@ -657,10 +659,11 @@ fn convert_google_response_to_openai(
 struct StreamState {
     id: String,
     model: String,
-    /// How many tools each candidate has called, by its index.
+    /// How many tools each candidate seen so far has called, by its index.
     calls: HashMap<u32, u32>,
-    /// How many candidates have not finished yet.
-    unfinished: u32,
+    /// How many candidates the request asked for, and how many have finished.
+    requested: u32,
+    finished: HashSet<u32>,
     /// The latest usage. Gemini repeats the running usage in every chunk, but Spice counts a request
     /// and its tokens each time a chunk carries it, so it is sent once: with the last candidate's
     /// finish, or else at the end of the stream.
@@ -710,13 +713,17 @@ impl StreamState {
             .zip(response.candidates)
             .map(|(place, candidate)| self.convert_candidate(place, candidate))
             .collect::<Result<Vec<_>, _>>()?;
-        let finished = choices.iter().filter(|c| c.finish_reason.is_some()).count();
-        self.unfinished = self
-            .unfinished
-            .saturating_sub(u32::try_from(finished).unwrap_or(u32::MAX));
+        self.finished.extend(
+            choices
+                .iter()
+                .filter(|choice| choice.finish_reason.is_some())
+                .map(|choice| choice.index),
+        );
+        let all_finished =
+            u32::try_from(self.finished.len()).is_ok_and(|finished| finished >= self.requested);
         let final_usage = usage
             .clone()
-            .filter(|_| self.unfinished == 0 && !choices.is_empty() && !self.usage_sent);
+            .filter(|_| all_finished && !choices.is_empty() && !self.usage_sent);
         self.usage_sent |= final_usage.is_some();
         self.usage = usage.or(self.usage.take());
 
@@ -725,6 +732,24 @@ impl StreamState {
         }
         let (first, second) = split_reasoning(self.chunk(choices, final_usage)?);
         Ok(std::iter::once(first).chain(second).collect())
+    }
+
+    /// What follows the last event: the usage not sent yet, or an error when an answer is missing or
+    /// has no finish reason, which Gemini gives every candidate that stopped.
+    fn end(&mut self) -> Result<Vec<CreateChatCompletionStreamResponse>, OpenAIError> {
+        if self.failed {
+            return Ok(Vec::new());
+        }
+        if self.calls.is_empty() {
+            return Err(openai_api_error(NO_ANSWER));
+        }
+        if self.finished.len() < self.calls.len() {
+            return Err(openai_api_error(CUT_SHORT));
+        }
+        match self.usage.take().filter(|_| !self.usage_sent) {
+            Some(usage) => Ok(vec![self.chunk(Vec::new(), Some(usage))?]),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn convert_candidate(
@@ -779,7 +804,7 @@ fn convert_google_stream_to_openai(
     candidates: u32,
 ) -> impl Stream<Item = Result<CreateChatCompletionStreamResponse, OpenAIError>> {
     let state = StreamState {
-        unfinished: candidates,
+        requested: candidates,
         ..StreamState::default()
     };
     stream
@@ -789,13 +814,7 @@ fn convert_google_stream_to_openai(
             let chunks = match item {
                 Some(Ok(response)) => state.convert(response),
                 Some(Err(e)) => Err(openai_error(e)),
-                None if state.failed || state.usage_sent => Ok(Vec::new()),
-                None => match state.usage.take() {
-                    Some(usage) => state
-                        .chunk(Vec::new(), Some(usage))
-                        .map(|chunk| vec![chunk]),
-                    None => Ok(Vec::new()),
-                },
+                None => state.end(),
             };
             let chunks: Vec<Result<_, OpenAIError>> = match chunks {
                 Ok(chunks) => chunks.into_iter().map(Ok).collect(),
@@ -928,7 +947,13 @@ mod tests {
                 {"text": " for 17 + 25. That is 42.", "thought": true},
                 {"text": "17 + 25"}
             ]))),
-            Ok(stream_chunk(&json!([{"text": " = 42"}]))),
+            Ok(serde_json::from_value(json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": " = 42"}]},
+                    "finishReason": "STOP"
+                }]
+            }))
+            .expect("the last chunk")),
         ];
         let response: GenerateContentResponse = serde_json::from_value(json!({
             "candidates": [{
