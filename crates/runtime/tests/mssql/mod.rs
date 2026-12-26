@@ -302,6 +302,9 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
         "DROP TABLE IF EXISTS words",
         "DROP TABLE IF EXISTS czech",
         "DROP TABLE IF EXISTS big",
+        "DROP TABLE IF EXISTS padded",
+        "CREATE TABLE padded (c NCHAR(4), u CHAR(4) COLLATE Latin1_General_100_CI_AS_SC_UTF8)",
+        "INSERT INTO padded VALUES (N'ab', 'é')",
         "CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL)",
         "INSERT INTO big SELECT TOP 2000000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0 \
          FROM sys.all_objects a CROSS JOIN sys.all_objects b",
@@ -316,6 +319,28 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
     ] {
         let _ = connection.execute(statement, &[]).await?;
     }
+    Ok(())
+}
+
+/// The column's type changes while the dataset is loaded, and with it whether its spaces are data.
+async fn only_char_padding_is_trimmed(rt: &Runtime, port: u16) -> Result<(), String> {
+    assert_eq!(query_column(rt, "SELECT c FROM padded").await?, ["ab"]);
+    assert_eq!(query_column(rt, "SELECT u FROM padded").await?, ["é"]);
+
+    let pool = SqlServerConnectionManager::create(server_config(port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut connection = pool.get().await.map_err(|e| e.to_string())?;
+    for statement in [
+        "ALTER TABLE padded ALTER COLUMN c NVARCHAR(4)",
+        "UPDATE padded SET c = N'ab  '",
+    ] {
+        connection
+            .execute(statement, &[])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    assert_eq!(query_column(rt, "SELECT c FROM padded").await?, ["ab  "]);
     Ok(())
 }
 
@@ -398,6 +423,7 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
                 .with_dataset(make_mssql_dataset("words", "words", port))
                 .with_dataset(make_mssql_dataset("czech", "czech", port))
                 .with_dataset(make_mssql_dataset("big", "big", port))
+                .with_dataset(make_mssql_dataset("padded", "padded", port))
                 .build();
             configure_test_datafusion();
             let rt = Runtime::builder().with_app(app).build().await;
@@ -478,6 +504,7 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
                 assert_eq!(got, *expected, "{sql}");
             }
 
+            only_char_padding_is_trimmed(&rt, port).await?;
             abandoned_scan_does_not_delay_later_queries(&rt, port).await?;
 
             running_container.cleanup().await;

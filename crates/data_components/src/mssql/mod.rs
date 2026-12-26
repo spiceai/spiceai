@@ -105,8 +105,8 @@ pub struct SqlServerTableProvider {
 /// `Utf8` for all of them, does not keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceType {
-    /// `CHAR` or `NCHAR`: values arrive padded with spaces to the column's length.
-    Padded,
+    /// `CHAR` in a UTF-8 collation: SQL Server sends it as an `NVARCHAR`, padded with spaces.
+    Utf8Char,
     /// `UNIQUEIDENTIFIER`: a string compared with it is converted to one, or fails the query.
     Guid,
     /// `TEXT`, `NTEXT` or `XML`: SQL Server has no `=` between it and a string.
@@ -118,9 +118,11 @@ enum SourceType {
 pub struct SourceColumns(HashMap<String, SourceType>);
 
 impl SourceColumns {
-    fn insert(&mut self, column: &str, data_type: &str) {
+    fn insert(&mut self, column: &str, data_type: &str, collation: Option<&str>) {
         let source_type = match data_type.to_lowercase().as_str() {
-            "char" | "nchar" => SourceType::Padded,
+            "char" if collation.is_some_and(|c| c.to_uppercase().ends_with("_UTF8")) => {
+                SourceType::Utf8Char
+            }
             "uniqueidentifier" => SourceType::Guid,
             "text" | "ntext" | "xml" => SourceType::NotComparable,
             _ => return,
@@ -135,8 +137,8 @@ impl SourceColumns {
         }
     }
 
-    fn is_padded(&self, column: &str) -> bool {
-        self.0.get(column) == Some(&SourceType::Padded)
+    fn is_utf8_char(&self, column: &str) -> bool {
+        self.0.get(column) == Some(&SourceType::Utf8Char)
     }
 }
 
@@ -181,6 +183,7 @@ impl SqlServerTableProvider {
             let numeric_precision: Option<u8> = row.get(2);
             let numeric_scale: Option<i32> = row.get(3);
             let is_nullable: &str = row.get(4).unwrap_or("YES");
+            let collation: Option<&str> = row.get(5);
 
             let Some(column_type) = map_type_name_to_column_type(data_type) else {
                 tracing::warn!(
@@ -195,7 +198,7 @@ impl SqlServerTableProvider {
                 numeric_scale.map(|v| i8::try_from(v).unwrap_or_default()),
             );
 
-            source_columns.insert(column_name, data_type);
+            source_columns.insert(column_name, data_type, collation);
             fields.push(Field::new(
                 column_name,
                 arrow_data_type,
@@ -222,7 +225,7 @@ fn columns_query(table: &TableReference) -> String {
         format!("{}.", quote_identifier(database))
     });
     format!(
-        "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE \
+        "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE, COLLATION_NAME \
          FROM {database}INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @P1 AND TABLE_SCHEMA = @P2"
     )
 }
@@ -503,7 +506,7 @@ mod tests {
             ("g", "uniqueidentifier"),
             ("g2", "uniqueidentifier"),
         ] {
-            source.insert(column, data_type);
+            source.insert(column, data_type, None);
         }
         classify_mssql_filter(filter, &schema, &source)
     }
