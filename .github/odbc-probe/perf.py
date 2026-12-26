@@ -4,7 +4,7 @@ def sh(c, i=None): return subprocess.run(c, input=i, text=True, capture_output=T
 sh(["su", "postgres", "-c", "psql -qc \"create role u login password 'p'\" -c 'create database probe owner u'"])
 sh(["mariadb", "-e", "create database probe; create user u@'127.0.0.1' identified by 'p'; grant all on *.* to u@'127.0.0.1'; create user u@localhost identified by 'p'; grant all on *.* to u@localhost"])
 ROWS = "create table small (id int, name varchar(20)); insert into small values (1,'x'),(2,'y'),(3,null);"
-sh(["su", "postgres", "-c", "psql -q -d probe"], ROWS + "create table big as select g::int id, g::bigint v, md5(g::text)::varchar(40) s from generate_series(1,200000) g; create table mid as select * from big where id <= 200000; grant all on all tables in schema public to u;")
+sh(["su", "postgres", "-c", "psql -q -d probe"], ROWS + "create table big as select g::int id, g::bigint v, md5(g::text)::varchar(40) s from generate_series(1,1000000) g; create table mid as select * from big where id <= 200000; grant all on all tables in schema public to u;")
 sh(["mariadb", "probe"], ROWS)
 os.makedirs("/tmp/w"); sh(["sqlite3", "/tmp/w/p.db"], ROWS)
 CS = {"p": "Driver={PostgreSQL Unicode};Server=127.0.0.1;Port=5432;Database=probe;Uid=u;Pwd=p", "m": "Driver={MariaDB Unicode};Server=127.0.0.1;Port=3306;Database=probe;Uid=u;Pwd=p", "l": "Driver={SQLite3};Database=/tmp/w/p.db"}
