@@ -400,12 +400,12 @@ async fn inline_rows_keep_the_filter_the_files_drop() -> TestResult {
             for scan in &scans {
                 assert!(!reads_region(scan), "{sql}\n{plan}");
             }
-            let rest: Vec<&str> = plan
-                .lines()
-                .filter(|line| !scans.contains(line))
-                .filter(|line| line.contains("region@"))
-                .collect();
-            assert!(!rest.is_empty(), "the inline branch filters\n{sql}\n{plan}");
+            assert!(
+                plan.lines()
+                    .any(|line| line.trim_start().starts_with("FilterExec:")
+                        && line.contains("region@")),
+                "the inline branch filters on `region`\n{sql}\n{plan}"
+            );
         }
     }
     Ok(())

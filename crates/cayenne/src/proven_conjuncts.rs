@@ -107,7 +107,7 @@ impl PhysicalOptimizerRule for CayenneProvenConjunctRemoval {
         let mut rewritten: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
         let plan = plan
             .transform_up(|node| {
-                let Some(scan) = without_proven_conjuncts(&node)? else {
+                let Some(scan) = without_proven_conjuncts(&node) else {
                     return Ok(Transformed::no(node));
                 };
                 rewritten.push(Arc::clone(&scan));
@@ -136,31 +136,20 @@ impl PhysicalOptimizerRule for CayenneProvenConjunctRemoval {
 /// `node`, a Vortex file scan, without the conjuncts of its pushed predicate
 /// that every file it reads proves TRUE; `None` when it is not such a scan or
 /// none is proven.
-fn without_proven_conjuncts(
-    node: &Arc<dyn ExecutionPlan>,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let Some(data_source_exec) = node.downcast_ref::<DataSourceExec>() else {
-        return Ok(None);
-    };
-    let Some(config) = data_source_exec
+fn without_proven_conjuncts(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let data_source_exec = node.downcast_ref::<DataSourceExec>()?;
+    let config = data_source_exec
         .data_source()
-        .downcast_ref::<FileScanConfig>()
-    else {
-        return Ok(None);
-    };
-    let Some(source) = config.file_source().downcast_ref::<VortexSource>() else {
-        return Ok(None);
-    };
-    let Some(predicate) = source.pushed_predicate() else {
-        return Ok(None);
-    };
+        .downcast_ref::<FileScanConfig>()?;
+    let source = config.file_source().downcast_ref::<VortexSource>()?;
+    let predicate = source.pushed_predicate()?;
     let files: Vec<&PartitionedFile> = config
         .file_groups
         .iter()
         .flat_map(FileGroup::iter)
         .collect();
     if files.is_empty() {
-        return Ok(None);
+        return None;
     }
     let proven: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
         .into_iter()
@@ -177,7 +166,7 @@ fn without_proven_conjuncts(
         .map(Arc::clone)
         .collect();
     if proven.is_empty() {
-        return Ok(None);
+        return None;
     }
     tracing::debug!(
         proven = proven.len(),
@@ -187,7 +176,7 @@ fn without_proven_conjuncts(
     let mut updated = config.clone();
     updated.file_source = Arc::new(source.without_conjuncts(&proven));
     let updated_exec = data_source_exec.clone().with_data_source(Arc::new(updated));
-    Ok(Some(Arc::new(updated_exec)))
+    Some(Arc::new(updated_exec))
 }
 
 /// Whether `plan` holds any of `nodes` (the same node, not an equal one).
