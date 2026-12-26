@@ -33,16 +33,19 @@ use tracing::instrument;
 
 const MSSQL_DOCKER_CONTAINER: &str = "runtime-integration-test-types-mssql";
 
-#[instrument]
-async fn init_mssql_db(port: u16) -> Result<(), anyhow::Error> {
+fn server_config(port: u16) -> tiberius::Config {
     let mut config = tiberius::Config::new();
     config.host("localhost");
     config.port(port);
     config.trust_cert();
     config.encryption(tiberius::EncryptionLevel::Off);
     config.authentication(tiberius::AuthMethod::sql_server("sa", MSSQL_ROOT_PASSWORD));
+    config
+}
 
-    let manager = SqlServerConnectionManager::create(config).await?;
+#[instrument]
+async fn init_mssql_db(port: u16) -> Result<(), anyhow::Error> {
+    let manager = SqlServerConnectionManager::create(server_config(port)).await?;
     let mut connection = manager.get().await?;
 
     let _ = connection.execute("DROP TABLE IF EXISTS test", &[]).await?;
@@ -292,18 +295,16 @@ const MSSQL_FILTERS_DOCKER_CONTAINER: &str = "runtime-integration-test-filters-m
 /// case-insensitive, pad-space collation compares differently from `DataFusion`, and `czech`
 /// uses a collation that reads `ch` as one letter.
 async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
-    let mut config = tiberius::Config::new();
-    config.host("localhost");
-    config.port(port);
-    config.trust_cert();
-    config.encryption(tiberius::EncryptionLevel::Off);
-    config.authentication(tiberius::AuthMethod::sql_server("sa", MSSQL_ROOT_PASSWORD));
-    let manager = SqlServerConnectionManager::create(config).await?;
+    let manager = SqlServerConnectionManager::create(server_config(port)).await?;
     let mut connection = manager.get().await?;
     for statement in [
         "DROP TABLE IF EXISTS people",
         "DROP TABLE IF EXISTS words",
         "DROP TABLE IF EXISTS czech",
+        "DROP TABLE IF EXISTS big",
+        "CREATE TABLE big (id INT PRIMARY KEY, n INT NOT NULL)",
+        "INSERT INTO big SELECT TOP 2000000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), 0 \
+         FROM sys.all_objects a CROSS JOIN sys.all_objects b",
         "CREATE TABLE people (id INT PRIMARY KEY, [user] NVARCHAR(50), [my col] INT, [order] INT, created DATE, r REAL)",
         "INSERT INTO people VALUES (1, 'alice', 10, 1, '2024-01-01', 0.1), (2, 'bob', 20, 2, '2024-01-02', 0.2), \
          (3, 'carol', 30, 3, '2024-01-03', 0.3), (4, 'dbo', 40, 4, '2024-01-04', 0.4)",
@@ -314,6 +315,34 @@ async fn init_filter_tables(port: u16) -> Result<(), anyhow::Error> {
         "INSERT INTO czech VALUES (1, 'chata'), (2, 'cesta')",
     ] {
         let _ = connection.execute(statement, &[]).await?;
+    }
+    Ok(())
+}
+
+/// A `LIMIT` over a filter Spice evaluates stops reading `big` early. An open transaction locks one
+/// of its last rows, so a connection that still had to read the rest of the scan would wait forever.
+async fn abandoned_scan_does_not_delay_later_queries(
+    rt: &Runtime,
+    port: u16,
+) -> Result<(), String> {
+    let pool = SqlServerConnectionManager::create(server_config(port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut locker = pool.get().await.map_err(|e| e.to_string())?;
+    locker
+        .simple_query("BEGIN TRAN; UPDATE big SET n = 1 WHERE id = 1900000")
+        .await
+        .map_err(|e| e.to_string())?
+        .into_results()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let got = query_column(rt, "SELECT id % 2 FROM big WHERE id % 2 = 1 LIMIT 1").await?;
+    assert_eq!(got, ["1"]);
+    // As many queries as the pool has connections, and one more.
+    for _ in 0..11 {
+        let got = query_column(rt, "SELECT id FROM people WHERE id = 1").await?;
+        assert_eq!(got, ["1"]);
     }
     Ok(())
 }
@@ -368,6 +397,7 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
                 .with_dataset(make_mssql_dataset("people", "people", port))
                 .with_dataset(make_mssql_dataset("words", "words", port))
                 .with_dataset(make_mssql_dataset("czech", "czech", port))
+                .with_dataset(make_mssql_dataset("big", "big", port))
                 .build();
             configure_test_datafusion();
             let rt = Runtime::builder().with_app(app).build().await;
@@ -426,11 +456,29 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
                     "SELECT id FROM words WHERE id < 7 ORDER BY s NULLS FIRST LIMIT 2",
                     &["2", "5"],
                 ),
+                // A filter on a constant column is true or false for a whole branch.
+                (
+                    "SELECT id FROM (SELECT id, 'p' AS k FROM people UNION ALL SELECT id, 'w' AS k FROM words) u \
+                     WHERE k = 'p' AND id < 3 ORDER BY id",
+                    &["1", "2"],
+                ),
+                (
+                    "SELECT id FROM (SELECT id, 1 AS k FROM people UNION ALL SELECT id, 2 AS k FROM words) u \
+                     WHERE k = 1 OR id > 10 ORDER BY id",
+                    &["1", "2", "3", "4", "11"],
+                ),
+                (
+                    "SELECT id FROM (SELECT id, 'p' AS k FROM people UNION ALL SELECT id, 'w' AS k FROM words) u \
+                     WHERE k = 'none'",
+                    &[],
+                ),
             ];
             for (sql, expected) in cases {
                 let got = query_column(&rt, sql).await?;
                 assert_eq!(got, *expected, "{sql}");
             }
+
+            abandoned_scan_does_not_delay_later_queries(&rt, port).await?;
 
             running_container.cleanup().await;
             Ok(())

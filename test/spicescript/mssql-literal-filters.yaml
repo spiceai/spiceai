@@ -1,0 +1,70 @@
+name: mssql-literal-filters
+duration: 40s
+description: >
+  A filter on a constant column of a `UNION ALL` over Microsoft SQL Server
+  tables is true or false for a whole branch. The query returns the rows of
+  the branches it is true for.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-literal-filters
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: mssql:t
+      name: t
+      params:
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE t (id INT NOT NULL, y INT);
+        INSERT INTO t VALUES (1, 2001), (2, 2002), (3, NULL);
+        GO
+        SQL
+  - start: {}
+  - query: >
+      SELECT id, k FROM (SELECT id, y, 's' AS k FROM t UNION ALL SELECT id, y, 'w' AS k FROM t) u
+      WHERE k = 's' AND y = 2002
+    expect: { rows: [['2', s]] }
+  - query: >
+      SELECT id, k FROM (SELECT id, y, 1 AS k FROM t UNION ALL SELECT id, y, 2 AS k FROM t) u
+      WHERE k <> 1 AND y > 2000 ORDER BY id
+    expect: { rows: [['1', '2'], ['2', '2']] }
+  - query: >
+      SELECT id, k FROM (SELECT id, y, 's' AS k FROM t UNION ALL SELECT id, y, 'w' AS k FROM t) u
+      WHERE k = 's' OR y = 2002 ORDER BY id, k
+    expect: { rows: [['1', s], ['2', s], ['2', w], ['3', s]] }
+  - query: >
+      SELECT id, k FROM (SELECT id, y, 's' AS k FROM t UNION ALL SELECT id, y, 'w' AS k FROM t) u
+      WHERE k IN ('s', 'x') AND y IS NULL
+    expect: { rows: [['3', s]] }
+  - query: >
+      SELECT id, k FROM (SELECT id, y, 's' AS k FROM t UNION ALL SELECT id, y, 'w' AS k FROM t) u
+      WHERE k = 'none'
+    expect: { rows: [] }
+    expect-empty: true
+  - query: >
+      WITH u AS (SELECT id, y, 's' AS k FROM t UNION ALL SELECT id, y, 'w' AS k FROM t)
+      SELECT a.id, b.id FROM u a, u b WHERE a.k = 's' AND b.k = 'w' AND a.y = 2001 AND b.y = 2002
+    expect: { rows: [['1', '2']] }

@@ -16,9 +16,10 @@ limitations under the License.
 
 //! MSSQL (T-SQL) dialect for `DataFusion` unparser.
 
-use datafusion::common::{TableReference, plan_err};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{ScalarValue, TableReference, plan_err};
 use datafusion::error::Result;
-use datafusion::prelude::Expr;
+use datafusion::prelude::{Expr, lit};
 use datafusion::sql::sqlparser::ast::{self, ExactNumberInfo, Ident, ObjectName};
 use datafusion::sql::sqlparser::tokenizer::Span;
 use datafusion::sql::unparser::Unparser;
@@ -70,6 +71,32 @@ impl Dialect for MsSqlDialect {
             _ => Ok(None),
         }
     }
+}
+
+/// Writes `filter` as a T-SQL condition.
+///
+/// T-SQL has no boolean literal. The optimizer leaves one in a filter it has already pushed to the
+/// scan when it simplifies it, such as `'s' = 's'` from a constant column of a `UNION ALL` branch.
+pub(crate) fn filter_to_sql(filter: &Expr) -> Result<String> {
+    let filter = filter
+        .clone()
+        .transform_up(|expr| {
+            Ok(match expr {
+                Expr::Literal(ScalarValue::Boolean(value), _) => {
+                    let right = match value {
+                        Some(true) => ScalarValue::Int32(Some(1)),
+                        Some(false) => ScalarValue::Int32(Some(0)),
+                        None => ScalarValue::Int32(None),
+                    };
+                    Transformed::yes(lit(1).eq(lit(right)))
+                }
+                expr => Transformed::no(expr),
+            })
+        })?
+        .data;
+    Ok(Unparser::new(&MsSqlDialect::new())
+        .expr_to_sql(&filter)?
+        .to_string())
 }
 
 /// Quotes `name` as a T-SQL identifier. tiberius logs in as an ODBC client, so SQL Server sets
@@ -181,6 +208,24 @@ mod tests {
         );
         assert_eq!(quote_identifier("my col"), r#""my col""#);
         assert_eq!(quote_identifier("a\"b"), r#""a""b""#);
+        Ok(())
+    }
+
+    #[test]
+    fn a_boolean_literal_is_written_as_a_condition() -> Result<()> {
+        let null = || lit(ScalarValue::Boolean(None));
+        for (filter, sql) in [
+            (lit(true), "(1 = 1)"),
+            (lit(false), "(1 = 0)"),
+            (null(), "(1 = NULL)"),
+            (
+                col("a").gt(lit(2)).or(lit(false)),
+                r#"(("a" > 2) OR (1 = 0))"#,
+            ),
+            (Expr::Not(Box::new(null())), "NOT (1 = NULL)"),
+        ] {
+            assert_eq!(filter_to_sql(&filter)?, sql);
+        }
         Ok(())
     }
 
