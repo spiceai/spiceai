@@ -28,8 +28,8 @@ use crate::{
     parameters::{ParameterSpec, Parameters},
 };
 use async_trait::async_trait;
-use data_components::RefreshableCatalogProvider;
 pub use data_components::RefreshingCatalogProvider;
+use data_components::{CatalogChangeListener, RefreshableCatalogProvider};
 use datafusion::catalog::CatalogProvider;
 use deferred::DeferredCatalogProvider;
 use snafu::prelude::*;
@@ -37,10 +37,7 @@ use tokio::sync::Mutex;
 
 /// Discards cached plans and results when a catalog refresh replaces or removes a table,
 /// so a repeated query plans against the table the catalog lists now.
-#[cfg(any(feature = "databricks", feature = "delta_lake"))]
-pub(crate) fn clear_caches_on_catalog_change(
-    runtime: &Runtime,
-) -> data_components::unity_catalog::provider::CatalogChangeListener {
+pub(crate) fn clear_caches_on_catalog_change(runtime: &Runtime) -> CatalogChangeListener {
     let df = Arc::downgrade(&runtime.df);
     Arc::new(move || {
         let df = std::sync::Weak::clone(&df);
@@ -569,6 +566,7 @@ pub async fn get_catalog_provider(
         )));
     }
 
+    let on_change = clear_caches_on_catalog_change(&runtime);
     let provider = match Arc::clone(&connector)
         .refreshable_catalog_provider(runtime, catalog)
         .await
@@ -578,6 +576,7 @@ pub async fn get_catalog_provider(
     };
 
     let provider = RefreshingCatalogProvider::new(catalog.name.clone(), provider)
+        .with_change_listener(on_change)
         .start_refresh(refresh_interval);
     Ok(Arc::new(provider))
 }
