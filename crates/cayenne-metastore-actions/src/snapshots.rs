@@ -26,7 +26,7 @@ limitations under the License.
 //! differs from its successor mostly in one range: the state keeps it as a
 //! [`SnapshotDelta`] instead of a full manifest.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -428,25 +428,33 @@ impl TableState {
     /// The kept replaced snapshots outside `selected` whose chain of
     /// successors passes through a snapshot in it.
     pub(crate) fn resolving_through(&self, selected: &BTreeSet<&str>) -> Vec<Arc<str>> {
-        self.replaced
-            .iter()
-            .filter(|(id, _)| !selected.contains(id.as_ref()))
-            .filter(|(_, delta)| {
-                let mut at = Some(delta.successor.as_ref());
-                // A chain visits each replaced snapshot at most once.
-                for _ in 0..=self.replaced.len() {
-                    let Some(snapshot) = at else {
-                        return false;
-                    };
-                    if selected.contains(snapshot) {
-                        return true;
-                    }
-                    at = self.replaced.get(snapshot).map(|d| d.successor.as_ref());
-                }
-                false
-            })
-            .map(|(id, _)| Arc::clone(id))
+        self.resolving_into(selected.iter().copied())
+            .into_iter()
+            .filter(|id| !selected.contains(id.as_ref()))
             .collect()
+    }
+
+    /// The kept replaced snapshots whose chain of successors reaches one of
+    /// `to`, found by walking back from `to` through an index of each
+    /// snapshot's predecessors, so each is visited once.
+    fn resolving_into<'a>(&'a self, to: impl IntoIterator<Item = &'a str>) -> BTreeSet<Arc<str>> {
+        let mut predecessors: HashMap<&str, Vec<&Arc<str>>> = HashMap::new();
+        for (id, delta) in self.replaced.iter() {
+            predecessors
+                .entry(delta.successor.as_ref())
+                .or_default()
+                .push(id);
+        }
+        let mut reached = BTreeSet::new();
+        let mut queue: Vec<&str> = to.into_iter().collect();
+        while let Some(snapshot) = queue.pop() {
+            for &id in predecessors.get(snapshot).into_iter().flatten() {
+                if reached.insert(Arc::clone(id)) {
+                    queue.push(id.as_ref());
+                }
+            }
+        }
+        reached
     }
 
     /// Drops `snapshot`'s rows.
@@ -581,18 +589,8 @@ impl TableState {
             .filter(|s| self.replaced.contains_key(*s))
             .map(Arc::from)
             .collect();
-        loop {
-            let more: Vec<Arc<str>> = self
-                .replaced
-                .iter()
-                .filter(|(id, delta)| !gone.contains(*id) && gone.contains(&delta.successor))
-                .map(|(id, _)| Arc::clone(id))
-                .collect();
-            if more.is_empty() {
-                break;
-            }
-            gone.extend(more);
-        }
+        let through = self.resolving_into(gone.iter().map(AsRef::as_ref));
+        gone.extend(through);
         for id in gone {
             self.replaced.remove(&id);
             self.drop_rows(&id);
