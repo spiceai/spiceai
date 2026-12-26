@@ -1,0 +1,55 @@
+# Known failing: with DuckDB 1.5.2 or 1.5.6 loaded, an INSERT through an ADBC
+# dataset that DuckDB rejects (a duplicate primary key, a NULL in a NOT NULL
+# column) is answered with a row count as if it were written. None of its rows
+# are stored. DuckDB 2.0.1 returns the constraint error.
+name: adbc-duckdb-rejected-insert-reported-written
+duration: 3s
+description: >
+  An INSERT through an ADBC DuckDB dataset (`access: read_write`) that breaks
+  a primary key or NOT NULL constraint is refused with DuckDB's error on every
+  supported DuckDB release, and leaves the table as the DuckDB CLI last saw it.
+sources:
+  src: { kind: duckdb, version: '${matrix.ver}' }
+matrix:
+  ver: ['1.5.2', '1.5.6', '2.0.1']
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-duckdb-rejected-insert-reported-written
+  datasets:
+    - from: adbc:keyed
+      name: keyed
+      access: read_write
+      params: ${sources.src.adbc_params}
+    - from: adbc:required
+      name: required
+      access: read_write
+      params: ${sources.src.adbc_params}
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE keyed (id INTEGER PRIMARY KEY, name VARCHAR);
+        INSERT INTO keyed VALUES (1, 'one');
+        CREATE TABLE required (id INTEGER, n INTEGER NOT NULL);
+        INSERT INTO required VALUES (1, 1);
+  - start: {}
+  - spice-exec: INSERT INTO keyed VALUES (200, 'kept?'), (1, 'dup')
+    expect-error: 'Duplicate key "id: 1" violates primary key constraint'
+  - spice-exec: INSERT INTO required VALUES (2, NULL)
+    expect-error: 'NOT NULL constraint failed: required.n'
+  # Inserts that break no constraint are written on every release, so the
+  # table reads below are not of a dataset that takes no writes.
+  - spice-exec: INSERT INTO keyed VALUES (300, 'alone')
+  - spice-exec: INSERT INTO required VALUES (3, 3)
+  - query: SELECT * FROM keyed ORDER BY id
+    expect: { rows: &keyed [[1, one], [300, alone]] }
+  - query: SELECT * FROM required ORDER BY id
+    expect: { rows: &required [[1, 1], [3, 3]] }
+  # Release the ADBC write lock before the independent CLI reads the file.
+  - stop: {}
+  - source-query:
+      src: SELECT * FROM keyed ORDER BY id
+    expect: { rows: *keyed }
+  - source-query:
+      src: SELECT * FROM required ORDER BY id
+    expect: { rows: *required }

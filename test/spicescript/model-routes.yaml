@@ -1,0 +1,469 @@
+name: model-routes
+duration: 30s
+description: >
+  Models that are routes over other models (`route` on a `models` entry). A
+  fallback route answers from its first target, and from the next one when the
+  first fails with an error or a rate limit, streamed or not. A route streams
+  each request to its target, and folds the stream for a client that does not
+  stream. A target that fails three requests in a row is passed over: the next
+  requests do not reach it. A route with a timeout moves on from a target that
+  sends no first output in time, and the same target answers a route with no
+  timeout. A route's params, such as its system prompt, apply to each request
+  it serves, and its target serves without its own tools. A weighted
+  route sends each request to its pick, and a target of weight 0 gets requests
+  only when the others fail. A round robin route turns from target to target.
+  A route whose targets are all rate limited answers HTTP 429, and one whose
+  targets all refuse the request as invalid answers HTTP 400. Routes that name
+  a missing model, set `from` beside `route`, or lead back to themselves fail
+  to load with a message that names the problem, and the other models still
+  load. `/v1/models` lists each route with its strategy and its targets, each
+  with its status. Ordered target names select fallback by default.
+  A lowest_latency route tries each target once, then sends each request to
+  the fastest. The `model_route_*` metrics and the task history record each
+  request's target. A mock server stands in for both providers, one path each.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-routes
+  models:
+    - from: openai:gpt-4o-mini
+      name: local
+      params: { endpoint: '${sources.api.url}/local/v1', openai_api_key: test }
+    - from: openai:gpt-4o-mini
+      name: hosted
+      params: { endpoint: '${sources.api.url}/hosted/v1', openai_api_key: test }
+    - name: chat
+      route:
+        targets:
+          - model: local
+          - model: hosted
+    - name: limited
+      route:
+        targets:
+          - model: local
+          - model: hosted
+    - name: fast
+      route:
+        timeout: 2s
+        targets:
+          - model: local
+          - model: hosted
+    - name: spill
+      route:
+        strategy: weighted
+        targets:
+          - model: local
+            weight: 1
+          - model: hosted
+            weight: 0
+    - name: turns
+      route:
+        strategy: round_robin
+        targets:
+          - model: local
+          - model: hosted
+    - name: all-limited
+      route:
+        targets:
+          - model: local
+          - model: hosted
+    - name: typo
+      route:
+        targets:
+          - model: missing
+    - name: both
+      from: openai:gpt-4o-mini
+      route:
+        targets:
+          - model: local
+    - name: loop-a
+      route:
+        targets:
+          - model: loop-b
+    - name: loop-b
+      route:
+        targets:
+          - model: loop-a
+    - name: quick
+      route:
+        strategy: lowest_latency
+        targets:
+          - model: local
+          - model: hosted
+    - from: openai:gpt-4o-mini
+      name: tooled
+      params: { endpoint: '${sources.api.url}/tooled/v1', openai_api_key: test, tools: list_datasets }
+    - name: briefed
+      route:
+        targets:
+          - model: tooled
+      params: { system_prompt: Answer in French. }
+    - name: ordered
+      route: { targets: [local, hosted] }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"l1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by local"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /local/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"l1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"l1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by local\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"h1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by hosted"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /hosted/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"h1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"h1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        - |
+          path: /tooled/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"t1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by tooled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /tooled/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"t1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"answered by tooled\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  # The three broken routes stay in error, so the runtime never reports ready.
+  - start: { ready: false }
+
+  # Each route is listed with its strategy and its targets, each target with its status.
+  - http: { method: GET, path: '/v1/models?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/2/id, equals: chat }
+        - { pointer: /data/2/owned_by, equals: spiceai }
+        - { pointer: /data/2/status, equals: Ready }
+        - { pointer: /data/2/route/strategy, equals: fallback }
+        - { pointer: /data/2/route/targets/0/model, equals: local }
+        - { pointer: /data/2/route/targets/0/status, equals: Ready }
+        - { pointer: /data/2/route/targets/1/model, equals: hosted }
+        - { pointer: /data/2/route/targets/1/status, equals: Ready }
+        - { pointer: /data/5/route/strategy, equals: weighted }
+        - { pointer: /data/5/route/targets/0/weight, equals: 1 }
+        - { pointer: /data/5/route/targets/1/weight, equals: 0 }
+        - { pointer: /data/6/route/strategy, equals: round_robin }
+        - { pointer: /data/12/id, equals: quick }
+        - { pointer: /data/12/route/strategy, equals: lowest_latency }
+        - { pointer: /data/14/id, equals: briefed }
+        - { pointer: /data/14/route/targets/0/model, equals: tooled }
+        - { pointer: /data/15/id, equals: ordered }
+        - { pointer: /data/15/route/strategy, equals: fallback }
+        - { pointer: /data/15/route/targets/1/model, equals: hosted }
+    eventually: 30s
+
+  # The broken routes name their problem, and nothing else failed to load.
+  - http: { method: GET, path: '/v1/models?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/8/id, equals: typo }
+        - { pointer: /data/8/status, equals: Error }
+        - { pointer: /data/8/error_message, matches: "Route 'typo' lists 'missing', which is not a model in this Spicepod" }
+        - { pointer: /data/9/id, equals: both }
+        - { pointer: /data/9/status, equals: Error }
+        - { pointer: /data/9/error_message, matches: "Model 'both' sets both from and route" }
+        - { pointer: /data/10/id, equals: loop-a }
+        - { pointer: /data/10/error_message, matches: "loop-a -> loop-b -> loop-a" }
+        - { pointer: /data/11/error_message, matches: "loop-b -> loop-a -> loop-b" }
+        - { pointer: /data/0/status, equals: Ready }
+        - { pointer: /data/1/status, equals: Ready }
+        - { pointer: /data/3/status, equals: Ready }
+        - { pointer: /data/4/status, equals: Ready }
+        - { pointer: /data/7/status, equals: Ready }
+
+  # With both targets healthy, a fallback route answers from its first, in its own name.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+        - { pointer: /model, equals: chat }
+
+  # A route's system prompt reaches its target, and its target serves without its own tools.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "briefed", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by tooled }
+        - { pointer: /model, equals: briefed }
+  - source-query: { api: json /tooled/v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["Answer in French."]']] }
+  - source-query: { api: json /tooled/v1/chat/completions /tools last }
+    expect: { rows: [['[]']] }
+
+  # A round robin route turns from one target to the next.
+  - &turn
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "turns", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "turns", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+  - *turn
+
+  # A weighted route never picks a target of weight 0 while another target answers.
+  - &spill
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "spill", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+  - *spill
+  - *spill
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "ordered", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+        - { pointer: /model, equals: ordered }
+
+  # The local model answers after 300ms. A lowest_latency route tries each target once, in list order,
+  # then sends each request to the faster one.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          headers: { content-type: application/json }
+          delay-ms: 300
+          body: '{"id":"l3","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by local"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /local/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          delay-ms: 300
+          body: "data: {\"id\":\"l3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"l3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered by local\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "quick", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+        - { pointer: /model, equals: quick }
+  - &quick
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "quick", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+  - *quick
+  - *quick
+  - *quick
+  - wait-metric: { name: model_route_requests, labels: { model: quick, target: local, outcome: ok }, above: 0.5, timeout: 30s }
+  - wait-metric: { name: model_route_requests, labels: { model: quick, target: local, outcome: ok }, below: 1.5, timeout: 5s }
+
+  - mark-metrics: before-failures
+
+  # `local` fails from here. The fallback route answers from `hosted`, streamed or not.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"local is down","type":"server_error","param":null,"code":null}}'
+        - |
+          path: /hosted/v1/chat/completions
+          headers: { content-type: text/event-stream }
+          times: 1
+          body: "data: {\"id\":\"h2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed by hosted\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "stream": true, "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      body-contains: 'streamed by hosted'
+  - &chat
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "chat", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+        - { pointer: /model, equals: chat }
+  - *chat
+  # Three failures in a row: the route passes over `local` for the next requests.
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: local, outcome: error }, increased-by: 3, since: before-failures, timeout: 30s }
+  - mark-metrics: passed-over
+  - *chat
+  - *chat
+  - *chat
+  - *chat
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: local, outcome: skipped }, increased-by: 4, since: passed-over, timeout: 30s }
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: local, outcome: error }, increased-at-most: 0, since: passed-over, timeout: 5s }
+  - wait-metric: { name: model_route_requests, labels: { model: chat, target: hosted, outcome: ok }, increased-by: 7, since: before-failures, timeout: 30s }
+  - wait-metric: { name: model_route_first_token_duration_ms_count, labels: { model: chat, target: hosted }, above: 6, timeout: 30s }
+  - assert-log:
+      contains:
+        - "Route 'chat' passes over model 'local' for 30s: it failed 3 requests in a row."
+
+  # A weighted route falls back to its target of weight 0 when its pick fails.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "spill", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+  # A rate limited target hands the request on too.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Rate limit reached for local","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "limited", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+  - wait-metric: { name: model_route_requests, labels: { model: limited, target: local, outcome: rate_limited }, increased-by: 1, since: before-failures, timeout: 30s }
+
+  # `local` answers again, but only after 5 seconds. A route with no timeout waits for it,
+  # and the route with a 2s timeout moves on to `hosted`.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          headers: { content-type: application/json }
+          delay-ms: 5000
+          body: '{"id":"l2","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered late by local"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /local/v1/chat/completions
+          body-contains: '"stream":true'
+          headers: { content-type: text/event-stream }
+          delay-ms: 5000
+          body: "data: {\"id\":\"l2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"l2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered late by local\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "limited", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered late by local }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "fast", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+  - wait-metric: { name: model_route_requests, labels: { model: fast, target: local, outcome: timeout }, increased-by: 1, since: before-failures, timeout: 30s }
+
+  # Every target rate limited: the route answers 429.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Rate limit reached for local","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+        - |
+          path: /hosted/v1/chat/completions
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Rate limit reached for hosted","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "all-limited", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 429
+      body-contains: "All models in model router 'all-limited' failed"
+
+  # Every target refuses the request as invalid: the route answers 400.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"This model does not support tools","type":"invalid_request_error","param":null,"code":null}}'
+        - |
+          path: /hosted/v1/chat/completions
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"This model does not support tools","type":"invalid_request_error","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "all-limited", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 400
+      body-contains: "All models in model router 'all-limited' failed"
+
+  # The task history records the target that answered each request a route sent, on the
+  # route's `ai_completion` row.
+  - query: >-
+      SELECT DISTINCT array_to_string(map_extract(labels, 'route_target'), '') AS target
+      FROM runtime.task_history
+      WHERE task = 'ai_completion' AND array_has(map_keys(labels), 'route_target')
+      ORDER BY target
+    expect: { rows: [[hosted], [local], [tooled]] }
+    eventually: 30s

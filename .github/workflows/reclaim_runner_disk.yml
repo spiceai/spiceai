@@ -41,7 +41,7 @@ on:
       free_gib:
         description: 'Leave build output and superseded CodeQL bundles alone on a host with at least this many GiB free'
         type: string
-        default: '100'
+        default: '150'
 
 concurrency:
   group: ${{ github.workflow }}
