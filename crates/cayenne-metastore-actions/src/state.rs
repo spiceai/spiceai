@@ -208,6 +208,37 @@ pub fn file_key(path: &str) -> String {
     path.to_string()
 }
 
+/// A recorded size in bytes; 0 for a negative one.
+fn bytes(size: i64) -> u64 {
+    u64::try_from(size).unwrap_or(0)
+}
+
+/// The entries of `before` whose keys `after` lacks, merging the two sorted
+/// key sequences.
+fn departed<'a>(
+    before: &'a BTreeMap<String, u64>,
+    after: &'a BTreeSet<String>,
+) -> impl Iterator<Item = (&'a String, &'a u64)> {
+    let mut after = after.iter().peekable();
+    before.iter().filter(move |(key, _)| {
+        while after.next_if(|next| *next < *key).is_some() {}
+        after.peek() != Some(key)
+    })
+}
+
+/// The keys of `after` that `before` lacks, merging the two sorted key
+/// sequences.
+fn arrived<'a>(
+    before: &'a BTreeMap<String, u64>,
+    after: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a String> {
+    let mut before = before.keys().peekable();
+    after.iter().filter(move |key| {
+        while before.next_if(|next| next < key).is_some() {}
+        before.peek() != Some(key)
+    })
+}
+
 /// The last segment of a data file's path or location: data file names are
 /// unique within a table, while a deletion vector may name its source by a
 /// store location the manifest spells otherwise.
@@ -292,45 +323,49 @@ impl TableState {
         )
     }
 
-    /// The size in bytes of each of `keys` that [`Self::live_keys`] names, as
-    /// its data file entry, deletion vector or blob reference records it; 0
-    /// for one it does not name. A data file is found by its path in each live
-    /// snapshot, so the cost follows the keys, not the table: deletion vectors
-    /// and blobs are read only for a key that is no live data file.
+    /// [`Self::live_keys`], each with its size in bytes as its data file entry,
+    /// deletion vector or blob reference records it. A key that names a live
+    /// data file takes the size of its entry in the first live snapshot; one
+    /// that names several other objects, the last one's.
     #[must_use]
-    pub fn live_key_sizes<'k>(&self, keys: &[&'k String]) -> BTreeMap<&'k String, u64> {
-        let bytes = |size: i64| u64::try_from(size).unwrap_or(0);
-        let live: Vec<Arc<str>> = self.live_snapshots().into_iter().map(Arc::from).collect();
-        let mut sizes = BTreeMap::new();
-        let mut others = Vec::new();
-        for &key in keys {
-            let path: Arc<str> = Arc::from(key.as_str());
-            match live
-                .iter()
-                .find_map(|snapshot| self.files.get(&(Arc::clone(snapshot), Arc::clone(&path))))
-            {
-                Some(entry) => {
-                    sizes.insert(key, bytes(entry.size));
-                }
-                None => others.push(key),
-            }
-        }
-        if others.is_empty() {
-            return sizes;
-        }
-        let mut objects: BTreeMap<String, u64> = self
+    pub fn live_keys_sized(&self) -> BTreeMap<String, u64> {
+        let objects: BTreeMap<String, u64> = self
             .object_delete_files()
             .map(|dv| (self.delete_file_key(dv), bytes(dv.size)))
+            .chain(self.blob_keys_sized())
             .collect();
-        for blob in self.blob_refs() {
-            if let Some(key) = blob.key() {
-                objects.insert(key.to_string(), blob.len);
-            }
-        }
-        for key in others {
-            sizes.insert(key, objects.get(key.as_str()).copied().unwrap_or(0));
-        }
-        sizes
+        let mut sized: Vec<(String, u64)> = self
+            .live_file_entries()
+            .map(|((_, path), entry)| (Self::file_key(path), bytes(entry.size)))
+            .chain(objects)
+            .collect();
+        sized.sort_by(|a, b| a.0.cmp(&b.0));
+        sized.dedup_by(|later, first| later.0 == first.0);
+        sized.into_iter().collect()
+    }
+
+    /// [`Self::blob_keys`], each with the length its reference records.
+    pub fn blob_keys_sized(&self) -> impl Iterator<Item = (String, u64)> {
+        self.blob_refs()
+            .filter_map(|blob| blob.key().map(|key| (key.to_string(), blob.len)))
+    }
+
+    /// [`Self::blob_keys_sized`], a key that names a live data file taking
+    /// that file's size.
+    fn live_blob_keys_sized(&self) -> BTreeMap<String, u64> {
+        let blobs: BTreeMap<String, u64> = self.blob_keys_sized().collect();
+        let live: Vec<Arc<str>> = self.live_snapshots().into_iter().map(Arc::from).collect();
+        blobs
+            .into_iter()
+            .map(|(key, len)| {
+                let path: Arc<str> = Arc::from(key.as_str());
+                let size = live
+                    .iter()
+                    .find_map(|snapshot| self.files.get(&(Arc::clone(snapshot), Arc::clone(&path))))
+                    .map_or(len, |entry| bytes(entry.size));
+                (key, size)
+            })
+            .collect()
     }
 
     /// The schema, table statistics, NDV sketches and PK index, including
@@ -770,12 +805,6 @@ impl DatasetState {
     /// again is refused.
     fn apply_actions(&mut self, actions: &[Action]) -> Result<()> {
         let before = self.live_keys_before(actions);
-        // The tables as they were, for the sizes of the keys the record
-        // retires: a copy shares its structure, so it costs almost nothing.
-        let sized_before: BTreeMap<String, TableState> = before
-            .keys()
-            .filter_map(|id| self.tables.get(id).map(|table| (id.clone(), table.clone())))
-            .collect();
         let resolved = self.resolved_actions(actions);
         let sketches = SketchChanges::of(actions.iter().chain(&resolved));
         self.refuse_forgetting_changed_snapshots(actions, &resolved)?;
@@ -869,15 +898,8 @@ impl DatasetState {
             } else {
                 sketches.apply_sketched(&table_id, table);
             }
-            let left: Vec<&String> = live_before.difference(&live_after).collect();
-            if !left.is_empty() {
-                let sizes = sized_before
-                    .get(&table_id)
-                    .map_or_else(BTreeMap::new, |before| before.live_key_sizes(&left));
-                for key in left {
-                    let size = sizes.get(key).copied().unwrap_or(0);
-                    table.retired.insert(key.clone(), size);
-                }
+            for (key, size) in departed(&live_before, &live_after) {
+                table.retired.insert(key.clone(), *size);
             }
         }
         Ok(())
@@ -893,7 +915,7 @@ impl DatasetState {
     fn live_keys_before(
         &self,
         actions: &[Action],
-    ) -> BTreeMap<String, (&'static str, bool, BTreeSet<String>)> {
+    ) -> BTreeMap<String, (&'static str, bool, BTreeMap<String, u64>)> {
         let mut resolved = Vec::new();
         for action in actions {
             if let Some(Kind::Resolve(a)) = &action.kind
@@ -941,9 +963,9 @@ impl DatasetState {
             .map(|(table_id, (action, files_change))| {
                 let keys = self.tables.get(table_id).map_or_default(|table| {
                     if files_change {
-                        table.live_keys()
+                        table.live_keys_sized()
                     } else {
-                        table.blob_keys().map(str::to_string).collect()
+                        table.live_blob_keys_sized()
                     }
                 });
                 (table_id.to_string(), (action, files_change, keys))
@@ -2098,10 +2120,12 @@ impl<'a> SketchChanges<'a> {
         &self,
         table_id: &str,
         table: &mut TableState,
-        live_before: &BTreeSet<String>,
+        live_before: &BTreeMap<String, u64>,
         live_after: &BTreeSet<String>,
     ) {
-        let left: Vec<&String> = live_before.difference(live_after).collect();
+        let left: Vec<&String> = departed(live_before, live_after)
+            .map(|(key, _)| key)
+            .collect();
         let present = || -> BTreeSet<String> {
             table
                 .files
@@ -2111,7 +2135,7 @@ impl<'a> SketchChanges<'a> {
         };
         if left.iter().any(|key| table.unsketched.contains(*key)) {
             let present = present();
-            for key in live_after.difference(live_before) {
+            for key in arrived(live_before, live_after) {
                 if present.contains(key) {
                     table.unsketched.insert(key.clone());
                 }
