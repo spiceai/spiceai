@@ -1,0 +1,93 @@
+name: mssql-outage-s7
+duration: 74s
+tags: [long]
+description: >
+  A Microsoft SQL Server that is down when Spice starts: its dataset loads by
+  itself once the server answers. When the server stops later, a federated
+  query fails instead of returning no rows, an accelerated table keeps
+  serving the rows it holds, and after the server returns the same Spice
+  process serves its rows, changed ones included.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-outage-s7
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: mssql:t
+      name: federated
+      params: &params
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:t
+      name: accelerated
+      params: *params
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE t (id INT PRIMARY KEY, v NVARCHAR(20));
+        INSERT INTO t VALUES (1, 'one'), (2, NULL), (3, 'three');
+        GO
+        SQL
+
+  # The server is down when Spice first starts.
+  - stop-source: mssql
+  - start: { ready: false }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 5s
+  - query: SELECT id, v FROM federated
+    expect-error: true
+  - start-source: mssql
+  - query: SELECT id, v FROM federated
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+  - query: SELECT id, v FROM accelerated
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+
+  # The server stops while both datasets are loaded. The text is Spice's own, so
+  # a query that hangs until the runner gives up does not pass.
+  - stop-source: mssql
+  - query: SELECT id, v FROM federated
+    expect-error: Failed to connect to SQL Server
+  - query: SELECT id, v FROM accelerated
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+
+  # It comes back changed. Spice is not restarted. SQL Server answers logins
+  # before it has recovered every database, so wait for this one.
+  - start-source: mssql
+  - source-exec:
+      mssql: |
+        for i in $(seq 60); do
+          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q 'SELECT 1' && break
+          sleep 1
+        done
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q "
+        UPDATE t SET v = 'uno' WHERE id = 1; DELETE FROM t WHERE id = 3; INSERT INTO t VALUES (4, 'four');"
+  - query: SELECT id, v FROM federated
+    expect: { rows: [['1', uno], ['2', null], ['4', four]] }
+    eventually: 60s

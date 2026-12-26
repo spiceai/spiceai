@@ -1,5 +1,5 @@
 name: mssql-outage
-duration: 128s
+duration: 74s
 tags: [long]
 description: >
   A Microsoft SQL Server that is down when Spice starts: its dataset loads by
@@ -77,10 +77,15 @@ steps:
   - query: SELECT id, v FROM accelerated
     expect: { rows: [['1', one], ['2', null], ['3', three]] }
 
-  # It comes back changed. Spice is not restarted.
+  # It comes back changed. Spice is not restarted. SQL Server answers logins
+  # before it has recovered every database, so wait for this one.
   - start-source: mssql
   - source-exec:
       mssql: |
+        for i in $(seq 60); do
+          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q 'SELECT 1' && break
+          sleep 1
+        done
         /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -d '${sources.mssql.namespace}' -Q "
         UPDATE t SET v = 'uno' WHERE id = 1; DELETE FROM t WHERE id = 3; INSERT INTO t VALUES (4, 'four');"
   - query: SELECT id, v FROM federated
