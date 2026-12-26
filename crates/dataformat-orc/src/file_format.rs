@@ -542,6 +542,40 @@ mod tests {
         );
     }
 
+    /// Reads the schema of an ORC tail whose footer is `payload`, one compressed chunk.
+    /// `compression` is the `PostScript`'s compression kind.
+    async fn infer_compressed_footer(
+        compression: u8,
+        payload: &[u8],
+    ) -> datafusion::error::Result<SchemaRef> {
+        fn varint(mut value: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            while value >= 0x80 {
+                out.push(0x80 | u8::try_from(value & 0x7f).expect("varint"));
+                value >>= 7;
+            }
+            out.push(u8::try_from(value).expect("varint"));
+            out
+        }
+
+        // A 3-byte little-endian chunk header of `length << 1`, low bit clear.
+        let header = u32::try_from(payload.len() << 1).expect("chunk header");
+        let mut bytes = header.to_le_bytes()[..3].to_vec();
+        bytes.extend_from_slice(payload);
+
+        // PostScript: footerLength, compression, compressionBlockSize = 128 MiB,
+        // metadataLength = 0.
+        let mut postscript = vec![0x08];
+        postscript.extend(varint(bytes.len()));
+        postscript.extend_from_slice(&[0x10, compression, 0x18]);
+        postscript.extend(varint(128 * 1024 * 1024));
+        postscript.extend_from_slice(&[0x28, 0x00]);
+        bytes.extend_from_slice(&postscript);
+        bytes.push(u8::try_from(postscript.len()).expect("postscript length"));
+
+        infer_tail_schema(bytes).await
+    }
+
     #[tokio::test]
     async fn infer_schema_rejects_high_ratio_compressed_footer() {
         use std::io::Write;
@@ -553,35 +587,77 @@ mod tests {
             .expect("deflate footer");
         let deflated = encoder.finish().expect("finish deflate");
 
-        // One ZLIB chunk: a 3-byte little-endian header of `length << 1`, low bit clear.
-        let header = u32::try_from(deflated.len() << 1).expect("chunk header");
-        let mut bytes = header.to_le_bytes()[..3].to_vec();
-        bytes.extend_from_slice(&deflated);
-
-        // PostScript: footerLength, compression = ZLIB, metadataLength = 0.
-        let mut postscript = vec![0x08];
-        let mut footer_length = bytes.len();
-        while footer_length >= 0x80 {
-            postscript.push(0x80 | u8::try_from(footer_length & 0x7f).expect("varint"));
-            footer_length >>= 7;
-        }
-        postscript.push(u8::try_from(footer_length).expect("varint"));
-        postscript.extend_from_slice(&[0x10, 0x01, 0x28, 0x00]);
-        bytes.extend_from_slice(&postscript);
-        bytes.push(u8::try_from(postscript.len()).expect("postscript length"));
-
-        let memory = Arc::new(InMemory::new());
-        let meta = put_orc(memory.as_ref(), "data/footer.orc", bytes).await;
-        let store: Arc<dyn ObjectStore> = memory;
-        let ctx = SessionContext::new();
-        let err = OrcFormat::new()
-            .infer_schema(&ctx.state(), &store, &[meta])
+        let err = infer_compressed_footer(1, &deflated)
             .await
             .expect_err("a footer that inflates past the metadata bound must fail");
 
         assert!(
             err.to_string().contains("decompression limit"),
             "expected the footer to be rejected by the decompression bound, got: {err}"
+        );
+    }
+
+    /// Each codec stops decoding a metadata chunk at the 64 MiB bound. Every chunk here
+    /// is broken past that bound, so a codec that decodes the whole chunk before the
+    /// bound is checked reports the broken data instead.
+    #[tokio::test]
+    async fn each_codec_stops_at_the_metadata_bound() {
+        use std::io::Write;
+
+        const PAST_THE_BOUND: usize = 65 * 1024 * 1024;
+
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder
+            .write_all(&vec![0; PAST_THE_BOUND])
+            .expect("deflate footer");
+        encoder.flush().expect("flush deflate");
+        let mut zlib = encoder.get_ref().clone();
+        // Block type 3, which RFC 1951 reserves.
+        zlib.push(0x07);
+
+        // The length a Snappy block declares, and no data after it.
+        let snappy = vec![0x80, 0x80, 0xc0, 0x20];
+
+        // Four literals, then one match at distance 1 whose length each zero byte
+        // extends by 255. The end marker is missing.
+        let mut lzo = vec![21, 0, 0, 0, 0, 0x20];
+        lzo.extend(vec![0; PAST_THE_BOUND / 255 + 1]);
+        lzo.extend_from_slice(&[1, 0, 0]);
+
+        // One literal, then one match at distance 1 whose length each 0xff extends by
+        // 255. The literals that have to end a block are missing.
+        let mut lz4 = vec![0x1f, 0, 1, 0];
+        lz4.extend(vec![0xff; PAST_THE_BOUND / 255 + 1]);
+        lz4.push(0);
+
+        // A frame header with a 128 KiB window, then blocks that each repeat one byte
+        // 128 KiB times, then block type 3, which RFC 8878 reserves.
+        let mut zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+        for _ in 0..PAST_THE_BOUND.div_ceil(128 * 1024) {
+            zstd.extend_from_slice(&[0x02, 0x00, 0x10, 0x00]);
+        }
+        zstd.extend_from_slice(&[0x07, 0x00, 0x00]);
+
+        let mut past_the_bound = Vec::new();
+        for (codec, kind, payload) in [
+            ("ZLIB", 1, zlib),
+            ("SNAPPY", 2, snappy),
+            ("LZO", 3, lzo),
+            ("LZ4", 4, lz4),
+            ("ZSTD", 5, zstd),
+        ] {
+            let err = infer_compressed_footer(kind, &payload)
+                .await
+                .expect_err("a footer that expands past the metadata bound must fail");
+            if !err.to_string().contains("decompression limit") {
+                past_the_bound.push(format!("{codec}: {err}"));
+            }
+        }
+        assert!(
+            past_the_bound.is_empty(),
+            "codecs that decoded past the bound:\n{}",
+            past_the_bound.join("\n")
         );
     }
 
