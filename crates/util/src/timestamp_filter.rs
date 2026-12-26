@@ -142,6 +142,32 @@ fn unix_comparison(
     op: Operator,
 ) -> Expr {
     let scale = i128::try_from(scale).unwrap_or(i128::MAX).max(1);
+    let (units, op) = bound_in_units(
+        timestamp_in_nanos,
+        scale,
+        op,
+        data_type.is_floating(),
+        unix_value_range(data_type),
+    );
+    binary_expr(
+        ident(time_column),
+        op,
+        Expr::Literal(unix_literal(units, data_type), None),
+    )
+}
+
+/// The bound `timestamp_in_nanos` of a comparison `op` as a count of `scale`
+/// nanoseconds, with the operator to compare the count with, for a column
+/// that holds counts from `lowest` to `highest`: whole counts alone, unless
+/// `holds_fractions`. [`unix_comparison`] says how a bound between two counts
+/// and a bound outside the range are written.
+fn bound_in_units(
+    timestamp_in_nanos: i128,
+    scale: i128,
+    op: Operator,
+    holds_fractions: bool,
+    (lowest, highest): (i128, i128),
+) -> (i128, Operator) {
     let whole_units_below = timestamp_in_nanos.div_euclid(scale);
     // A whole-number column holds no value between two units, so a bound
     // between two units is exact as `> the unit below` or `>= the unit above`
@@ -149,15 +175,14 @@ fn unix_comparison(
     // them, and is compared with the unit below: a lower bound then reads no
     // fewer rows than the exact one, and an upper bound no more.
     let rounds_up = timestamp_in_nanos.rem_euclid(scale) != 0
-        && !data_type.is_floating()
+        && !holds_fractions
         && matches!(op, Operator::GtEq | Operator::Lt);
     let units = if rounds_up {
         whole_units_below.saturating_add(1)
     } else {
         whole_units_below
     };
-    let (lowest, highest) = unix_value_range(data_type);
-    let (units, op) = if units < lowest {
+    if units < lowest {
         let op = match op {
             Operator::Gt | Operator::GtEq => Operator::GtEq,
             Operator::Lt | Operator::LtEq | Operator::Eq => Operator::Lt,
@@ -173,12 +198,7 @@ fn unix_comparison(
         (highest, op)
     } else {
         (units, op)
-    };
-    binary_expr(
-        ident(time_column),
-        op,
-        Expr::Literal(unix_literal(units, data_type), None),
-    )
+    }
 }
 
 /// The lowest and highest whole value a number column of `data_type` holds. A
