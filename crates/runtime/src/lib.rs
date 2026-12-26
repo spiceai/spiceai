@@ -2766,8 +2766,9 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
-        // Nothing writes to the accelerations now, so no source has more to acknowledge.
-        let unclosed = data_components::cdc::close_signalled_sources(
+        // The change streams have ended and their last writes have landed, so no source
+        // has more to acknowledge.
+        let unclosed = data_components::cdc::close_ended_sources(
             shutdown_timeout
                 .saturating_sub(start_time.elapsed())
                 .min(CLOSE_SOURCES_TIMEOUT),

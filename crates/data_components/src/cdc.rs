@@ -250,32 +250,30 @@ pub async fn drain_shutdown(timeout: Duration) -> usize {
     }
 }
 
-/// What closes each source that stays open while its accelerations are written, with
-/// the shutdown epoch it registered under (see [`close_at_shutdown`]).
-static CLOSE_AT_SHUTDOWN: Mutex<Vec<(u64, BoxFuture<'static, ()>)>> = Mutex::new(Vec::new());
+/// What closes each source whose change stream has ended (see [`close_at_shutdown`]).
+static CLOSE_AT_SHUTDOWN: Mutex<Vec<BoxFuture<'static, ()>>> = Mutex::new(Vec::new());
 
-/// Run `close` at the next shutdown, once the accelerations have closed.
+/// Run `close` when a runtime shuts down, once its accelerations have closed.
 ///
 /// For a source that acknowledges what an acceleration has written, and so must
 /// outlast the last write, but holds something the next instance waits for. A Kafka
 /// consumer is the case: until it leaves its group, or the broker's session timeout
 /// removes it, the group's partitions are not given to the consumer that replaces it.
+///
+/// Call it when the source's change stream ends, not when it starts: the runtime that
+/// shuts down has ended its own streams by then, and another runtime in the process
+/// still reads the ones that are open.
 pub fn close_at_shutdown(close: impl Future<Output = ()> + Send + 'static) {
-    CLOSE_AT_SHUTDOWN
-        .lock()
-        .push((shutdown_epoch(), Box::pin(close)));
+    CLOSE_AT_SHUTDOWN.lock().push(Box::pin(close));
 }
 
-/// Close every source registered with [`close_at_shutdown`] before the shutdown was
-/// signalled ([`begin_shutdown`]), and wait up to `timeout` for them. Returns how many
-/// had not closed by then.
-pub async fn close_signalled_sources(timeout: Duration) -> usize {
-    let current = shutdown_epoch();
-    let mut closing: futures::stream::FuturesUnordered<_> = CLOSE_AT_SHUTDOWN
-        .lock()
-        .extract_if(.., |(epoch, _)| *epoch < current)
-        .map(|(_, close)| close)
-        .collect();
+/// Close every source registered with [`close_at_shutdown`], and wait up to `timeout`
+/// for them. Returns how many had not closed by then.
+pub async fn close_ended_sources(timeout: Duration) -> usize {
+    let mut closing: futures::stream::FuturesUnordered<_> =
+        std::mem::take(&mut *CLOSE_AT_SHUTDOWN.lock())
+            .into_iter()
+            .collect();
     let _ = tokio::time::timeout(timeout, async {
         while futures::StreamExt::next(&mut closing).await.is_some() {}
     })
@@ -3559,6 +3557,34 @@ mod deferred_tests {
 }
 
 #[cfg(test)]
+mod close_at_shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closes_each_ended_source_once_and_gives_up_on_one_that_hangs() {
+        let (sender, names) = std::sync::mpsc::channel();
+        for name in ["first", "second"] {
+            let sender = sender.clone();
+            close_at_shutdown(async move { sender.send(name).expect("receiver is alive") });
+        }
+        close_at_shutdown(std::future::pending());
+        assert!(names.try_recv().is_err(), "nothing closes before shutdown");
+
+        assert_eq!(
+            close_ended_sources(Duration::from_secs(1)).await,
+            1,
+            "gave up on the source that hangs"
+        );
+        let mut closed: Vec<_> = names.try_iter().collect();
+        closed.sort_unstable();
+        assert_eq!(closed, ["first", "second"]);
+
+        assert_eq!(close_ended_sources(Duration::from_secs(1)).await, 0);
+        assert!(names.try_recv().is_err(), "a source is closed once");
+    }
+}
+
+#[cfg(test)]
 mod shutdown_drain_tests {
     use super::*;
 
@@ -3649,32 +3675,6 @@ mod shutdown_drain_tests {
             started.elapsed() < Duration::from_secs(5),
             "an already-signalled shutdown cuts the delay short"
         );
-
-        // Sources to close at the end of a shutdown: the ones registered before the
-        // signal are closed, each once, and one that hangs is given up on.
-        let (sender, names) = std::sync::mpsc::channel();
-        let register = |name: &'static str| {
-            let sender = sender.clone();
-            close_at_shutdown(async move { sender.send(name).expect("receiver is alive") });
-        };
-        register("first");
-        assert_eq!(
-            close_signalled_sources(Duration::from_secs(5)).await,
-            0,
-            "no shutdown has been signalled since it registered"
-        );
-        assert!(names.try_recv().is_err(), "so it stays open");
-        close_at_shutdown(std::future::pending());
-        begin_shutdown();
-        register("after the signal");
-        assert_eq!(
-            close_signalled_sources(Duration::from_secs(1)).await,
-            1,
-            "gave up on the source that hangs"
-        );
-        assert_eq!(names.try_iter().collect::<Vec<_>>(), ["first"]);
-        assert_eq!(close_signalled_sources(Duration::from_secs(5)).await, 0);
-        assert!(names.try_recv().is_err(), "a source is closed once");
 
         // Registration and the signal are serialized (regression test for the
         // interleaving raised on #14702): a guard taken while a shutdown is being

@@ -616,8 +616,28 @@ pub struct KafkaConsumer {
     /// Set by [`KafkaConsumer::subscribe_on_read`] until the change stream
     /// subscribes.
     subscribe_pending: std::sync::atomic::AtomicBool,
-    /// Set once the consumer is registered to be closed at shutdown.
-    closes_at_shutdown: std::sync::atomic::AtomicBool,
+    /// The change streams reading this consumer (see [`OpenChangeStream`]).
+    open_change_streams: std::sync::atomic::AtomicUsize,
+}
+
+/// Held by each change stream of a consumer. A consumer that is read by a change stream
+/// is never dropped, which is what would otherwise make it leave its group, so once its
+/// last stream has ended it leaves when the runtime shuts down, after the last commit.
+struct OpenChangeStream(&'static KafkaConsumer);
+
+impl OpenChangeStream {
+    fn new(consumer: &'static KafkaConsumer) -> Self {
+        consumer.open_change_streams.fetch_add(1, Ordering::AcqRel);
+        Self(consumer)
+    }
+}
+
+impl Drop for OpenChangeStream {
+    fn drop(&mut self) {
+        if self.0.open_change_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            cdc::close_at_shutdown(self.0.close());
+        }
+    }
 }
 
 /// How a polled offset relates to the current backward-scan window end.
@@ -901,23 +921,16 @@ impl KafkaConsumer {
         subscribed
     }
 
-    /// Leave the consumer group when the runtime shuts down, after the last offset
-    /// commit. A consumer that reads a change stream is never dropped, which is what
-    /// would otherwise make it leave.
-    fn leave_group_at_shutdown(&'static self) {
-        if !self
-            .closes_at_shutdown
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            cdc::close_at_shutdown(self.close());
-        }
-    }
-
     /// Finish the commits in flight and leave the consumer group. The consumer reads
     /// nothing afterwards.
     ///
     /// The steps of [`BaseConsumer`]'s `Drop`, for a consumer that is still borrowed.
     async fn close(&self) {
+        // Another change stream was opened since the one whose end registered this.
+        if self.open_change_streams.load(Ordering::Acquire) > 0 {
+            return;
+        }
+
         use rdkafka::bindings::{
             rd_kafka_consumer_close_queue, rd_kafka_consumer_closed, rd_kafka_error_code,
             rd_kafka_error_destroy, rd_kafka_queue_destroy, rd_kafka_queue_get_consumer,
@@ -1337,7 +1350,7 @@ impl KafkaConsumer {
             metrics,
             topic: OnceLock::new(),
             subscribe_pending: std::sync::atomic::AtomicBool::new(false),
-            closes_at_shutdown: std::sync::atomic::AtomicBool::new(false),
+            open_change_streams: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -2329,10 +2342,15 @@ where
                     cdc::StreamError::Kafka(e),
                 )]));
             }
-            consumer.leave_group_at_shutdown();
+            let open = OpenChangeStream::new(consumer);
             let mut catch_up = consumer.catch_up().await;
             let ready = catch_up.ready_signal(&schema);
-            futures::StreamExt::boxed(futures::stream::iter(ready).chain(changes(catch_up)))
+            futures::StreamExt::boxed(futures::stream::iter(ready).chain(changes(catch_up)).map(
+                move |change| {
+                    let _held_until_the_stream_ends = &open;
+                    change
+                },
+            ))
         },
     )))
 }
@@ -2989,6 +3007,16 @@ mod tests {
             .expect("no stream error")
     }
 
+    /// The rows of the next envelope of `stream` that is not only a ready signal.
+    async fn next_rows(stream: &mut ChangesStream) -> usize {
+        loop {
+            let rows = next_envelope(stream).await.num_rows_hint();
+            if rows > 0 {
+                return rows;
+            }
+        }
+    }
+
     fn id_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
     }
@@ -3055,26 +3083,43 @@ mod tests {
         );
     }
 
-    /// Closing a consumer finishes the commit made just before it, so what a dataset
-    /// acknowledged on its way out is what its group resumes from, and ends once the
-    /// broker has answered that the consumer left its group.
+    /// Whether `consumer` has left its group: librdkafka says so once the broker has
+    /// answered.
+    fn has_left_its_group(consumer: &KafkaConsumer) -> bool {
+        // SAFETY: the client pointer is valid for as long as `consumer`.
+        unsafe {
+            rdkafka::bindings::rd_kafka_consumer_closed(consumer.consumer.client().native_ptr())
+                != 0
+        }
+    }
+
+    /// At shutdown, a consumer whose change stream has ended finishes the commit made
+    /// just before, so what a dataset acknowledged on its way out is what its group
+    /// resumes from, and leaves its group. One whose stream is open, of another runtime
+    /// in the process, stays in its group and reads the next message.
     #[tokio::test(flavor = "multi_thread")]
-    async fn closing_a_consumer_finishes_its_last_commit() {
+    async fn shutdown_closes_only_consumers_whose_change_stream_has_ended() {
         let cluster = cluster_holding_one_message();
-        let kafka = Kafka::new(id_schema(), consumer_subscribed_to_t(&cluster))
-            .with_batching((1, Duration::from_secs(1)));
-        let mut stream = kafka.stream_changes();
-        let envelope = next_envelope(&mut stream).await;
-        drop(stream);
-        envelope.commit().await.expect("commit the message");
+        let open = || {
+            let kafka = Kafka::new(id_schema(), consumer_subscribed_to_t(&cluster))
+                .with_batching((1, Duration::from_secs(1)));
+            let stream = kafka.stream_changes();
+            (kafka, stream)
+        };
+        let (ended, mut ended_stream) = open();
+        let (running, mut running_stream) = open();
+        let last = next_envelope(&mut ended_stream).await;
+        assert_eq!(next_envelope(&mut running_stream).await.num_rows_hint(), 1);
 
-        tokio::time::timeout(Duration::from_secs(10), kafka.consumer.close())
-            .await
-            .expect("the consumer closes");
+        drop(ended_stream);
+        last.commit().await.expect("commit after the stream ended");
+        assert!(!has_left_its_group(ended.consumer), "before the shutdown");
+        assert_eq!(cdc::close_ended_sources(Duration::from_secs(10)).await, 0);
 
+        assert!(has_left_its_group(ended.consumer));
         let reader: BaseConsumer = ClientConfig::new()
             .set("bootstrap.servers", cluster.bootstrap_servers())
-            .set("group.id", kafka.consumer.group_id())
+            .set("group.id", ended.consumer.group_id())
             .create()
             .expect("consumer");
         let committed = tokio::task::spawn_blocking(move || {
@@ -3084,6 +3129,31 @@ mod tests {
         .expect("reader task")
         .expect("committed offsets");
         assert_eq!(offsets(&committed), vec![(0, Offset::Offset(1))]);
+
+        assert!(!has_left_its_group(running.consumer));
+        produce_ids(&cluster, 2..=2);
+        assert_eq!(next_envelope(&mut running_stream).await.num_rows_hint(), 1);
+    }
+
+    /// A consumer read again by a new change stream is not closed by the end of the
+    /// first one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_does_not_close_a_consumer_read_by_a_second_stream() {
+        let cluster = cluster_holding_one_message();
+        let kafka = Kafka::new(id_schema(), consumer_subscribed_to_t(&cluster))
+            .with_batching((1, Duration::from_secs(1)));
+        let mut first = kafka.stream_changes();
+        assert_eq!(next_envelope(&mut first).await.num_rows_hint(), 1);
+        drop(first);
+        let mut second = kafka.stream_changes();
+        produce_ids(&cluster, 2..=2);
+        assert_eq!(next_rows(&mut second).await, 1);
+
+        assert_eq!(cdc::close_ended_sources(Duration::from_secs(10)).await, 0);
+
+        assert!(!has_left_its_group(kafka.consumer));
+        produce_ids(&cluster, 3..=3);
+        assert_eq!(next_rows(&mut second).await, 1);
     }
 
     /// Sampling names a group the dataset needs permission on anyway: the configured
