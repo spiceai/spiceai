@@ -60,11 +60,13 @@ const w2rt = new Map();
 // the time between two runs counts neither as utilization nor as task lifetime.
 const runs = [];
 let t0 = null;
+let late = 0; // events more than one segment behind
 let cutShort = 0; // polls that moved off their worker, so their end was not recorded
 
 (async () => {
   let previous = null;
   let pending = [];
+  let counted = -Infinity; // polls that end before this are already in the totals
   for (const f of picked) {
     const trace = await parseTrace(fs.readFileSync(path.join(dir, f)));
     if (trace.minTs == null) continue;
@@ -74,10 +76,13 @@ let cutShort = 0; // polls that moved off their worker, so their end was not rec
       run.end = Math.max(run.end, trace.maxTs);
       // Workers flush at different times, so a segment can hold events older than the
       // last ones of the segment before it. Only events older than both are complete.
+      for (const e of trace.events) if (e.timestamp < counted) late++;
+      counted = Math.max(counted, trace.minTs);
       pending = analyze(pending, trace.minTs);
     } else {
       if (previous != null) analyze(pending, Infinity);
       pending = [];
+      counted = -Infinity;
       runs.push({ start: trace.minTs, end: trace.maxTs });
     }
     previous = segmentIndex(f);
@@ -90,6 +95,7 @@ let cutShort = 0; // polls that moved off their worker, so their end was not rec
   const wall = runs.reduce((sum, r) => sum + overlap(r.start, r.end, t0 + FROM * 1e9, t0 + TO * 1e9), 0);
   if (!wall) fail(`no trace was recorded or selected between ${FROM}s and ${TO}s`);
   console.log(`trace: ${picked.length} of ${files.length} files, window ${lo.toFixed(1)}s..${hi.toFixed(1)}s`);
+  if (late) console.log(`WARNING: ${late} events arrived more than one segment late, so the totals and the window start are approximate`);
   if (cutShort) console.log(`${cutShort} polls called block_in_place or lost their end event: they count only until their worker moved on`);
   console.log('\n== Per runtime ==');
   console.log('runtime'.padEnd(20), 'workers', 'util'.padStart(6), 'polls'.padStart(10), 'sched p50'.padStart(10), 'p99'.padStart(9), 'p99.9'.padStart(9), 'max'.padStart(9), '  >1ms', ' >10ms');
