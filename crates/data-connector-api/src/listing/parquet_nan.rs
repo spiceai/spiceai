@@ -24,7 +24,7 @@ limitations under the License.
 //! every `Float16`/`Float32`/`Float64` bound as untrusted.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
@@ -430,7 +430,8 @@ fn is_time_of_other_zone(data_type: &DataType) -> bool {
 
 /// Drop min/max on columns with a row group that does not have them.
 ///
-/// Writers leave out the bounds of long values. `DataFusion` then takes those of
+/// Writers leave out the bounds of long values, and can cut those of bytes within
+/// a character, which gives no bound of a text. `DataFusion` then takes those of
 /// the other row groups for the whole file.
 fn drop_incomplete_bounds(
     mut statistics: Statistics,
@@ -439,18 +440,26 @@ fn drop_incomplete_bounds(
 ) -> Statistics {
     let leaves = footer.file_metadata().schema_descr().columns();
     for (index, leaf) in leaves.iter().enumerate() {
-        let is_incomplete = footer.row_groups().iter().any(|row_group| {
-            let column = row_group.column(index);
-            let bounds = column.statistics();
-            let has_bounds = bounds.is_some_and(|bounds| {
-                bounds.min_bytes_opt().is_some() && bounds.max_bytes_opt().is_some()
-            });
-            let nulls = bounds.and_then(ParquetStatistics::null_count_opt);
-            !has_bounds && nulls != u64::try_from(column.num_values()).ok()
-        });
-        if is_incomplete
+        let is_incomplete = |is_text: bool| {
+            let is_bound = |bound: Option<&[u8]>| {
+                bound.is_some_and(|bound| !is_text || std::str::from_utf8(bound).is_ok())
+            };
+            footer.row_groups().iter().any(|row_group| {
+                let column = row_group.column(index);
+                let bounds = column.statistics();
+                let has_bounds = bounds.is_some_and(|bounds| {
+                    is_bound(bounds.min_bytes_opt()) && is_bound(bounds.max_bytes_opt())
+                });
+                let nulls = bounds.and_then(ParquetStatistics::null_count_opt);
+                !has_bounds && nulls != u64::try_from(column.num_values()).ok()
+            })
+        };
+        let is_bytes = leaf.physical_type() == ParquetType::BYTE_ARRAY;
+        // The search for the name comes last, as a file can have many columns.
+        if is_incomplete(is_bytes)
             && let Some(name) = leaf.path().parts().first()
-            && let Some((field, _)) = table_schema.column_with_name(name)
+            && let Some((field, table_field)) = table_schema.column_with_name(name)
+            && (table_field.data_type().is_string() || is_incomplete(false))
             && let Some(column) = statistics.column_statistics.get_mut(field)
         {
             column.min_value = Precision::Absent;
@@ -478,12 +487,11 @@ fn drop_shifted_bounds(
         .iter()
         .zip(&mut statistics.column_statistics)
     {
-        let file_field = file_schema
-            .as_ref()
-            .map(|schema| schema.field_with_name(field.name()));
-        if is_time_of_other_zone(field.data_type())
-            && !file_field.is_some_and(|field| field.is_ok_and(has_zone))
-        {
+        let file_has_zone = || {
+            let file_schema = file_schema.as_ref()?;
+            file_schema.field_with_name(field.name()).ok().map(has_zone)
+        };
+        if is_time_of_other_zone(field.data_type()) && file_has_zone() != Some(true) {
             column.min_value = Precision::Absent;
             column.max_value = Precision::Absent;
         }
@@ -543,14 +551,10 @@ impl PhysicalExpr for KeptCast {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let [child] = children.as_slice() else {
-            return Err(internal_datafusion_err!("a cast has one child"));
-        };
-        Ok(Arc::new(Self(CastExpr::new_with_target_field(
-            Arc::clone(child),
-            Arc::clone(self.0.target_field()),
-            Some(self.0.cast_options().clone()),
-        ))))
+        let cast = Arc::new(self.0.clone()).with_new_children(children)?;
+        let cast = cast.downcast_ref::<CastExpr>();
+        let cast = cast.ok_or_else(|| internal_datafusion_err!("a cast stays a cast"))?;
+        Ok(Arc::new(Self(cast.clone())))
     }
 
     fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -571,13 +575,19 @@ impl PhysicalExprAdapterFactory for KeptCastAdapterFactory {
         logical_file_schema: SchemaRef,
         physical_file_schema: SchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+        // In reverse, so that the first of several columns of a name is the one.
+        let file_types: HashMap<&str, &DataType> = physical_file_schema
+            .fields()
+            .iter()
+            .rev()
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .collect();
         let kept: HashSet<String> = logical_file_schema
             .fields()
             .iter()
             .filter(|field| {
-                let file_field = physical_file_schema.field_with_name(field.name());
-                file_field.is_ok_and(|file_field| {
-                    let (file, table) = (file_field.data_type(), field.data_type());
+                let table = field.data_type();
+                file_types.get(field.name().as_str()).is_some_and(|file| {
                     is_rounded(file, table)
                         || (is_time_of_other_zone(table)
                             && matches!(file, DataType::Timestamp(_, None)))
@@ -679,7 +689,8 @@ fn known_ordering(
 ///
 /// A file declares the order of the rows in each row group. The row groups are in
 /// that order too if none begins before the previous one ends. The order ends
-/// before a column with a `NULL`, which the bounds do not show.
+/// before a column with a `NULL`, which the bounds do not show. A row group without
+/// a null count has none, as some writers leave out the count then.
 fn proven_ordering(ordering: &LexOrdering, footer: &ParquetMetaData) -> Option<LexOrdering> {
     let row_groups = footer.row_groups();
     let declared = row_groups.first()?.sorting_columns();
@@ -696,11 +707,9 @@ fn proven_ordering(ordering: &LexOrdering, footer: &ParquetMetaData) -> Option<L
     let mut follows = |sort: &PhysicalSortExpr| {
         let column = sort.expr.downcast_ref::<Column>()?;
         let converter =
-            StatisticsConverter::try_new(column.name(), &file_schema, file.schema_descr())
-                .ok()?
-                .with_missing_null_counts_as_zero(false);
+            StatisticsConverter::try_new(column.name(), &file_schema, file.schema_descr()).ok()?;
         let nulls = converter.row_group_null_counts(row_groups).ok()?;
-        if nulls.iter().any(|nulls| nulls != Some(0)) {
+        if nulls.iter().flatten().any(|nulls| nulls > 0) {
             return None;
         }
         if row_groups.len() == 1 {
@@ -920,13 +929,23 @@ impl FileSource for NanSafeParquetSource {
             },
             Arc::clone,
         );
-        let mut config = base_config.clone();
-        config.expr_adapter_factory = Some(Arc::new(KeptCastAdapterFactory {
-            inner: config
-                .expr_adapter_factory
-                .take()
-                .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
-        }));
+        let adapter = base_config.expr_adapter_factory.as_ref();
+        let adapter = KeptCastAdapterFactory {
+            inner: adapter.map_or_else(
+                || Arc::new(DefaultPhysicalExprAdapterFactory) as _,
+                Arc::clone,
+            ),
+        };
+        // All that the morselizer reads. A copy of the whole configuration has the
+        // list of files, for every partition.
+        let config = FileScanConfigBuilder::new(
+            base_config.object_store_url.clone(),
+            Arc::clone(&base_config.file_source),
+        )
+        .with_limit(base_config.limit)
+        .with_preserve_order(base_config.preserves_file_order())
+        .with_expr_adapter(Some(Arc::new(adapter)))
+        .build();
         source
             .clone()
             .with_parquet_file_reader_factory(Arc::new(FloatBoundsHiddenReaderFactory {

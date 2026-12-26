@@ -2893,6 +2893,7 @@ mod tests {
     use arrow::array::{Array, RecordBatch};
     use chrono::{TimeZone, Utc};
     use datafusion::common::TableReference;
+    use datafusion::parquet::file::statistics::Statistics as ParquetStatistics;
     use datafusion_table_providers::util::secrets::to_secret_map;
     use futures::StreamExt;
     use futures::stream::{self, BoxStream};
@@ -5794,14 +5795,137 @@ mod tests {
         }
     }
 
+    /// Replace the statistics of the first column in each row group of `file`.
+    fn replace_statistics(
+        file: &mut Vec<u8>,
+        statistics: impl Fn(usize, &ParquetStatistics) -> Option<ParquetStatistics>,
+    ) {
+        use datafusion::parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+
+        let mut metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(file.clone()))
+            .expect("footer")
+            .into_builder();
+        let row_groups = metadata.take_row_groups().into_iter().enumerate();
+        let row_groups = row_groups.map(|(group, row_group)| {
+            let mut columns = row_group.columns().to_vec();
+            let written = columns[0].statistics().expect("statistics");
+            let replaced = statistics(group, written);
+            let column = columns[0].clone().into_builder().clear_statistics();
+            let column = match replaced {
+                Some(statistics) => column.set_statistics(statistics),
+                None => column,
+            };
+            columns[0] = column.build().expect("column");
+            let row_group = row_group.into_builder().set_column_metadata(columns);
+            row_group.build().expect("row group")
+        });
+        let metadata = metadata.set_row_groups(row_groups.collect()).build();
+        let length = file[file.len() - 8..][..4]
+            .try_into()
+            .expect("footer length");
+        file.truncate(file.len() - 8 - u32::from_le_bytes(length) as usize);
+        ParquetMetaDataWriter::new(file, &metadata)
+            .finish()
+            .expect("write footer");
+    }
+
+    /// Some writers leave out the null count of a row group without a `NULL`.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_of_a_file_without_null_counts() {
+        use arrow::array::{ArrayRef, Int64Array};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("0.parquet");
+        let row_groups = [[1, 2], [2, 3]].map(|values| {
+            let values = Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+            RecordBatch::try_from_iter_with_nullable([("ts", values, true)]).expect("batch")
+        });
+        write_sorted_row_groups(&path, &row_groups, [0]);
+        let mut file = std::fs::read(&path).expect("read file");
+        replace_statistics(&mut file, |group, _| {
+            let first = i64::try_from(group).expect("row group") + 1;
+            let (min, max) = (Some(first), Some(first + 1));
+            Some(ParquetStatistics::int64(min, max, None, None, false))
+        });
+        std::fs::write(&path, file).expect("write file");
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+
+        let sql = "SELECT ts FROM t ORDER BY ts";
+        let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+        assert!(!plan.contains("SortExec"), "{plan}");
+        assert_eq!(cells(&pretty_rows(&ctx, sql).await), ["1", "2", "2", "3"]);
+    }
+
+    /// Bounds of bytes that are cut within a character are no bounds of a text.
+    #[tokio::test]
+    async fn listing_parquet_does_not_use_bounds_cut_within_a_character() {
+        use arrow::array::{ArrayRef, BinaryArray, StringArray};
+        use datafusion::parquet::data_type::ByteArray;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files).expect("create directory");
+        for (index, groups) in [vec!["ab", "\u{e9}\u{e9}"], vec!["bc"]]
+            .into_iter()
+            .enumerate()
+        {
+            let row_groups: Vec<_> = groups
+                .iter()
+                .map(|group| {
+                    let values = group.chars().map(|value| value.to_string().into_bytes());
+                    let values = Arc::new(BinaryArray::from_iter_values(values)) as ArrayRef;
+                    RecordBatch::try_from_iter([("k", values)]).expect("batch")
+                })
+                .collect();
+            let path = files.join(format!("{index}.parquet"));
+            write_sorted_row_groups(&path, &row_groups, [0]);
+            let mut file = std::fs::read(&path).expect("read file");
+            replace_statistics(&mut file, |group, written| {
+                Some(if group == 0 {
+                    written.clone()
+                } else {
+                    let bound = |byte| Some(ByteArray::from(vec![byte]));
+                    ParquetStatistics::byte_array(bound(0xc3), bound(0xc4), None, Some(0), false)
+                })
+            });
+            std::fs::write(&path, file).expect("write file");
+        }
+        let text = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+        let schema = dir.path().join("schema.parquet");
+        write_sorted_parquet(
+            &schema,
+            &RecordBatch::try_from_iter([("k", text)]).expect("batch"),
+        );
+        let ctx = register_listing(
+            &format!("file://{}/", files.display()),
+            HashMap::from([(
+                "schema_source_path".to_string(),
+                format!("file://{}", schema.display()),
+            )]),
+        )
+        .await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, expected) in [
+            (
+                "SELECT k FROM t ORDER BY k",
+                &["a", "b", "b", "c", "\u{e9}", "\u{e9}"][..],
+            ),
+            ("SELECT max(k) FROM t", &["\u{e9}"]),
+        ] {
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
     /// The bounds of some row groups are not those of the file.
     #[tokio::test]
     async fn listing_parquet_does_not_use_the_bounds_of_some_row_groups() {
         use arrow::array::{ArrayRef, StringArray};
         use datafusion::parquet::arrow::ArrowWriter;
-        use datafusion::parquet::file::metadata::{
-            ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
-        };
+        use datafusion::parquet::file::metadata::SortingColumn;
         use datafusion::parquet::file::properties::WriterProperties;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5825,32 +5949,9 @@ mod tests {
             writer.write(&batch).expect("write parquet");
             writer.close().expect("close parquet");
 
-            let mut metadata = ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes::Bytes::from(file.clone()))
-                .expect("footer")
-                .into_builder();
-            let row_groups = metadata.take_row_groups().into_iter().enumerate();
-            let row_groups = row_groups.map(|(group, row_group)| {
-                let column = row_group.column(0).clone().into_builder();
-                let column = if group > 0 {
-                    column.clear_statistics()
-                } else {
-                    column
-                };
-                row_group
-                    .into_builder()
-                    .set_column_metadata(vec![column.build().expect("column")])
-                    .build()
-                    .expect("row group")
+            replace_statistics(&mut file, |group, statistics| {
+                (group == 0).then(|| statistics.clone())
             });
-            let metadata = metadata.set_row_groups(row_groups.collect()).build();
-            let length = file[file.len() - 8..][..4]
-                .try_into()
-                .expect("footer length");
-            file.truncate(file.len() - 8 - u32::from_le_bytes(length) as usize);
-            ParquetMetaDataWriter::new(&mut file, &metadata)
-                .finish()
-                .expect("write footer");
             std::fs::write(dir.path().join(format!("{index}.parquet")), file).expect("write file");
         }
 
