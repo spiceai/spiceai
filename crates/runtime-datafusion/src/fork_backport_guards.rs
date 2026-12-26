@@ -4445,36 +4445,44 @@ async fn a_limit_keeps_a_nan_that_the_parquet_bounds_leave_out() {
         );
     }
 
-    // A writer that does not count NaN values leaves it unknown whether the bounds omit one,
-    // for the row group and, if the file has page bounds, for a page.
-    for statistics in ["chunk", "page"] {
+    // A writer that does not count NaN values leaves it unknown whether the bounds omit one.
+    // Pages are skipped by the numbers of the files read before, so that case has two files.
+    let first = "(1, 3), (2, 3)";
+    let second = "(3, CAST('NaN' AS DOUBLE)), (4, 2), (5, 1)";
+    let both = format!("{first}, {second}");
+    for (statistics, files) in [
+        ("chunk", vec![(both.as_str(), vec![3.0, 2.0, 1.0])]),
+        ("page", vec![(first, vec![3.0]), (second, vec![2.0, 1.0])]),
+    ] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let path = dir.path().join("no_counts.parquet");
         let ctx = spice_session(|config| {
             let execution = &mut config.options_mut().execution;
             execution.target_partitions = 1;
             execution.batch_size =
                 datafusion::config::ConfigNonZeroUsize::try_new(1).expect("not zero");
         });
-        let copy = format!(
-            "COPY (SELECT CAST(a AS DOUBLE) AS a \
-             FROM (VALUES (1, 3), (2, 3), (3, CAST('NaN' AS DOUBLE)), (4, 2)) AS t(i, a) ORDER BY i) \
-             TO '{}' STORED AS PARQUET \
-             OPTIONS ('format.max_row_group_size' '2', 'format.statistics_enabled' '{statistics}')",
-            path.display()
-        );
-        run_statements(&ctx, &[&copy]).await;
-        let bounds = |min, max| {
-            datafusion::parquet::file::statistics::Statistics::double(
-                Some(min),
-                Some(max),
-                None,
-                Some(0),
-                false,
-            )
-        };
-        replace_statistics(&path, &[bounds(3.0, 3.0), bounds(2.0, 2.0)]);
-        create_parquet_table(&ctx, "uncounted_nan", &path).await;
+        for (index, (values, bounds)) in files.into_iter().enumerate() {
+            let path = dir.path().join(format!("{index}.parquet"));
+            let copy = format!(
+                "COPY (SELECT CAST(a AS DOUBLE) AS a FROM (VALUES {values}) AS t(i, a) ORDER BY i) \
+                 TO '{}' STORED AS PARQUET OPTIONS \
+                 ('format.max_row_group_size' '2', 'format.statistics_enabled' '{statistics}')",
+                path.display()
+            );
+            run_statements(&ctx, &[&copy]).await;
+            let bounds = bounds.into_iter().map(|bound| {
+                let (min, max) = (Some(bound), Some(bound));
+                datafusion::parquet::file::statistics::Statistics::double(
+                    min,
+                    max,
+                    None,
+                    Some(0),
+                    false,
+                )
+            });
+            replace_statistics(&path, &bounds.collect::<Vec<_>>());
+        }
+        create_parquet_table(&ctx, "uncounted_nan", dir.path()).await;
         assert_eq!(
             answer(
                 &ctx,
